@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowLeftIcon } from "lucide-react";
+import { ArrowLeftIcon, TerminalIcon } from "lucide-react";
 import { api, describeError } from "@/lib/api";
 import { compactAge } from "@/lib/activity-age";
 import { cardAction, ulid } from "@/lib/board-actions";
@@ -400,32 +400,36 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
           <kbd className="ml-0.5 font-mono text-[9px] text-dim">⏎</kbd>
         </button>
       </div>
-      {(sessions.length > 0 || startProject) && (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b px-2 py-[3px] text-[10px] text-dim">
-          {sessions.length > 0 && (
-            <ol aria-label="Lanț de sesiuni" className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
-              {sessions.map((s, k) => (
-                <li key={`${s.host}/${s.id}`} className="contents">
-                  {k > 0 && <span aria-hidden>→</span>}
-                  <button type="button" onClick={() => onPick({ card: card.id, idx: k })} aria-current={k === idx ? "step" : undefined}
-                    className={cn("inline-flex h-[18px] items-center gap-1 rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
-                      k === idx ? "bg-sel2 text-foreground" : "hover:bg-bg1 hover:text-foreground")}>
-                    <StatusDot dot={wait && wait.id === s.id ? "needs" : sessionDot(s.status)} className="size-1.5" />{s.name}
-                    {s.writer && <span className="text-warn" aria-label="scrie în checkout">✎</span>}
-                  </button>
-                </li>
-              ))}
-            </ol>
-          )}
-          {startProject && (
-            <button type="button" onClick={newChat} aria-pressed={!session}
-              className={cn("inline-flex h-[18px] items-center rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
-                !session ? "bg-sel2 text-foreground" : "text-primary hover:bg-bg1 hover:text-foreground")}>
-              + chat nou
-            </button>
-          )}
-        </div>
-      )}
+      <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b px-2 py-[3px] text-[10px] text-dim">
+        {sessions.length > 0 && (
+          <ol aria-label="Lanț de sesiuni" className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
+            {sessions.map((s, k) => (
+              <li key={`${s.host}/${s.id}`} className="contents">
+                {k > 0 && <span aria-hidden>→</span>}
+                <button type="button" onClick={() => onPick({ card: card.id, idx: k })} aria-current={k === idx ? "step" : undefined}
+                  className={cn("inline-flex h-[18px] items-center gap-1 rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
+                    k === idx ? "bg-sel2 text-foreground" : "hover:bg-bg1 hover:text-foreground")}>
+                  <StatusDot dot={wait && wait.id === s.id ? "needs" : sessionDot(s.status)} className="size-1.5" />{s.name}
+                  {s.writer && <span className="text-warn" aria-label="scrie în checkout">✎</span>}
+                </button>
+              </li>
+            ))}
+          </ol>
+        )}
+        {startProject && (
+          <button type="button" onClick={newChat} aria-pressed={!session}
+            className={cn("inline-flex h-[18px] items-center rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
+              !session ? "bg-sel2 text-foreground" : "text-primary hover:bg-bg1 hover:text-foreground")}>
+            + chat nou
+          </button>
+        )}
+        <button type="button" onClick={openCode} aria-keyshortcuts="Enter" title="Deschide în cod (Enter)"
+          className="ml-auto inline-flex h-[20px] shrink-0 items-center gap-1 rounded-xs border border-primary/50 bg-primary/15 px-1.5 text-[10px] font-semibold whitespace-nowrap text-primary outline-none hover:border-primary hover:bg-primary/25 focus-visible:ring-2 focus-visible:ring-ring max-md:h-8 max-md:px-2">
+          <TerminalIcon aria-hidden className="size-3" />
+          <span>cod</span>
+          <kbd className="font-mono text-[9px] text-primary/70">⏎</kbd>
+        </button>
+      </div>
       <div className={cn("min-h-0 overflow-y-auto", live ? "max-h-[40%] shrink-0" : "flex-1")}>
         {!live && (session || pendingMsgs.length > 0) && (
           <section aria-label="Chat" className="max-w-[820px] px-2.5 py-2">
@@ -463,18 +467,19 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
           </section>
         )}
         {!show && <p aria-busy="true" className="px-2.5 py-1.5 text-dim">Se încarcă…</p>}
-        <div className="flex flex-wrap items-center gap-[5px] px-2.5 pt-1 pb-1.5">
-          {wait && (
-            <button type="button" onClick={() => onApprove(card, wait)} aria-keyshortcuts="a"
-              className={cn(actCls, "border-line-danger text-err hover:border-err hover:bg-btn-danger")}>
-              ✓ aprobă {wait.name} <kbd className="font-mono text-[9.5px] text-dim">a</kbd>
-            </button>
-          )}
-          <button type="button" onClick={openCode} aria-keyshortcuts="Enter" className={actCls}>▸ deschide în cod <kbd className="font-mono text-[9.5px] text-dim">⏎</kbd></button>
-          {artifacts.length > 0 && (
-            <button type="button" onClick={() => setOpenArt(artifacts[0])} aria-keyshortcuts="v" className={actCls}>⌘X artefacte ({artifacts.length}) <kbd className="font-mono text-[9.5px] text-dim">v</kbd></button>
-          )}
-        </div>
+        {(wait || artifacts.length > 0) && (
+          <div className="flex flex-wrap items-center gap-[5px] px-2.5 pt-1 pb-1.5">
+            {wait && (
+              <button type="button" onClick={() => onApprove(card, wait)} aria-keyshortcuts="a"
+                className={cn(actCls, "border-line-danger text-err hover:border-err hover:bg-btn-danger")}>
+                ✓ aprobă {wait.name} <kbd className="font-mono text-[9.5px] text-dim">a</kbd>
+              </button>
+            )}
+            {artifacts.length > 0 && (
+              <button type="button" onClick={() => setOpenArt(artifacts[0])} aria-keyshortcuts="v" className={actCls}>⌘X artefacte ({artifacts.length}) <kbd className="font-mono text-[9.5px] text-dim">v</kbd></button>
+            )}
+          </div>
+        )}
         {artifacts.length > 0 && (
           <section aria-label="Artefacte" className="border-t border-hair px-2.5 pt-1 pb-1.5">
             <h2 className="flex items-center gap-[5px] pt-0.5 pb-[3px] text-[9.5px] tracking-[0.06em] text-dim uppercase">
