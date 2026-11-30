@@ -85,6 +85,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const [projectScope, setProjectScope] = useState<string | null>(null);
   const [stage, setStage] = useState<Stage | null>(null);
   const [picked, setPicked] = useState<{ card: string; idx: number } | null>(null);
+  const [closed, setClosed] = useState(false);
   const [universalTrigger, setUniversalTrigger] = useState(0);
   const [closeTrigger, setCloseTrigger] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
@@ -96,7 +97,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const bySlug = (slug: string) => home.cards.find((c) => cardSlug(c.ref) === slug || c.id === slug) ?? null;
   const routed = tab === "home" && selection.card ? bySlug(selection.card) : null;
   const missingCard = tab === "home" && !!selection.card && !!board && !routed;
-  const card = selection.card ? routed : (phone ? null : order[0] ?? null);
+  const card = selection.card ? routed : (phone || closed ? null : order[0] ?? null);
   const shown = useCard(tab === "home" && card ? cardSlug(card.ref) : null, board);
   const show = shown?.show ?? null;
   const decisions = filterByProject(useDecisions(tab === "home", [], "", board).items, projectScope);
@@ -117,7 +118,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
       navigate(codeRoute(next));
     }
   };
-  const select = (next: Card, replace = false) => navigate({ ...TAB_ROUTE.home, card: cardSlug(next.ref) }, replace);
+  const select = (next: Card, replace = false) => { setClosed(false); navigate({ ...TAB_ROUTE.home, card: cardSlug(next.ref) }, replace); };
   const approve = (target: Card, wait: NeedsYou) => {
     const key = approvalKey(wait);
     setNotice(null);
@@ -163,6 +164,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
         if (tab === "code" && selection.session) {
           navigate({ project: selection.project, session: null, all: selection.all });
         } else if (tab === "home") {
+          setClosed(true);
           setCloseTrigger((n) => n + 1);
           if (selection.card) navigate(TAB_ROUTE.home, true);
         } else {
@@ -178,10 +180,12 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
         setUniversalTrigger((n) => n + 1);
         return;
       }
-      // ⌘K / Ctrl+K: jump to RAG / Search
+      // ⌘K / Ctrl+K: jump to RAG / Search and focus input
       if (code === "KeyK" && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault();
+        e.stopPropagation();
         goTab("rag");
+        setTimeout(() => document.querySelector<HTMLInputElement>('main input[type="search"], main input[type="text"], main input')?.focus(), 60);
         return;
       }
       // ⌘← / ⌘→ or ⌥← / ⌥→: step through sessions on active card

@@ -148,15 +148,17 @@ function ProjectScopePicker({ counts, totalCount, projectScope, projects, onProj
 
 function FullscreenLockButton() {
   const [fs, setFs] = useState(false);
+  const [locked, setLocked] = useState(false);
   useEffect(() => {
     const onChange = () => {
       const active = Boolean(document.fullscreenElement);
       setFs(active);
       const kb = (navigator as Navigator & { keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void } }).keyboard;
-      if (active) {
-        kb?.lock?.(["KeyW", "KeyT", "KeyK", "KeyN", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"]).catch(() => undefined);
+      if (active && kb?.lock) {
+        kb.lock().then(() => setLocked(true)).catch(() => setLocked(false));
       } else {
         kb?.unlock?.();
+        setLocked(false);
       }
     };
     document.addEventListener("fullscreenchange", onChange);
@@ -171,11 +173,12 @@ function FullscreenLockButton() {
   };
   return (
     <button type="button" onClick={toggle}
-      title={fs ? "Ieși din Fullscreen (⌘W revine la browser)" : "Fullscreen + Keyboard Lock (activează ⌘W / ⌘T în aplicație)"}
+      title={fs ? `Ieși din Fullscreen (${locked ? "Keyboard Lock activ" : "fără Keyboard Lock"})` : "Fullscreen + Keyboard Lock (activează ⌘W / ⌘T / ⌘K în aplicație)"}
       aria-label={fs ? "Ieși din Fullscreen" : "Fullscreen cu Keyboard Lock"}
-      className={cn("inline-flex size-5 shrink-0 items-center justify-center rounded-xs outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+      className={cn("inline-flex h-5 shrink-0 items-center gap-1 rounded-xs px-1 outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
         fs ? "bg-sel2 text-primary" : "text-dim")}>
       {fs ? <Minimize2Icon className="size-3" /> : <Maximize2Icon className="size-3" />}
+      {locked && <span className="font-mono text-[9px]">LOCK</span>}
     </button>
   );
 }
