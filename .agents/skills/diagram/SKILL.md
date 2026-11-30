@@ -19,6 +19,9 @@ raw Mermaid or ASCII art to the terminal instead.
 3. `nebula diagram open <slug>` — asks the user's running TUI to show it. Then tell the user in
    one line that it is open and that **⌘X** reopens the newest diagram any time
    (`[` `]` switch, `/` searches, Esc closes).
+4. Publish it to Nebula Home: `nh artifact publish .scratch/diagrams/<slug>.html --kind diagram
+   --title "Short title"` (the `nebula-home` skill). Do the same after `add`, and again when a later
+   edit changes the page. A failed publish goes to the user with nh's error.
 
 Updating a diagram = editing the same file; the open viewer reloads it when it changes.
 Other verbs: `nebula diagram list [query] [--json]`, `add <file.html> [--slug s]` (import an
