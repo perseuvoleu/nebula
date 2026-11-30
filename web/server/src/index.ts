@@ -509,7 +509,6 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       if (code !== 0) throw new Error((err || out).trim() || `nebula exited ${code}`);
       return out;
     };
-    if (host) await hostSessions.assertOnline(host);
     try {
       const trees = JSON.parse(await runCli(["worktree", "list", "--project", raw.project])) as Array<{ path: string; branch: string; is_main?: boolean }>;
       const sel = trees.find((w) => w.path === raw.worktree);
