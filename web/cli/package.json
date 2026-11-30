@@ -1,0 +1,17 @@
+{
+  "name": "@nebula/cli",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "nh": "./src/nh.ts"
+  },
+  "scripts": {
+    "build": "bun build --compile src/nh.ts --outfile dist/nh",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "~6.0.2"
+  }
+}

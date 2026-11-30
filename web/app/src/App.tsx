@@ -23,6 +23,31 @@ import { PushNotifications } from "./components/PushNotifications";
 import { ServerlessRuns } from "./components/ServerlessRuns";
 import { BoardPage } from "./components/board/BoardPage";
 import { AgentApp } from "./components/home/AgentApp";
+import { WorkspaceV2 } from "./components/v2/WorkspaceV2";
+import { getHealth } from "@/lib/v2-api";
+
+type V2State = "checking" | "up" | "down";
+const isV2Path = (): boolean => /^\/(v2\/?)?$/.test(window.location.pathname);
+
+function useV2Health(): V2State {
+  const [state, setState] = useState<V2State>("checking");
+  useEffect(() => {
+    const abort = new AbortController();
+    getHealth(AbortSignal.any([abort.signal, AbortSignal.timeout(3000)]))
+      .then((h) => setState(h.ok ? "up" : "down"))
+      .catch(() => { if (!abort.signal.aborted) setState("down"); });
+    return () => abort.abort();
+  }, []);
+  return state;
+}
+
+function V2Banner() {
+  return (
+    <p role="status" className="border-b border-line-warn bg-tint-warn px-3 py-1 text-meta text-warn">
+      Serverul v2 (/api/v1) nu răspunde; afișez aplicația clasică.
+    </p>
+  );
+}
 
 interface Workspace { projects: string[]; host: string }
 
@@ -132,6 +157,14 @@ function useSessions(projects: string[], keepLastList: boolean) {
 }
 
 export default function App() {
+  const v2 = useV2Health();
+  const [v2Path] = useState(isV2Path);
+  if (v2Path && v2 === "checking") return <main className="flex flex-1 items-center justify-center text-sm text-muted-foreground" aria-busy="true">Se conectează…</main>;
+  if (v2Path && v2 === "up") return <WorkspaceV2 />;
+  return <>{v2Path && <V2Banner />}<LegacyApp /></>;
+}
+
+function LegacyApp() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [authed, setAuthed] = useState(() => Boolean(getToken()));
   const [notice, setNotice] = useState<string | null>(null);
