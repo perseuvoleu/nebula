@@ -363,8 +363,6 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   const artifacts = (show?.artifacts ?? []).filter((a) => a.kind !== "decision");
   const now = Date.now();
   const cardDecisions = decisions.filter((d) => d.card === card.id);
-  const dot = wait ? "needs" : card.stage === "done" ? "done" : sessions.some((s) => s.status === "running") ? "running" : card.stage === "review" ? "done" : "off";
-  const branch = card.checkout?.branch ?? "main";
   const openCode = () => onOpenCode(card, show ? sessions : null, session);
   const newChat = () => {
     setPendingMsgs([]);
@@ -383,24 +381,12 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   };
   return (
     <section aria-label={`Card ${card.ref}`} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex min-h-[27px] shrink-0 items-center gap-1.5 border-b px-2 py-1 max-md:flex-wrap">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b px-2 py-[3px] text-[10px] text-dim">
         {onBack && (
-          <button type="button" onClick={onBack} className="-ml-1 inline-flex size-9 items-center justify-center rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="Înapoi">
+          <button type="button" onClick={onBack} className="-ml-1 inline-flex size-8 items-center justify-center rounded-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="Înapoi">
             <ArrowLeftIcon aria-hidden className="size-4" />
           </button>
         )}
-        <StatusDot dot={dot} className="size-1.5" />
-        <span className="shrink-0 text-dim tabular-nums">{card.ref.split("@")[0]}{refHost(card.ref) && <span className="text-remote">@{refHost(card.ref)}</span>}</span>
-        <h1 className="min-w-0 truncate font-semibold text-foreground max-md:basis-[calc(100%-6rem)]">{card.title}</h1>
-        <span className={cn("shrink-0 rounded-xs bg-bg1 px-1 text-[10px] leading-[1.4]", STAGE_TEXT[card.stage])}>{STAGE_LABEL[card.stage]}</span>
-        <button type="button" onClick={openCode} title={`Deschide ${projectName(card.project)} / ${branch} în CODE (Enter)`}
-          className="inline-flex shrink-0 items-center gap-1 rounded-xs border border-line-info bg-tint-branch px-1.5 py-px text-[10.5px] whitespace-nowrap text-info outline-none hover:border-primary hover:bg-sel2 hover:text-foreground focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-ring">
-          <span className="font-semibold text-primary">{projectName(card.project)}</span><span className="text-dim">/</span><span>{branch}</span>
-          {card.checkout && card.checkout.host !== workspace.host && <span className="text-remote">@{card.checkout.host}</span>}
-          <kbd className="ml-0.5 font-mono text-[9px] text-dim">⏎</kbd>
-        </button>
-      </div>
-      <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b px-2 py-[3px] text-[10px] text-dim">
         {sessions.length > 0 && (
           <ol aria-label="Lanț de sesiuni" className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
             {sessions.map((s, k) => (
