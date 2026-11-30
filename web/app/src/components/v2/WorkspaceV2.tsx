@@ -117,12 +117,29 @@ export function WorkspaceV2() {
         refreshCards();
         return;
       }
+      case "card.deleted": {
+        const id = (event.data as { id?: string } | null)?.id;
+        if (!id) return;
+        setCards((old) => old.filter((c) => c.id !== id));
+        setCardId((cur) => cur === id ? null : cur);
+        setDetail((d) => d?.card.id === id ? null : d);
+        return;
+      }
+      case "node.deleted": {
+        const ids = (event.data as { ids?: string[] } | null)?.ids;
+        if (!ids) return;
+        setDetail((d) => d && { ...d, nodes: d.nodes.filter((n) => !ids.includes(n.id)), actions: d.actions.filter((a) => !ids.includes(a.node_id)) });
+        setNodeId((cur) => cur && ids.includes(cur) ? null : cur);
+        refreshCards();
+        return;
+      }
       case "action.created": {
         const action = entity<NodeAction>(event.data, "action");
         if (!action?.id) return;
         setDetail((d) => d && d.card.id === action.card_id ? { ...d, actions: upsert(d.actions, action) } : d);
         return;
       }
+      case "memory.deleted":
       case "memory.upsert":
         if (entity<Memory>(event.data, "memory")?.id) setMemoryVersion((v) => v + 1);
     }
@@ -254,7 +271,9 @@ export function WorkspaceV2() {
       <CardTreePane detail={detail} selected={nodeId} onSelect={setNodeId}
         onCard={(card) => { setDetail((d) => d && { ...d, card: { ...d.card, ...card } }); refreshCards(); }}
         onNode={(node) => setDetail((d) => d && { ...d, nodes: upsert(d.nodes, node) })}
-        onAction={(action) => setDetail((d) => d && { ...d, actions: upsert(d.actions, action) })} />
+        onAction={(action) => setDetail((d) => d && { ...d, actions: upsert(d.actions, action) })}
+        onRemoved={(id) => { setCards((old) => old.filter((c) => c.id !== id)); setCardId(null); setDetail(null); refreshCards(); }}
+        onNodesRemoved={(ids) => { setDetail((d) => d && { ...d, nodes: d.nodes.filter((n) => !ids.includes(n.id)) }); setNodeId(null); }} />
       <div className="hidden xl:flex">
         <ContextRail detail={detail} onSelect={setNodeId}
           onSpawn={(role) => setSpawn({ project: detail.card.project ?? HOME_PROJECT, role, card: detail.card, parent: detail.nodes.find((n) => n.id === nodeId) ?? null })} />

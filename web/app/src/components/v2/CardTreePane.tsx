@@ -4,19 +4,23 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Pill } from "@/components/ui/pill";
 import {
-  type CardDetail, type Node, type NodeAction, type NodeKind, NODE_KINDS, type Stage, STAGES, createNode, describeV2Error, patchCard,
+  type CardDetail, type Node, type NodeAction, type NodeKind, NODE_KINDS, type Stage, STAGES, archiveCard, createNode, deleteCard, describeV2Error, patchCard,
 } from "@/lib/v2-api";
 import { Field, Input, Select, TextArea } from "./bits";
+import { EntityActions } from "./EntityActions";
 import { NodeViewer } from "./NodeViewer";
 import { TreeNavigator } from "./TreeNavigator";
 
-export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAction }: {
+export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAction, onRemoved, onNodesRemoved }: {
   detail: CardDetail;
   selected: string | null;
   onSelect: (id: string) => void;
   onCard: (card: CardDetail["card"]) => void;
   onNode: (node: Node) => void;
   onAction: (action: NodeAction) => void;
+  /** The card was archived or deleted; the parent drops its selection. */
+  onRemoved?: (cardId: string) => void;
+  onNodesRemoved?: (ids: string[]) => void;
 }) {
   const { card, nodes, actions } = detail;
   const [adding, setAdding] = useState(false);
@@ -36,6 +40,9 @@ export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAct
             {STAGES.map((s) => <option key={s} value={s}>{s}</option>)}
           </Select>
           <Button type="button" size="sm" variant="outline" onClick={() => setAdding(true)}><PlusIcon />Nod</Button>
+          <EntityActions what={`feature #${card.number} «${card.title}»`} archived={card.archived_at !== null}
+            onArchive={async () => { const c = await archiveCard(card.id, card.archived_at !== null); onCard(c); if (c.archived_at) onRemoved?.(card.id); }}
+            onDelete={async () => { await deleteCard(card.id); onRemoved?.(card.id); }} />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {card.project && <Pill tone="project">{card.project}</Pill>}
@@ -52,7 +59,7 @@ export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAct
         <div className="min-w-0 flex-1 lg:overflow-y-auto">
           {node ? (
             <NodeViewer key={node.id} card={card} node={node} nodes={nodes} actions={actions.filter((a) => a.node_id === node.id).sort((a, b) => a.created_at - b.created_at)}
-              onSelect={onSelect} onAction={onAction} onNode={onNode} />
+              onSelect={onSelect} onAction={onAction} onNode={onNode} onDeleted={onNodesRemoved} />
           ) : <p className="p-4 text-ui text-muted-foreground">Alege un nod din arbore.</p>}
         </div>
       </div>

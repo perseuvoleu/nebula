@@ -59,6 +59,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 
   api.get("/projects", (c) => c.json({ items: store.listProjects() }));
   api.post("/projects", async (c) => c.json(store.upsertProject(await body(c, S.ProjectCreate))));
+  api.delete("/projects/:name", (c) => c.json({ ok: true, deleted: store.deleteProject(c.req.param("name")) }));
   api.post("/projects/register", async (c) => {
     const raw = await c.req.json().catch(() => null) as Record<string, unknown> | null;
     if (!raw || typeof raw.name !== "string" || !raw.name.trim()) return c.json({ error: "name required" }, 400);
@@ -152,6 +153,16 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return c.json(store.patchCard(k.id, await body(c, S.CardPatch)));
   });
 
+  api.post("/cards/:id/archive", async (c) => {
+    const k = card(c.req.param("id"));
+    const raw = await c.req.json().catch(() => ({})) as { unarchive?: unknown };
+    return c.json(store.archiveCard(k.id, raw.unarchive !== true));
+  });
+  api.delete("/cards/:id", (c) => {
+    const k = store.getCard(c.req.param("id"));
+    return c.json({ ok: true, deleted: k ? store.deleteCard(k.id) : false });
+  });
+
   api.post("/cards/:cardId/nodes", async (c) => {
     const k = card(c.req.param("cardId"));
     return c.json(store.createNode(k.id, await body(c, S.NodeCreate)));
@@ -163,6 +174,11 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   api.patch("/nodes/:id", async (c) => {
     const n = node(c.req.param("id"));
     return c.json(store.patchNode(n.id, await body(c, S.NodePatch)));
+  });
+
+  api.delete("/nodes/:id", (c) => {
+    const ids = store.deleteNode(c.req.param("id"));
+    return c.json({ ok: true, deleted: ids });
   });
 
   api.post("/nodes/:id/actions", async (c) => {
@@ -248,6 +264,11 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       pinned: pinned === undefined ? undefined : pinned === "true" }) });
   });
   api.post("/memories", async (c) => c.json(store.createMemory(await body(c, S.MemoryCreate))));
+  api.delete("/memories/:id", (c) => {
+    const m = store.deleteMemory(c.req.param("id"));
+    if (!m) throw notFound("memory");
+    return c.json({ ok: true, memory: m });
+  });
   api.post("/memories/:id/supersede", async (c) => {
     const res = store.supersedeMemory(c.req.param("id"), await body(c, S.MemorySupersede));
     if (!res) throw notFound("memory");

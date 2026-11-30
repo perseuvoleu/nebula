@@ -17,6 +17,7 @@ import { FeaturesTab } from "./FeaturesTab";
 import { HomePage } from "./HomePage";
 import { TerminalTab } from "./TerminalTab";
 import { SearchMemoryView } from "@/components/v2/SearchMemoryView";
+import { ConfirmDialog, type ConfirmTarget, dispatchCloseActive } from "@/components/v2/EntityActions";
 
 const TAB_ROUTE: Record<Tab, Selection> = {
   home: { project: null, session: null, all: false, view: "home", card: null },
@@ -96,6 +97,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const [universalTrigger, setUniversalTrigger] = useState(0);
   const [closeTrigger, setCloseTrigger] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmTarget | null>(null);
   const [help, setHelp] = useState(false);
   const [palette, setPalette] = useState(false);
   const allHome = homeBoard(board, approved);
@@ -169,22 +171,31 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
       if (code === "KeyW" && ((e.altKey && !e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey && !e.altKey) || (inFullscreen && e.metaKey && !e.altKey && !e.ctrlKey))) {
         e.preventDefault();
         e.stopPropagation();
+        if (confirm || dispatchCloseActive()) return;
         if (tab === "code" && selection.session) {
-          navigate({ project: selection.project, session: null, all: selection.all });
+          const { project: sessionProj, session: sessionId, all } = selection;
+          setConfirm({
+            what: `sesiunea «${sessionId}»`, primary: "archive",
+            onArchive: async () => {
+              await api("sessions/archive", {}, { id: sessionId, ...(sessionProj ? { project: sessionProj } : {}) });
+              navigate({ project: sessionProj, session: null, all });
+            },
+          });
         } else if (tab === "home" && card && show) {
           const sessions = show.sessions;
           const activeIdx = picked?.card === card.id ? picked.idx : Math.max(0, sessions.length - 1);
           const active = sessions[activeIdx];
           if (active) {
             const proj = card.project ? sessionProject(card.project, active.host, workspace) : null;
-            void api("sessions/archive", {}, { id: active.id, ...(proj ? { project: proj } : {}) })
-              .then(() => {
+            setConfirm({
+              what: `sesiunea «${active.name}»`, primary: "archive",
+              onArchive: async () => {
+                await api("sessions/archive", {}, { id: active.id, ...(proj ? { project: proj } : {}) });
                 setNotice(`Arhivat ${active.name}`);
                 shown?.refresh();
-                const nextIdx = activeIdx > 0 ? activeIdx - 1 : 0;
-                setPicked({ card: card.id, idx: nextIdx });
-              })
-              .catch((err) => setNotice(describeError(err)));
+                setPicked({ card: card.id, idx: activeIdx > 0 ? activeIdx - 1 : 0 });
+              },
+            });
           } else if (sessions.length > 1 && activeIdx > 0) {
             setPicked({ card: card.id, idx: activeIdx - 1 });
           } else {
@@ -241,7 +252,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [tab, selection, card, show, picked, navigate]);
+  }, [tab, selection, card, show, picked, navigate, confirm]);
 
   usePageKeys((key) => {
     if (TAB_KEYS[key]) { goTab(TAB_KEYS[key]); return true; }
@@ -318,6 +329,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
       </main>
       <ModeLine tab={tab} hints={HINTS[tab]} right={onKanban ? null : right} />
       <KeysHelp open={help} onOpenChange={setHelp} />
+      <ConfirmDialog target={confirm} onClose={() => setConfirm(null)} />
       <CommandPalette
         open={palette}
         onOpenChange={setPalette}

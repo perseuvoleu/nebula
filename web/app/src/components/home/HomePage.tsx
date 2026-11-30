@@ -20,8 +20,9 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSepa
 import { Textarea } from "@/components/ui/textarea";
 import { ArtifactItem } from "@/components/board/CardArtifacts";
 import { CardTreePane } from "@/components/v2/CardTreePane";
-import { type CardDetail as V2CardDetail, type CardRow as V2CardRow, describeV2Error, getCard as getV2Card, listCards as listV2Cards, spawnAgent as spawnV2Agent } from "@/lib/v2-api";
-import { useV2Events } from "@/lib/v2-sse";
+import { CLOSE_ACTIVE_EVENT, ConfirmDialog, type ConfirmTarget, EntityActions } from "@/components/v2/EntityActions";
+import { type CardDetail as V2CardDetail, type CardRow as V2CardRow, archiveCard as archiveV2Card, deleteCard as deleteV2Card, describeV2Error, getCard as getV2Card, listCards as listV2Cards, spawnAgent as spawnV2Agent } from "@/lib/v2-api";
+import { type V2Event, useV2Events } from "@/lib/v2-sse";
 
 const ART_ICON: Record<string, [string, string]> = {
   recap: ["◆", "text-special"], "e2e-run": ["▣", "text-ok"], diagram: ["◇", "text-info"], ticket: ["▤", "text-warn"],
@@ -51,7 +52,7 @@ function CardRow({ card, selected, needs, onSelect }: { card: Card; selected: bo
   );
 }
 
-function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal }: {
+function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal, onRemoveV2 }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -65,7 +66,13 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   v2Selected: string | "new-universal" | null;
   onSelectV2: (id: string) => void;
   onNewUniversal: () => void;
+  onRemoveV2: (id: string) => void;
 }) {
+  const v2Actions = (c: V2CardRow, what: string) => (
+    <EntityActions what={what} className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100"
+      onArchive={async () => { await archiveV2Card(c.id); onRemoveV2(c.id); }}
+      onDelete={async () => { await deleteV2Card(c.id); onRemoveV2(c.id); }} />
+  );
   const [leftTab, setLeftTab] = useState<"board" | "projects">("board");
   const shown = stage ? [stage] : STAGES;
   const universalChats = v2Cards.filter((c) => !c.archived_at && c.project === null);
@@ -85,12 +92,13 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
         {universalChats.length > 0 && (
           <ul className="max-h-28 overflow-y-auto">
             {universalChats.map((c) => (
-              <li key={c.id}>
+              <li key={c.id} className="group flex items-center pr-1">
                 <button type="button" onClick={() => onSelectV2(c.id)} aria-current={v2Selected === c.id ? "true" : undefined} className={rowCls(v2Selected === c.id)}>
                   <StatusDot dot={c.needs_count ? "needs" : c.running_count ? "running" : c.stage === "done" ? "done" : "off"} className="size-1.5" />
                   <span className="min-w-0 flex-1 truncate text-foreground">{c.title}</span>
                   <span className="shrink-0 text-[9.5px] text-dim tabular-nums">{c.node_count}</span>
                 </button>
+                {v2Actions(c, `chatul universal «${c.title}»`)}
               </li>
             ))}
           </ul>
@@ -101,13 +109,14 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
           <SecHead><span className="text-info">◈</span>trees<span className="font-semibold text-muted-foreground tabular-nums">{treeCards.length}</span></SecHead>
           <ul>
             {treeCards.map((c) => (
-              <li key={c.id}>
+              <li key={c.id} className="group flex items-center pr-1">
                 <button type="button" onClick={() => onSelectV2(c.id)} aria-current={v2Selected === c.id ? "true" : undefined} className={rowCls(v2Selected === c.id)}>
                   <StatusDot dot={c.needs_count ? "needs" : c.running_count ? "running" : c.stage === "done" ? "done" : "off"} className="size-1.5" />
                   <span className="w-5 shrink-0 text-[9.5px] text-dim tabular-nums">#{c.number}</span>
                   <span className="min-w-0 flex-1 truncate text-foreground">{c.title}</span>
                   <span className="shrink-0 text-[9.5px] text-dim tabular-nums">{c.node_count}</span>
                 </button>
+                {v2Actions(c, `feature #${c.number} «${c.title}»`)}
               </li>
             ))}
           </ul>
@@ -357,6 +366,12 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   const now = Date.now();
   const cardDecisions = decisions.filter((d) => d.card === card.id);
   const openCode = () => onOpenCode(card, show ? sessions : null, session);
+  const archiveSession = async (s: CardSession, k: number) => {
+    const proj = card.project ? sessionProject(card.project, s.host, workspace) : homeSessions.get(`${s.host}/${s.id}`) ?? null;
+    await api("sessions/archive", {}, { id: s.id, ...(proj ? { project: proj } : {}) });
+    onRefresh();
+    if (k <= idx) onPick({ card: card.id, idx: Math.max(0, idx - 1) });
+  };
   const newChat = () => {
     setPendingMsgs([]);
     onPick({ card: card.id, idx: sessions.length });
@@ -391,6 +406,7 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
                   <StatusDot dot={wait && wait.id === s.id ? "needs" : sessionDot(s.status)} className="size-1.5" />{s.name}
                   {s.writer && <span className="text-warn" aria-label="scrie în checkout">✎</span>}
                 </button>
+                <EntityActions what={`sesiunea «${s.name}»`} onArchive={() => archiveSession(s, k)} />
               </li>
             ))}
           </ol>
@@ -748,10 +764,37 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
       setV2NodeId((cur) => cur && d.nodes.some((n) => n.id === cur) ? cur : d.nodes[0]?.id ?? null);
     }).catch(() => undefined);
   }, [v2Selected]);
-  useV2Events(useCallback(() => {
+  const [confirm, setConfirm] = useState<ConfirmTarget | null>(null);
+  const dropV2 = useCallback((id: string) => {
+    setV2Cards((old) => old.filter((c) => c.id !== id));
+    setV2Selected((cur) => cur === id ? null : cur);
+    setV2Detail((d) => d?.card.id === id ? null : d);
+  }, []);
+  const dropV2Nodes = useCallback((ids: string[]) => {
+    setV2Detail((d) => d && { ...d, nodes: d.nodes.filter((n) => !ids.includes(n.id)), actions: d.actions.filter((a) => !ids.includes(a.node_id)) });
+    setV2NodeId((cur) => cur && ids.includes(cur) ? null : cur);
+  }, []);
+  useV2Events(useCallback((event: V2Event) => {
+    const data = event.data as { id?: string; ids?: string[] } | null;
     refreshV2();
+    if (event.type === "card.deleted" && data?.id) { dropV2(data.id); return; }
+    if (event.type === "node.deleted" && data?.ids) dropV2Nodes(data.ids);
     if (v2Selected && v2Selected !== "new-universal") getV2Card(v2Selected).then(setV2Detail).catch(() => undefined);
-  }, [refreshV2, v2Selected]));
+  }, [refreshV2, v2Selected, dropV2, dropV2Nodes]));
+  useEffect(() => {
+    const onClose = (e: Event) => {
+      if (!v2Detail || v2Selected !== v2Detail.card.id) return;
+      e.preventDefault();
+      const c = v2Detail.card;
+      setConfirm({
+        what: c.project ? `feature #${c.number} «${c.title}»` : `chatul universal «${c.title}»`, primary: "archive",
+        onArchive: async () => { await archiveV2Card(c.id); dropV2(c.id); },
+        onDelete: async () => { await deleteV2Card(c.id); dropV2(c.id); },
+      });
+    };
+    window.addEventListener(CLOSE_ACTIVE_EVENT, onClose);
+    return () => window.removeEventListener(CLOSE_ACTIVE_EVENT, onClose);
+  }, [v2Detail, v2Selected, dropV2]);
 
   if (!loaded && v2Cards.length === 0) return (
     <p role={stale ? "alert" : undefined} aria-busy={!stale} className="p-4 font-mono text-dim">{stale ? "Board-ul nu poate fi citit acum." : "Se încarcă…"}</p>
@@ -763,7 +806,8 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
       <CardTreePane detail={v2Detail} selected={v2NodeId} onSelect={setV2NodeId}
         onCard={(c) => { setV2Detail((d) => d && { ...d, card: { ...d.card, ...c } }); refreshV2(); }}
         onNode={(n) => setV2Detail((d) => d && { ...d, nodes: d.nodes.some((x) => x.id === n.id) ? d.nodes.map((x) => x.id === n.id ? n : x) : [...d.nodes, n] })}
-        onAction={(a) => setV2Detail((d) => d && { ...d, actions: [...d.actions, a] })} />
+        onAction={(a) => setV2Detail((d) => d && { ...d, actions: [...d.actions, a] })}
+        onRemoved={dropV2} onNodesRemoved={dropV2Nodes} />
     </div>
   ) : null;
   const pane = v2Pane ?? (card ? (
@@ -795,14 +839,17 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
       v2Selected={v2Selected}
       onSelectV2={(id) => { setV2Selected(id); setV2NodeId(null); }}
       onNewUniversal={() => setV2Selected("new-universal")}
+      onRemoveV2={dropV2}
     />
   );
-  if (phone) return <div className="flex min-h-0 flex-1 flex-col font-mono text-[12.5px] leading-[1.35]">{pane ?? missing ?? left}</div>;
+  const dialog = <ConfirmDialog target={confirm} onClose={() => setConfirm(null)} />;
+  if (phone) return <div className="flex min-h-0 flex-1 flex-col font-mono text-[12.5px] leading-[1.35]">{pane ?? missing ?? left}{dialog}</div>;
   return (
     <div className="flex min-h-0 flex-1 font-mono text-[11.5px] leading-[1.35]">
       {left}
       {pane ?? missing ?? <p className="flex-1 p-4 text-dim">Niciun card încă. Agenții le adaugă cu <code>nebula todo add</code>.</p>}
       <DecisionsRail card={card} cards={home.cards} decisions={decisions} workspace={workspace} onDecisions={onDecisions} onSelect={onSelect} />
+      {dialog}
     </div>
   );
 }

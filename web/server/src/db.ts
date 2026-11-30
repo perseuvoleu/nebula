@@ -349,6 +349,55 @@ export class Store {
     return m;
   }
 
+  archiveCard(id: string, archived: boolean): Card {
+    const card = this.getCard(id)!;
+    if (archived === (card.archived_at !== null)) return card;
+    return this.patchCard(id, { archived_at: archived ? Date.now() : null });
+  }
+
+  deleteCard(id: string): boolean {
+    const card = this.getCard(id);
+    if (!card) return false;
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM chunks_fts WHERE owner_id = ? OR (card_id = ? AND owner_type != 'memory')").run(card.id, card.id);
+      this.db.query("DELETE FROM cards WHERE id = ?").run(card.id);
+      this.emit("card.deleted", { id: card.id, number: card.number, project: card.project });
+    })();
+    return true;
+  }
+
+  deleteNode(id: string): string[] {
+    const root = this.getNode(id);
+    if (!root) return [];
+    const ids = (this.db.query(`WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id)
+      SELECT id FROM sub`).all(root.id) as Row[]).map((r) => r.id as string);
+    this.db.transaction(() => {
+      for (const nid of ids) {
+        this.db.query("DELETE FROM chunks_fts WHERE owner_id = ?").run(nid);
+        this.db.query("DELETE FROM nodes WHERE id = ?").run(nid);
+      }
+      this.touchCard(root.card_id);
+      this.emit("node.deleted", { id: root.id, card_id: root.card_id, ids });
+    })();
+    return ids;
+  }
+
+  deleteMemory(id: string): Memory | null {
+    const m = this.getMemory(id);
+    if (!m) return null;
+    if (m.status === "deleted") return m;
+    this.db.query("UPDATE memories SET status = 'deleted', updated_at = ? WHERE id = ?").run(Date.now(), id);
+    this.db.query("DELETE FROM chunks_fts WHERE owner_id = ?").run(id);
+    const updated = this.getMemory(id)!;
+    this.emit("memory.deleted", updated);
+    this.emit("memory.upsert", updated);
+    return updated;
+  }
+
+  deleteProject(name: string): boolean {
+    return this.db.query("DELETE FROM projects WHERE name = ?").run(name).changes > 0;
+  }
+
   search(f: { q: string; project?: string; kind?: string; limit?: number }) {
     const terms = f.q.match(/[\p{L}\p{N}_]+/gu) ?? [];
     if (!terms.length) return [];

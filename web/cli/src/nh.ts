@@ -13,10 +13,13 @@ Usage: nh <command> [args] [--json | --pretty] [--field a.b,c]
   card ensure [--project P] [--title T]
   card list [--project P] [--stage S]
   card move <card> <backlog|next|doing|review|done>
+  card archive <card> [--unarchive]
+  card delete <card>
   tree [card]
   node add --kind K --title T [--parent ID] [--card ID] [--summary S] [--body-file F] [--status ST]
   node get <node_id>
   node finish <node_id> --summary "..." [--status done]
+  node delete <node_id>
   plan save --title T [--md FILE] [--json FILE] [--html FILE] [--card ID] [--parent ID] [--summary S]
   ticket add --title T [--parent ID] [--card ID] [--body "..."]
   ticket list [--card ID]
@@ -25,6 +28,7 @@ Usage: nh <command> [args] [--json | --pretty] [--field a.b,c]
   mem add --kind fact|decision|preference|procedure|lesson --title T --body B [--project P] [--global] [--pin]
   mem list [--project P] [--kind K] [--pinned]
   mem supersede <id> --title T --body B [--kind K]
+  mem delete <memory_id>
   artifact publish <file-or-dir> --kind recap|diagram|e2e|prototype --title T [--card ID] [--parent ID] [--entry index.html] [--summary S]
   spawn --project P --role orchestrator|worker|review|fix|verify --prompt "..." [--card ID] [--parent ID] [--host H] [--worktree W] [--model M] [--effort E] [--title T]
 
@@ -35,7 +39,7 @@ Output: JSON; pretty JSON when stdout is a TTY or with --pretty; --json forces c
 
 class UsageError extends Error {}
 
-const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init"]);
+const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init", "unarchive"]);
 
 function parseArgs(argv: string[]) {
   const jsonTakesFile = argv[0] === "plan" && argv[1] === "save";
@@ -237,6 +241,12 @@ const commands: Record<string, Handler> = {
 
   "card move": (p) => api("PATCH", "/api/v1/cards/" + encodeURIComponent(cardId({}, needPos(p, 0, "card"))), { stage: needPos(p, 1, "stage") }),
 
+  "card archive": (p, f) => api("POST", "/api/v1/cards/" + encodeURIComponent(cardId({}, needPos(p, 0, "card"))) + "/archive", {
+    unarchive: f.unarchive === true,
+  }),
+
+  "card delete": (p) => api("DELETE", "/api/v1/cards/" + encodeURIComponent(cardId({}, needPos(p, 0, "card")))),
+
   "card update": (p, f) => api("PATCH", "/api/v1/cards/" + encodeURIComponent(cardId(f, p[0])), {
     title: str(f, "title"),
     summary: str(f, "summary"),
@@ -292,6 +302,8 @@ const commands: Record<string, Handler> = {
   "node finish": (p, f) => api("PATCH", "/api/v1/nodes/" + encodeURIComponent(needPos(p, 0, "node_id")), {
     summary: need(f, "summary"), status: str(f, "status") ?? "done",
   }),
+
+  "node delete": (p) => api("DELETE", "/api/v1/nodes/" + encodeURIComponent(needPos(p, 0, "node_id"))),
 
   "plan save": async (_p, f) => {
     const card = cardId(f);
@@ -350,6 +362,8 @@ const commands: Record<string, Handler> = {
   "mem supersede": (p, f) => api("POST", "/api/v1/memories/" + encodeURIComponent(needPos(p, 0, "id")) + "/supersede", {
     title: need(f, "title"), body: need(f, "body"), kind: str(f, "kind"),
   }),
+
+  "mem delete": (p) => api("DELETE", "/api/v1/memories/" + encodeURIComponent(needPos(p, 0, "memory_id"))),
 
   "artifact publish": (p, f) => {
     const target = needPos(p, 0, "file-or-dir");

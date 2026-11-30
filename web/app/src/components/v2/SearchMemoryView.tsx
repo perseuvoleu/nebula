@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { PinIcon, SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/ui/pill";
-import { type Memory, type MemoryKind, type SearchHit, createMemory, describeV2Error, listMemories, searchAll } from "@/lib/v2-api";
+import { type Memory, type MemoryKind, type SearchHit, createMemory, deleteMemory, describeV2Error, listMemories, searchAll } from "@/lib/v2-api";
 import { Field, Input, Select, TextArea, when } from "./bits";
+import { EntityActions } from "./EntityActions";
 
 const MEMORY_KINDS: MemoryKind[] = ["fact", "decision", "preference", "procedure", "lesson"];
 
@@ -65,7 +66,9 @@ export function SearchMemoryView({ query, onQuery, project, memoryVersion, onOpe
               <li key={m.id} className="rounded-md border border-border bg-bg1 p-2">
                 <p className="flex items-center gap-1.5 text-ui font-medium">
                   {m.pinned && <PinIcon aria-label="fixată" className="size-3 text-warn" />}
-                  <Pill tone="review">{m.kind}</Pill>{m.project && <Pill tone="project">{m.project}</Pill>}<span className="truncate">{m.title}</span>
+                  <Pill tone="review">{m.kind}</Pill>{m.project && <Pill tone="project">{m.project}</Pill>}<span className="min-w-0 flex-1 truncate">{m.title}</span>
+                  <EntityActions what={`${m.kind === "decision" ? "decizia" : "memoria"} «${m.title}»`}
+                    onDelete={async () => { await deleteMemory(m.id); setMemories((old) => old.filter((o) => o.id !== m.id)); setHits((h) => h && h.filter((x) => x.owner_id !== m.id)); }} />
                 </p>
                 <p className="mt-1 text-meta whitespace-pre-wrap text-muted-foreground">{m.body}</p>
                 <p className="mt-1 font-mono text-tag text-dim">{when(m.updated_at)}</p>

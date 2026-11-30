@@ -4,8 +4,9 @@ import { StatusDot } from "@/components/ui/status-dot";
 import { CardTreePane } from "@/components/v2/CardTreePane";
 import { ContextRail } from "@/components/v2/ContextRail";
 import { NewCardDialog, SpawnDialog, type SpawnTarget } from "@/components/v2/SpawnDialog";
-import { type CardDetail, type CardRow, type Stage, STAGES, describeV2Error, getCard, listCards } from "@/lib/v2-api";
-import { useV2Events } from "@/lib/v2-sse";
+import { CLOSE_ACTIVE_EVENT, ConfirmDialog, type ConfirmTarget } from "@/components/v2/EntityActions";
+import { type CardDetail, type CardRow, type Stage, STAGES, archiveCard, deleteCard, describeV2Error, getCard, listCards } from "@/lib/v2-api";
+import { type V2Event, useV2Events } from "@/lib/v2-sse";
 import { cn } from "@/lib/utils";
 
 const STAGE_LABEL: Record<Stage, string> = { backlog: "Backlog", next: "Next", doing: "Doing", review: "Review", done: "Done" };
@@ -26,6 +27,7 @@ export function FeaturesTab({ projectScope, projects }: { projectScope: string |
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [spawn, setSpawn] = useState<SpawnTarget | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmTarget | null>(null);
 
   const refresh = useCallback(() => {
     listCards().then((r) => {
@@ -49,10 +51,39 @@ export function FeaturesTab({ projectScope, projects }: { projectScope: string |
     else setDetail(null);
   }, [selectedId, loadDetail]);
 
-  useV2Events(useCallback(() => {
+  const dropCard = useCallback((id: string) => {
+    setCards((old) => old.filter((c) => c.id !== id));
+    setSelectedId((cur) => cur === id ? null : cur);
+    setDetail((d) => d?.card.id === id ? null : d);
+    setNodeId(null);
+  }, []);
+  const dropNodes = useCallback((ids: string[]) => {
+    setDetail((d) => d && { ...d, nodes: d.nodes.filter((n) => !ids.includes(n.id)), actions: d.actions.filter((a) => !ids.includes(a.node_id)) });
+    setNodeId((cur) => cur && ids.includes(cur) ? null : cur);
+  }, []);
+
+  useV2Events(useCallback((event: V2Event) => {
+    const data = event.data as { id?: string; ids?: string[] } | null;
+    if (event.type === "card.deleted" && data?.id) { dropCard(data.id); refresh(); return; }
+    if (event.type === "node.deleted" && data?.ids) dropNodes(data.ids);
     refresh();
     if (selectedId) loadDetail(selectedId);
-  }, [refresh, loadDetail, selectedId]));
+  }, [refresh, loadDetail, selectedId, dropCard, dropNodes]));
+
+  useEffect(() => {
+    const onClose = (e: Event) => {
+      if (!detail) return;
+      e.preventDefault();
+      const c = detail.card;
+      setConfirm({
+        what: `feature #${c.number} «${c.title}»`, primary: "archive", archived: c.archived_at !== null,
+        onArchive: async () => { await archiveCard(c.id, c.archived_at !== null); dropCard(c.id); refresh(); },
+        onDelete: async () => { await deleteCard(c.id); dropCard(c.id); refresh(); },
+      });
+    };
+    window.addEventListener(CLOSE_ACTIVE_EVENT, onClose);
+    return () => window.removeEventListener(CLOSE_ACTIVE_EVENT, onClose);
+  }, [detail, dropCard, refresh]);
 
   const visible = cards.filter((c) => !c.archived_at && (!projectScope || c.project === projectScope));
   const shownStages = stage ? [stage] : STAGES;
@@ -126,6 +157,8 @@ export function FeaturesTab({ projectScope, projects }: { projectScope: string |
               onCard={(c) => { setDetail((d) => d && { ...d, card: { ...d.card, ...c } }); refresh(); }}
               onNode={(n) => setDetail((d) => d && { ...d, nodes: d.nodes.some((x) => x.id === n.id) ? d.nodes.map((x) => x.id === n.id ? n : x) : [...d.nodes, n] })}
               onAction={(a) => setDetail((d) => d && { ...d, actions: [...d.actions, a] })}
+              onRemoved={(id) => { dropCard(id); refresh(); }}
+              onNodesRemoved={dropNodes}
             />
             <div className="hidden xl:flex">
               <ContextRail
@@ -147,6 +180,7 @@ export function FeaturesTab({ projectScope, projects }: { projectScope: string |
 
       <NewCardDialog open={creating} project={projectScope} projects={projects} onClose={() => setCreating(false)}
         onCreated={(c) => { setCreating(false); refresh(); setSelectedId(c.id); }} />
+      <ConfirmDialog target={confirm} onClose={() => setConfirm(null)} />
       <SpawnDialog target={spawn} projects={projects} onClose={() => setSpawn(null)}
         onSpawned={(cId, nId) => { setSpawn(null); refresh(); setSelectedId(cId); setNodeId(nId); }} />
     </div>
