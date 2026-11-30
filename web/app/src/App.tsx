@@ -273,7 +273,7 @@ function Shell({ workspace, route }: { workspace: Workspace; route: ReturnType<t
   }, [project, listOrigin, selection.project, selection.session, selection.all, selection.serverless, workspace.projects, navigate]);
 
   const row = sessions.rows.find((r) => r.project === project && r.id === sessionId) ?? null;
-  const currentPath = row?.path ?? (checkout?.project === project ? checkout.path : undefined);
+  const currentPath = row?.path ?? (checkout?.project === project ? checkout.path : selection.project === project ? selection.worktree ?? undefined : undefined);
   const chooseCheckout = (tree: Worktree) => {
     void sessions.refresh();
     setCheckout({ project, path: tree.path });

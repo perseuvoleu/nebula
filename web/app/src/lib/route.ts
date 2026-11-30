@@ -19,6 +19,8 @@ export interface Selection {
   bot?: string | null;
   /** The open bot's sub-tab; absent means chat. */
   botTab?: BotTab;
+  /** CODE's preselected checkout path (`?wt=`), set when HOME's WT list opens one. */
+  worktree?: string | null;
 }
 
 export type BotTab = "chat" | "automations" | "runs" | "memory" | "browser";
@@ -87,8 +89,10 @@ export function parseSelection(path: string): Selection {
   }
   if (/^\/code\/?$/.test(pathname)) return { project: null, session: null, all };
   const match = PATTERN.exec(pathname.replace(/%40/gi, "@"));
+  const wt = new URLSearchParams(query).get("wt");
   return { project: match?.[1] ?? null, session: match?.[2] ?? null,
-    all: new URLSearchParams(query).get("view") === "all" };
+    all: new URLSearchParams(query).get("view") === "all",
+    ...(match?.[1] && !match[2] && wt?.startsWith("/") && wt.length <= 1024 ? { worktree: wt } : {}) };
 }
 
 /** Encode real session identity separately from the virtual All filter. */
@@ -105,7 +109,10 @@ export function selectionPath(selection: Selection): string {
   if (selection.view) return `/${selection.view}`;
   if (selection.all && !selection.session) return "/code?view=all";
   if (!selection.project) return "/code";
-  return `/p/${encodeURIComponent(selection.project)}${selection.session ? `/s/${encodeURIComponent(selection.session)}` : ""}${selection.all ? "?view=all" : ""}`;
+  const params = new URLSearchParams();
+  if (selection.all) params.set("view", "all");
+  if (selection.worktree && !selection.session) params.set("wt", selection.worktree);
+  return `/p/${encodeURIComponent(selection.project)}${selection.session ? `/s/${encodeURIComponent(selection.session)}` : ""}${params.size ? `?${params}` : ""}`;
 }
 
 export function useSelection(): [Selection, (next: Selection, replace?: boolean) => void] {

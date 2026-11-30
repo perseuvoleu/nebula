@@ -325,7 +325,8 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
               <HomePage home={home} projects={projects} totalCount={allHome.counts.all} projectScope={projectScope} onProjectScope={setScope}
                 card={card} missingCard={missingCard} show={show} workspace={workspace} decisions={decisions} phone={phone} stale={stale} loaded={!!board}
                 stage={stage} onStage={setStage} picked={picked} onPick={setPicked} universalTrigger={universalTrigger} closeTrigger={closeTrigger}
-                onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
+                onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")}
+                onOpenWorktree={(t) => navigate({ project: t.project, session: null, all: false, worktree: t.path })} />
             )}
             {tab === "features" && <FeaturesTab projectScope={projectScope} projects={workspace.projects} />}
             {tab === "term" && <TerminalTab />}
