@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { uploadHistory } from "./history";
 import { createStorage } from "./r2";
 
 const storage = createStorage();
@@ -39,3 +40,6 @@ for (const [name, src] of targets) {
     if (existsSync(snap)) unlinkSync(snap);
   }
 }
+
+const historyCount = await uploadHistory(storage, join(dataDir, "host-history"), join(dataDir, "host-history.uploaded.json"));
+console.log(`history: uploaded ${historyCount} new or changed files -> r2://${process.env.R2_BUCKET}/history/`);
