@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { readdirSync, statSync, existsSync, readFileSync } from "node:fs";
+import { readdirSync, statSync, existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 
 const HELP = `nh — deterministic client for the Nebula Home API (/api/v1)
 
@@ -203,6 +203,47 @@ async function upload(target: string, fields: Record<string, string | undefined>
     form.append("paths[]", rel);
   }
   return api("POST", "/api/v1/artifacts/upload", form);
+}
+
+const LOCAL_FILE_ARGS: Record<string, { pos?: number; flags: string[] }> = {
+  "artifact publish": { pos: 0, flags: [] },
+  "plan save": { flags: ["html", "md", "json"] },
+  "grill publish": { flags: ["html", "md"] },
+  "node add": { flags: ["body-file"] },
+};
+
+// In ssh mode the remote nh cannot see local paths: link each one into a staging dir that is
+// sent as a tar on stdin, and rewrite the argument to its relative path inside that tar.
+function stageLocalFiles(argv: string[]): { argv: string[]; dir?: string } {
+  const verb = LOCAL_FILE_ARGS[argv[0] + " " + argv[1]];
+  if (!verb) return { argv };
+  const out = [...argv];
+  let dir: string | undefined;
+  const stage = (i: number, path: string | undefined, prefix = "") => {
+    if (path === undefined) return;
+    const abs = resolve(path);
+    if (!existsSync(abs)) throw new UsageError("not found: " + path);
+    dir ??= mkdtempSync(join(tmpdir(), "nh-send-"));
+    mkdirSync(join(dir, String(i)));
+    symlinkSync(abs, join(dir, String(i), basename(abs)));
+    out[i] = prefix + i + "/" + basename(abs);
+  };
+  let posIdx = -1;
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "-h") continue;
+    if (!a.startsWith("--")) {
+      if (++posIdx === verb.pos) stage(i, a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const key = eq > 0 ? a.slice(2, eq) : a.slice(2);
+    if (eq > 0) { if (verb.flags.includes(key)) stage(i, a.slice(eq + 1), a.slice(0, eq + 1)); continue; }
+    if (BOOL_FLAGS.has(key) && !(key === "json" && verb.flags.includes("json"))) continue;
+    if (verb.flags.includes(key)) stage(i + 1, argv[i + 1]);
+    i++;
+  }
+  return { argv: out, dir };
 }
 
 type Handler = (pos: string[], f: Record<string, string | boolean>) => Promise<unknown>;
@@ -447,20 +488,42 @@ function renderTree(r: any): string {
 }
 
 async function main() {
-  const rawArgv = Bun.argv.slice(2);
+  let rawArgv = Bun.argv.slice(2);
   const sshHost = env("NH_SSH_HOST");
   if (sshHost && !env("NH_LOCAL_EXEC") && rawArgv.length > 0 && rawArgv[0] !== "help" && rawArgv[0] !== "-h" && rawArgv[0] !== "--help") {
-    const quoted = rawArgv.map((a) => "'" + a.replace(/'/g, "'\\''") + "'").join(" ");
+    const staged = stageLocalFiles(rawArgv);
+    const quoted = staged.argv.map((a) => "'" + a.replace(/'/g, "'\\''") + "'").join(" ");
     const envPrefix = ["NEBULA_CARD_ID", "NEBULA_NODE_ID", "NEBULA_AGENT_ID"]
       .filter((k) => process.env[k])
       .map((k) => `${k}='${process.env[k]!.replace(/'/g, "'\\''")}'`)
       .join(" ");
-    const cmd = `${envPrefix ? envPrefix + " " : ""}NH_LOCAL_EXEC=1 ~/.local/bin/nh ${quoted}`;
+    const cmd = `${envPrefix ? envPrefix + " " : ""}NH_LOCAL_EXEC=1 ~/.local/bin/nh ${staged.dir ? "--stdin-tar " : ""}${quoted}`;
+    const tar = staged.dir
+      ? Bun.spawn(["tar", "-chf", "-", "--exclude", ".DS_Store", "--exclude", "node_modules", "--exclude", ".git", "-C", staged.dir, "."], { stdout: "pipe", stderr: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" } })
+      : undefined;
     const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", sshHost, cmd], {
-      stdout: "inherit", stderr: "inherit",
+      stdin: tar ? tar.stdout : undefined, stdout: "inherit", stderr: "inherit",
     });
-    process.exit(await proc.exited);
+    const [code, tarCode] = await Promise.all([proc.exited, tar?.exited]);
+    if (staged.dir) rmSync(staged.dir, { recursive: true, force: true });
+    process.exit(code || (tarCode ?? 0));
   }
+  let recvDir: string | undefined;
+  if (rawArgv[0] === "--stdin-tar") {
+    rawArgv = rawArgv.slice(1);
+    recvDir = mkdtempSync(join(tmpdir(), "nh-recv-"));
+    const tar = Bun.spawnSync(["tar", "-xf", "-", "-C", recvDir], { stdin: "inherit", stderr: "inherit" });
+    if (tar.exitCode !== 0) throw new Error("could not unpack the files sent over ssh");
+    process.chdir(recvDir);
+  }
+  try {
+    await run(rawArgv);
+  } finally {
+    if (recvDir) rmSync(recvDir, { recursive: true, force: true });
+  }
+}
+
+async function run(rawArgv: string[]) {
   const { pos, flags } = parseArgs(rawArgv);
   if (flags.help || !pos.length || pos[0] === "help") { console.log(HELP); return; }
   const two = pos[0] + " " + (pos[1] ?? "");
