@@ -25,11 +25,19 @@ Usage: nh <command> [args] [--json | --pretty] [--field a.b,c]
   ticket list [--card ID]
   ticket set <node_id> --status todo|doing|review|done
   decision add "<title>" --why "<why>" [--card ID] [--project P] [--parent ID] [--pin]
-  mem add --kind fact|decision|preference|procedure|lesson --title T --body B [--project P] [--global] [--pin]
-  mem list [--project P] [--kind K] [--pinned]
+  mem add --kind fact|decision|preference|procedure|lesson --title T --body B [--project P] [--global] [--bot SLUG] [--pin]
+  mem list [--project P] [--kind K] [--pinned] [--bot SLUG]
   mem supersede <id> --title T --body B [--kind K]
   mem delete <memory_id>
   artifact publish <file-or-dir> --kind recap|diagram|e2e|prototype --title T [--card ID] [--parent ID] [--entry index.html] [--summary S]
+  bot new --name N [--job J] [--instructions I] [--kind claude|codex|antigravity] [--model M] [--effort E] [--projects a,b] [--avatar URL]
+  bot list
+  bot show <id|slug>
+  auto add --bot SLUG --title T --prompt P --schedule "<5-field cron>" [--notify always|relevant|never]
+  auto list --bot SLUG
+  auto run <automation_id>
+  run done [run_id] --summary S --notify true|false [--failed]   (run_id defaults to NH_RUN_ID)
+  notify --title T --body B [--bot SLUG] [--link /path]
   spawn --project P --role orchestrator|worker|review|fix|verify --prompt "..." [--card ID] [--parent ID] [--host H] [--worktree W] [--model M] [--effort E] [--title T]
 
 Config: NH_API_URL (default http://127.0.0.1:4310), NH_API_TOKEN, NH_TIMEOUT_MS; also read from ~/.config/nebula-home.env.
@@ -39,7 +47,7 @@ Output: JSON; pretty JSON when stdout is a TTY or with --pretty; --json forces c
 
 class UsageError extends Error {}
 
-const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init", "unarchive"]);
+const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init", "unarchive", "failed"]);
 
 function parseArgs(argv: string[]) {
   const jsonTakesFile = argv[0] === "plan" && argv[1] === "save";
@@ -347,17 +355,50 @@ const commands: Record<string, Handler> = {
   }),
 
   "mem add": (_p, f) => {
-    const proj = f.global === true ? undefined : project(f);
+    const bot = str(f, "bot");
+    const proj = f.global === true || bot ? undefined : project(f);
     return api("POST", "/api/v1/memories", {
-      kind: need(f, "kind"), scope: proj ? "project" : "global", project: proj,
+      kind: need(f, "kind"), scope: bot ? "bot" : proj ? "project" : "global", project: proj, bot,
       title: need(f, "title"), body: need(f, "body"), pinned: f.pin === true,
       source_node_id: env("NEBULA_NODE_ID"),
     });
   },
 
   "mem list": (_p, f) => api("GET", "/api/v1/memories" + qs({
-    project: str(f, "project"), kind: str(f, "kind"), pinned: f.pinned === true ? "true" : undefined,
+    project: str(f, "project"), kind: str(f, "kind"), pinned: f.pinned === true ? "true" : undefined, bot: str(f, "bot"),
   })),
+
+  "bot new": (_p, f) => api("POST", "/api/v1/bots", {
+    name: need(f, "name"), job: str(f, "job") ?? "", instructions: str(f, "instructions") ?? "", kind: str(f, "kind"),
+    model: str(f, "model"), effort: str(f, "effort"), avatar_url: str(f, "avatar"),
+    projects: str(f, "projects")?.split(",").map((s) => s.trim()).filter(Boolean),
+  }),
+
+  "bot list": () => api("GET", "/api/v1/bots"),
+
+  "bot show": (p) => api("GET", "/api/v1/bots/" + encodeURIComponent(needPos(p, 0, "id|slug"))),
+
+  "auto add": (_p, f) => api("POST", "/api/v1/bots/" + encodeURIComponent(need(f, "bot")) + "/automations", {
+    title: need(f, "title"), prompt: need(f, "prompt"), schedule: need(f, "schedule"), notify: str(f, "notify"),
+  }),
+
+  "auto list": (_p, f) => api("GET", "/api/v1/bots/" + encodeURIComponent(need(f, "bot")) + "/automations"),
+
+  "auto run": (p) => api("POST", "/api/v1/automations/" + encodeURIComponent(needPos(p, 0, "automation_id")) + "/run"),
+
+  "run done": (p, f) => {
+    const id = p[0] ?? env("NH_RUN_ID");
+    if (!id) throw new UsageError("missing <run_id> (or set NH_RUN_ID)");
+    const notify = need(f, "notify");
+    if (notify !== "true" && notify !== "false") throw new UsageError("--notify must be true or false");
+    return api("POST", "/api/v1/runs/" + encodeURIComponent(id) + "/done", {
+      summary: need(f, "summary"), notify: notify === "true", ok: f.failed !== true,
+    });
+  },
+
+  "notify": (_p, f) => api("POST", "/api/v1/notifications", {
+    title: need(f, "title"), body: str(f, "body") ?? "", bot: str(f, "bot"), link: str(f, "link"),
+  }),
 
   "mem supersede": (p, f) => api("POST", "/api/v1/memories/" + encodeURIComponent(needPos(p, 0, "id")) + "/supersede", {
     title: need(f, "title"), body: need(f, "body"), kind: str(f, "kind"),
