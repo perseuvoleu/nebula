@@ -166,7 +166,7 @@ Your memory lives in home.db, not in files.
 - Save what will matter next time: \`nh mem add --bot ${bot.slug} --kind fact|decision|preference|procedure|lesson --title T --body B\`
 
 ## Browser
-Use only your own browser profile: \`${browser} --session bot-${bot.slug} --profile ${join(bot.workspace_path, "browser")} …\`.
+Use only your own browser profile: \`${browser} --session bot-${bot.slug} --profile ${join(bot.workspace_path, "browser")}${process.platform === "linux" ? ' --args "--no-sandbox"' : ""} …\`.
 When a site needs a login or a captcha you cannot pass, stop and ask the user to take over from the Browser view:
 \`nh notify --bot ${bot.slug} --title "Login needed" --body "<site and why>"\`
 
