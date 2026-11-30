@@ -12,6 +12,7 @@ import { DecisionsPage } from "@/components/board/DecisionsPage";
 import { OpenCodeDialog, OpenCodeToast } from "@/components/board/CardActions";
 import { StatusDot } from "@/components/ui/status-dot";
 import { KeysHelp, ModeLine, TabBar } from "./AppFrame";
+import { CommandPalette } from "./CommandPalette";
 import { HomePage } from "./HomePage";
 import { SearchMemoryView } from "@/components/v2/SearchMemoryView";
 
@@ -90,6 +91,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const [closeTrigger, setCloseTrigger] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [help, setHelp] = useState(false);
+  const [palette, setPalette] = useState(false);
   const allHome = homeBoard(board, approved);
   const projects = homeProjects(board, approved, workspace.projects);
   const home = homeBoard(board, approved, projectScope);
@@ -213,12 +215,11 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
         setUniversalTrigger((n) => n + 1);
         return;
       }
-      // ⌘K / Ctrl+K: jump to RAG / Search and focus input
-      if (code === "KeyK" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+      // ⌘K / ⌥K / Ctrl+K: toggle Command Palette (quick jump to projects, cards, actions)
+      if (code === "KeyK" && (e.metaKey || e.altKey || e.ctrlKey)) {
         e.preventDefault();
         e.stopPropagation();
-        goTab("rag");
-        setTimeout(() => document.querySelector<HTMLInputElement>('main input[type="search"], main input[type="text"], main input')?.focus(), 60);
+        setPalette((was) => !was);
         return;
       }
       // ⌘← / ⌘→ or ⌥← / ⌥→: step through sessions on active card
@@ -309,6 +310,18 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
       </main>
       <ModeLine tab={tab} hints={HINTS[tab]} right={onKanban ? null : right} />
       <KeysHelp open={help} onOpenChange={setHelp} />
+      <CommandPalette
+        open={palette}
+        onOpenChange={setPalette}
+        projects={projects}
+        cards={allHome.cards}
+        onNewUniversal={() => { if (tab !== "home") goTab("home"); setUniversalTrigger((n) => n + 1); }}
+        onNewCardChat={card && show ? () => { if (tab !== "home") goTab("home"); setPicked({ card: card.id, idx: show.sessions.length }); } : null}
+        onTab={goTab}
+        onBoard={() => navigate(BOARD)}
+        onProject={(p) => { setScope(p); if (onKanban) goTab("home"); }}
+        onCard={(c) => select(c)}
+      />
       {!onKanban && tab === "home" && <OpenCodeDialog fallback={() => document.getElementById("board-main")} />}
     </div>
   );
