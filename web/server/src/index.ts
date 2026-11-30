@@ -276,12 +276,20 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return usageInFlight;
   };
   const legacyUpstream = process.env.NH_LEGACY_UPSTREAM?.replace(/\/$/, "");
+  const legacyHost = (() => { try { return process.env.NEBULA_WEB_ORIGIN ? new URL(process.env.NEBULA_WEB_ORIGIN).host : null; } catch { return null; } })();
   const proxyLegacy = async (c: Context) => {
     if (!legacyUpstream) return c.json({ error: "not found" }, 404);
     const url = new URL(c.req.url);
     const target = `${legacyUpstream}${url.pathname}${url.search}`;
     const headers = new Headers(c.req.raw.headers);
-    headers.delete("host");
+    const incomingHost = c.req.header("host");
+    if (incomingHost && !incomingHost.startsWith("127.0.0.1") && !incomingHost.startsWith("localhost")) {
+      headers.set("host", incomingHost);
+    } else if (legacyHost) {
+      headers.set("host", legacyHost);
+    } else {
+      headers.delete("host");
+    }
     const init: RequestInit = { method: c.req.method, headers };
     if (c.req.method !== "GET" && c.req.method !== "HEAD") init.body = await c.req.arrayBuffer();
     const res = await fetch(target, init);
