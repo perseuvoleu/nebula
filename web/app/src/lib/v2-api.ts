@@ -125,7 +125,10 @@ export const createMemory = (body: { kind: MemoryKind; scope: "global" | "projec
   v1<Memory>("POST", "memories", {}, body);
 export const searchAll = (query: { q: string; project?: string | null; kind?: string; limit?: number }) => v1<{ items: SearchHit[] }>("GET", "search", query);
 
-export interface SpawnRequest { card_id?: string; parent_node_id?: string; project: string; role: string; kind?: string; model?: string; effort?: string; host?: string; worktree?: boolean; prompt: string; title?: string }
-export const spawnAgent = (body: SpawnRequest) => v1<{ card: Card; node: Node; session: unknown }>("POST", "spawn", {}, body);
+export interface SpawnRequest { card_id?: string; parent_node_id?: string; project?: string | null; role: string; kind?: string; model?: string; effort?: string; host?: string; worktree?: boolean | string; prompt: string; title?: string }
+export const spawnAgent = (body: SpawnRequest) => v1<{ card: Card; node: Node; session: unknown }>("POST", "spawn", {}, {
+  ...body,
+  worktree: body.worktree === true ? "new" : typeof body.worktree === "string" ? body.worktree : undefined,
+});
 export const sendToSession = (id: string, body: { text: string; project?: string | null }) => v1<unknown>("POST", `sessions/${encodeURIComponent(id)}/send`, {}, body);
 export const approveSession = (id: string, project?: string | null) => v1<unknown>("POST", `sessions/${encodeURIComponent(id)}/approve`, {}, { project });

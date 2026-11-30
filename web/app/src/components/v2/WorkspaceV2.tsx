@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BotIcon, HomeIcon, MenuIcon, PlusIcon } from "lucide-react";
+import { BotIcon, HomeIcon, MenuIcon, MessageSquareIcon, PlusIcon, SendIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/ui/pill";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { setToken } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
-  type Card, type CardDetail, type CardRow, type Memory, type Node, type NodeAction, type Stage, V2Error, describeV2Error, getCard, getContext, listCards,
+  type Card, type CardDetail, type CardRow, type Memory, type Node, type NodeAction, type Stage, V2Error, describeV2Error, getCard, getContext, listCards, spawnAgent,
 } from "@/lib/v2-api";
 import { type Connection, type V2Event, useV2Events } from "@/lib/v2-sse";
 import { CardTreePane } from "./CardTreePane";
@@ -152,12 +152,14 @@ export function WorkspaceV2() {
   };
 
   const allProjects = useMemo(() => [...new Set([...projects, ...cards.flatMap((c) => c.project ? [c.project] : [])])].sort(), [projects, cards]);
-  const visible = cards.filter((c) => !c.archived_at && (project === null || c.project === project));
+  const universalChats = useMemo(() => cards.filter((c) => !c.archived_at && c.project === null).sort((a, b) => b.updated_at - a.updated_at), [cards]);
+  const visible = cards.filter((c) => !c.archived_at && c.project !== null && (project === null || c.project === project));
   const needs = visible.filter((c) => c.needs_count > 0 && c.stage !== "done");
   const counts = (p: string | null) => {
-    const list = cards.filter((c) => !c.archived_at && (p === null || c.project === p));
+    const list = cards.filter((c) => !c.archived_at && c.project !== null && (p === null || c.project === p));
     return { cards: list.length, needs: list.reduce((n, c) => n + c.needs_count, 0), running: list.reduce((n, c) => n + c.running_count, 0) };
   };
+  const startUniversalChat = () => { setMode("tree"); setCardId(null); setNodeId(null); setDetail(null); setMenu(false); };
 
   if (cardsError instanceof V2Error && cardsError.status === 401) return <TokenGate />;
 
@@ -177,10 +179,27 @@ export function WorkspaceV2() {
   const sidebar = (
     <aside aria-label="Proiecte și carduri" className="flex h-full min-h-0 flex-col overflow-y-auto bg-sidebar">
       <section className="flex flex-col gap-1 border-b border-sidebar-border p-2">
-        <h2 className="px-1 text-meta font-semibold text-muted-foreground">Home Agents</h2>
-        <Button type="button" size="sm" variant="hud" onClick={() => { setSpawn({ project: HOME_PROJECT, role: "home" }); setMenu(false); }}>
-          <HomeIcon />Home Agent universal
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-meta font-semibold text-muted-foreground">Chaturi universale</h2>
+          <span className="font-mono text-tag text-dim">{universalChats.length}</span>
+        </div>
+        <Button type="button" size="sm" variant="hud" onClick={startUniversalChat}>
+          <HomeIcon />+ Chat universal nou
         </Button>
+        {universalChats.length > 0 && (
+          <ul className="mt-1 flex flex-col gap-px">
+            {universalChats.map((c) => (
+              <li key={c.id}>
+                <button type="button" onClick={() => openCard(c.id)} aria-current={c.id === cardId ? "true" : undefined}
+                  className={cn("flex w-full items-center gap-1.5 rounded-sm px-2 py-1.5 text-left text-ui", c.id === cardId ? "bg-sel2" : "hover:bg-bg2")}>
+                  <MessageSquareIcon className="size-3.5 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 truncate">{c.title}</span>
+                  <NodeStatusDot status={c.needs_count ? "needs" : c.running_count ? "running" : c.stage === "done" ? "done" : "todo"} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       <section className="flex flex-col gap-px border-b border-sidebar-border p-2">
         <h2 className="px-1 pb-1 text-meta font-semibold text-muted-foreground">Proiecte</h2>
@@ -241,12 +260,9 @@ export function WorkspaceV2() {
       </div>
     </div>
   ) : (
-    <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
+    <div className="flex flex-1 flex-col items-center justify-center p-6">
       {detailError && cardId ? <p role="alert" className="text-ui text-err">{detailError}</p> : cardId ? <p className="text-ui text-muted-foreground">Se încarcă…</p> : (
-        <>
-          <p className="text-[15px] font-medium">Alege un card</p>
-          <p className="max-w-sm text-ui text-muted-foreground">Fiecare card e un arbore: planuri, tickete, decizii, sesiuni și recapuri interactive.</p>
-        </>
+        <UniversalChatHome projectCount={allProjects.length} onStarted={(cId, nId) => { refreshCards(); openCard(cId, nId); }} />
       )}
     </div>
   );
@@ -288,6 +304,64 @@ export function WorkspaceV2() {
         onSpawned={(card, node) => { setSpawn(null); refreshCards(); if (card === cardId) loadDetail(card); openCard(card, node); }} />
       <NewCardDialog open={newCard} project={project} projects={allProjects} onClose={() => setNewCard(false)}
         onCreated={(card) => { setNewCard(false); refreshCards(); openCard(card.id); }} />
+    </div>
+  );
+}
+
+function UniversalChatHome({ projectCount, onStarted }: { projectCount: number; onStarted: (cardId: string, nodeId: string) => void }) {
+  const [prompt, setPrompt] = useState("");
+  const [model, setModel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    const text = prompt.trim();
+    if (!text || busy) return;
+    setBusy(true); setError(null);
+    try {
+      const res = await spawnAgent({ role: "home", project: null, prompt: text, ...(model ? { model } : {}) });
+      setPrompt("");
+      onStarted(res.card.id, res.node.id);
+    } catch (e) {
+      setError(describeV2Error(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex w-full max-w-2xl flex-col gap-4">
+      <div className="text-center">
+        <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-border bg-bg1 px-2.5 py-0.5 font-mono text-tag text-muted-foreground">
+          <HomeIcon className="size-3 text-primary" />
+          Home Agent universal · acces la toate proiectele ({projectCount})
+        </div>
+        <h1 className="text-lg font-semibold tracking-tight">Cu ce începem?</h1>
+        <p className="mt-1 text-ui text-muted-foreground">
+          Nu trebuie să alegi proiect sau worktree — scrie direct și agentul universal citește contextul global, creează planuri/carduri și poate porni orchestratori pe orice proiect.
+        </p>
+      </div>
+      <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="flex flex-col overflow-hidden rounded-lg border border-border bg-bg1 focus-within:border-primary/60">
+        <textarea
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); } }}
+          placeholder="Ex: Verifică ce e deschis pe toate proiectele și pornește un orchestrator pentru..."
+          rows={4}
+          autoFocus
+          className="w-full resize-none bg-transparent p-3.5 text-ui text-foreground outline-none placeholder:text-dim"
+        />
+        <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-bg2/40 px-3 py-2">
+          <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model"
+            className="rounded-sm border border-border bg-bg1 px-2 py-1 font-mono text-tag text-muted-foreground outline-none">
+            <option value="">Claude (implicit)</option>
+            <option value="claude-opus-5-5">Opus</option>
+            <option value="claude-sonnet-5-5">Sonnet</option>
+          </select>
+          <Button type="submit" size="sm" disabled={busy || !prompt.trim()}>
+            <SendIcon />{busy ? "Se pornește…" : "Trimite"}
+          </Button>
+        </div>
+      </form>
+      {error && <p role="alert" className="text-center text-meta text-err">{error}</p>}
     </div>
   );
 }

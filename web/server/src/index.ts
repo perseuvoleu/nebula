@@ -221,11 +221,14 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 
   api.post("/spawn", async (c) => {
     const input = await body(c, S.SpawnRequest);
+    const isHome = input.role === "home" || !input.project;
     const title = input.title ?? input.prompt.split("\n")[0].slice(0, 80);
-    const k = input.card_id ? card(input.card_id) : store.createCard({ project: input.project, title, stage: "doing" });
-    const n = store.createNode(k.id, { parent_id: input.parent_node_id, kind: "session", title, summary: `${input.role} · ${input.kind ?? "claude"}`,
-      status: "running", session_host: input.host, data_json: { role: input.role, project: input.project, model: input.model,
-        effort: input.effort, worktree: input.worktree } });
+    const k = input.card_id ? card(input.card_id) : store.createCard({ project: isHome ? null : input.project, title, stage: "doing" });
+    const n = store.createNode(k.id, { parent_id: input.parent_node_id, kind: "session", title,
+      summary: isHome ? `Home Agent universal · ${input.kind ?? "claude"}` : `${input.role} · ${input.kind ?? "claude"}`,
+      status: "running", body_md: input.prompt, session_host: input.host,
+      data_json: { role: input.role, project: isHome ? null : input.project, model: input.model, effort: input.effort, worktree: input.worktree } });
+    store.createAction(n.id, { actor: "user", type: "comment", payload: { text: input.prompt } });
     try {
       const session = await nebula.spawnSession({ ...input, title: input.title, cardId: k.id, nodeId: n.id });
       const sessionId = (session.id ?? session.name) as string | undefined;

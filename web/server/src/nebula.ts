@@ -28,15 +28,16 @@ export async function listWorktrees(project?: string): Promise<unknown> {
 }
 
 export interface SpawnArgs {
-  project: string; role: string; prompt: string; kind?: string; model?: string; effort?: string;
+  project?: string | null; role: string; prompt: string; kind?: string; model?: string; effort?: string;
   host?: string; worktree?: string; title?: string; cardId: string; nodeId: string;
 }
 
 /** The daemon spawns the session, so env alone does not reach it: the card and node ids also lead the prompt. */
 export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown>> {
-  const header = `[nebula-home] NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} NH_API_URL=${process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`}`;
-  const args = ["agent", "new", ...projectArg(a.project, a.host), "--prompt", `${header}\n\n${a.prompt}`];
-  if (a.worktree) args.push("--worktree", a.worktree);
+  const isHome = a.role === "home" || !a.project;
+  const targetProject = a.project || process.env.NH_HOME_PROJECT || "nebula";
+  const header = `[nebula-home] NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} NH_API_URL=${process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`}${isHome ? " MODE=universal-home (all projects; use nh context, nh search, nh tree, nh spawn --project <p> --role orchestrator)" : ""}`;
+  const args = ["agent", "new", ...projectArg(targetProject, a.host), "--worktree", a.worktree || "primary", "--prompt", `${header}\n\n${a.prompt}`];
   if (a.kind) args.push("--kind", a.kind);
   if (a.model) args.push("--model", a.model);
   if (a.effort) args.push("--effort", a.effort);

@@ -154,7 +154,7 @@ export const MemoryCreate = z.object({
 });
 export const MemorySupersede = z.object({ title: z.string().min(1), body: z.string(), kind: MemoryKind.optional() });
 export const SpawnRequest = z.object({
-  card_id: z.string().optional(), parent_node_id: z.string().optional(), project: z.string().min(1), role: z.string().min(1),
+  card_id: z.string().optional(), parent_node_id: z.string().optional(), project: z.string().nullable().optional(), role: z.string().min(1),
   kind: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), host: z.string().optional(),
   worktree: z.string().optional(), prompt: z.string().min(1), title: z.string().optional(),
 });
