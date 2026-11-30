@@ -312,6 +312,23 @@ nebula rag obs stats [--since …] [--json]
   `/observations` becomes an open observation, its category taken from a
   `<category>: ` title prefix, else `tool`.
 
+## Host move: findl → leaseweb (2026-11-30)
+
+The RAG host is leaseweb (`DEFAULT_HOST`; `NEBULA_RAG_HOST` overrides). Runbook used:
+
+1. Old host: `systemctl --user disable --now nebula-rag-sync.timer`, `chmod 444 rag.db`
+   (blocks writes), then `disable --now nebula-rag-litestream.service` (final sync).
+2. `scp -3 old:.local/share/nebula/rag.env new:.local/share/nebula/rag.env`, mode 600.
+3. New host: `nebula rag setup` (units + pinned Litestream), then
+   `set -a; . ./rag.env; set +a; ./bin/litestream restore -config litestream.yml $PWD/rag.db`.
+4. Compare doc, note, observation and chunk counts plus `pragma quick_check` on both copies.
+5. New host: `systemctl --user enable --now nebula-rag-litestream.service nebula-rag-sync.timer`.
+   Only one replicator writes `prod/`: step 1 stops the old one first.
+6. Clients with a binary older than this default: `export NEBULA_RAG_HOST=leaseweb` (laptop: `~/.zshenv`).
+
+findl keeps its `rag.db` read-only as a fallback file. findl cannot reach leaseweb's ssh port,
+so `nebula rag` on findl fails ("readonly database") instead of writing to the stale copy.
+
 ## Open questions
 
 None blocking. Follow-ups: re-evaluate the model on the real `origin/main` corpus with
