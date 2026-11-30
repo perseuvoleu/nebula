@@ -136,7 +136,17 @@ function LivePreview({ project, session }: { project: string; session: string })
 
 const modelRow = (row: ModelRow): ModelRow => ({ ...row, model_choices: row.model_choices ?? [], effort_choices: row.effort_choices ?? [] });
 
-function ModelSelect({ project, session, running, inline = false }: { project: string; session: string; running: boolean; inline?: boolean }) {
+const CROSS_PROVIDERS: { group: string; kind: string; items: [string, string][] }[] = [
+  { group: "Claude", kind: "claude", items: [["default", "Claude (implicit)"], ["claude-opus-5-5", "Claude Opus 5.5"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"], ["claude-haiku-5-5", "Claude Haiku 5.5"], ["claude-fable-5-2", "Claude Fable 5.2"]] },
+  { group: "Codex", kind: "codex", items: [["default", "Codex (implicit)"], ["gpt-6.2-astra", "Codex GPT-6.2 Astra"], ["gpt-6-luna", "Codex GPT-6 Luna"]] },
+  { group: "Antigravity / Gemini", kind: "antigravity", items: [["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"], ["gemini-4-neon-high", "Gemini 4 Neon (High)"], ["default", "Antigravity (implicit)"]] },
+  { group: "Pi", kind: "pi", items: [["default", "Pi (implicit)"]] },
+];
+
+function ModelSelect({ project, session, kind, running, inline = false, onSwitchProvider }: {
+  project: string; session: string; kind: string; running: boolean; inline?: boolean;
+  onSwitchProvider?: (kind: string, model: string, effort: string) => Promise<void>;
+}) {
   const [row, setRow] = useState<ModelRow | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -147,6 +157,20 @@ function ModelSelect({ project, session, running, inline = false }: { project: s
   }, [project, session]);
   if (!row || (row.model_choices.length === 0 && row.effort_choices.length === 0)) return null;
   const change = async (patch: { model: string } | { effort: string }) => {
+    if ("model" in patch && patch.model.startsWith("switch:")) {
+      const [, kind, model] = patch.model.split(":");
+      if (!onSwitchProvider) return;
+      setSaving(true);
+      setError(null);
+      try {
+        await onSwitchProvider(kind, model, row.effort ?? "default");
+      } catch (failure) {
+        setError(describeError(failure));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -159,12 +183,20 @@ function ModelSelect({ project, session, running, inline = false }: { project: s
   };
   const title = running ? "se poate schimba când termină" : undefined;
   const cls = "field h-7 max-w-44 px-1.5 font-mono text-[11px] disabled:opacity-60";
+  const otherProviders = onSwitchProvider ? CROSS_PROVIDERS.filter((p) => p.kind !== kind) : [];
   return (
     <div className={inline ? "flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground" : "flex min-w-0 basis-full items-center justify-end gap-1.5 font-mono text-[11px] text-muted-foreground"}>
       {row.model_choices.length > 0 && (
         <select aria-label="Model" title={title} value={row.model ?? "default"} disabled={running || saving}
           onChange={(e) => void change({ model: e.target.value })} className={cls}>
-          {row.model_choices.map((m) => <option key={m} value={m}>{m === "default" ? "model implicit" : m}</option>)}
+          <optgroup label={`Sesiune curentă (${kind})`}>
+            {row.model_choices.map((m) => <option key={m} value={m}>{m === "default" ? "model implicit" : m}</option>)}
+          </optgroup>
+          {otherProviders.map((g) => (
+            <optgroup key={g.kind} label={`Sesiune nouă · ${g.group}`}>
+              {g.items.map(([id, label]) => <option key={`${g.kind}:${id}`} value={`switch:${g.kind}:${id}`}>{label}</option>)}
+            </optgroup>
+          ))}
         </select>
       )}
       {row.effort_choices.length > 0 && (
@@ -173,7 +205,7 @@ function ModelSelect({ project, session, running, inline = false }: { project: s
           {row.effort_choices.map((m) => <option key={m} value={m}>{m === "default" ? "efort implicit" : `efort ${m}`}</option>)}
         </select>
       )}
-      {saving && <span role="status">Repornește…</span>}
+      {saving && <span role="status">Pornește…</span>}
       {error && <span role="alert" className="min-w-0 truncate text-err">{error}</span>}
     </div>
   );
@@ -192,12 +224,13 @@ type Chrome = {
   onSelect: (row: SessionRow) => void;
 };
 
-export function ConversationView({ project, row, state, controller, chrome }: {
+export function ConversationView({ project, row, state, controller, chrome, onSwitchProvider }: {
   project: string;
   row: SessionRow | null;
   state: ConversationState;
   controller: ConversationController;
   chrome: Chrome | null;
+  onSwitchProvider?: (kind: string, model: string, effort: string) => Promise<void>;
 }) {
   const session = state.session ?? row;
   const sessionId = controller.sessionId;
@@ -322,11 +355,11 @@ export function ConversationView({ project, row, state, controller, chrome }: {
           <ConnectionLine state={state} />
           {state.capabilities?.terminal && (
             <TerminalKeys project={project} session={sessionId}
-              right={<ModelSelect project={project} session={sessionId} running={session?.status === "running"} inline />} />
+              right={<ModelSelect project={project} session={sessionId} kind={session?.kind ?? "claude"} running={session?.status === "running"} inline onSwitchProvider={onSwitchProvider} />} />
           )}
           <Composer draft={draft} onDraft={onDraft} onSend={(text) => void send(text)} busy={sending}
             disabled={!state.capabilities?.send || state.connection === "offline"} autoFocus={chrome !== null && !chrome.showBack}
-            accessory={state.capabilities?.terminal ? undefined : <ModelSelect project={project} session={sessionId} running={session?.status === "running"} />} />
+            accessory={state.capabilities?.terminal ? undefined : <ModelSelect project={project} session={sessionId} kind={session?.kind ?? "claude"} running={session?.status === "running"} onSwitchProvider={onSwitchProvider} />} />
         </>
       )}
     </section>

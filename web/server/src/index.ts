@@ -296,6 +296,41 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return new Response(res.body, { status: res.status, headers: res.headers });
   };
 
+  app.post("/api/new", async (c) => {
+    const raw = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!raw || typeof raw.project !== "string" || typeof raw.worktree !== "string" || typeof raw.text !== "string") {
+      return legacyUpstream ? proxyLegacy(c) : c.json({ error: "invalid payload" }, 400);
+    }
+    const kind = typeof raw.kind === "string" ? raw.kind : "claude";
+    const model = typeof raw.model === "string" && raw.model && raw.model !== "default" ? raw.model : undefined;
+    const effort = typeof raw.effort === "string" && raw.effort && raw.effort !== "default" ? raw.effort : undefined;
+    if (!model && !effort && kind !== "antigravity" && legacyUpstream) return proxyLegacy(c);
+    const bin = process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula";
+    const runCli = async (args: string[]) => {
+      const p = Bun.spawn([bin, ...args], { stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+      if (code !== 0) throw new Error((err || out).trim() || `nebula exited ${code}`);
+      return out;
+    };
+    try {
+      const trees = JSON.parse(await runCli(["worktree", "list", "--project", raw.project])) as Array<{ path: string; branch: string; is_main?: boolean }>;
+      const sel = trees.find((w) => w.path === raw.worktree);
+      if (!sel) return c.json({ error: "Choose an existing checkout" }, 400);
+      const selector = sel.is_main ? "primary" : sel.branch;
+      const name = `Mobile ${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const args = ["agent", "new", "--project", raw.project, `--worktree=${selector}`, `--kind=${kind}`, `--name=${name}`, `--prompt=${raw.text}`];
+      if (model) args.push(`--model=${model}`);
+      if (effort) args.push(`--effort=${effort}`);
+      if (typeof raw.card === "string" && raw.card) args.push(`--card=${raw.card}`);
+      const out = await runCli(args);
+      let id: string | undefined;
+      try { id = (JSON.parse(out) as { id?: string }).id; } catch { /* plain output */ }
+      return c.json({ ok: true, name, id });
+    } catch (e) {
+      return c.json({ error: (e as Error).message }, 502);
+    }
+  });
+
   app.get("/api/usage", async (c) => (legacyUpstream ? proxyLegacy(c) : c.json(await readUsage())));
   app.get("/api/v1/usage", async (c) => (legacyUpstream ? proxyLegacy(c) : c.json(await readUsage())));
   app.all("/api/*", async (c) => proxyLegacy(c));

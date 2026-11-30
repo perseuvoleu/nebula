@@ -514,7 +514,14 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
         }} />
       ) : live ? (
         <div className="flex min-h-0 flex-1 flex-col border-t font-sans text-base leading-normal">
-          {state && controller && <ConversationView key={`${controller.project}/${controller.sessionId}`} project={controller.project} row={null} state={state} controller={controller} chrome={null} />}
+          {state && controller && (
+            <ConversationView key={`${controller.project}/${controller.sessionId}`} project={controller.project} row={null} state={state} controller={controller} chrome={null}
+              onSwitchProvider={startProject ? async (kind, model, effort) => {
+                await startOnCard(card, startProject, "Continuă pe acest card.", { kind, model, effort });
+                onRefresh();
+                onPick({ card: card.id, idx: sessions.length });
+              } : undefined} />
+          )}
         </div>
       ) : !session && startProject ? (
         <CardChat key={`start/${startProject}`} showModel autoFocus={picked?.card === card.id} label={`Pornește o sesiune pe ${card.ref}`} placeholder={`Scrie primul mesaj, pornește o sesiune în ${startProject}… (i)`}
@@ -599,8 +606,9 @@ function ModelPickOptions() {
         <option value="codex:gpt-6-luna">Codex GPT-6 Luna</option>
       </optgroup>
       <optgroup label="Antigravity / Gemini">
+        <option value="antigravity:gemini-4-neon-medium">Gemini 4 Neon (Medium)</option>
+        <option value="antigravity:gemini-4-neon-high">Gemini 4 Neon (High)</option>
         <option value="antigravity:default">Antigravity (implicit)</option>
-        <option value="antigravity:gemini-4-neon">Gemini 4 Neon</option>
       </optgroup>
       <optgroup label="Altele">
         <option value="pi:default">Pi (implicit)</option>
