@@ -698,7 +698,7 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
   );
 }
 
-export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions }: {
+export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, universalTrigger = 0, closeTrigger = 0, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -716,6 +716,8 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   onStage: (stage: Stage | null) => void;
   picked: { card: string; idx: number } | null;
   onPick: (next: { card: string; idx: number } | null) => void;
+  universalTrigger?: number;
+  closeTrigger?: number;
   onSelect: (card: Card) => void;
   onBack: () => void;
   onApprove: (card: Card, wait: NeedsYou) => void;
@@ -727,6 +729,8 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   const [v2Selected, setV2Selected] = useState<string | "new-universal" | null>(null);
   const [v2Detail, setV2Detail] = useState<V2CardDetail | null>(null);
   const [v2NodeId, setV2NodeId] = useState<string | null>(null);
+  useEffect(() => { if (universalTrigger > 0) setV2Selected("new-universal"); }, [universalTrigger]);
+  useEffect(() => { if (closeTrigger > 0) { setV2Selected(null); setV2NodeId(null); } }, [closeTrigger]);
   const refreshV2 = useCallback(() => {
     listV2Cards().then((r) => setV2Cards(r.items)).catch(() => undefined);
   }, []);

@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { api, describeError } from "@/lib/api";
 import { type Card, type CardSession, type CardShow, type NeedsYou, type Stage, type Workspace, STAGE_LABEL, cardSlug, firstWait, hostProjects, knownHosts, openTarget, sessionProject } from "@/lib/board";
 import { cardAction } from "@/lib/board-actions";
@@ -85,6 +85,8 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const [projectScope, setProjectScope] = useState<string | null>(null);
   const [stage, setStage] = useState<Stage | null>(null);
   const [picked, setPicked] = useState<{ card: string; idx: number } | null>(null);
+  const [universalTrigger, setUniversalTrigger] = useState(0);
+  const [closeTrigger, setCloseTrigger] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [help, setHelp] = useState(false);
   const allHome = homeBoard(board, approved);
@@ -150,6 +152,53 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     if (on) openCode.open(openCode.begin(), { cardRef: target.ref, cardId: target.id, target: session, on, hosts, opener, label: null, scope: null });
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const code = e.code;
+      const inFullscreen = Boolean(document.fullscreenElement);
+      // ⌥W / ⌃W anywhere, or ⌘W in fullscreen (Keyboard Lock): close current chat/session, never the browser tab
+      if (code === "KeyW" && ((e.altKey && !e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey && !e.altKey) || (inFullscreen && e.metaKey && !e.altKey && !e.ctrlKey))) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (tab === "code" && selection.session) {
+          navigate({ project: selection.project, session: null, all: selection.all });
+        } else if (tab === "home") {
+          setCloseTrigger((n) => n + 1);
+          if (selection.card) navigate(TAB_ROUTE.home, true);
+        } else {
+          goTab("home");
+        }
+        return;
+      }
+      // ⌥N anywhere, or ⌘T in fullscreen: new universal chat
+      if ((code === "KeyN" && e.altKey && !e.metaKey && !e.ctrlKey) || (inFullscreen && code === "KeyT" && e.metaKey && !e.altKey && !e.ctrlKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (tab !== "home") goTab("home");
+        setUniversalTrigger((n) => n + 1);
+        return;
+      }
+      // ⌘K / Ctrl+K: jump to RAG / Search
+      if (code === "KeyK" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+        e.preventDefault();
+        goTab("rag");
+        return;
+      }
+      // ⌘← / ⌘→ or ⌥← / ⌥→: step through sessions on active card
+      if ((code === "ArrowLeft" || code === "ArrowRight") && (e.metaKey || e.altKey) && !e.shiftKey && tab === "home" && card && show && show.sessions.length > 1) {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("input, textarea, [contenteditable='true']")) return;
+        e.preventDefault();
+        const cur = picked?.card === card.id ? picked.idx : Math.max(0, show.sessions.length - 1);
+        const delta = code === "ArrowRight" ? 1 : -1;
+        const nextIdx = (cur + delta + show.sessions.length) % show.sessions.length;
+        setPicked({ card: card.id, idx: nextIdx });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [tab, selection, card, show, picked, navigate]);
+
   usePageKeys((key) => {
     if (TAB_KEYS[key]) { goTab(TAB_KEYS[key]); return true; }
     if (key === "0") { setScope(null); return true; }
@@ -212,7 +261,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
             {tab === "home" && (
               <HomePage home={home} projects={projects} totalCount={allHome.counts.all} projectScope={projectScope} onProjectScope={setScope}
                 card={card} missingCard={missingCard} show={show} workspace={workspace} decisions={decisions} phone={phone} stale={stale} loaded={!!board}
-                stage={stage} onStage={setStage} picked={picked} onPick={setPicked}
+                stage={stage} onStage={setStage} picked={picked} onPick={setPicked} universalTrigger={universalTrigger} closeTrigger={closeTrigger}
                 onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
             )}
             {tab === "code" && code}

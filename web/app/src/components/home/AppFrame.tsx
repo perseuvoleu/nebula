@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Maximize2Icon, Minimize2Icon } from "lucide-react";
 import type { HomeProject } from "@/lib/home";
 import { type Tab } from "@/lib/route";
 import { cn } from "@/lib/utils";
@@ -145,6 +146,40 @@ function ProjectScopePicker({ counts, totalCount, projectScope, projects, onProj
   );
 }
 
+function FullscreenLockButton() {
+  const [fs, setFs] = useState(false);
+  useEffect(() => {
+    const onChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      setFs(active);
+      const kb = (navigator as Navigator & { keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void } }).keyboard;
+      if (active) {
+        kb?.lock?.(["KeyW", "KeyT", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"]).catch(() => undefined);
+      } else {
+        kb?.unlock?.();
+      }
+    };
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+  const toggle = () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => undefined);
+    } else {
+      document.documentElement.requestFullscreen?.().catch(() => undefined);
+    }
+  };
+  return (
+    <button type="button" onClick={toggle}
+      title={fs ? "Ieși din Fullscreen (⌘W revine la browser)" : "Fullscreen + Keyboard Lock (activează ⌘W / ⌘T în aplicație)"}
+      aria-label={fs ? "Ieși din Fullscreen" : "Fullscreen cu Keyboard Lock"}
+      className={cn("inline-flex size-5 shrink-0 items-center justify-center rounded-xs outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+        fs ? "bg-sel2 text-primary" : "text-dim")}>
+      {fs ? <Minimize2Icon className="size-3" /> : <Maximize2Icon className="size-3" />}
+    </button>
+  );
+}
+
 export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp }: {
   tab: Tab;
   onKanban?: boolean;
@@ -188,6 +223,7 @@ export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope
       )}
       <span className="flex-1" />
       <UsageNavbar compact />
+      <FullscreenLockButton />
       <button type="button" onClick={onHelp} aria-label="Taste" aria-keyshortcuts="?"
         className="shrink-0 rounded-xs px-1.5 py-px text-[10px] text-dim outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">?</button>
     </header>
