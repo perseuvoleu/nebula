@@ -136,7 +136,7 @@ function LivePreview({ project, session }: { project: string; session: string })
 
 const modelRow = (row: ModelRow): ModelRow => ({ ...row, model_choices: row.model_choices ?? [], effort_choices: row.effort_choices ?? [] });
 
-function ModelSelect({ project, session, running }: { project: string; session: string; running: boolean }) {
+function ModelSelect({ project, session, running, inline = false }: { project: string; session: string; running: boolean; inline?: boolean }) {
   const [row, setRow] = useState<ModelRow | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -158,9 +158,9 @@ function ModelSelect({ project, session, running }: { project: string; session: 
     }
   };
   const title = running ? "se poate schimba când termină" : undefined;
-  const cls = "field h-7 max-w-40 px-1.5 font-mono text-[11px] disabled:opacity-60";
+  const cls = "field h-7 max-w-44 px-1.5 font-mono text-[11px] disabled:opacity-60";
   return (
-    <div className="flex min-w-0 basis-full items-center gap-2 font-mono text-[11px] text-muted-foreground">
+    <div className={inline ? "flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground" : "flex min-w-0 basis-full items-center justify-end gap-1.5 font-mono text-[11px] text-muted-foreground"}>
       {row.model_choices.length > 0 && (
         <select aria-label="Model" title={title} value={row.model ?? "default"} disabled={running || saving}
           onChange={(e) => void change({ model: e.target.value })} className={cls}>
@@ -173,7 +173,7 @@ function ModelSelect({ project, session, running }: { project: string; session: 
           {row.effort_choices.map((m) => <option key={m} value={m}>{m === "default" ? "efort implicit" : `efort ${m}`}</option>)}
         </select>
       )}
-      {saving && <span role="status">Repornește sesiunea…</span>}
+      {saving && <span role="status">Repornește…</span>}
       {error && <span role="alert" className="min-w-0 truncate text-err">{error}</span>}
     </div>
   );
@@ -320,10 +320,13 @@ export function ConversationView({ project, row, state, controller, chrome }: {
       {state.phase !== "loading" && !failed && (
         <>
           <ConnectionLine state={state} />
-          {state.capabilities?.terminal && <TerminalKeys project={project} session={sessionId} />}
+          {state.capabilities?.terminal && (
+            <TerminalKeys project={project} session={sessionId}
+              right={<ModelSelect project={project} session={sessionId} running={session?.status === "running"} inline />} />
+          )}
           <Composer draft={draft} onDraft={onDraft} onSend={(text) => void send(text)} busy={sending}
             disabled={!state.capabilities?.send || state.connection === "offline"} autoFocus={chrome !== null && !chrome.showBack}
-            accessory={<ModelSelect project={project} session={sessionId} running={session?.status === "running"} />} />
+            accessory={state.capabilities?.terminal ? undefined : <ModelSelect project={project} session={sessionId} running={session?.status === "running"} />} />
         </>
       )}
     </section>

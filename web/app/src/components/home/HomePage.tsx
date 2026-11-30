@@ -189,8 +189,13 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   );
 }
 
-function CardChat({ label, placeholder, disabled = false, autoFocus = false, send }: { label: string; placeholder: string; disabled?: boolean; autoFocus?: boolean; send: (text: string) => Promise<void> }) {
+function CardChat({ label, placeholder, disabled = false, autoFocus = false, showModel = false, send }: {
+  label: string; placeholder: string; disabled?: boolean; autoFocus?: boolean; showModel?: boolean;
+  send: (text: string, opts?: { kind?: string; model?: string; effort?: string }) => Promise<void>;
+}) {
   const [text, setText] = useState("");
+  const [modelPick, setModelPick] = useState("");
+  const [effort, setEffort] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -211,7 +216,8 @@ function CardChat({ label, placeholder, disabled = false, autoFocus = false, sen
     setSending(true);
     setError(null);
     try {
-      await send(payload);
+      const parsed = parseModelPick(modelPick);
+      await send(payload, showModel ? { ...parsed, ...(effort ? { effort } : {}) } : undefined);
     } catch (failure) {
       if (!mounted.current) return;
       setText(payload);
@@ -240,6 +246,23 @@ function CardChat({ label, placeholder, disabled = false, autoFocus = false, sen
           placeholder={placeholder}
           className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-dim disabled:opacity-60"
         />
+        {showModel && (
+          <>
+            <select value={modelPick} onChange={(e) => setModelPick(e.target.value)} aria-label="Model"
+              className="h-5 max-w-36 rounded-xs border bg-bg0 px-1 font-mono text-[10px] text-muted-foreground outline-none max-md:h-8">
+              <ModelPickOptions />
+            </select>
+            <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
+              className="h-5 rounded-xs border bg-bg0 px-1 font-mono text-[10px] text-muted-foreground outline-none max-md:h-8">
+              <option value="">efort</option>
+              <option value="low">low</option>
+              <option value="medium">med</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          </>
+        )}
         <button
           type="submit"
           disabled={!canSend}
@@ -278,12 +301,16 @@ function ArchivedSession({ onReopen, onNewChat }: { onReopen: () => Promise<void
   );
 }
 
-/** Starts a claude session on `card` in `project`, in the card's checkout when this gateway lists it, else the primary one. */
-async function startOnCard(card: Card, project: string, text: string): Promise<void> {
+/** Starts a session on `card` in `project`, in the card's checkout when this gateway lists it, else the primary one. */
+async function startOnCard(card: Card, project: string, text: string, opts?: { kind?: string; model?: string; effort?: string }): Promise<void> {
   const { worktrees } = await api<{ worktrees: Worktree[] }>("worktrees", { project });
   const tree = worktrees.find((w) => w.path === card.checkout?.path) ?? worktrees.find((w) => w.is_main) ?? worktrees[0];
   if (!tree) throw new Error(`${project} nu are niciun checkout.`);
-  await api<NewResponse>("new", {}, { project, worktree: tree.path, kind: "claude", text, card: card.ref }, { timeoutMs: 40000 });
+  await api<NewResponse>("new", {}, {
+    project, worktree: tree.path, kind: opts?.kind ?? "claude", text, card: card.ref,
+    ...(opts?.model ? { model: opts.model } : {}),
+    ...(opts?.effort ? { effort: opts.effort } : {}),
+  }, { timeoutMs: 40000 });
 }
 
 const actCls = "inline-flex h-5 items-center gap-1 rounded-xs border px-1.5 text-[10px] whitespace-nowrap text-foreground outline-none hover:border-primary hover:bg-bg1 focus-visible:ring-2 focus-visible:ring-ring max-md:h-9 max-md:px-2.5";
@@ -499,9 +526,9 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
           {state && controller && <ConversationView key={`${controller.project}/${controller.sessionId}`} project={controller.project} row={null} state={state} controller={controller} chrome={null} />}
         </div>
       ) : !session && startProject ? (
-        <CardChat key={`start/${startProject}`} autoFocus={picked?.card === card.id} label={`Pornește o sesiune pe ${card.ref}`} placeholder={`Scrie primul mesaj, pornește o sesiune în ${startProject}… (i)`}
-          send={(text) => sendWithOptimistic(text, async () => {
-            await startOnCard(card, startProject, text);
+        <CardChat key={`start/${startProject}`} showModel autoFocus={picked?.card === card.id} label={`Pornește o sesiune pe ${card.ref}`} placeholder={`Scrie primul mesaj, pornește o sesiune în ${startProject}… (i)`}
+          send={(text, opts) => sendWithOptimistic(text, async () => {
+            await startOnCard(card, startProject, text, opts);
             onRefresh();
           })} />
       ) : (
@@ -559,9 +586,41 @@ function DecisionsRail({ card, cards, decisions, workspace, onDecisions, onSelec
   );
 }
 
+function parseModelPick(pick: string): { kind?: string; model?: string } {
+  if (!pick) return {};
+  const [kind, model] = pick.split(":");
+  return { ...(kind ? { kind } : {}), ...(model && model !== "default" ? { model } : {}) };
+}
+
+function ModelPickOptions() {
+  return (
+    <>
+      <option value="">Claude (implicit)</option>
+      <optgroup label="Claude">
+        <option value="claude:claude-opus-5-5">Claude Opus 5.5</option>
+        <option value="claude:claude-sonnet-5-5">Claude Sonnet 5.5</option>
+        <option value="claude:claude-haiku-5-5">Claude Haiku 5.5</option>
+        <option value="claude:claude-fable-5-2">Claude Fable 5.2</option>
+      </optgroup>
+      <optgroup label="Codex">
+        <option value="codex:default">Codex (implicit)</option>
+        <option value="codex:gpt-6.2-astra">Codex GPT-6.2 Astra</option>
+        <option value="codex:gpt-6-luna">Codex GPT-6 Luna</option>
+      </optgroup>
+      <optgroup label="Antigravity / Gemini">
+        <option value="antigravity:default">Antigravity (implicit)</option>
+        <option value="antigravity:gemini-4-neon">Gemini 4 Neon</option>
+      </optgroup>
+      <optgroup label="Altele">
+        <option value="pi:default">Pi (implicit)</option>
+      </optgroup>
+    </>
+  );
+}
+
 function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, nodeId: string) => void; onBack?: () => void }) {
   const [text, setText] = useState("");
-  const [model, setModel] = useState("");
+  const [modelPick, setModelPick] = useState("");
   const [effort, setEffort] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -570,7 +629,8 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
     if (!prompt || busy) return;
     setBusy(true); setError(null);
     try {
-      const res = await spawnV2Agent({ role: "home", project: null, prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+      const { kind, model } = parseModelPick(modelPick);
+      const res = await spawnV2Agent({ role: "home", project: null, prompt, ...(kind ? { kind } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
       setText("");
       onStarted(res.card.id, res.node.id);
     } catch (e) { setError(describeV2Error(e)); } finally { setBusy(false); }
@@ -602,24 +662,20 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
               autoFocus
               className="w-full resize-none bg-transparent p-2.5 text-foreground outline-none placeholder:text-dim"
             />
-            <div className="flex items-center justify-between gap-2 border-t bg-bg0 px-2 py-1.5">
-              <div className="flex items-center gap-1.5">
-                <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model"
-                  className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
-                  <option value="">model implicit</option>
-                  <option value="claude-opus-5-5">opus 5.5</option>
-                  <option value="claude-sonnet-5-5">sonnet 5.5</option>
-                  <option value="claude-haiku-5-5">haiku 5.5</option>
-                </select>
-                <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
-                  className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
-                  <option value="">efort implicit</option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="max">max</option>
-                </select>
-              </div>
+            <div className="flex items-center justify-end gap-1.5 border-t bg-bg0 px-2 py-1.5">
+              <select value={modelPick} onChange={(e) => setModelPick(e.target.value)} aria-label="Model"
+                className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
+                <ModelPickOptions />
+              </select>
+              <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
+                className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
+                <option value="">efort implicit</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
               <button type="submit" disabled={busy || !text.trim()}
                 className="inline-flex h-6 items-center rounded-xs border border-primary/50 bg-sel2 px-2.5 text-[10.5px] font-semibold text-foreground hover:border-primary disabled:opacity-40">
                 {busy ? "Se pornește…" : "Trimite ↑"}
