@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Copies a host's agent transcripts and a nebula.db snapshot into leaseweb's host-history/<host>/, where backup.ts uploads them to R2.
 # Usage: history-push.sh                  push this host to $NEBULA_HISTORY_DEST (default leaseweb)
 #        history-push.sh --pull <host>    run on leaseweb: snapshot <host> over ssh and pull it (for hosts that cannot ssh in)
 #        history-push.sh --snapshot       only write the nebula.db snapshot
@@ -84,5 +83,5 @@ EOF
     ssh "$DEST" mkdir -p "${dirs[@]}" "&&" chmod 700 "$HIST"
     local_dir() { [ -d "$HOME/$1" ]; }
     copy "$HOME/" "$DEST:$HIST/$name/" local_dir ;;
-  *) sed -n '3,6p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,5p' "$0" >&2; exit 2 ;;
 esac
