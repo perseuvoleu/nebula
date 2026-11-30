@@ -42,3 +42,8 @@ They live in `.agents/skills/`, the project directory Codex and Pi read; `.claud
 - `.agents/skills/diagram/SKILL.md` — trigger: any diagram request, or a choice the user should
   make by clicking an option. `nebula diagram new` → edit the HTML in `.scratch/diagrams/` →
   `nebula diagram open` (⌘X viewer).
+
+## ui-sdk (web/app)
+
+The web UI in `web/app` builds its primitives on `@ui-sdk/react`; paths below are relative to `web/app`.
+Before using ui-sdk, follow the ui-sdk skill if it's installed, and read `node_modules/@ui-sdk/react/docs/llms.txt`. To build a new component, also search `node_modules/@ui-sdk/react/docs/core.md` by heading, and read `rendering.md` next to it.

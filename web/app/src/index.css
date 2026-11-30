@@ -1,4 +1,6 @@
+@layer ui-sdk;
 @import "tailwindcss";
+@import "@ui-sdk/core/web.css" layer(components);
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
@@ -186,6 +188,31 @@
     --sidebar-border: var(--edge);
     --sidebar-ring: var(--accent-ink);
     --radius: 8px;
+
+    --ui-background: var(--bg1);
+    --ui-foreground: var(--text);
+    --ui-muted: var(--bg2);
+    --ui-muted-foreground: var(--text-muted);
+    --ui-border: var(--edge);
+    --ui-input: var(--edge);
+    --ui-primary: var(--accent-ink);
+    --ui-primary-foreground: var(--bg0);
+    --ui-destructive: var(--err);
+    --ui-ring: color-mix(in srgb, var(--accent-ink) 40%, transparent);
+    --ui-ring-border: var(--accent-ink);
+    --ui-overlay: var(--scrim);
+    --ui-shadow: 0 20px 60px var(--modal-shadow);
+    --ui-radius: 4px;
+    --ui-font-size: 12.5px;
+    --ui-font-sans: var(--ui);
+    --ui-font-mono: var(--mono);
+}
+
+/* web.css styles bare a, code, kbd and hr; the sumi design keeps Tailwind's reset for them. Unlayered rules inside components beat its nested ui-sdk layer. */
+@layer components {
+  a { color: inherit; text-decoration: inherit; }
+  code, kbd { padding: 0; border: 0; border-radius: 0; background: none; font-family: var(--font-mono); font-size: 1em; }
+  hr { align-self: auto; height: 0; margin: 0; background: none; border-top: 1px solid var(--border); }
 }
 
 @layer base {
