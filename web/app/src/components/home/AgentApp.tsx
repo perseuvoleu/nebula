@@ -154,7 +154,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     if (TAB_KEYS[key]) { goTab(TAB_KEYS[key]); return true; }
     if (key === "0") { setScope(null); return true; }
     if (key === "?") { setHelp(true); return true; }
-    if (key === "b") { navigate(BOARD); return true; }
+    if (key === "b" || key === "5") { navigate(BOARD); return true; }
     if (key === "c") { goTab(tab === "code" ? "home" : "code"); return true; }
     if (tab !== "home") return false;
     if (key === "j" || key === "k" || key === "ArrowDown" || key === "ArrowUp") {

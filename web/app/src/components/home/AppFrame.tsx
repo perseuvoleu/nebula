@@ -171,6 +171,12 @@ export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope
             </a>
           );
         })}
+        <a href="/board" aria-current={onKanban ? "page" : undefined} aria-keyshortcuts="5 b"
+          onClick={(e) => { if (plain(e)) { e.preventDefault(); onBoard(); } }}
+          className={cn("inline-flex items-center gap-1 rounded-xs px-2 py-0.5 tracking-[0.04em] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+            onKanban ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
+          <span>BOARD</span><span className={cn("text-[9px]", onKanban ? "text-primary" : "text-dim")}>5</span>
+        </a>
       </nav>
       {counts && (
         <>
@@ -180,11 +186,6 @@ export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope
           <span className="shrink-0 text-warn" aria-label={`${counts.working} în lucru`}>● <span className="tabular-nums">{counts.working}</span></span>
         </>
       )}
-      <a href="/board" aria-current={onKanban ? "page" : undefined} onClick={(e) => { if (plain(e)) { e.preventDefault(); onBoard(); } }} aria-keyshortcuts="b"
-        className={cn("shrink-0 rounded-xs px-1.5 py-px text-[10px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          onKanban ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
-        b kanban
-      </a>
       <span className="flex-1" />
       <UsageNavbar compact />
       <button type="button" onClick={onHelp} aria-label="Taste" aria-keyshortcuts="?"
