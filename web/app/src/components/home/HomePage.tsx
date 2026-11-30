@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowLeftIcon, TerminalIcon } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowLeftIcon, TerminalIcon, XIcon } from "lucide-react";
 import { api, describeError } from "@/lib/api";
 import { compactAge } from "@/lib/activity-age";
 import { cardAction, ulid } from "@/lib/board-actions";
 import { type Artifact, type Card, type CardSession, type CardShow, type NeedsYou, STAGES, STAGE_LABEL, type Stage, type Workspace, firstWait, openTarget, projectName, sessionProject } from "@/lib/board";
 import { type Decision, useHomeSessions } from "@/lib/board-reads";
 import { useConversation } from "@/lib/conversation";
+import { HOME_COLUMNS, HOME_COLUMN_SPEC, type HomeColumn, useHomeLayout } from "@/lib/home-layout";
+import { FeaturesColumn } from "./FeaturesColumn";
 import { type HomeBoard, type HomeProject, STAGE_LETTER, STAGE_TEXT, refHost } from "@/lib/home";
 import { sessionDot, statusLabel } from "@/lib/status";
 import type { NewResponse, Worktree } from "@/lib/types";
@@ -76,9 +78,8 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   const [leftTab, setLeftTab] = useState<"board" | "projects">("board");
   const shown = stage ? [stage] : STAGES;
   const universalChats = v2Cards.filter((c) => !c.archived_at && c.project === null);
-  const treeCards = v2Cards.filter((c) => !c.archived_at && c.project !== null && (!projectScope || c.project === projectScope));
   return (
-    <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto md:w-[245px] md:flex-none md:shrink-0 md:overflow-hidden md:border-r">
+    <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto md:min-h-0 md:overflow-hidden">
       <section aria-label="Chaturi universale" className="shrink-0 border-b bg-bg1">
         <SecHead>
           <span className="text-primary">◆</span>universal<span className="font-semibold text-muted-foreground tabular-nums">{universalChats.length}</span>
@@ -104,24 +105,6 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
           </ul>
         )}
       </section>
-      {treeCards.length > 0 && (
-        <section aria-label="Carduri arbore (home.db)" className="shrink-0 border-b bg-bg1 md:max-h-32 md:overflow-y-auto">
-          <SecHead><span className="text-info">◈</span>trees<span className="font-semibold text-muted-foreground tabular-nums">{treeCards.length}</span></SecHead>
-          <ul>
-            {treeCards.map((c) => (
-              <li key={c.id} className="group flex items-center pr-1">
-                <button type="button" onClick={() => onSelectV2(c.id)} aria-current={v2Selected === c.id ? "true" : undefined} className={rowCls(v2Selected === c.id)}>
-                  <StatusDot dot={c.needs_count ? "needs" : c.running_count ? "running" : c.stage === "done" ? "done" : "off"} className="size-1.5" />
-                  <span className="w-5 shrink-0 text-[9.5px] text-dim tabular-nums">#{c.number}</span>
-                  <span className="min-w-0 flex-1 truncate text-foreground">{c.title}</span>
-                  <span className="shrink-0 text-[9.5px] text-dim tabular-nums">{c.node_count}</span>
-                </button>
-                {v2Actions(c, `feature #${c.number} «${c.title}»`)}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
       {home.needs.length > 0 && (
         <section aria-label="Te așteaptă" className="shrink-0 border-b bg-bg1 md:max-h-[40%] md:overflow-y-auto">
           <SecHead><StatusDot dot="needs" label={null} className="size-1.5" />needs<span className="font-semibold text-muted-foreground tabular-nums">{home.needs.length}</span></SecHead>
@@ -555,7 +538,7 @@ function DecisionsRail({ card, cards, decisions, workspace, onDecisions, onSelec
 }) {
   const shown = [...decisions].sort((a, b) => b.created_at - a.created_at).slice(0, 12);
   return (
-    <aside aria-label="Context și decizii" className="hidden w-[215px] shrink-0 flex-col border-l lg:flex">
+    <aside aria-label="Context și decizii" className="flex min-h-0 min-w-0 flex-1 flex-col">
       {card && (
         <div className="border-b bg-bg1 px-1.5 py-[5px] text-[10px]">
           <div className="flex min-w-0 items-center gap-1">
@@ -751,6 +734,7 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   const [v2Selected, setV2Selected] = useState<string | "new-universal" | null>(null);
   const [v2Detail, setV2Detail] = useState<V2CardDetail | null>(null);
   const [v2NodeId, setV2NodeId] = useState<string | null>(null);
+  const layout = useHomeLayout();
   useEffect(() => { if (universalTrigger > 0) setV2Selected("new-universal"); }, [universalTrigger]);
   useEffect(() => { if (closeTrigger > 0) { setV2Selected(null); setV2NodeId(null); } }, [closeTrigger]);
   const refreshV2 = useCallback(() => {
@@ -843,14 +827,100 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
     />
   );
   const dialog = <ConfirmDialog target={confirm} onClose={() => setConfirm(null)} />;
-  if (phone) return <div className="flex min-h-0 flex-1 flex-col font-mono text-[12.5px] leading-[1.35]">{pane ?? missing ?? left}{dialog}</div>;
+  const selectFeature = (id: string) => {
+    setV2Selected(id);
+    setV2NodeId(null);
+    if (!phone && !layout.visible.includes("chat")) layout.toggle("chat");
+  };
+  const features = (className?: string) => (
+    <FeaturesColumn cards={v2Cards} projectScope={projectScope} projects={workspace.projects} selected={v2Selected}
+      onSelect={selectFeature} onCreated={(id) => { refreshV2(); selectFeature(id); }} onRemove={dropV2}
+      onHide={phone ? undefined : () => layout.toggle("features")} className={className} />
+  );
+  if (phone) return (
+    <div className="flex min-h-0 flex-1 flex-col font-mono text-[12.5px] leading-[1.35]">
+      {pane ?? missing ?? <>{features("max-h-[45%] shrink-0 border-b")}{left}</>}
+      {dialog}
+    </div>
+  );
+  const columns: Record<HomeColumn, ReactNode> = {
+    left,
+    features: features("flex-1"),
+    chat: pane ?? missing ?? <p className="flex-1 p-4 text-dim">Niciun card încă. Agenții le adaugă cu <code>nebula todo add</code>.</p>,
+    right: <DecisionsRail card={card} cards={home.cards} decisions={decisions} workspace={workspace} onDecisions={onDecisions} onSelect={onSelect} />,
+  };
+  const shown = layout.visible;
   return (
-    <div className="flex min-h-0 flex-1 font-mono text-[11.5px] leading-[1.35]">
-      {left}
-      {pane ?? missing ?? <p className="flex-1 p-4 text-dim">Niciun card încă. Agenții le adaugă cu <code>nebula todo add</code>.</p>}
-      <DecisionsRail card={card} cards={home.cards} decisions={decisions} workspace={workspace} onDecisions={onDecisions} onSelect={onSelect} />
+    <div className="flex min-h-0 flex-1 flex-col font-mono text-[11.5px] leading-[1.35]">
+      <ColumnBar layout={layout} />
+      <div className="flex min-h-0 flex-1">
+        {shown.map((col, i) => {
+          const prev = shown[i - 1];
+          return (
+            <Fragment key={col}>
+              {prev && (prev !== layout.fill
+                ? <ResizeHandle col={prev} sign={1} layout={layout} />
+                : <ResizeHandle col={col} sign={-1} layout={layout} />)}
+              <div style={col === layout.fill ? undefined : { width: layout.width(col) }}
+                className={cn("flex min-h-0 min-w-0 flex-col", col === layout.fill ? "flex-1" : "shrink-0")}>
+                {col !== "features" && <ColumnHead col={col} onHide={() => layout.toggle(col)} canHide={shown.length > 1} />}
+                {columns[col]}
+              </div>
+            </Fragment>
+          );
+        })}
+      </div>
       {dialog}
     </div>
   );
 }
 
+
+type HomeLayoutApi = ReturnType<typeof useHomeLayout>;
+
+function ColumnBar({ layout }: { layout: HomeLayoutApi }) {
+  return (
+    <div role="toolbar" aria-label="Coloane vizibile" className="flex h-[22px] shrink-0 items-center gap-0.5 border-b bg-bg1 px-1">
+      {HOME_COLUMNS.map((col) => {
+        const on = layout.visible.includes(col);
+        const last = on && layout.visible.length === 1;
+        return (
+          <button key={col} type="button" aria-pressed={on} disabled={last} onClick={() => layout.toggle(col)}
+            title={last ? "Cel puțin o coloană rămâne vizibilă" : on ? "Ascunde coloana" : "Arată coloana"}
+            className={cn("inline-flex h-4 cursor-pointer items-center rounded-xs border px-1.5 text-[9.5px] outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed",
+              on ? "border-primary/50 bg-sel2 font-semibold text-foreground" : "border-transparent text-dim hover:bg-bg2 hover:text-foreground")}>
+            {HOME_COLUMN_SPEC[col].label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ColumnHead({ col, onHide, canHide }: { col: HomeColumn; onHide: () => void; canHide: boolean }) {
+  return (
+    <div className="flex h-[18px] shrink-0 items-center border-b bg-bg1 pl-1.5 pr-0.5 text-[9px] tracking-[0.06em] text-dim uppercase select-none">
+      <span className="flex-1 truncate">{HOME_COLUMN_SPEC[col].label}</span>
+      {canHide && (
+        <button type="button" onClick={onHide} aria-label={`Ascunde ${HOME_COLUMN_SPEC[col].label}`} title="Ascunde coloana"
+          className="inline-flex size-4 cursor-pointer items-center justify-center rounded-xs outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring">
+          <XIcon aria-hidden className="size-3" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Drags the width of `col`; `sign` is -1 when `col` sits right of the handle, so dragging right shrinks it. */
+function ResizeHandle({ col, sign, layout }: { col: HomeColumn; sign: 1 | -1; layout: HomeLayoutApi }) {
+  const start = useRef<{ x: number; w: number } | null>(null);
+  return (
+    <div role="separator" aria-orientation="vertical" aria-label={`Redimensionează ${HOME_COLUMN_SPEC[col].label}`} title="Trage pentru a redimensiona · dublu-click resetează"
+      onPointerDown={(e) => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); start.current = { x: e.clientX, w: layout.width(col) }; }}
+      onPointerMove={(e) => { if (start.current) layout.setWidth(col, start.current.w + sign * (e.clientX - start.current.x), false); }}
+      onPointerUp={() => { if (start.current) { start.current = null; layout.persist(); } }}
+      onPointerCancel={() => { start.current = null; layout.persist(); }}
+      onDoubleClick={() => layout.resetWidth(col)}
+      className="w-1 shrink-0 cursor-col-resize touch-none bg-border transition-colors select-none hover:bg-primary/40 active:bg-primary/60" />
+  );
+}
