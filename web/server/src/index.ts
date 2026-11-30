@@ -3,7 +3,7 @@ import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { HTTPException } from "hono/http-exception";
 import { join, resolve } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import type { z } from "zod";
 import * as S from "@nebula/shared";
 import { ulid, type Node } from "@nebula/shared";
@@ -54,35 +54,47 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const raw = await c.req.json().catch(() => null) as Record<string, unknown> | null;
     if (!raw || typeof raw.name !== "string" || !raw.name.trim()) return c.json({ error: "name required" }, 400);
     const name = raw.name.trim();
+    if (!/^[A-Za-z0-9._-]{1,80}$/.test(name)) return c.json({ error: "invalid project name" }, 400);
     const repoUrl = typeof raw.repo_url === "string" && raw.repo_url.trim() ? raw.repo_url.trim() : undefined;
     const host = typeof raw.default_host === "string" && raw.default_host.trim() ? raw.default_host.trim() : "leaseweb";
-    const path = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : undefined;
+    const init = raw.init === true;
+    const defaultPath = `${process.env.HOME ?? ""}/Projects/${name}`;
+    const path = typeof raw.path === "string" && raw.path.trim() ? raw.path.trim() : (init ? defaultPath : undefined);
     const project = store.upsertProject({ name, repo_url: repoUrl, default_host: host, meta_json: path ? { path } : {} });
     const actions: string[] = ["home.db"];
-    if (path) {
+    if (path && host === "leaseweb") {
       const bin = process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula";
       if (!existsSync(path) && repoUrl) {
         const clone = Bun.spawn(["git", "clone", repoUrl, path], { stdout: "pipe", stderr: "pipe" });
         if ((await clone.exited) === 0) actions.push("git-clone");
+      } else if (!existsSync(path) && init) {
+        mkdirSync(path, { recursive: true });
+        await Bun.write(`${path}/README.md`, `# ${name}\n`);
+        const runGit = async (args: string[]) => (await Bun.spawn(["git", "-C", path, ...args], { stdout: "pipe", stderr: "pipe" }).exited) === 0;
+        if (await runGit(["init", "-b", "main"])) {
+          await runGit(["add", "README.md"]);
+          await runGit(["commit", "-m", "Initial commit"]);
+          actions.push("git-init");
+        }
       }
       if (existsSync(path)) {
         const add = Bun.spawn([bin, "add", path], { stdout: "pipe", stderr: "pipe" });
         if ((await add.exited) === 0) actions.push("nebula-add");
       }
-    }
-    const envPath = `${process.env.HOME ?? ""}/.config/nebula-web.env`;
-    if (existsSync(envPath)) {
-      const text = await Bun.file(envPath).text();
-      const m = text.match(/^NEBULA_WEB_PROJECTS=(.*)$/m);
-      if (m) {
-        const list = m[1].split(",").map((s) => s.trim()).filter(Boolean);
-        if (!list.includes(name)) {
-          list.push(name);
-          const next = text.replace(/^NEBULA_WEB_PROJECTS=.*$/m, `NEBULA_WEB_PROJECTS=${list.join(",")}`);
-          await Bun.write(envPath, next);
-          actions.push("nebula-web.env");
-          const restart = Bun.spawn(["systemctl", "--user", "restart", "nebula-web-legacy.service"], { stdout: "pipe", stderr: "pipe" });
-          if ((await restart.exited) === 0) actions.push("restarted-legacy");
+      const envPath = `${process.env.HOME ?? ""}/.config/nebula-web.env`;
+      if (existsSync(envPath)) {
+        const text = await Bun.file(envPath).text();
+        const m = text.match(/^NEBULA_WEB_PROJECTS=(.*)$/m);
+        if (m) {
+          const list = m[1].split(",").map((s) => s.trim()).filter(Boolean);
+          if (!list.includes(name)) {
+            list.push(name);
+            const next = text.replace(/^NEBULA_WEB_PROJECTS=.*$/m, `NEBULA_WEB_PROJECTS=${list.join(",")}`);
+            await Bun.write(envPath, next);
+            actions.push("nebula-web.env");
+            const restart = Bun.spawn(["systemctl", "--user", "restart", "nebula-web-legacy.service"], { stdout: "pipe", stderr: "pipe" });
+            if ((await restart.exited) === 0) actions.push("restarted-legacy");
+          }
         }
       }
     }

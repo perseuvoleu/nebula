@@ -35,7 +35,7 @@ Output: JSON; pretty JSON when stdout is a TTY or with --pretty; --json forces c
 
 class UsageError extends Error {}
 
-const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help"]);
+const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init"]);
 
 function parseArgs(argv: string[]) {
   const jsonTakesFile = argv[0] === "plan" && argv[1] === "save";
@@ -205,6 +205,15 @@ const commands: Record<string, Handler> = {
     path: str(f, "path"),
     repo_url: str(f, "repo") ?? str(f, "repo-url"),
     default_host: str(f, "host") ?? "leaseweb",
+    init: f.init === true,
+  }),
+
+  "project create": (p, f) => api("POST", "/api/v1/projects/register", {
+    name: needPos(p, 0, "name"),
+    path: str(f, "path"),
+    repo_url: str(f, "repo") ?? str(f, "repo-url"),
+    default_host: str(f, "host") ?? "leaseweb",
+    init: true,
   }),
 
   "context": (_p, f) => api("GET", "/api/v1/context" + qs({ project: project(f) })),
