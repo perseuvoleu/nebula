@@ -155,12 +155,48 @@ function useSessions(projects: string[], keepLastList: boolean) {
     phase: current ? phase : "loading" as ListPhase, error: current ? error : null, refresh, remove };
 }
 
+function useCopyOnSelect(): boolean {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, [contenteditable='true']")) return;
+      const text = window.getSelection()?.toString() ?? "";
+      if (!text.trim()) return;
+      const done = () => {
+        setCopied(true);
+        clearTimeout(timer);
+        timer = setTimeout(() => setCopied(false), 1200);
+      };
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => {
+          try { if (document.execCommand("copy")) done(); } catch { /* ignore */ }
+        });
+      } else {
+        try { if (document.execCommand("copy")) done(); } catch { /* ignore */ }
+      }
+    };
+    document.addEventListener("mouseup", onMouseUp);
+    return () => { document.removeEventListener("mouseup", onMouseUp); clearTimeout(timer); };
+  }, []);
+  return copied;
+}
+
 export default function App() {
   const v2 = useV2Health();
   const [v2Path] = useState(isV2Path);
+  const copied = useCopyOnSelect();
+  const toast = copied ? (
+    <div role="status" aria-live="polite"
+      className="pointer-events-none fixed right-3 bottom-7 z-50 rounded-xs border border-line-ok bg-bg1 px-2 py-0.5 font-mono text-[10.5px] text-ok shadow-md">
+      ✓ Copiat
+    </div>
+  ) : null;
   if (v2Path && v2 === "checking") return <main className="flex flex-1 items-center justify-center text-sm text-muted-foreground" aria-busy="true">Se conectează…</main>;
-  if (v2Path && v2 === "up") return <WorkspaceV2 />;
-  return <>{v2Path && <V2Banner />}<LegacyApp /></>;
+  if (v2Path && v2 === "up") return <>{toast}<WorkspaceV2 /></>;
+  return <>{toast}{v2Path && <V2Banner />}<LegacyApp /></>;
 }
 
 function LegacyApp() {
