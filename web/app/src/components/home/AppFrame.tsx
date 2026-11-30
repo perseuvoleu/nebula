@@ -154,7 +154,7 @@ function FullscreenLockButton() {
       setFs(active);
       const kb = (navigator as Navigator & { keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void } }).keyboard;
       if (active) {
-        kb?.lock?.(["KeyW", "KeyT", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"]).catch(() => undefined);
+        kb?.lock?.(["KeyW", "KeyT", "KeyK", "KeyN", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5"]).catch(() => undefined);
       } else {
         kb?.unlock?.();
       }
