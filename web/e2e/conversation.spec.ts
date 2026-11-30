@@ -1,5 +1,7 @@
+import fs from "node:fs";
+import path from "node:path";
 import { expect } from "@playwright/test";
-import { test, appendEntry, assistantText, login, readAgents, shot, writeAgents } from "./helpers";
+import { test, appendEntry, assistantText, login, readAgents, setStatus, shot, writeAgents, STATE } from "./helpers";
 
 test.describe("selection and structured conversation", () => {
   test("working names sweep in sidebar, header and tabs, then stop when finished", async ({ page }) => {
@@ -98,6 +100,31 @@ test.describe("selection and structured conversation", () => {
     await expect(log.getByText("Gata din terminal.")).toHaveCount(1);
     const order = await log.locator("article").allInnerTexts();
     expect(order.findIndex((t) => t.includes("Mesaj scris din terminal"))).toBeLessThan(order.findIndex((t) => t.includes("Gata din terminal.")));
+  });
+});
+
+test.describe("live preview", () => {
+  test("a running session shows the screen tail as a preview bubble until the finished message lands", async ({ page }) => {
+    const screen = (answer: string, activity: string) => [
+      "❯ Rulează migrarea", "", `⏺ ${answer}`, "", `✻ ${activity}`, "  ⎿  Tip: Use /permissions to pre-approve tools", "",
+      "────────────────────────────────────────────────────────────", "❯ ", "────────────────────────────────────────────────────────────", "  -- INSERT -- ⏵⏵ bypass permissions on",
+    ].join("\n");
+    fs.writeFileSync(path.join(STATE, "output.txt"), screen("Pornesc migrarea pe baza beta.", "Whirring… (12s · ↓ 1k tokens)"));
+    setStatus("pi-1", "running");
+    await login(page, "/p/alpha/s/pi-1");
+    const bubble = page.getByLabel("Previzualizare live");
+    await expect(bubble).toContainText("Pornesc migrarea pe baza beta.");
+    await expect(bubble).toContainText("Whirring… (12s · ↓ 1k tokens)");
+    await expect(bubble).not.toContainText(/INSERT|bypass|Tip:|❯/);
+    fs.writeFileSync(path.join(STATE, "output.txt"), screen("Migrarea a ajuns la tabelul users.", "Whirring… (40s · ↓ 3k tokens)"));
+    await expect(bubble).toContainText("Migrarea a ajuns la tabelul users.");
+    await expect(bubble).toContainText("40s");
+    await shot(page, "desktop-live-preview");
+    appendEntry("pi-1", assistantText("Migrarea s-a încheiat cu succes."));
+    setStatus("pi-1", "finished");
+    await expect(bubble).toHaveCount(0, { timeout: 15_000 });
+    await expect(page.getByRole("log").getByText("Migrarea s-a încheiat cu succes.")).toHaveCount(1);
+    await expect(page.getByRole("log")).not.toContainText("Migrarea a ajuns la tabelul users.");
   });
 });
 

@@ -8,6 +8,7 @@ import { api, describeError } from "@/lib/api";
 import type { Attempt, ConversationController, ConversationState } from "@/lib/conversation";
 import { draftKey, getDraft, setDraft } from "@/lib/drafts";
 import { echoWatch } from "@/lib/echo";
+import { livePreview } from "@/lib/live-preview";
 import { formatTime, kindLabel, sessionDot, statusLabel } from "@/lib/status";
 import { StatusDot } from "@/components/ui/status-dot";
 import { BranchTag } from "@/components/ui/tags";
@@ -91,13 +92,45 @@ function ConnectionLine({ state }: { state: ConversationState }) {
   let text: string;
   if (state.connection === "offline") text = "Fără conexiune · conținutul poate fi vechi; agentul continuă pe server";
   else if (state.connection === "stale") text = `Reconectare… ${state.error ?? ""}`.trim();
-  else if (working) text = state.capabilities?.liveText ? "Agentul scrie…" : "Agentul lucrează · răspunsul apare când se încheie fiecare mesaj";
+  else if (working) text = state.capabilities?.liveText ? "Agentul scrie…" : "Agentul lucrează";
   else text = `Sincronizat ${formatTime(state.lastSync)}`;
   return (
     <p role="status" aria-live="polite" className="flex min-h-7 items-center gap-2 px-4 font-mono text-[11px] text-muted-foreground">
       {working && state.connection === "live" && <span aria-hidden className="inline-block size-[7px] animate-pulse rounded-full bg-warn" />}
       <span className="truncate">{text}</span>
     </p>
+  );
+}
+
+const PREVIEW_MS = 1000;
+
+function LivePreview({ project, session }: { project: string; session: string }) {
+  const [screen, setScreen] = useState<string | null>(null);
+  useEffect(() => {
+    const abort = new AbortController();
+    let timer = 0;
+    const read = () => {
+      const next = () => { if (!abort.signal.aborted) timer = window.setTimeout(read, PREVIEW_MS); };
+      if (document.hidden) return next();
+      api<{ output: string }>("output", { project, id: session }, undefined, { signal: abort.signal })
+        .then((data) => setScreen(data.output), () => {}).finally(next);
+    };
+    read();
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [project, session]);
+  const preview = useMemo(() => (screen === null ? null : livePreview(screen)), [screen]);
+  if (!preview || (!preview.text && !preview.activity)) return null;
+  return (
+    <article className="flex flex-col gap-1" data-role="preview" aria-label="Previzualizare live">
+      {preview.text && (
+        <pre className="max-w-[72ch] font-mono text-[13px] leading-[1.45] whitespace-pre-wrap break-words text-muted-foreground">{preview.text}</pre>
+      )}
+      <p className="flex min-h-6 min-w-0 items-center gap-2 font-mono text-[11px] text-muted-foreground">
+        <span aria-hidden className="inline-block size-[7px] shrink-0 animate-pulse rounded-full bg-warn" />
+        <span className="shrink-0">previzualizare</span>
+        {preview.activity && <span className="truncate">· {preview.activity}</span>}
+      </p>
+    </article>
   );
 }
 
@@ -278,6 +311,7 @@ export function ConversationView({ project, row, state, controller, chrome }: {
             {state.attempts.map((attempt) => (
               <PendingAttempt key={attempt.id} attempt={attempt} onDismiss={() => controller.dismissAttempt(attempt.id)} onRetry={() => retry(attempt)} />
             ))}
+            {session?.status === "running" && <LivePreview project={project} session={sessionId} />}
           </ConversationContent>
           <JumpToLatest generation={state.generation} />
         </Conversation>
