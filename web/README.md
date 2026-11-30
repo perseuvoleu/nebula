@@ -248,6 +248,16 @@ on, HTTP/2 origin on. The leaseweb route it replaces is `http://127.0.0.1:8765`.
 **The token grants agent control as the server's OS user.** Project allowlisting is an API
 scope, not an OS sandbox. Rotate a leaked token in the env file and restart only `nebula-web`.
 
+## nh on every host
+
+`nh` runs on leaseweb, next to home.db and the R2 credentials. On any other host it is a client:
+`~/.config/nebula-home.env` holds `NH_SSH_HOST=leaseweb` and each command re-runs on leaseweb over
+ssh. File arguments (`artifact publish`, `plan save --html/--md/--json`, `grill publish`,
+`node add --body-file`) travel as a tar on stdin, so a local path works from any host.
+`web/cli/install-remote.sh leaseweb local findl` installs or updates nh on those hosts (leaseweb
+first, since the client sends `--stdin-tar`). It backs up the old binary as `nh.bak-<time>`,
+never overwrites an existing env file, and skips a host that cannot `ssh leaseweb true`.
+
 ## Board rollout (protocol 33, migration 29)
 
 Order: leaseweb, then the laptops, then findl. `nebula kill` stops every session on its host, so

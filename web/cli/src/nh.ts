@@ -499,7 +499,7 @@ async function main() {
       .join(" ");
     const cmd = `${envPrefix ? envPrefix + " " : ""}NH_LOCAL_EXEC=1 ~/.local/bin/nh ${staged.dir ? "--stdin-tar " : ""}${quoted}`;
     const tar = staged.dir
-      ? Bun.spawn(["tar", "-chf", "-", "--exclude", ".DS_Store", "--exclude", "node_modules", "--exclude", ".git", "-C", staged.dir, "."], { stdout: "pipe", stderr: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" } })
+      ? Bun.spawn(["tar", "-chf", "-", "--no-xattrs", "--exclude", ".DS_Store", "--exclude", "node_modules", "--exclude", ".git", "-C", staged.dir, "."], { stdout: "pipe", stderr: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" } })
       : undefined;
     const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", sshHost, cmd], {
       stdin: tar ? tar.stdout : undefined, stdout: "inherit", stderr: "inherit",
