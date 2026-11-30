@@ -1,0 +1,368 @@
+#!/usr/bin/env bun
+import { homedir, hostname } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { readdirSync, statSync, existsSync, readFileSync } from "node:fs";
+
+const HELP = `nh — deterministic client for the Nebula Home API (/api/v1)
+
+Usage: nh <command> [args] [--json | --pretty] [--field a.b,c]
+
+  health
+  context [--project P]
+  search "<query>" [--project P] [--kind K] [--limit N]
+  card ensure [--project P] [--title T]
+  card list [--project P] [--stage S]
+  card move <card> <backlog|next|doing|review|done>
+  tree [card]
+  node add --kind K --title T [--parent ID] [--card ID] [--summary S] [--body-file F] [--status ST]
+  node get <node_id>
+  node finish <node_id> --summary "..." [--status done]
+  plan save --title T [--md FILE] [--json FILE] [--html FILE] [--card ID] [--parent ID] [--summary S]
+  ticket add --title T [--parent ID] [--card ID] [--body "..."]
+  ticket list [--card ID]
+  ticket set <node_id> --status todo|doing|review|done
+  decision add "<title>" --why "<why>" [--card ID] [--project P] [--parent ID] [--pin]
+  mem add --kind fact|decision|preference|procedure|lesson --title T --body B [--project P] [--global] [--pin]
+  mem list [--project P] [--kind K] [--pinned]
+  mem supersede <id> --title T --body B [--kind K]
+  artifact publish <file-or-dir> --kind recap|diagram|e2e|prototype --title T [--card ID] [--parent ID] [--entry index.html] [--summary S]
+  spawn --project P --role orchestrator|worker|review|fix|verify --prompt "..." [--card ID] [--parent ID] [--host H] [--worktree W] [--model M] [--effort E] [--title T]
+
+Config: NH_API_URL (default http://127.0.0.1:4310), NH_API_TOKEN, NH_TIMEOUT_MS; also read from ~/.config/nebula-home.env.
+Ambient: NEBULA_CARD_ID, NEBULA_NODE_ID, NEBULA_AGENT_ID; the git repo and branch give the default project and checkout.
+Output: JSON; pretty JSON when stdout is a TTY or with --pretty; --json forces compact JSON (except in plan save, where --json FILE is the plan's data).
+`;
+
+class UsageError extends Error {}
+
+const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help"]);
+
+function parseArgs(argv: string[]) {
+  const jsonTakesFile = argv[0] === "plan" && argv[1] === "save";
+  const pos: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "-h") { flags.help = true; continue; }
+    if (!a.startsWith("--")) { pos.push(a); continue; }
+    const eq = a.indexOf("=");
+    const key = eq > 0 ? a.slice(2, eq) : a.slice(2);
+    if (eq > 0) flags[key] = a.slice(eq + 1);
+    else if (BOOL_FLAGS.has(key) && !(key === "json" && jsonTakesFile)) flags[key] = true;
+    else {
+      const v = argv[++i];
+      if (v === undefined) throw new UsageError("--" + key + " needs a value");
+      flags[key] = v;
+    }
+  }
+  return { pos, flags };
+}
+
+function loadEnvFile(): Record<string, string> {
+  const path = join(homedir(), ".config", "nebula-home.env");
+  if (!existsSync(path)) return {};
+  const out: Record<string, string> = {};
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m) out[m[1]!] = m[2]!.replace(/^(['"])(.*)\1$/, "$2");
+  }
+  return out;
+}
+
+const fileEnv = loadEnvFile();
+const env = (k: string) => process.env[k] || fileEnv[k] || undefined;
+const API = (env("NH_API_URL") ?? "http://127.0.0.1:4310").replace(/\/+$/, "");
+const TOKEN = env("NH_API_TOKEN");
+const TIMEOUT = Number(env("NH_TIMEOUT_MS") ?? 15000);
+
+function git(...args: string[]): string | undefined {
+  try {
+    const r = Bun.spawnSync(["git", ...args], { stdout: "pipe", stderr: "ignore" });
+    return r.exitCode === 0 ? r.stdout.toString().trim() || undefined : undefined;
+  } catch { return undefined; }
+}
+
+function gitContext() {
+  const common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
+  const top = git("rev-parse", "--show-toplevel");
+  const remote = git("remote", "get-url", "origin");
+  let project: string | undefined;
+  if (common) project = basename(common) === ".git" ? basename(dirname(common)) : basename(common).replace(/\.git$/, "");
+  if (!project && remote) project = basename(remote).replace(/\.git$/, "");
+  const branch = git("rev-parse", "--abbrev-ref", "HEAD");
+  return { project, branch: branch === "HEAD" ? undefined : branch, path: top };
+}
+
+let gitCache: ReturnType<typeof gitContext> | undefined;
+const gitCtx = () => (gitCache ??= gitContext());
+
+function str(f: Record<string, string | boolean>, k: string): string | undefined {
+  const v = f[k];
+  return typeof v === "string" ? v : undefined;
+}
+function need(f: Record<string, string | boolean>, k: string): string {
+  const v = str(f, k);
+  if (!v) throw new UsageError("--" + k + " is required");
+  return v;
+}
+function needPos(pos: string[], i: number, name: string): string {
+  const v = pos[i];
+  if (!v) throw new UsageError("missing <" + name + ">");
+  return v;
+}
+
+const project = (f: Record<string, string | boolean>) => str(f, "project") ?? gitCtx().project;
+const cardId = (f: Record<string, string | boolean>, explicit?: string) => {
+  const c = explicit ?? str(f, "card") ?? env("NEBULA_CARD_ID");
+  if (!c) throw new UsageError("no card: pass --card or set NEBULA_CARD_ID (nh card ensure creates one)");
+  return c.replace(/^#/, "");
+};
+const parentId = (f: Record<string, string | boolean>) => str(f, "parent") ?? env("NEBULA_NODE_ID");
+const createdBy = () => ({ kind: "agent", name: env("NEBULA_AGENT_ID") ?? "claude" });
+
+function qs(params: Record<string, string | undefined>) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") p.set(k, v);
+  const s = p.toString();
+  return s ? "?" + s : "";
+}
+
+class ApiError extends Error {
+  constructor(public status: number, public body: unknown, public path: string) {
+    super("HTTP " + status + " " + path);
+  }
+}
+
+async function api(method: string, path: string, body?: unknown): Promise<any> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (TOKEN) headers.authorization = "Bearer " + TOKEN;
+  let payload: BodyInit | undefined;
+  if (body instanceof FormData) payload = body;
+  else if (body !== undefined) {
+    headers["content-type"] = "application/json";
+    payload = JSON.stringify(stripUndefined(body));
+  }
+  const res = await fetch(API + path, { method, headers, body: payload, signal: AbortSignal.timeout(TIMEOUT) });
+  const text = await res.text();
+  let data: unknown = text;
+  try { data = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) throw new ApiError(res.status, data, method + " " + path);
+  return data;
+}
+
+function stripUndefined(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(stripUndefined);
+  if (v && typeof v === "object" && v.constructor === Object) {
+    return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => [k, stripUndefined(x)]));
+  }
+  return v;
+}
+
+async function readText(path: string) {
+  const f = Bun.file(path);
+  if (!(await f.exists())) throw new UsageError("file not found: " + path);
+  return f.text();
+}
+
+function walk(root: string): string[] {
+  const st = statSync(root);
+  if (st.isFile()) return [root];
+  const out: string[] = [];
+  for (const name of readdirSync(root).sort()) {
+    if (name === ".DS_Store" || name === "node_modules" || name === ".git") continue;
+    const p = join(root, name);
+    if (statSync(p).isDirectory()) out.push(...walk(p));
+    else out.push(p);
+  }
+  return out;
+}
+
+async function upload(target: string, fields: Record<string, string | undefined>) {
+  const abs = resolve(target);
+  if (!existsSync(abs)) throw new UsageError("not found: " + target);
+  const isDir = statSync(abs).isDirectory();
+  const files = walk(abs);
+  if (!files.length) throw new UsageError("nothing to upload in " + target);
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) if (v !== undefined) form.append(k, v);
+  for (const f of files) {
+    const rel = isDir ? relative(abs, f).split("\\").join("/") : basename(f);
+    form.append("files[]", Bun.file(f), rel);
+    form.append("paths[]", rel);
+  }
+  return api("POST", "/api/v1/artifacts/upload", form);
+}
+
+type Handler = (pos: string[], f: Record<string, string | boolean>) => Promise<unknown>;
+
+const commands: Record<string, Handler> = {
+  "health": () => api("GET", "/api/v1/health"),
+
+  "context": (_p, f) => api("GET", "/api/v1/context" + qs({ project: project(f) })),
+
+  "search": (p, f) => api("GET", "/api/v1/search" + qs({
+    q: needPos(p, 0, "query"), project: str(f, "project"), kind: str(f, "kind"), limit: str(f, "limit"),
+  })),
+
+  "card ensure": (_p, f) => {
+    const g = gitCtx();
+    return api("POST", "/api/v1/cards/ensure", {
+      card_id: env("NEBULA_CARD_ID"),
+      project: project(f),
+      title: str(f, "title") ?? g.branch ?? project(f) ?? "untitled",
+      checkout: g.branch || g.path ? { host: str(f, "host") ?? hostname().replace(/\.local$/, ""), branch: g.branch, path: g.path } : undefined,
+      created_by: createdBy(),
+    });
+  },
+
+  "card list": (_p, f) => api("GET", "/api/v1/cards" + qs({ project: str(f, "project"), stage: str(f, "stage") })),
+
+  "card move": (p) => api("PATCH", "/api/v1/cards/" + encodeURIComponent(cardId({}, needPos(p, 0, "card"))), { stage: needPos(p, 1, "stage") }),
+
+  "tree": (p, f) => api("GET", "/api/v1/cards/" + encodeURIComponent(cardId(f, p[0])) + "/tree"),
+
+  "node add": async (_p, f) => {
+    const bodyFile = str(f, "body-file");
+    return api("POST", "/api/v1/cards/" + encodeURIComponent(cardId(f)) + "/nodes", {
+      parent_id: parentId(f), kind: need(f, "kind"), title: need(f, "title"),
+      summary: str(f, "summary"), status: str(f, "status"),
+      body_md: bodyFile ? await readText(bodyFile) : str(f, "body"),
+      created_by: createdBy(),
+    });
+  },
+
+  "node get": (p) => api("GET", "/api/v1/nodes/" + encodeURIComponent(needPos(p, 0, "node_id"))),
+
+  "node finish": (p, f) => api("PATCH", "/api/v1/nodes/" + encodeURIComponent(needPos(p, 0, "node_id")), {
+    summary: need(f, "summary"), status: str(f, "status") ?? "done",
+  }),
+
+  "plan save": async (_p, f) => {
+    const card = cardId(f);
+    const title = need(f, "title");
+    const md = str(f, "md");
+    const json = str(f, "json");
+    if (f.json === true) throw new UsageError("plan save: --json needs a FILE");
+    const html = str(f, "html");
+    const body_md = md ? await readText(md) : undefined;
+    const data_json = json ? JSON.parse(await readText(json)) : undefined;
+    if (!html) {
+      return api("POST", "/api/v1/cards/" + encodeURIComponent(card) + "/plans", {
+        parent_id: parentId(f), title, summary: str(f, "summary"), body_md, data_json,
+      });
+    }
+    const up = await upload(html, {
+      card_id: card, parent_id: parentId(f), kind: "plan", title,
+      summary: str(f, "summary"), entry: statSync(resolve(html)).isDirectory() ? (str(f, "entry") ?? "index.html") : basename(html),
+    });
+    if (body_md === undefined && data_json === undefined) return up;
+    const node = await api("PATCH", "/api/v1/nodes/" + encodeURIComponent(up.node.id), { body_md, data_json });
+    return { ...up, node };
+  },
+
+  "ticket add": (_p, f) => api("POST", "/api/v1/cards/" + encodeURIComponent(cardId(f)) + "/nodes", {
+    parent_id: parentId(f), kind: "ticket", title: need(f, "title"),
+    body_md: str(f, "body"), summary: str(f, "summary"), status: str(f, "status") ?? "todo",
+    created_by: createdBy(),
+  }),
+
+  "ticket list": async (_p, f) => {
+    const r = await api("GET", "/api/v1/cards/" + encodeURIComponent(cardId(f)));
+    return { items: (r.nodes ?? []).filter((n: { kind: string }) => n.kind === "ticket") };
+  },
+
+  "ticket set": (p, f) => api("PATCH", "/api/v1/nodes/" + encodeURIComponent(needPos(p, 0, "node_id")), { status: need(f, "status") }),
+
+  "decision add": (p, f) => api("POST", "/api/v1/cards/" + encodeURIComponent(cardId(f)) + "/decisions", {
+    parent_id: parentId(f), title: needPos(p, 0, "title"), why: need(f, "why"),
+    project: project(f), pinned: f.pin === true,
+  }),
+
+  "mem add": (_p, f) => {
+    const proj = f.global === true ? undefined : project(f);
+    return api("POST", "/api/v1/memories", {
+      kind: need(f, "kind"), scope: proj ? "project" : "global", project: proj,
+      title: need(f, "title"), body: need(f, "body"), pinned: f.pin === true,
+      source_node_id: env("NEBULA_NODE_ID"),
+    });
+  },
+
+  "mem list": (_p, f) => api("GET", "/api/v1/memories" + qs({
+    project: str(f, "project"), kind: str(f, "kind"), pinned: f.pinned === true ? "true" : undefined,
+  })),
+
+  "mem supersede": (p, f) => api("POST", "/api/v1/memories/" + encodeURIComponent(needPos(p, 0, "id")) + "/supersede", {
+    title: need(f, "title"), body: need(f, "body"), kind: str(f, "kind"),
+  }),
+
+  "artifact publish": (p, f) => {
+    const target = needPos(p, 0, "file-or-dir");
+    const isDir = existsSync(target) && statSync(target).isDirectory();
+    return upload(target, {
+      card_id: cardId(f), parent_id: parentId(f), kind: need(f, "kind"), title: need(f, "title"),
+      summary: str(f, "summary"), entry: str(f, "entry") ?? (isDir ? "index.html" : basename(target)),
+    });
+  },
+
+  "spawn": (_p, f) => api("POST", "/api/v1/spawn", {
+    card_id: str(f, "card") ?? env("NEBULA_CARD_ID"), parent_node_id: parentId(f),
+    project: str(f, "project") ?? need(f, "project"), role: need(f, "role"), prompt: need(f, "prompt"),
+    host: str(f, "host"), worktree: str(f, "worktree"), model: str(f, "model"), effort: str(f, "effort"),
+    title: str(f, "title"), kind: str(f, "kind"),
+  }),
+};
+
+function pick(v: unknown, path: string): unknown {
+  return path.split(".").reduce<any>((o, k) => (o == null ? undefined : o[k]), v);
+}
+
+function renderTree(r: any): string {
+  const c = r.card ?? {};
+  const lines = ["#" + c.number + " [" + c.stage + "] " + c.title + "  (" + c.id + ")"];
+  const kids = new Map<string | null, any[]>();
+  for (const n of r.outline ?? []) {
+    const k = n.parent_id ?? null;
+    if (!kids.has(k)) kids.set(k, []);
+    kids.get(k)!.push(n);
+  }
+  const visit = (id: string | null, depth: number) => {
+    for (const n of (kids.get(id) ?? []).sort((a, b) => a.seq - b.seq)) {
+      lines.push("  ".repeat(depth + 1) + "- " + n.kind + " [" + n.status + "] " + n.title + "  " + n.id + (n.summary ? "\n" + "  ".repeat(depth + 2) + n.summary : ""));
+      visit(n.id, depth + 1);
+    }
+  };
+  visit(null, 0);
+  return lines.join("\n");
+}
+
+async function main() {
+  const { pos, flags } = parseArgs(Bun.argv.slice(2));
+  if (flags.help || !pos.length || pos[0] === "help") { console.log(HELP); return; }
+  const two = pos[0] + " " + (pos[1] ?? "");
+  const [name, rest] = commands[two] ? [two, pos.slice(2)] : [pos[0]!, pos.slice(1)];
+  const handler = commands[name];
+  if (!handler) throw new UsageError("unknown command: " + pos.slice(0, 2).join(" "));
+  const out = await handler(rest, flags);
+  const field = str(flags, "field");
+  if (field) {
+    console.log(field.split(",").map((p) => { const v = pick(out, p); return typeof v === "object" ? JSON.stringify(v) : String(v ?? ""); }).join("\t"));
+    return;
+  }
+  const human = flags.json !== true && (flags.pretty === true || process.stdout.isTTY);
+  if (human && name === "tree") console.log(renderTree(out));
+  else console.log(human ? JSON.stringify(out, null, 2) : JSON.stringify(out));
+}
+
+main().catch((e) => {
+  if (e instanceof UsageError) {
+    console.error(JSON.stringify({ error: e.message, usage: "nh --help" }));
+    process.exit(2);
+  }
+  if (e instanceof ApiError) {
+    console.error(JSON.stringify({ error: e.message, status: e.status, body: e.body }));
+    process.exit(1);
+  }
+  const msg = e?.name === "TimeoutError" ? "timeout after " + TIMEOUT + "ms: " + API : (e?.message ?? String(e));
+  console.error(JSON.stringify({ error: msg, api: API }));
+  process.exit(1);
+});
