@@ -306,7 +306,8 @@ test("WT next to PROIECTE lists each project's worktrees and opens one in CODE w
   await expect(list).toContainText("beta");
   await list.getByRole("button", { name: /feature\/homepage/ }).click();
   await expect(page).toHaveURL(/\/p\/alpha\?wt=%2Fsrv%2Falpha-wt$/);
-  await expect(page.getByRole("combobox", { name: "Branch / worktree", exact: true })).toHaveValue("/srv/alpha-wt");});
+  await expect(page.getByRole("combobox", { name: "Branch / worktree", exact: true })).toHaveValue("/srv/alpha-wt");
+});
 
 test("a card with no session starts one from HOME's chat: i focuses, Enter sends the first prompt on the card, and the session joins the chain", async ({ page }) => {
   changeBoard((board) => {

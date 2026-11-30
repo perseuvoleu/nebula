@@ -61,10 +61,15 @@ function useWorktrees(projects: string[], on: boolean) {
   useEffect(() => {
     if (!on) return;
     const abort = new AbortController();
-    Promise.all(key.split(" ").filter(Boolean).map((project) =>
+    Promise.allSettled(key.split(" ").filter(Boolean).map((project) =>
       api<{ worktrees: Worktree[] }>("worktrees", { project }, undefined, { signal: abort.signal }).then((d) => d.worktrees)))
-      .then((lists) => { if (!abort.signal.aborted) { setTrees(lists.flat()); setError(null); } })
-      .catch((failure) => { if (!abort.signal.aborted) setError(describeError(failure)); });
+      .then((results) => {
+        if (abort.signal.aborted) return;
+        const lists = results.flatMap((r) => r.status === "fulfilled" ? [r.value] : []);
+        const failed = results.find((r) => r.status === "rejected");
+        setTrees(lists.flat());
+        setError(failed && !lists.length ? describeError(failed.reason) : null);
+      });
     return () => abort.abort();
   }, [key, on]);
   return { trees, error };
@@ -104,7 +109,7 @@ function WorktreeList({ projects, onOpen }: { projects: string[]; onOpen: (tree:
   );
 }
 
-function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal, onRemoveV2, onOpenWorktree }: {
+function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal, onRemoveV2, enabled, onOpenWorktree }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -119,6 +124,7 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   onSelectV2: (id: string) => void;
   onNewUniversal: () => void;
   onRemoveV2: (id: string) => void;
+  enabled: string[];
   onOpenWorktree: (tree: Worktree) => void;
 }) {
   const v2Actions = (c: V2CardRow, what: string) => (
@@ -214,7 +220,7 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
           </div>
         </>
       ) : leftTab === "wt" ? (
-        <WorktreeList projects={projectScope ? [projectScope] : projects.map((p) => p.name)} onOpen={onOpenWorktree} />
+        <WorktreeList projects={projectScope ? enabled.filter((p) => p === projectScope) : enabled} onOpen={onOpenWorktree} />
       ) : (
         <section aria-label="Proiecte" className="md:min-h-0 md:flex-1 md:overflow-y-auto">
           <ul>
@@ -883,6 +889,7 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
       onSelectV2={(id) => { setV2Selected(id); setV2NodeId(null); }}
       onNewUniversal={() => setV2Selected("new-universal")}
       onRemoveV2={dropV2}
+      enabled={workspace.projects}
       onOpenWorktree={onOpenWorktree}
     />
   );
