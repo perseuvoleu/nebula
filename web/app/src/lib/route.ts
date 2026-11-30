@@ -12,12 +12,19 @@ export interface Selection {
   serverless?: boolean;
   board?: BoardRoute;
   /** HOME, FEATURES, TERM, RAG or DECISIONS; absent for CODE and the board. */
-  view?: "home" | "features" | "term" | "rag" | "decisions";
+  view?: "home" | "features" | "term" | "rag" | "decisions" | "bots" | "notifications";
   /** HOME's selected card, without the ref's leading "#". */
   card?: string | null;
+  /** BOTS' open bot id; null for the list. */
+  bot?: string | null;
+  /** The open bot's sub-tab; absent means chat. */
+  botTab?: BotTab;
 }
 
-export type Tab = "home" | "features" | "term" | "code" | "rag" | "decisions";
+export type BotTab = "chat" | "automations" | "runs" | "memory" | "browser";
+export const BOT_TABS: BotTab[] = ["chat", "automations", "runs", "memory", "browser"];
+
+export type Tab = "home" | "features" | "term" | "code" | "rag" | "decisions" | "bots" | "notifications";
 
 /** The tab a route belongs to; null for the kanban, which has no tab. */
 export const tabOf = (selection: Selection): Tab | null => selection.board ? null : selection.view ?? "code";
@@ -73,7 +80,11 @@ export function parseSelection(path: string): Selection {
   if (/^\/?$/.test(pathname) && !all) return { project: null, session: null, all: false, view: "home", card: null };
   const card = /^\/c\/([A-Za-z0-9._@-]{1,80})\/?$/.exec(pathname.replace(/%40/gi, "@"));
   if (card) return { project: null, session: null, all: false, view: "home", card: card[1] };
-  if (/^\/(features|term|rag|decisions)\/?$/.test(pathname)) return { project: null, session: null, all: false, view: pathname.replace(/\//g, "") as "features" | "term" | "rag" | "decisions" };
+  if (/^\/(features|term|rag|decisions|notifications)\/?$/.test(pathname)) return { project: null, session: null, all: false, view: pathname.replace(/\//g, "") as "features" | "term" | "rag" | "decisions" | "notifications" };
+  const bot = /^\/bots(?:\/([A-Za-z0-9._-]{1,80})(?:\/([a-z]+))?)?\/?$/.exec(pathname);
+  if (bot && (!bot[2] || BOT_TABS.includes(bot[2] as BotTab))) {
+    return { project: null, session: null, all: false, view: "bots", bot: bot[1] ?? null, ...(bot[2] && bot[2] !== "chat" ? { botTab: bot[2] as BotTab } : {}) };
+  }
   if (/^\/code\/?$/.test(pathname)) return { project: null, session: null, all };
   const match = PATTERN.exec(pathname.replace(/%40/gi, "@"));
   return { project: match?.[1] ?? null, session: match?.[2] ?? null,
@@ -88,6 +99,9 @@ export function selectionPath(selection: Selection): string {
   }
   if (selection.board) return boardPath(selection.board);
   if (selection.view === "home") return selection.card ? `/c/${encodeURIComponent(selection.card)}` : "/";
+  if (selection.view === "bots") return selection.bot
+    ? `/bots/${encodeURIComponent(selection.bot)}${selection.botTab && selection.botTab !== "chat" ? `/${selection.botTab}` : ""}`
+    : "/bots";
   if (selection.view) return `/${selection.view}`;
   if (selection.all && !selection.session) return "/code?view=all";
   if (!selection.project) return "/code";

@@ -6,7 +6,8 @@ import { decisionRow, useCard, useDecisions, useHomeSessions } from "@/lib/board
 import { approvalKey, filterByProject, homeBoard, homeOrder, homeProjects } from "@/lib/home";
 import { TAB_KEYS, usePageKeys } from "@/lib/keys";
 import { openCode, rememberedLaptop } from "@/lib/open-code";
-import { type Selection, type Tab, tabOf } from "@/lib/route";
+import { type Selection, type Tab, parseSelection, tabOf } from "@/lib/route";
+import { useUnreadCount } from "@/lib/notifications";
 import { useBoard } from "@/lib/useBoard";
 import { DecisionsPage } from "@/components/board/DecisionsPage";
 import { OpenCodeDialog, OpenCodeToast } from "@/components/board/CardActions";
@@ -17,6 +18,8 @@ import { FeaturesTab } from "./FeaturesTab";
 import { HomePage } from "./HomePage";
 import { TerminalTab } from "./TerminalTab";
 import { SearchMemoryView } from "@/components/v2/SearchMemoryView";
+import { BotsTab } from "@/components/bots/BotsTab";
+import { NotificationsTab } from "@/components/notifications/NotificationsTab";
 import { ConfirmDialog, type ConfirmTarget, dispatchCloseActive } from "@/components/v2/EntityActions";
 
 const TAB_ROUTE: Record<Tab, Selection> = {
@@ -26,6 +29,8 @@ const TAB_ROUTE: Record<Tab, Selection> = {
   code: { project: null, session: null, all: false },
   rag: { project: null, session: null, all: false, view: "rag" },
   decisions: { project: null, session: null, all: false, view: "decisions" },
+  bots: { project: null, session: null, all: false, view: "bots", bot: null },
+  notifications: { project: null, session: null, all: false, view: "notifications" },
 };
 const BOARD: Selection = { project: null, session: null, all: false, board: { project: null, card: null, decisions: false, table: false, peek: null } };
 
@@ -36,6 +41,8 @@ const HINTS: Record<Tab, [string, string][]> = {
   code: [["1", "home"], ["2", "features"], ["3", "term"], ["5", "rag"], ["6", "decisions"], ["b", "kanban"]],
   rag: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["6", "decisions"]],
   decisions: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["5", "rag"]],
+  bots: [["1", "home"], ["4", "code"], ["9", "notificări"], ["⌥W", "arhivează botul"]],
+  notifications: [["1", "home"], ["8", "bots"]],
 };
 
 function DecisionsTab({ workspace, board, cards, projectScope }: {
@@ -100,6 +107,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const [confirm, setConfirm] = useState<ConfirmTarget | null>(null);
   const [help, setHelp] = useState(false);
   const [palette, setPalette] = useState(false);
+  const unread = useUnreadCount();
   const allHome = homeBoard(board, approved);
   const projects = homeProjects(board, approved, workspace.projects);
   const home = homeBoard(board, approved, projectScope);
@@ -301,7 +309,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <TabBar tab={tab} onKanban={onKanban} counts={board ? home.counts : null} totalCount={allHome.counts.all} projectScope={projectScope} projects={projects} onProjectScope={setScope} onTab={goTab} onBoard={() => navigate(BOARD)} onHelp={() => setHelp(true)} />
+      <TabBar tab={tab} onKanban={onKanban} counts={board ? home.counts : null} totalCount={allHome.counts.all} projectScope={projectScope} projects={projects} onProjectScope={setScope} onTab={goTab} onBoard={() => navigate(BOARD)} onHelp={() => setHelp(true)} unread={unread} />
       {!onKanban && tab === "home" && <OpenCodeToast id="open-code-status" cardHref={(ref) => `/board/c/${encodeURIComponent(cardSlug(ref))}`}
         onCardPage={(ref) => navigate({ ...BOARD, board: { ...BOARD.board!, card: cardSlug(ref) } })} />}
       {!onKanban && tab === "home" && notice && (
@@ -323,6 +331,13 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
             {tab === "term" && <TerminalTab />}
             {tab === "code" && code}
             {tab === "rag" && <RagTab projectScope={projectScope} />}
+            {tab === "bots" && (
+              <BotsTab botId={selection.bot ?? null} botTab={selection.botTab ?? "chat"} phone={phone}
+                onOpen={(bot, botTab) => navigate({ ...TAB_ROUTE.bots, bot, ...(botTab ? { botTab } : {}) })} />
+            )}
+            {tab === "notifications" && (
+              <NotificationsTab onOpenLink={(link) => { if (link.startsWith("/")) navigate(parseSelection(link)); else window.open(link, "_blank", "noopener"); }} />
+            )}
             {tab === "decisions" && <DecisionsTab workspace={workspace} board={board} cards={board?.cards ?? []} projectScope={projectScope} />}
           </>
         )}

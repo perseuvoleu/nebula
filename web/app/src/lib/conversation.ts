@@ -238,7 +238,8 @@ export class ConversationController {
   }
 
   /** One explicit delivery attempt. Never retried automatically. */
-  async send(text: string): Promise<Attempt> {
+  /** `deliver` replaces the gateway send, e.g. a bot chat that restarts its session when gone. */
+  async send(text: string, deliver?: (text: string) => Promise<unknown>): Promise<Attempt> {
     const attempt: Attempt = { id: attemptId(), text, createdAt: new Date().toISOString(), state: "sending",
       knownIds: this.state.messages.map((m) => m.id) };
     const attempts = this.state.phase === "unsupported"
@@ -248,7 +249,8 @@ export class ConversationController {
     const update = (patch: Partial<Attempt>) =>
       this.set({ attempts: this.state.attempts.map((a) => (a.id === attempt.id ? { ...a, ...patch } : a)) });
     try {
-      await api<SendResponse>("send", {}, { project: this.project, id: this.sessionId, text, attempt: attempt.id },
+      if (deliver) await deliver(text);
+      else await api<SendResponse>("send", {}, { project: this.project, id: this.sessionId, text, attempt: attempt.id },
         { signal: this.abort.signal });
       update({ state: "accepted" });
     } catch (error) {

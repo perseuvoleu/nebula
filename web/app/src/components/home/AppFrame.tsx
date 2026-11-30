@@ -14,6 +14,8 @@ const TABS: { tab: Tab; label: string; key: string; href: string }[] = [
   { tab: "code", label: "CODE", key: "4", href: "/code" },
   { tab: "rag", label: "RAG", key: "5", href: "/rag" },
   { tab: "decisions", label: "DECISIONS", key: "6", href: "/decisions" },
+  { tab: "bots", label: "◉ BOTS", key: "8", href: "/bots" },
+  { tab: "notifications", label: "NOTIF", key: "9", href: "/notifications" },
 ];
 
 const CHIP: Record<Tab, { label: string; className: string }> = {
@@ -23,6 +25,8 @@ const CHIP: Record<Tab, { label: string; className: string }> = {
   code: { label: "CODE", className: "bg-ok" },
   rag: { label: "RAG", className: "bg-info" },
   decisions: { label: "DECISIONS", className: "bg-special" },
+  bots: { label: "BOTS", className: "bg-primary" },
+  notifications: { label: "NOTIF", className: "bg-warn" },
 };
 
 const plain = (e: React.MouseEvent) => e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
@@ -187,8 +191,9 @@ function FullscreenLockButton() {
   );
 }
 
-export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp }: {
+export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp, unread = null }: {
   tab: Tab;
+  unread?: number | null;
   onKanban?: boolean;
   counts: { all: number; needs: number; working: number } | null;
   totalCount: number;
@@ -209,7 +214,11 @@ export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope
               onClick={(e) => { if (plain(e)) { e.preventDefault(); onTab(t.tab); } }}
               className={cn("inline-flex items-center gap-1 rounded-xs px-2 py-0.5 tracking-[0.04em] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
                 active ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
-              <span>{t.label}</span><span className={cn("text-[9px]", active ? "text-primary" : "text-dim")}>{t.key}</span>
+              <span>{t.label}</span>
+              {t.tab === "notifications" && unread ? (
+                <span aria-label={`${unread} necitite`} className="min-w-[14px] rounded-full bg-err px-1 text-center text-[9px] leading-[14px] font-bold text-bg0 tabular-nums">{unread > 99 ? "99+" : unread}</span>
+              ) : null}
+              <span className={cn("text-[9px]", active ? "text-primary" : "text-dim")}>{t.key}</span>
             </a>
           );
         })}
