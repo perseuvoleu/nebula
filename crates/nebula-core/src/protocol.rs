@@ -12,6 +12,13 @@ use std::path::PathBuf;
 /// clients; the client then offers a kill-and-restart of the old daemon.
 pub const PROTOCOL_VERSION: u32 = 33;
 
+/// The model/effort an agent CLI launches with; None = the CLI's own default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLaunch {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// Max IPC frame size (length prefix sanity bound).
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
 
@@ -400,6 +407,11 @@ pub enum ClientRequest {
     RestartAgent {
         req_id: u64,
         id: AgentId,
+        /// Some: store this model/effort on the row, then respawn with it;
+        /// refused while the session is running. Skipped when None so a
+        /// plain restart keeps its protocol-33 bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<AgentLaunch>,
     },
     CreateTerminal {
         req_id: u64,

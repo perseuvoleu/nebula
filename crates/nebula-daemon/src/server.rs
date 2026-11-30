@@ -711,8 +711,8 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 ClientRequest::DeleteAgent { req_id, id } => {
                     reply(&out_tx, req_id, daemon.delete_agent(&id).map(|_| None)).await;
                 }
-                ClientRequest::RestartAgent { req_id, id } => {
-                    reply(&out_tx, req_id, daemon.restart_agent(&id).map(|_| None)).await;
+                ClientRequest::RestartAgent { req_id, id, launch } => {
+                    reply(&out_tx, req_id, daemon.restart_agent(&id, launch).map(|_| None)).await;
                 }
                 ClientRequest::CreateTerminal {
                     req_id,

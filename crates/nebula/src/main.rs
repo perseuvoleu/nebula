@@ -576,6 +576,8 @@ enum AgentCommand {
         project: Option<String>,
     },
     /// Respawn a worker's CLI, resuming its stored session when one exists.
+    /// With --model/--effort the respawn launches with them (refused while
+    /// the session is running).
     Restart {
         /// Session name (as shown in the panels).
         name: String,
@@ -583,6 +585,14 @@ enum AgentCommand {
         /// calling session's project).
         #[arg(long)]
         project: Option<String>,
+        /// One of the kind's model choices (`agent show`'s model_choices);
+        /// "default" lets the CLI pick.
+        #[arg(long)]
+        model: Option<String>,
+        /// One of the kind's effort choices (`agent show`'s effort_choices);
+        /// "default" lets the CLI pick.
+        #[arg(long)]
+        effort: Option<String>,
     },
 }
 
@@ -1265,9 +1275,12 @@ fn main() -> Result<()> {
             AgentCommand::Delete { name, project } => {
                 nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Delete, name, project)
             }
-            AgentCommand::Restart { name, project } => {
-                nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Restart, name, project)
-            }
+            AgentCommand::Restart {
+                name,
+                project,
+                model,
+                effort,
+            } => nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Restart { model, effort }, name, project),
         },
         Some(Command::Diagram { command }) => {
             use nebula_tui::DiagramOp;

@@ -5726,6 +5726,7 @@ async fn branch_sessions_keep_independent_execution_directories() {
         &ClientRequest::RestartAgent {
             req_id: 820,
             id: feature_id.clone(),
+            launch: None,
         },
     )
     .await
@@ -6096,6 +6097,7 @@ async fn branch_primary_cli_switch_and_agent_destinations() {
         &ClientRequest::RestartAgent {
             req_id: 905,
             id: agent_id.clone(),
+            launch: None,
         },
     )
     .await
@@ -6814,6 +6816,65 @@ async fn mobile_keys_and_id_deletion_use_the_exact_pty() {
     ]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("no longer available"));
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+}
+
+#[tokio::test]
+async fn agent_restart_switches_model_within_the_kind_choices() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let mut daemon = env.spawn_daemon_with_agent_cmd("sleep 60");
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let main = add_project_get_main_worktree(&mut c, &repo).await;
+    create_agent_get_id(&mut c, &main.id, "fixture", 93).await;
+    let cli = |args: &[&str]| {
+        nebula_cmd()
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap()
+    };
+    let restart = |flags: &[&str]| {
+        let mut args = vec!["agent", "restart", "--project", "repo"];
+        args.extend(flags);
+        args.extend(["--", "fixture"]);
+        cli(&args)
+    };
+    let show = || -> serde_json::Value {
+        let out = cli(&["agent", "show", "--project", "repo", "--", "fixture"]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let launch = |row: &serde_json::Value| {
+        (
+            row["model"].as_str().map(String::from),
+            row["effort"].as_str().map(String::from),
+        )
+    };
+
+    let unknown = restart(&["--model", "gpt-5.5"]);
+    assert!(!unknown.status.success(), "{unknown:?}");
+    assert_eq!(launch(&show()), (None, None));
+
+    let switched = restart(&["--model", "sonnet", "--effort", "high"]);
+    assert!(switched.status.success(), "{switched:?}");
+    let row = show();
+    assert_eq!(launch(&row), (Some("sonnet".into()), Some("high".into())));
+    assert!(row["model_choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "sonnet"));
+    assert!(row["effort_choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e == "high"));
+
+    let cleared = restart(&["--model", "default"]);
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert_eq!(launch(&show()), (None, Some("high".into())));
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon);
 }

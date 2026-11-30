@@ -5930,7 +5930,11 @@ fn run_menu_action(app: &mut App, action: MenuAction, out: &mut Vec<ClientReques
         MenuAction::Attach(sref) => attach_on_its_branch(app, sref, out),
         MenuAction::RestartAgent(id) => {
             let req_id = app.alloc_req_id(PendingIntent::None);
-            out.push(ClientRequest::RestartAgent { req_id, id });
+            out.push(ClientRequest::RestartAgent {
+                req_id,
+                id,
+                launch: None,
+            });
         }
         MenuAction::RenameAgent(id) => open_prompt(app, PromptKind::RenameAgent { id }),
         MenuAction::MoveAgent(id) => open_move_agent_picker(app, id),

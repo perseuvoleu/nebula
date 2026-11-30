@@ -417,6 +417,10 @@ class Gateway:
     def session_name(self, project, session_id):
         return self.session_row(project, session_id)["name"]
 
+    def session_detail(self, project, session_id):
+        name = self.session_name(project, session_id)
+        return name, self.run("agent", "show", "--project", project, "--", name)
+
     # --- native identity -------------------------------------------------------------------
 
     def native_session_id(self, project, row, detail=None):
@@ -531,6 +535,8 @@ class Gateway:
         first = {k: v[0] for k, v in query.items()}
         if path == "/api/sessions":
             return {"sessions": [public(r) for r in self.sessions(project) if not r["archived"]]}
+        if path == "/api/sessions/model":
+            return public(self.session_detail(project, first.get("id"))[1])
         if path == "/api/preview":
             try:
                 status = self.run("preview", "--project", project, "status")
@@ -691,6 +697,15 @@ class Gateway:
             row = self.session_row(project, body.get("id"), by_name=False)
             self.run("agent", "key", "--project", project, "--", row["id"], key)
             return {"ok": True}
+        if path == "/api/sessions/model":
+            name, detail = self.session_detail(project, body.get("id"))
+            model = field(body, "model", choices=detail.get("model_choices") or (), optional=True)
+            effort = field(body, "effort", choices=detail.get("effort_choices") or (), optional=True)
+            if model is None and effort is None:
+                raise Problem(400, "Choose a model or an effort")
+            self.run("agent", "restart", "--project", project, *flag("model", model), *flag("effort", effort),
+                     "--", name, json_output=False)
+            return public(self.run("agent", "show", "--project", project, "--", name))
         text = body.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 16000 or "\0" in text:
             raise Problem(400, "Message must contain 1–16000 characters without NUL")

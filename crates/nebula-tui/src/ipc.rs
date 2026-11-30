@@ -1409,6 +1409,8 @@ pub async fn agent_show(name: String, project_flag: Option<String>) -> Result<()
             "path": w.path.display().to_string(),
             "model": a.model,
             "effort": a.effort,
+            "model_choices": crate::config::model_choices(a.kind),
+            "effort_choices": crate::config::effort_choices(a.kind),
             "archived": a.archived,
             "pinned": a.pinned,
             "writer": a.writer,
@@ -1650,8 +1652,12 @@ pub enum AgentCtl {
     Unarchive,
     /// Kill the PTY and remove the row entirely.
     Delete,
-    /// Respawn the CLI, resuming its stored session when one exists.
-    Restart,
+    /// Respawn the CLI, resuming its stored session when one exists; a
+    /// model/effort flag ("default" clears it) changes what it launches with.
+    Restart {
+        model: Option<String>,
+        effort: Option<String>,
+    },
 }
 
 pub async fn agent_ctl(op: AgentCtl, name: String, project_flag: Option<String>) -> Result<()> {
@@ -1691,10 +1697,11 @@ pub async fn agent_ctl(op: AgentCtl, name: String, project_flag: Option<String>)
             },
             "deleted",
         ),
-        AgentCtl::Restart => (
+        AgentCtl::Restart { model, effort } => (
             ClientRequest::RestartAgent {
                 req_id,
                 id: a.id.clone(),
+                launch: restart_launch(a, model, effort)?,
             },
             "restarted",
         ),
@@ -1710,6 +1717,43 @@ pub async fn agent_ctl(op: AgentCtl, name: String, project_flag: Option<String>)
         })
     );
     Ok(())
+}
+
+fn restart_launch(
+    agent: &nebula_core::Agent,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<Option<nebula_core::AgentLaunch>> {
+    if model.is_none() && effort.is_none() {
+        return Ok(None);
+    }
+    let pick = |flag: Option<String>, choices: &[&str], what: &str, current: &Option<String>| {
+        let Some(value) = flag else {
+            return Ok(current.clone());
+        };
+        if !choices.contains(&value.as_str()) {
+            bail!(
+                "{} sessions take no {what} {value:?}; choices: {}",
+                agent.kind.as_str(),
+                choices.join(", ")
+            );
+        }
+        Ok((value != "default").then_some(value))
+    };
+    Ok(Some(nebula_core::AgentLaunch {
+        model: pick(
+            model,
+            crate::config::model_choices(agent.kind),
+            "model",
+            &agent.model,
+        )?,
+        effort: pick(
+            effort,
+            crate::config::effort_choices(agent.kind),
+            "effort",
+            &agent.effort,
+        )?,
+    }))
 }
 
 /// `nebula agent new` flags, bundled — the CLI surface mirrors the TUI's

@@ -232,6 +232,26 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.gateway.post("/api/send", {"project": "project", "id": "one", "text": "hi", "attempt": "bad id!"})
 
+    def test_model_switch_restarts_within_the_kind_choices_and_returns_the_updated_row(self):
+        detail = {**SHOW, "kind": "claude", "model": None, "effort": "high", "session_id": "native",
+                  "model_choices": ["default", "sonnet"], "effort_choices": ["default", "high"]}
+        switched = {**detail, "model": "sonnet"}
+        with patch.object(self.gateway, "run", side_effect=[ROWS, detail]):
+            self.assertEqual(self.gateway.get("/api/sessions/model", {"project": ["project"], "id": ["one"]}),
+                             {k: v for k, v in detail.items() if k != "session_id"})
+        with patch.object(self.gateway, "run", side_effect=[ROWS, detail, "ok", switched]) as run:
+            row = self.gateway.post("/api/sessions/model", {"project": "project", "id": "one", "model": "sonnet"})
+        self.assertIn(("agent", "restart", "--project", "project", "--model=sonnet", "--", "An agent"),
+                      [c.args for c in run.call_args_list])
+        self.assertEqual((row["model"], row["effort"]), ("sonnet", "high"))
+        self.assertNotIn("session_id", row)
+        for change in [{"model": "gpt-5.5"}, {"model": "sonnet", "effort": "ultra"}, {}]:
+            with self.subTest(change=change), patch.object(self.gateway, "run", side_effect=[ROWS, detail]) as run:
+                with self.assertRaises(Problem) as error:
+                    self.gateway.post("/api/sessions/model", {"project": "project", "id": "one", **change})
+                self.assertEqual(error.exception.status, 400)
+                self.assertNotIn("restart", [a for c in run.call_args_list for a in c.args])
+
     def test_new_uses_existing_checkout_selector_and_resolves_identity(self):
         def fake_run(*args, **kwargs):
             if args[:2] == ("worktree", "list"):

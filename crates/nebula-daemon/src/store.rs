@@ -1000,6 +1000,19 @@ impl Store {
         Ok(stamp)
     }
 
+    pub fn set_agent_launch(
+        &self,
+        id: &AgentId,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE agents SET model = ?2, effort = ?3 WHERE id = ?1",
+            params![id.as_str(), model, effort],
+        )?;
+        Ok(())
+    }
+
     pub fn set_agent_session_id(&self, id: &AgentId, session_id: Option<&str>) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "UPDATE agents SET claude_session_id = ?2 WHERE id = ?1",

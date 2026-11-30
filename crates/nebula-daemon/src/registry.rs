@@ -10,9 +10,9 @@ use crate::store::Store;
 use anyhow::{bail, Context, Result};
 use nebula_core::ClientRequest;
 use nebula_core::{
-    Agent, AgentId, AgentKind, AgentStatus, Entity, EntityId, Project, ProjectId, ServerEvent,
-    SessionRef, TerminalId, TerminalTab, TodoId, Workspace, WorkspaceId, Worktree, WorktreeId,
-    WriterClaim, BUSY_SESSIONS_REFUSAL, WRITER_HELD_REFUSAL,
+    Agent, AgentId, AgentKind, AgentLaunch, AgentStatus, Entity, EntityId, Project, ProjectId,
+    ServerEvent, SessionRef, TerminalId, TerminalTab, TodoId, Workspace, WorkspaceId, Worktree,
+    WorktreeId, WriterClaim, BUSY_SESSIONS_REFUSAL, WRITER_HELD_REFUSAL,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -3244,8 +3244,12 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn restart_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
-        let agent = self.store.get_agent(id)?.context("agent not found")?;
+    pub fn restart_agent(
+        self: &Arc<Self>,
+        id: &AgentId,
+        launch: Option<AgentLaunch>,
+    ) -> Result<()> {
+        let mut agent = self.store.get_agent(id)?.context("agent not found")?;
         let _execution = self
             .checkout_locks
             .try_session(&agent.worktree_id, "retry session action")?;
@@ -3257,6 +3261,18 @@ impl Daemon {
             .get_worktree(&agent.worktree_id)?
             .context("worktree not found")?;
         self.validate_execution_branch(&worktree, agent.branch.as_deref())?;
+        if let Some(launch) = launch {
+            if agent.status == AgentStatus::Running {
+                bail!(
+                    "{} is running — switch its model once the turn finishes",
+                    agent.name
+                );
+            }
+            self.store
+                .set_agent_launch(id, launch.model.as_deref(), launch.effort.as_deref())?;
+            agent.model = launch.model;
+            agent.effort = launch.effort;
+        }
         self.kill_session(&SessionRef::Agent(id.clone()));
         self.spawn_agent_session(&agent, &worktree, 80, 24)?;
         self.broadcast(ServerEvent::EntityUpserted {
@@ -6950,6 +6966,67 @@ exec sleep 60
     }
 
     #[tokio::test]
+    async fn restart_with_launch_switches_model_on_an_idle_session_and_refuses_a_running_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        git_in(&repo, &["commit", "--allow-empty", "-m", "init"]);
+        let daemon = Daemon::with_overrides(
+            Arc::new(Store::open(&tmp.path().join("state.sqlite")).unwrap()),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+            DaemonOverrides {
+                agent_cmd: Some("sleep 30".into()),
+                ..DaemonOverrides::default()
+            },
+        );
+        let EntityId::Project(project) =
+            daemon.add_project(&repo, None, false, None).await.unwrap()
+        else {
+            panic!()
+        };
+        let EntityId::Worktree(primary) = daemon
+            .resolve_branch_checkout(&project, "main")
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let idle = AgentId("idle".into());
+        let busy = AgentId("busy".into());
+        seed_agent(&daemon, idle.as_str(), primary.as_str(), Some("conv-1"));
+        seed_agent(&daemon, busy.as_str(), primary.as_str(), Some("conv-2"));
+        daemon
+            .store
+            .set_agent_status(&idle, AgentStatus::Finished)
+            .unwrap();
+        let sonnet = AgentLaunch {
+            model: Some("sonnet".into()),
+            effort: Some("high".into()),
+        };
+
+        daemon.restart_agent(&idle, Some(sonnet.clone())).unwrap();
+        let err = daemon.restart_agent(&busy, Some(sonnet)).unwrap_err();
+
+        assert!(err.to_string().contains("running"), "{err}");
+        let row = |id: &AgentId| daemon.agent_entity(id).unwrap();
+        let switched = row(&idle);
+        assert_eq!(
+            (switched.model.as_deref(), switched.effort.as_deref()),
+            (Some("sonnet"), Some("high"))
+        );
+        assert_eq!(switched.session_id.as_deref(), Some("conv-1"));
+        assert!(daemon.is_alive(&SessionRef::Agent(idle.clone())));
+        let refused = row(&busy);
+        assert_eq!((refused.model, refused.effort), (None, None));
+        assert!(!daemon.is_alive(&SessionRef::Agent(busy)));
+        daemon.kill_session(&SessionRef::Agent(idle));
+    }
+
+    #[tokio::test]
     async fn legacy_resume_requires_recovery_and_a_moving_shell_keeps_its_pty() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -7051,7 +7128,9 @@ exec sleep 60
             assert!(err.to_string().contains("expects branch \"main\""), "{err}");
             assert!(!daemon.is_alive(&session));
         }
-        let err = daemon.restart_agent(&AgentId("legacy".into())).unwrap_err();
+        let err = daemon
+            .restart_agent(&AgentId("legacy".into()), None)
+            .unwrap_err();
         assert!(err.to_string().contains("expects branch \"main\""), "{err}");
         let ServerEvent::Snapshot { agents, .. } = daemon.snapshot().unwrap() else {
             panic!()
