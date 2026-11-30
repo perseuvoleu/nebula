@@ -4,6 +4,7 @@ import { type Tab } from "@/lib/route";
 import { cn } from "@/lib/utils";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { StatusDot } from "@/components/ui/status-dot";
+import { UsageNavbar } from "@/components/UsageNavbar";
 
 const TABS: { tab: Tab; label: string; key: string; href: string }[] = [
   { tab: "home", label: "⌂ HOME", key: "1", href: "/" },
@@ -185,6 +186,7 @@ export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope
         b kanban
       </a>
       <span className="flex-1" />
+      <UsageNavbar compact />
       <button type="button" onClick={onHelp} aria-label="Taste" aria-keyshortcuts="?"
         className="shrink-0 rounded-xs px-1.5 py-px text-[10px] text-dim outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">?</button>
     </header>

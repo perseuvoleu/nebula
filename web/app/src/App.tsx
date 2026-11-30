@@ -18,7 +18,6 @@ import { NewAgentDialog } from "./components/NewAgentDialog";
 import { SessionList, type ListPhase } from "./components/SessionList";
 import { CheckoutPanel } from "./components/CheckoutPanel";
 import { InstallApp } from "./components/InstallApp";
-import { UsageNavbar } from "./components/UsageNavbar";
 import { PushNotifications } from "./components/PushNotifications";
 import { ServerlessRuns } from "./components/ServerlessRuns";
 import { BoardPage } from "./components/board/BoardPage";
@@ -195,15 +194,12 @@ function Routes({ workspace }: { workspace: Workspace }) {
   const [selection, navigate] = route;
   const desktop = useMediaQuery("(min-width: 768px)");
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <UsageNavbar />
-      <AgentApp selection={selection} navigate={navigate} workspace={workspace} phone={!desktop}
-        code={<Shell workspace={workspace} route={route} />}
-        boardView={selection.board ? (
-          <BoardPage route={selection.board} workspace={workspace} onSessions={() => navigate({ project: null, session: null, all: false })}
-            onNavigate={(board) => navigate({ project: null, session: null, all: false, board })} />
-        ) : null} />
-    </div>
+    <AgentApp selection={selection} navigate={navigate} workspace={workspace} phone={!desktop}
+      code={<Shell workspace={workspace} route={route} />}
+      boardView={selection.board ? (
+        <BoardPage route={selection.board} workspace={workspace} onSessions={() => navigate({ project: null, session: null, all: false })}
+          onNavigate={(board) => navigate({ project: null, session: null, all: false, board })} />
+      ) : null} />
   );
 }
 
