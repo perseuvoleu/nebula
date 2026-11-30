@@ -1,5 +1,5 @@
-// Authenticated fetch against the same-origin gateway. The bearer token lives only in
-// sessionStorage (never in URLs); a 401 clears it and notifies the app.
+// Authenticated fetch against the same-origin gateway. The bearer token persists in
+// localStorage (never in URLs); a 401 or explicit logout clears it and notifies the app.
 
 const TOKEN_KEY = "nebula-token";
 let token: string = safeRead();
@@ -7,7 +7,14 @@ const listeners = new Set<() => void>();
 
 function safeRead(): string {
   try {
-    return sessionStorage.getItem(TOKEN_KEY) ?? "";
+    const persisted = localStorage.getItem(TOKEN_KEY);
+    if (persisted) return persisted;
+    const legacy = sessionStorage.getItem(TOKEN_KEY);
+    if (legacy) {
+      localStorage.setItem(TOKEN_KEY, legacy);
+      return legacy;
+    }
+    return "";
   } catch {
     return "";
   }
@@ -31,10 +38,15 @@ export function getToken(): string {
 export function setToken(value: string): void {
   token = value;
   try {
-    if (value) sessionStorage.setItem(TOKEN_KEY, value);
-    else sessionStorage.removeItem(TOKEN_KEY);
+    if (value) {
+      localStorage.setItem(TOKEN_KEY, value);
+      sessionStorage.setItem(TOKEN_KEY, value);
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem(TOKEN_KEY);
+    }
   } catch {
-    // Session storage unavailable: keep the token in memory for this page only.
+    // Storage unavailable: keep the token in memory for this page only.
   }
   if (!value) {
     generation += 1;
