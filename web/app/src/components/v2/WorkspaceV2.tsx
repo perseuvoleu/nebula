@@ -274,7 +274,8 @@ export function WorkspaceV2() {
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-bg1 px-2">
         <Button type="button" variant="ghost" size="icon-sm" aria-label="Meniu" className="md:hidden" onClick={() => setMenu(true)}><MenuIcon /></Button>
         <nav aria-label="Moduri" className="flex h-full items-stretch gap-1 overflow-x-auto">
-          {tab("HOME TREE", mode === "tree", () => setMode("tree"))}
+          {tab("⌂ HOME", false, () => window.location.assign("/"))}
+          {tab("TREE V2", mode === "tree", () => setMode("tree"))}
           {tab("SEARCH & MEMORY", mode === "search", () => setMode("search"))}
           {tab("CODE", false, () => window.location.assign("/code"))}
           {tab("KANBAN", false, () => window.location.assign("/board"))}

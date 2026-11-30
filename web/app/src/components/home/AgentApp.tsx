@@ -70,13 +70,15 @@ async function findSessionProject(host: string, id: string, workspace: Workspace
   return null;
 }
 
-export function AgentApp({ selection, navigate, workspace, phone, code }: {
+export function AgentApp({ selection, navigate, workspace, phone, code, boardView }: {
   selection: Selection;
   navigate: (next: Selection, replace?: boolean) => void;
   workspace: Workspace;
   phone: boolean;
   code: ReactNode;
+  boardView?: ReactNode;
 }) {
+  const onKanban = Boolean(selection.board && boardView);
   const tab = tabOf(selection) ?? "home";
   const { board, stale } = useBoard(null);
   const [approved, setApproved] = useState<Set<string>>(new Set());
@@ -195,29 +197,33 @@ export function AgentApp({ selection, navigate, workspace, phone, code }: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <TabBar tab={tab} counts={board ? home.counts : null} totalCount={allHome.counts.all} projectScope={projectScope} projects={projects} onProjectScope={setScope} onTab={goTab} onBoard={() => navigate(BOARD)} onHelp={() => setHelp(true)} />
-      {tab === "home" && <OpenCodeToast id="open-code-status" cardHref={(ref) => `/board/c/${encodeURIComponent(cardSlug(ref))}`}
+      <TabBar tab={tab} onKanban={onKanban} counts={board ? home.counts : null} totalCount={allHome.counts.all} projectScope={projectScope} projects={projects} onProjectScope={setScope} onTab={goTab} onBoard={() => navigate(BOARD)} onHelp={() => setHelp(true)} />
+      {!onKanban && tab === "home" && <OpenCodeToast id="open-code-status" cardHref={(ref) => `/board/c/${encodeURIComponent(cardSlug(ref))}`}
         onCardPage={(ref) => navigate({ ...BOARD, board: { ...BOARD.board!, card: cardSlug(ref) } })} />}
-      {tab === "home" && notice && (
+      {!onKanban && tab === "home" && notice && (
         <p role="status" className="flex shrink-0 items-center gap-2 border-b bg-bg1 px-3 py-1 font-mono text-[11px] text-primary">
           <span className="min-w-0 flex-1 truncate">{notice}</span>
           <button type="button" onClick={() => setNotice(null)} className="text-dim hover:text-foreground" aria-label="Închide mesajul">×</button>
         </p>
       )}
       <main id="board-main" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
-        {tab === "home" && (
-          <HomePage home={home} projects={projects} totalCount={allHome.counts.all} projectScope={projectScope} onProjectScope={setScope}
-            card={card} missingCard={missingCard} show={show} workspace={workspace} decisions={decisions} phone={phone} stale={stale} loaded={!!board}
-            stage={stage} onStage={setStage} picked={picked} onPick={setPicked}
-            onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
+        {onKanban ? boardView : (
+          <>
+            {tab === "home" && (
+              <HomePage home={home} projects={projects} totalCount={allHome.counts.all} projectScope={projectScope} onProjectScope={setScope}
+                card={card} missingCard={missingCard} show={show} workspace={workspace} decisions={decisions} phone={phone} stale={stale} loaded={!!board}
+                stage={stage} onStage={setStage} picked={picked} onPick={setPicked}
+                onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
+            )}
+            {tab === "code" && code}
+            {tab === "rag" && <RagTab projectScope={projectScope} />}
+            {tab === "decisions" && <DecisionsTab workspace={workspace} board={board} cards={board?.cards ?? []} projectScope={projectScope} />}
+          </>
         )}
-        {tab === "code" && code}
-        {tab === "rag" && <RagTab projectScope={projectScope} />}
-        {tab === "decisions" && <DecisionsTab workspace={workspace} board={board} cards={board?.cards ?? []} projectScope={projectScope} />}
       </main>
-      <ModeLine tab={tab} hints={HINTS[tab]} right={right} />
+      <ModeLine tab={tab} hints={HINTS[tab]} right={onKanban ? null : right} />
       <KeysHelp open={help} onOpenChange={setHelp} />
-      {tab === "home" && <OpenCodeDialog fallback={() => document.getElementById("board-main")} />}
+      {!onKanban && tab === "home" && <OpenCodeDialog fallback={() => document.getElementById("board-main")} />}
     </div>
   );
 }

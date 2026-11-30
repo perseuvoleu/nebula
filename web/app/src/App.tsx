@@ -194,16 +194,16 @@ function Routes({ workspace }: { workspace: Workspace }) {
   const route = useSelection();
   const [selection, navigate] = route;
   const desktop = useMediaQuery("(min-width: 768px)");
-  if (!selection.board) return (
-    <AgentApp selection={selection} navigate={navigate} workspace={workspace} phone={!desktop}
-      code={<><UsageNavbar /><Shell workspace={workspace} route={route} /></>} />
-  );
   return (
-    <>
+    <div className="flex min-h-0 flex-1 flex-col">
       <UsageNavbar />
-      <BoardPage route={selection.board} workspace={workspace} onSessions={() => navigate({ project: null, session: null, all: false })}
-        onNavigate={(board) => navigate({ project: null, session: null, all: false, board })} />
-    </>
+      <AgentApp selection={selection} navigate={navigate} workspace={workspace} phone={!desktop}
+        code={<Shell workspace={workspace} route={route} />}
+        boardView={selection.board ? (
+          <BoardPage route={selection.board} workspace={workspace} onSessions={() => navigate({ project: null, session: null, all: false })}
+            onNavigate={(board) => navigate({ project: null, session: null, all: false, board })} />
+        ) : null} />
+    </div>
   );
 }
 

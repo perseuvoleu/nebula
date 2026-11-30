@@ -144,8 +144,9 @@ function ProjectScopePicker({ counts, totalCount, projectScope, projects, onProj
   );
 }
 
-export function TabBar({ tab, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp }: {
+export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp }: {
   tab: Tab;
+  onKanban?: boolean;
   counts: { all: number; needs: number; working: number } | null;
   totalCount: number;
   projectScope: string | null;
@@ -158,14 +159,17 @@ export function TabBar({ tab, counts, totalCount, projectScope, projects, onProj
   return (
     <header className="flex h-[26px] shrink-0 items-center gap-2 overflow-x-auto border-b bg-bg0 px-2 font-mono text-[11px] whitespace-nowrap">
       <nav aria-label="Taburi" className="flex shrink-0 items-center gap-0.5">
-        {TABS.map((t) => (
-          <a key={t.tab} href={t.href} aria-current={tab === t.tab ? "page" : undefined} aria-keyshortcuts={t.key}
-            onClick={(e) => { if (plain(e)) { e.preventDefault(); onTab(t.tab); } }}
-            className={cn("inline-flex items-center gap-1 rounded-xs px-2 py-0.5 tracking-[0.04em] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
-              tab === t.tab ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
-            <span>{t.label}</span><span className={cn("text-[9px]", tab === t.tab ? "text-primary" : "text-dim")}>{t.key}</span>
-          </a>
-        ))}
+        {TABS.map((t) => {
+          const active = !onKanban && tab === t.tab;
+          return (
+            <a key={t.tab} href={t.href} aria-current={active ? "page" : undefined} aria-keyshortcuts={t.key}
+              onClick={(e) => { if (plain(e)) { e.preventDefault(); onTab(t.tab); } }}
+              className={cn("inline-flex items-center gap-1 rounded-xs px-2 py-0.5 tracking-[0.04em] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
+                active ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
+              <span>{t.label}</span><span className={cn("text-[9px]", active ? "text-primary" : "text-dim")}>{t.key}</span>
+            </a>
+          );
+        })}
       </nav>
       {counts && (
         <>
@@ -175,8 +179,9 @@ export function TabBar({ tab, counts, totalCount, projectScope, projects, onProj
           <span className="shrink-0 text-warn" aria-label={`${counts.working} în lucru`}>● <span className="tabular-nums">{counts.working}</span></span>
         </>
       )}
-      <a href="/board" onClick={(e) => { if (plain(e)) { e.preventDefault(); onBoard(); } }} aria-keyshortcuts="b"
-        className="shrink-0 rounded-xs px-1.5 py-px text-[10px] text-dim outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+      <a href="/board" aria-current={onKanban ? "page" : undefined} onClick={(e) => { if (plain(e)) { e.preventDefault(); onBoard(); } }} aria-keyshortcuts="b"
+        className={cn("shrink-0 rounded-xs px-1.5 py-px text-[10px] outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          onKanban ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
         b kanban
       </a>
       <span className="flex-1" />
