@@ -116,6 +116,8 @@ function SessionView({ card, node }: NodeViewProps) {
   const [text, setText] = useState("");
   const [note, setNote] = useState<string | null>(null);
   const id = node.session_id;
+  const model = typeof node.data_json?.model === "string" && node.data_json.model ? node.data_json.model : "model implicit";
+  const effort = typeof node.data_json?.effort === "string" && node.data_json.effort ? node.data_json.effort : null;
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setNote(null);
     try { await fn(); setNote(ok); } catch (e) { setNote(describeV2Error(e)); }
@@ -124,6 +126,7 @@ function SessionView({ card, node }: NodeViewProps) {
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2 text-ui">
         <NodeStatusDot status={node.status} /><span>{node.status}</span>
+        <Pill tone="branch">{model}{effort ? ` · ${effort}` : ""}</Pill>
         {id && <Pill tone="remote">{node.session_host ? `@${node.session_host} · ` : ""}{id}</Pill>}
       </div>
       <Body node={node} />

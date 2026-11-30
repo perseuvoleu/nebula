@@ -252,6 +252,32 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 
   app.route("/api/v1", api);
 
+  let usageCache: { data: unknown; at: number } | null = null;
+  let usageInFlight: Promise<unknown> | null = null;
+  const readUsage = async () => {
+    if (usageCache && Date.now() - usageCache.at < 300_000) return usageCache.data;
+    if (!usageInFlight) {
+      usageInFlight = (async () => {
+        const webDir = resolve(import.meta.dir, "../..");
+        const proc = Bun.spawn(["python3", "-c", "import json,sys; sys.path.insert(0, sys.argv[1]); import usage; print(json.dumps(usage.from_environment().get()))", webDir], { stdout: "pipe", stderr: "pipe" });
+        const out = await new Response(proc.stdout).text();
+        const code = await proc.exited;
+        if (code === 0 && out.trim()) {
+          const data = JSON.parse(out.trim());
+          usageCache = { data, at: Date.now() };
+          return data;
+        }
+        return {
+          codex: { remainingPercent: null, resetAt: null, updatedAt: null, status: "unavailable", reason: "provider_error" },
+          claude: { remainingPercent: null, resetAt: null, updatedAt: null, status: "unavailable", reason: "provider_error" },
+        };
+      })().finally(() => { usageInFlight = null; });
+    }
+    return usageInFlight;
+  };
+  app.get("/api/usage", async (c) => c.json(await readUsage()));
+  app.get("/api/v1/usage", async (c) => c.json(await readUsage()));
+
   app.get("/a/:grant/:nodeId/*", async (c) => {
     const { grant, nodeId } = c.req.param();
     if (!verifyGrant(grantSecret, grant, nodeId)) return c.text("forbidden", 403);

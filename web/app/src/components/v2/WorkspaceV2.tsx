@@ -3,6 +3,7 @@ import { BotIcon, HomeIcon, MenuIcon, MessageSquareIcon, PlusIcon, SendIcon } fr
 import { Button } from "@/components/ui/button";
 import { Pill } from "@/components/ui/pill";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { UsageNavbar } from "@/components/UsageNavbar";
 import { setToken } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
@@ -269,6 +270,7 @@ export function WorkspaceV2() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      <UsageNavbar />
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-bg1 px-2">
         <Button type="button" variant="ghost" size="icon-sm" aria-label="Meniu" className="md:hidden" onClick={() => setMenu(true)}><MenuIcon /></Button>
         <nav aria-label="Moduri" className="flex h-full items-stretch gap-1 overflow-x-auto">
@@ -311,6 +313,7 @@ export function WorkspaceV2() {
 function UniversalChatHome({ projectCount, onStarted }: { projectCount: number; onStarted: (cardId: string, nodeId: string) => void }) {
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
@@ -318,7 +321,7 @@ function UniversalChatHome({ projectCount, onStarted }: { projectCount: number; 
     if (!text || busy) return;
     setBusy(true); setError(null);
     try {
-      const res = await spawnAgent({ role: "home", project: null, prompt: text, ...(model ? { model } : {}) });
+      const res = await spawnAgent({ role: "home", project: null, prompt: text, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
       setPrompt("");
       onStarted(res.card.id, res.node.id);
     } catch (e) {
@@ -350,12 +353,23 @@ function UniversalChatHome({ projectCount, onStarted }: { projectCount: number; 
           className="w-full resize-none bg-transparent p-3.5 text-ui text-foreground outline-none placeholder:text-dim"
         />
         <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-bg2/40 px-3 py-2">
-          <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model"
-            className="rounded-sm border border-border bg-bg1 px-2 py-1 font-mono text-tag text-muted-foreground outline-none">
-            <option value="">Claude (implicit)</option>
-            <option value="claude-opus-5-5">Opus</option>
-            <option value="claude-sonnet-5-5">Sonnet</option>
-          </select>
+          <div className="flex items-center gap-1.5">
+            <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model"
+              className="rounded-sm border border-border bg-bg1 px-2 py-1 font-mono text-tag text-muted-foreground outline-none">
+              <option value="">model implicit</option>
+              <option value="claude-opus-5-5">opus 5.5</option>
+              <option value="claude-sonnet-5-5">sonnet 5.5</option>
+              <option value="claude-haiku-5-5">haiku 5.5</option>
+            </select>
+            <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
+              className="rounded-sm border border-border bg-bg1 px-2 py-1 font-mono text-tag text-muted-foreground outline-none">
+              <option value="">efort implicit</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="max">max</option>
+            </select>
+          </div>
           <Button type="submit" size="sm" disabled={busy || !prompt.trim()}>
             <SendIcon />{busy ? "Se pornește…" : "Trimite"}
           </Button>
