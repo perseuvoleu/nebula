@@ -341,6 +341,15 @@ class GatewayTests(unittest.TestCase):
                 with self.assertRaises(Problem):
                     self.gateway.session_row("project", "one")
 
+    def test_an_archived_session_is_gone_not_missing(self):
+        with patch.object(self.gateway, "run", return_value=[{**ROWS[0], "archived": True}]):
+            with self.assertRaises(Problem) as archived:
+                self.gateway.session_row("project", "one")
+        with patch.object(self.gateway, "run", return_value=[]):
+            with self.assertRaises(Problem) as missing:
+                self.gateway.session_row("project", "one")
+        self.assertEqual((archived.exception.status, missing.exception.status), (410, 404))
+
     def test_invalid_messages_and_kind(self):
         for text in [None, [], "", " ", "\0", "a" * 16001]:
             with self.assertRaises(Problem):
@@ -1014,6 +1023,20 @@ class BoardTests(unittest.TestCase):
             for on in [None, "", "-x", "a b"]:
                 with self.subTest(on=on):
                     self.assertEqual(self.request("/api/cards/%2312/open-code", "POST", {**session, "on": on}, self.auth())[0], 400)
+
+    def test_reopen_unarchives_only_an_archived_session_on_this_card(self):
+        body = {"session": "01JF0000000000000000000002", "host": "leaseweb", "project": "project"}
+        archived = [{**ROWS[0], "id": body["session"], "name": "worker", "archived": True}]
+        with patch("server.subprocess.run", side_effect=[cli(fixture("card_show")), cli(archived), cli({"ok": True})]) as run:
+            self.assertEqual(self.request("/api/cards/%2312/reopen", "POST", body, self.auth())[0], 200)
+        self.assertEqual(self.argv(run)[-1], ["agent", "unarchive", "--project", "project", "--", "worker"])
+        for refused, rows, status in [({**body, "session": "01JF0000000000000000000009"}, archived, 409),
+                                      ({**body, "host": "elsewhere"}, archived, 409),
+                                      (body, [{**archived[0], "archived": False}], 409),
+                                      ({**body, "project": "other"}, archived, 403)]:
+            with self.subTest(body=refused, rows=rows), patch("server.subprocess.run", side_effect=[cli(fixture("card_show")), cli(rows)]) as run:
+                self.assertEqual(self.request("/api/cards/%2312/reopen", "POST", refused, self.auth())[0], status)
+                self.assertNotIn("unarchive", [a for argv in self.argv(run) for a in argv])
 
     def test_open_code_unreachable_shows_command(self):
         session = {"session": "01JF0000000000000000000002", "host": "leaseweb", "on": "perseu-mbp"}

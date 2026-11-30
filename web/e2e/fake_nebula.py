@@ -227,6 +227,17 @@ def main(argv):
         save("agents.json", agents)
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"restart": name, "model": arg("--model", options(argv)), "effort": arg("--effort", options(argv))}) + "\n")
+    elif command == ("agent", "unarchive"):
+        name = positionals(argv[2:])[0]
+        agent = next((a for a in agents if a["project"] == project and a["name"] == name and a["archived"]), None)
+        if agent is None:
+            print("no such archived session", file=sys.stderr)
+            return 1
+        agent["archived"] = False
+        save("agents.json", agents)
+        with open(STATE / "sends.log", "a") as handle:
+            handle.write(json.dumps({"unarchive": name}) + "\n")
+        print(json.dumps({"ok": True}))
     elif command == ("agent", "read"):
         name = positionals(argv[2:])[0]
         count = int((STATE / "output-lines").read_text()) if (STATE / "output-lines").exists() else 40

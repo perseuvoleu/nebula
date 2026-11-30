@@ -172,6 +172,7 @@ export function ConversationView({ project, row, state, controller, chrome }: {
   const [draft, setDraftState] = useState(() => getDraft(key));
   const [terminal, setTerminal] = useState(false);
   const structured = state.phase === "ready";
+  const failed = state.phase === "error" || state.phase === "archived";
   const showTerminal = terminal || state.phase === "unsupported";
   const sending = state.attempts.some((a) => a.state === "sending");
 
@@ -242,7 +243,7 @@ export function ConversationView({ project, row, state, controller, chrome }: {
         </div>
       )}
 
-      {state.phase === "error" && (
+      {failed && (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
           <p role="alert" className="text-sm">{state.error}</p>
           <Button type="button" variant="outline" onClick={() => void controller.load()}><RefreshCwIcon aria-hidden /> Reîncearcă</Button>
@@ -255,7 +256,7 @@ export function ConversationView({ project, row, state, controller, chrome }: {
         </p>
       )}
 
-      {showTerminal && state.phase !== "loading" && state.phase !== "error" && (
+      {showTerminal && state.phase !== "loading" && !failed && (
         <TerminalView project={project} session={sessionId} revealKey={state.attempts.length} onOutput={dismissDelivered}>
           {state.attempts.length > 0 && (
             <div className="mt-3 space-y-3 border-t border-border pt-3" aria-label="Mesaje trimise din acest browser">
@@ -282,7 +283,7 @@ export function ConversationView({ project, row, state, controller, chrome }: {
         </Conversation>
       )}
 
-      {state.phase !== "loading" && state.phase !== "error" && (
+      {state.phase !== "loading" && !failed && (
         <>
           <ConnectionLine state={state} />
           {state.capabilities?.terminal && <TerminalKeys project={project} session={sessionId} />}

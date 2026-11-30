@@ -20,7 +20,7 @@ export interface Attempt {
   knownIds: string[];
 }
 
-export type Phase = "loading" | "ready" | "unsupported" | "error";
+export type Phase = "loading" | "ready" | "unsupported" | "error" | "archived";
 export type Connection = "live" | "stale" | "offline";
 
 export interface ConversationState {
@@ -162,6 +162,10 @@ export class ConversationController {
     } catch (error) {
       if (this.abort.signal.aborted) return;
       if (error instanceof ApiError && error.status === 401) return;
+      if (error instanceof ApiError && error.status === 410) {
+        this.set({ phase: "archived", error: describeError(error) });
+        return this.pollSoon();
+      }
       this.set({ phase: this.state.phase === "loading" ? "error" : this.state.phase, error: describeError(error),
         connection: navigator.onLine ? "stale" : "offline" });
     }
@@ -182,7 +186,7 @@ export class ConversationController {
     if (document.hidden) return; // resumed by visibilitychange
     this.polling = true;
     try {
-      if (this.state.phase === "error" || this.state.phase === "unsupported") {
+      if (this.state.phase === "error" || this.state.phase === "unsupported" || this.state.phase === "archived") {
         await this.load();
         return;
       }

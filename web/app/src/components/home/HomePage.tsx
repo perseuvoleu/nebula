@@ -139,7 +139,7 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   );
 }
 
-function CardChat({ label, placeholder, disabled = false, send }: { label: string; placeholder: string; disabled?: boolean; send: (text: string) => Promise<void> }) {
+function CardChat({ label, placeholder, disabled = false, autoFocus = false, send }: { label: string; placeholder: string; disabled?: boolean; autoFocus?: boolean; send: (text: string) => Promise<void> }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -184,6 +184,7 @@ function CardChat({ label, placeholder, disabled = false, send }: { label: strin
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Escape") e.currentTarget.blur(); }}
           disabled={sending || disabled}
+          autoFocus={autoFocus}
           maxLength={MAX_MESSAGE}
           aria-label={label}
           placeholder={placeholder}
@@ -197,6 +198,32 @@ function CardChat({ label, placeholder, disabled = false, send }: { label: strin
           Trimite
         </button>
       </form>
+    </div>
+  );
+}
+
+function ArchivedSession({ onReopen, onNewChat }: { onReopen: () => Promise<void>; onNewChat: (() => void) | null }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const reopen = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onReopen();
+    } catch (failure) {
+      setError(describeError(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 border-t px-4 text-center">
+      <p className="text-muted-foreground">Sesiunea e arhivată</p>
+      {error && <p role="alert" className="text-[10.5px] text-err">{error}</p>}
+      <div className="flex flex-wrap justify-center gap-[5px]">
+        <button type="button" onClick={() => void reopen()} disabled={busy} className={cn(actCls, "disabled:opacity-40")}>Redeschide sesiunea</button>
+        {onNewChat && <button type="button" onClick={onNewChat} className={actCls}>Chat nou</button>}
+      </div>
     </div>
   );
 }
@@ -243,7 +270,7 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   const wait = firstWait(home.waiting.filter((w) => w.card === card.id));
   const target = wait ?? openTarget(sessions);
   const defaultIdx = Math.max(0, sessions.findIndex((s) => target && s.id === target.id && s.host === target.host));
-  const idx = picked?.card === card.id && picked.idx < sessions.length ? picked.idx : defaultIdx;
+  const idx = picked?.card === card.id ? picked.idx : defaultIdx;
   const session = sessions[idx] ?? null;
   const homeSessions = useHomeSessions(!card.project && session ? [session] : [], workspace);
   const project = session
@@ -262,6 +289,10 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   const dot = wait ? "needs" : card.stage === "done" ? "done" : sessions.some((s) => s.status === "running") ? "running" : card.stage === "review" ? "done" : "off";
   const branch = card.checkout?.branch ?? "main";
   const openCode = () => onOpenCode(card, show ? sessions : null, session);
+  const newChat = () => {
+    setPendingMsgs([]);
+    onPick({ card: card.id, idx: sessions.length });
+  };
   const sendWithOptimistic = async (text: string, run: () => Promise<void>) => {
     const id = ulid();
     setPendingMsgs((prev) => [...prev, { id, text, state: "sending" }]);
@@ -292,20 +323,31 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
           <kbd className="ml-0.5 font-mono text-[9px] text-dim">⏎</kbd>
         </button>
       </div>
-      {sessions.length > 0 && (
-        <ol aria-label="Lanț de sesiuni" className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b px-2 py-[3px] text-[10px] text-dim">
-          {sessions.map((s, k) => (
-            <li key={`${s.host}/${s.id}`} className="contents">
-              {k > 0 && <span aria-hidden>→</span>}
-              <button type="button" onClick={() => onPick({ card: card.id, idx: k })} aria-current={k === idx ? "step" : undefined}
-                className={cn("inline-flex h-[18px] items-center gap-1 rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
-                  k === idx ? "bg-sel2 text-foreground" : "hover:bg-bg1 hover:text-foreground")}>
-                <StatusDot dot={wait && wait.id === s.id ? "needs" : sessionDot(s.status)} className="size-1.5" />{s.name}
-                {s.writer && <span className="text-warn" aria-label="scrie în checkout">✎</span>}
-              </button>
-            </li>
-          ))}
-        </ol>
+      {(sessions.length > 0 || startProject) && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b px-2 py-[3px] text-[10px] text-dim">
+          {sessions.length > 0 && (
+            <ol aria-label="Lanț de sesiuni" className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
+              {sessions.map((s, k) => (
+                <li key={`${s.host}/${s.id}`} className="contents">
+                  {k > 0 && <span aria-hidden>→</span>}
+                  <button type="button" onClick={() => onPick({ card: card.id, idx: k })} aria-current={k === idx ? "step" : undefined}
+                    className={cn("inline-flex h-[18px] items-center gap-1 rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
+                      k === idx ? "bg-sel2 text-foreground" : "hover:bg-bg1 hover:text-foreground")}>
+                    <StatusDot dot={wait && wait.id === s.id ? "needs" : sessionDot(s.status)} className="size-1.5" />{s.name}
+                    {s.writer && <span className="text-warn" aria-label="scrie în checkout">✎</span>}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
+          {startProject && (
+            <button type="button" onClick={newChat} aria-pressed={!session}
+              className={cn("inline-flex h-[18px] items-center rounded-xs px-[5px] whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-8",
+                !session ? "bg-sel2 text-foreground" : "text-primary hover:bg-bg1 hover:text-foreground")}>
+              + chat nou
+            </button>
+          )}
+        </div>
       )}
       <div className={cn("min-h-0 overflow-y-auto", live ? "max-h-[40%] shrink-0" : "flex-1")}>
         {!live && (session || pendingMsgs.length > 0) && (
@@ -397,12 +439,17 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
       </div>
       {!show ? (
         <CardChat key="loading" label="Mesaj" placeholder="Se încarcă…" disabled send={async () => {}} />
+      ) : live && session && state?.phase === "archived" ? (
+        <ArchivedSession onNewChat={startProject ? newChat : null} onReopen={async () => {
+          await cardAction(card.ref, "reopen", { session: session.id, host: session.host, project: live.project });
+          await controller?.load();
+        }} />
       ) : live ? (
         <div className="flex min-h-0 flex-1 flex-col border-t font-sans text-base leading-normal">
           {state && controller && <ConversationView key={`${controller.project}/${controller.sessionId}`} project={controller.project} row={null} state={state} controller={controller} chrome={null} />}
         </div>
       ) : !session && startProject ? (
-        <CardChat key={`start/${startProject}`} label={`Pornește o sesiune pe ${card.ref}`} placeholder={`Scrie primul mesaj, pornește o sesiune în ${startProject}… (i)`}
+        <CardChat key={`start/${startProject}`} autoFocus={picked?.card === card.id} label={`Pornește o sesiune pe ${card.ref}`} placeholder={`Scrie primul mesaj, pornește o sesiune în ${startProject}… (i)`}
           send={(text) => sendWithOptimistic(text, async () => {
             await startOnCard(card, startProject, text);
             onRefresh();

@@ -398,3 +398,66 @@ test("a HOME card's Claude session switches model next to the composer once its 
   await noHorizontalOverflow(page);
   await shot(page, "home-conversation-390");
 });
+
+test("+ chat nou on a card that already has a session starts another one, each joining the chain selected with its conversation", async ({ page }) => {
+  const host = await (await page.request.get("/api/projects", { headers: { Authorization: `Bearer ${TOKEN}` } })).json().then((d) => d.host as string);
+  const id = "01JD0000000000000000000092";
+  changeBoard((board) => {
+    const base = board.cards.find((c) => c.id === CARD12)!;
+    board.cards.push({ ...base, id, number: 92, ref: "#92", title: "Several chats", stage: "doing", project: "alpha", checkout: null, blocked_by: [] });
+    board.details[id] = { sessions: [{ host, id: "pi-1", name: "Refactor auth", role: "worker", kind: "pi", status: "finished", status_changed_at: 1,
+      writer: true, alive: true, stale: false }], artifacts: [], log: [] };
+  });
+  await login(page, "/c/92");
+  const pane = page.getByRole("region", { name: "Card #92" });
+  const chain = pane.getByRole("list", { name: "Lanț de sesiuni" });
+  await expect(pane.getByLabel("Mesaj către agent")).toBeVisible();
+  for (const [count, text] of [[2, "A doua discuție"], [3, "A treia discuție"]] as const) {
+    await pane.getByRole("button", { name: "+ chat nou" }).click();
+    const input = pane.getByRole("textbox", { name: "Pornește o sesiune pe #92" });
+    await expect(input).toBeFocused();
+    await input.fill(text);
+    await input.press("Enter");
+    await expect.poll(() => sends().find((s) => s.new && s.text === text)).toMatchObject({ kind: "claude", card: id });
+    await expect(chain.getByRole("button")).toHaveCount(count);
+    await expect(chain.getByRole("button").nth(count - 1)).toHaveAttribute("aria-current", "step");
+    await expect(pane.getByLabel("Mesaj către agent")).toBeVisible();
+  }
+  await shot(page, "home-new-chat");
+});
+
+test("an archived card session shows Sesiunea e arhivată: Chat nou starts another session, Redeschide sesiunea unarchives it and shows its conversation", async ({ page }) => {
+  const host = await (await page.request.get("/api/projects", { headers: { Authorization: `Bearer ${TOKEN}` } })).json().then((d) => d.host as string);
+  const id = "01JD0000000000000000000093";
+  const archived = "01JF0000000000000000000093";
+  writeAgents([...readAgents(), { id: archived, name: "Sesiune veche", kind: "pi", status: "finished", project: "alpha", worktree: "main", path: "/srv/alpha",
+    archived: true, session_id: null }]);
+  changeBoard((board) => {
+    const base = board.cards.find((c) => c.id === CARD12)!;
+    board.cards.push({ ...base, id, number: 93, ref: "#93", title: "Archived chat", stage: "doing", project: "alpha", checkout: null, blocked_by: [] });
+    board.details[id] = { sessions: [{ host, id: archived, name: "Sesiune veche", role: "worker", kind: "pi", status: "finished", status_changed_at: 1,
+      writer: false, alive: false, stale: false }], artifacts: [], log: [] };
+  });
+  await login(page, "/c/93");
+  const pane = page.getByRole("region", { name: "Card #93" });
+  const chain = pane.getByRole("list", { name: "Lanț de sesiuni" });
+  await expect(pane.getByText("Sesiunea e arhivată")).toBeVisible();
+  await expect(pane.getByText("Session no longer available")).toHaveCount(0);
+  await shot(page, "home-archived");
+
+  await pane.getByRole("button", { name: "Chat nou", exact: true }).click();
+  const input = pane.getByRole("textbox", { name: "Pornește o sesiune pe #93" });
+  await input.fill("Reiau de aici");
+  await input.press("Enter");
+  await expect.poll(() => sends().find((s) => s.new && s.text === "Reiau de aici")).toMatchObject({ card: id });
+  await expect(chain.getByRole("button")).toHaveCount(2);
+  await expect(chain.getByRole("button").nth(1)).toHaveAttribute("aria-current", "step");
+  await expect(pane.getByLabel("Mesaj către agent")).toBeVisible();
+
+  await chain.getByRole("button", { name: /Sesiune veche/ }).click();
+  await pane.getByRole("button", { name: "Redeschide sesiunea" }).click();
+  await expect.poll(() => sends().some((s) => s.unarchive === "Sesiune veche")).toBe(true);
+  await expect(pane.getByText("Sesiunea e arhivată")).toHaveCount(0);
+  await expect(pane.getByLabel("Mesaj către agent")).toBeVisible();
+  expect(readAgents().find((row) => row.id === archived)).toMatchObject({ archived: false });
+});

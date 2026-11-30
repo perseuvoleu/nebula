@@ -27,6 +27,7 @@ type Verbs = {
   run: { role: string; kind: string; host: string; worktree: string; dispatch: string };
   approve: { session: string; host: string; expectedStatusAt: number };
   "open-code": { session: string; host: string; on: string };
+  reopen: { session: string; host: string; project: string };
 };
 
 /** POSTs `body` to /api/cards/<ref>/<verb>; rejects with ApiError when the gateway or the CLI refuses it. */

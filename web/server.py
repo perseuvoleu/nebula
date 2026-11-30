@@ -358,6 +358,15 @@ class Gateway:
             raise Problem(409, "Session is not on this card; refresh the card")
         return session, host
 
+    def reopen(self, ref, body):
+        project = self.project(body.get("project"))
+        session, _ = self.card_session(self.card(ref), body)
+        row = next((r for r in self.sessions(project) if r["id"] == session and r["archived"]), None)
+        if not row:
+            raise Problem(409, "Session is not archived here; refresh the card")
+        self.run("agent", "unarchive", "--project", project, "--", row["name"], json_output=False)
+        return {"ok": True}
+
     def sign(self, artifact_id, expiry):
         digest = hmac.new(self.artifact_key, f"{artifact_id}.{expiry}".encode(), "sha256").digest()
         return base64.urlsafe_b64encode(digest).decode().rstrip("=")
@@ -407,6 +416,8 @@ class Gateway:
     def session_row(self, project, session_id, *, by_name=True):
         rows = self.sessions(project)
         row = next((r for r in rows if r["id"] == session_id and not r["archived"]), None)
+        if not row and any(r["id"] == session_id for r in rows):
+            raise Problem(410, "Session is archived")
         if not row:
             raise Problem(404, "Session no longer available")
         # Legacy read/show/send select by name; ID-only controls do not.
@@ -662,6 +673,8 @@ class Gateway:
                               positionals=(what,))
         if path.startswith("/api/cards/"):
             ref, _, verb = path[len("/api/cards/"):].partition("/")
+            if verb == "reopen":
+                return self.reopen(unquote(ref), body)
             if verb not in CARD_VERBS:
                 raise Problem(404, "Unknown endpoint")
             card = self.card(unquote(ref))
