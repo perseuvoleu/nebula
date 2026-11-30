@@ -3,6 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { type Card, type Node, type Stage, STAGES, createCard, describeV2Error, spawnAgent } from "@/lib/v2-api";
 import { Field, Input, Select, TextArea } from "./bits";
+import { HostOptions } from "../HostOptions";
+import { useHosts } from "@/lib/use-hosts";
 
 export interface SpawnTarget { project: string; role: string; card?: Card | null; parent?: Node | null }
 
@@ -32,6 +34,7 @@ function SpawnForm({ target, projects, onSpawned }: { target: SpawnTarget; proje
   const [worktree, setWorktree] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const hosts = useHosts();
   const submit = async () => {
     setBusy(true); setError(null);
     try {
@@ -62,7 +65,7 @@ function SpawnForm({ target, projects, onSpawned }: { target: SpawnTarget; proje
         </Field>
         <Field label="Model"><Select value={model} onChange={(e) => setModel(e.target.value)}>{["", "opus", "sonnet", "haiku", "fable"].map((m) => <option key={m} value={m}>{m || "implicit"}</option>)}</Select></Field>
         <Field label="Effort"><Select value={effort} onChange={(e) => setEffort(e.target.value)}>{["", "low", "medium", "high", "xhigh", "max"].map((m) => <option key={m} value={m}>{m || "implicit"}</option>)}</Select></Field>
-        <Field label="Host"><Input value={host} onChange={(e) => setHost(e.target.value)} placeholder="local" /></Field>
+        <Field label="Host"><Select value={host} onChange={(e) => setHost(e.target.value)}><HostOptions hosts={hosts} /></Select></Field>
         <label className="flex items-end gap-2 pb-1.5 text-ui"><input type="checkbox" checked={worktree} onChange={(e) => setWorktree(e.target.checked)} />Worktree nou</label>
       </div>
       <Field label="Titlu"><Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="opțional" /></Field>

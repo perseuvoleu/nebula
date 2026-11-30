@@ -84,6 +84,7 @@ export function SessionList({ sessions, phase, error, selected, unseen, onSelect
                   </span>
                   <span className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] text-muted-foreground">
                     {showProject && <ProjectTag project={row.project} />}
+                    {row.host && <Pill tone="remote">@{row.host}{row.offline ? " · offline" : ""}</Pill>}
                     <span className="shrink-0">{kindLabel(row.kind)}</span>
                     <BranchTag branch={row.worktree} className="min-w-0 shrink" />
                     <span className="ml-auto shrink-0 pl-1 font-mono text-tag text-muted-foreground" title="Ultima schimbare de stare">{age}</span>

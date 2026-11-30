@@ -1,0 +1,111 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import type { HostInfo } from "./term";
+
+export type RemoteRun = (host: string, args: string[], timeoutMs: number, env?: Record<string, string>) => Promise<string>;
+export type RemoteRow = Record<string, unknown> & { id: string; name: string; kind: string; project: string; host: string; offline: boolean };
+export interface RemoteSession { host: string; row: RemoteRow }
+
+export class HostOffline extends Error {}
+export class RemoteError extends Error {}
+
+const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
+
+/** ssh exits 255 when it cannot reach the host, so that case reads as offline rather than as a nebula failure. */
+export const sshNebula: RemoteRun = async (host, args, timeoutMs, env = {}) => {
+  const vars = Object.entries(env).map(([k, v]) => `${k}=${quote(v)} `).join("");
+  const cmd = `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; ${vars}nebula ${args.map(quote).join(" ")}`;
+  const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, cmd], { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
+  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  if (code === 255) throw new HostOffline(`${host} is unreachable over ssh (asleep or off the tailnet); nothing was done there`);
+  if (code !== 0) throw new RemoteError((err || out).trim() || `nebula on ${host} exited ${code}`);
+  return out;
+};
+
+interface Known { rows: RemoteRow[]; at: number; online: boolean }
+
+/** Sessions of every other tailnet host, read from that host's own daemon; the last listing stays shown while the host is away. */
+export class HostSessions {
+  private known = new Map<string, Known>();
+  private inflight = new Map<string, Promise<void>>();
+
+  constructor(private hosts: () => Promise<HostInfo[]>, private remote: RemoteRun = sshNebula, private ttlMs = 5000, private cacheFile?: string) {
+    if (cacheFile && existsSync(cacheFile)) {
+      try {
+        for (const [host, rows] of Object.entries(JSON.parse(readFileSync(cacheFile, "utf8")) as Record<string, RemoteRow[]>)) {
+          this.known.set(host, { rows, at: 0, online: false });
+        }
+      } catch { /* a corrupt cache only loses the offline view */ }
+    }
+  }
+
+  async rows(project?: string): Promise<RemoteRow[]> {
+    const remotes = (await this.hosts()).filter((h) => !h.local && h.ssh);
+    await Promise.all(remotes.map((h) => this.refresh(h)));
+    return remotes.flatMap((h) => {
+      const k = this.known.get(h.name);
+      return (k?.rows ?? []).filter((r) => !project || r.project === project).map((r) => ({ ...r, offline: !k?.online }));
+    });
+  }
+
+  find(id: string): RemoteSession | undefined {
+    for (const [host, k] of this.known) {
+      const row = k.rows.find((r) => r.id === id);
+      if (row) return { host, row: { ...row, offline: !k.online } };
+    }
+    return undefined;
+  }
+
+  /** The remote host named `name`, or undefined for this machine and unknown names. */
+  async remoteHost(name: string): Promise<HostInfo | undefined> {
+    return (await this.hosts()).find((h) => !h.local && (h.name === name || h.ssh === name));
+  }
+
+  async assertOnline(name: string): Promise<HostInfo | undefined> {
+    const host = await this.remoteHost(name);
+    if (host && !host.online) throw new HostOffline(`${name} is offline (asleep or off the tailnet); nothing was started there`);
+    return host;
+  }
+
+  async run(name: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<string> {
+    const host = await this.assertOnline(name);
+    return this.remote(host?.ssh ?? name, args, timeoutMs, env);
+  }
+
+  async read(s: RemoteSession, lines: string): Promise<string> {
+    if (s.row.offline) throw new HostOffline(`${s.host} is offline; its sessions show their last known state`);
+    return this.run(s.host, ["agent", "read", "--project", s.row.project, "--lines", lines, "--", s.row.name]);
+  }
+
+  /** Blocks only when nothing is known about the host yet; otherwise the last listing answers and a refresh runs behind it. */
+  private refresh(h: HostInfo): Promise<void> {
+    const k = this.known.get(h.name);
+    if (!h.online) {
+      if (k) k.online = false;
+      return Promise.resolve();
+    }
+    if (k && Date.now() - k.at < this.ttlMs) return Promise.resolve();
+    const pending = this.inflight.get(h.name) ?? this.list(h).finally(() => this.inflight.delete(h.name));
+    this.inflight.set(h.name, pending);
+    return k ? Promise.resolve() : pending;
+  }
+
+  private async list(h: HostInfo): Promise<void> {
+    try {
+      const parsed = JSON.parse(await this.remote(h.ssh ?? h.name, ["agent", "list", "--all"], 8000)) as Record<string, unknown>[];
+      const rows = parsed.filter((r) => !r.archived).map(({ session_id: _native, ...r }) => ({ ...r, host: h.name, offline: false }) as RemoteRow);
+      this.known.set(h.name, { rows, at: Date.now(), online: true });
+      this.persist();
+    } catch {
+      const k = this.known.get(h.name);
+      if (k) k.online = false;
+      else this.known.set(h.name, { rows: [], at: Date.now(), online: false });
+    }
+  }
+
+  private persist() {
+    if (!this.cacheFile) return;
+    try {
+      writeFileSync(this.cacheFile, JSON.stringify(Object.fromEntries([...this.known].map(([h, k]) => [h, k.rows]))));
+    } catch { /* the cache is a convenience */ }
+  }
+}

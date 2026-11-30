@@ -1,0 +1,80 @@
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { openDb, Store } from "./db";
+import { createApp } from "./index";
+import { HostSessions } from "./hosts";
+import type { HostInfo } from "./term";
+import type { Storage } from "./r2";
+
+const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
+const localRow = { id: "01LOCAL0000000000000000000", name: "local one", kind: "claude", status: "running", project: "nebula", worktree: "main", path: "/home/andrei/nebula", archived: false };
+const legacy = Bun.serve({ port: 0, fetch: () => Response.json({ sessions: [localRow] }) });
+process.env.NH_LEGACY_UPSTREAM = `http://127.0.0.1:${legacy.port}`;
+afterAll(() => legacy.stop(true));
+
+const findlRow = (over: Record<string, unknown> = {}) => ({ id: "01FINDL0000000000000000000", name: "fix login", kind: "pi", status: "running", project: "nebula",
+  worktree: "main", path: "/home/andrei/nebula", archived: false, session_id: "native-secret", ...over });
+
+let online: Record<string, boolean>;
+let calls: { host: string; args: string[] }[];
+let listing: Record<string, unknown>[];
+let app: ReturnType<typeof createApp>;
+
+beforeEach(() => {
+  online = { findl: true, "apples-macbook-pro": false };
+  calls = [];
+  listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", archived: true })];
+  const hosts = async (): Promise<HostInfo[]> => [
+    { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
+    ...Object.entries(online).map(([name, on]) => ({ name, label: name, ssh: name, online: on, local: false })),
+  ];
+  const remote = async (host: string, args: string[]) => {
+    calls.push({ host, args });
+    if (!online[host]) throw new Error("ssh: connect timed out");
+    if (args[0] === "agent" && args[1] === "list") return JSON.stringify(listing);
+    if (args[0] === "agent" && args[1] === "read") return "screen of fix login\n";
+    if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
+    throw new Error(`unexpected ${args.join(" ")}`);
+  };
+  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0) });
+});
+
+const get = async (path: string) => {
+  const res = await app.request(path);
+  return { status: res.status, json: (await res.json()) as any };
+};
+
+describe("sessions on other hosts", () => {
+  test("join the project's session list, tagged with their host, without native ids or archived rows", async () => {
+    const { json } = await get("/api/sessions?project=nebula");
+    expect(json.sessions.map((s: any) => [s.id, s.host ?? null, s.offline ?? false])).toEqual([
+      [localRow.id, null, false],
+      ["01FINDL0000000000000000000", "findl", false],
+    ]);
+    expect(JSON.stringify(json)).not.toContain("native-secret");
+    expect(calls.some((c) => c.host === "apples-macbook-pro")).toBe(false);
+  });
+
+  test("an offline host keeps its last known sessions, marked offline", async () => {
+    await get("/api/sessions?project=nebula");
+    online.findl = false;
+    const { json } = await get("/api/sessions?project=nebula");
+    expect(json.sessions.find((s: any) => s.host === "findl")).toMatchObject({ id: "01FINDL0000000000000000000", status: "running", offline: true });
+  });
+
+  test("a remote session's terminal output is read on its host", async () => {
+    await get("/api/sessions?project=nebula");
+    const conv = await get("/api/conversation?project=nebula&id=01FINDL0000000000000000000");
+    expect(conv.json.capabilities).toMatchObject({ structured: false, terminal: true });
+    const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
+    expect(out.json.output).toBe("screen of fix login\n");
+    expect(calls.at(-1)).toEqual({ host: "findl", args: ["agent", "read", "--project", "nebula", "--lines", "250", "--", "fix login"] });
+  });
+
+  test("spawning on an offline host fails fast with a clear message and starts nothing", async () => {
+    const res = await app.request("/api/v1/spawn", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: "nebula", role: "worker", prompt: "hi", host: "apples-macbook-pro" }) });
+    expect(res.status).toBe(503);
+    expect(((await res.json()) as any).error).toContain("apples-macbook-pro");
+    expect(calls).toEqual([]);
+  });
+});

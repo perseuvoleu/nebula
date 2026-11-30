@@ -7,6 +7,8 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { MAX_MESSAGE } from "./Composer";
+import { HostOptions } from "./HostOptions";
+import { useHosts } from "@/lib/use-hosts";
 
 const KINDS = ["pi", "claude", "codex", "cursor"] as const;
 
@@ -23,12 +25,14 @@ export function NewAgentDialog({ project, initialWorktree, open, onOpenChange, o
   const [kind, setKind] = useState<(typeof KINDS)[number]>("pi");
   const [prompt, setPrompt] = useState("");
   const [state, setState] = useState<"idle" | "submitting" | "uncertain">("idle");
+  const [host, setHost] = useState("");
+  const hosts = useHosts(open);
 
   useEffect(() => {
     if (!open) return;
     const abort = new AbortController();
     setTrees(null); setError(null); setState("idle");
-    api<{ worktrees: Worktree[] }>("worktrees", { project }, undefined, { signal: abort.signal })
+    api<{ worktrees: Worktree[] }>("worktrees", { project, host: host || undefined }, undefined, { signal: abort.signal })
       .then((data) => {
         setTrees(data.worktrees);
         // A remembered path only survives if it still belongs to this project's checkouts.
@@ -37,7 +41,7 @@ export function NewAgentDialog({ project, initialWorktree, open, onOpenChange, o
       })
       .catch((failure) => { if (!abort.signal.aborted) setError(describeError(failure)); });
     return () => abort.abort();
-  }, [open, project, initialWorktree]);
+  }, [open, project, initialWorktree, host]);
 
   const selected = trees?.find((w) => w.path === worktree);
   const existing = selected?.sessions.filter((s) => s.alive) ?? [];
@@ -46,7 +50,7 @@ export function NewAgentDialog({ project, initialWorktree, open, onOpenChange, o
     if (state !== "idle" || !prompt.trim() || !worktree) return;
     setState("submitting"); setError(null);
     try {
-      const result = await api<NewResponse>("new", {}, { project, worktree, kind, text: prompt }, { timeoutMs: 40000 });
+      const result = await api<NewResponse>("new", {}, { project, worktree, kind, text: prompt, ...(host ? { host } : {}) }, { timeoutMs: 40000 });
       setPrompt("");
       setState("idle");
       onCreated(result);
@@ -65,9 +69,15 @@ export function NewAgentDialog({ project, initialWorktree, open, onOpenChange, o
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Pornește un agent</DialogTitle>
-          <DialogDescription>Pe un checkout existent din proiectul {project}, pe server.</DialogDescription>
+          <DialogDescription>Pe un checkout existent din proiectul {project}.</DialogDescription>
         </DialogHeader>
         <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+          <label className="flex flex-col gap-1.5 text-sm">
+            <span className="font-medium">Mașină</span>
+            <select aria-label="Mașină" value={host} onChange={(e) => setHost(e.target.value)} className="h-11 field px-3 text-base">
+              <HostOptions hosts={hosts} />
+            </select>
+          </label>
           <label className="flex flex-col gap-1.5 text-sm">
             <span className="font-medium">Checkout</span>
             <select aria-label="Checkout" value={worktree} onChange={(e) => setWorktree(e.target.value)} required disabled={!trees}

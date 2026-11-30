@@ -1,3 +1,5 @@
+import { sshNebula } from "./hosts";
+
 const BIN = process.env.NH_NEBULA_BIN ?? "nebula";
 const ROLES = new Set(["worker", "review", "fix", "verify", "research"]);
 
@@ -50,11 +52,7 @@ export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown
     return out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };
   } catch (err) {
     if (!isRemoteHost || !a.host) throw err;
-    const remoteArgs = ["nebula", ...baseArgs.slice(0, 2), "--project", targetProject, ...baseArgs.slice(2)];
-    const quoted = remoteArgs.map((x) => "'" + x.replace(/'/g, "'\\''") + "'").join(" ");
-    const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", a.host, `PATH=$HOME/.local/bin:$HOME/.cargo/bin:$PATH NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} ${quoted}`], { stdout: "pipe", stderr: "pipe" });
-    const [out, serr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    if (code !== 0) throw new NebulaError((serr || out).trim() || `remote nebula exited ${code}`, code);
+    const out = await sshNebula(a.host, [...baseArgs.slice(0, 2), "--project", targetProject, ...baseArgs.slice(2)], 40_000, { NEBULA_CARD_ID: a.cardId, NEBULA_NODE_ID: a.nodeId });
     const parsed = parseJson(out);
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : { output: parsed };
   }

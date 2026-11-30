@@ -14,6 +14,9 @@ export interface SessionRow {
   archived: boolean;
   /** Persistent daemon status-change epoch milliseconds; missing/zero means unknown on older CLIs. */
   status_changed_at?: number;
+  /** Set on rows from another machine; `offline` rows show that machine's last known state. */
+  host?: string;
+  offline?: boolean;
 }
 
 /** `GET/POST /api/sessions/model`: the session's launch settings and what its kind accepts. */
