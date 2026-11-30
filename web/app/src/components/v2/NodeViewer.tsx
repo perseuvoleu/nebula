@@ -5,10 +5,11 @@ import { Pill } from "@/components/ui/pill";
 import { Markdown } from "@/components/Markdown";
 import { cn } from "@/lib/utils";
 import {
-  type Card, type Node, type NodeAction, type NodeStatus, approveSession, describeV2Error, patchNode, postNodeAction, sendToSession,
+  type Card, type Node, type NodeAction, type NodeStatus, approveSession, deleteNode, describeV2Error, patchNode, postNodeAction, sendToSession,
 } from "@/lib/v2-api";
 import { HtmlBridgeFrame } from "./HtmlBridgeFrame";
 import { KindBadge, NodeStatusDot, TextArea, when } from "./bits";
+import { EntityActions } from "./EntityActions";
 
 export interface NodeViewProps {
   card: Card;
@@ -205,8 +206,8 @@ function ActionFeed({ node, actions, onAction }: { node: Node; actions: NodeActi
   );
 }
 
-export function NodeViewer(props: NodeViewProps & { actions: NodeAction[] }) {
-  const { node, nodes, actions, onAction } = props;
+export function NodeViewer(props: NodeViewProps & { actions: NodeAction[]; onDeleted?: (ids: string[]) => void }) {
+  const { node, nodes, actions, onAction, onDeleted } = props;
   const [view, setView] = useState<"human" | "agent">("human");
   const Renderer = RENDERERS[node.kind] ?? FallbackView;
   const outline = { node, children: nodes.filter((n) => n.parent_id === node.id).map(({ id, kind, status, title, summary }) => ({ id, kind, status, title, summary })) };
@@ -217,6 +218,7 @@ export function NodeViewer(props: NodeViewProps & { actions: NodeAction[] }) {
         <NodeStatusDot status={node.status} />
         <h2 className="min-w-0 flex-1 text-[15px] font-semibold">{node.title}</h2>
         <Tabs value={view} options={[["human", "Human"], ["agent", "Agent JSON"]]} onChange={setView} />
+        <EntityActions what={`nodul ${node.kind} «${node.title}»`} onDelete={async () => onDeleted?.((await deleteNode(node.id)).deleted)} />
       </header>
       {node.summary && view === "human" && <p className="text-ui text-muted-foreground">{node.summary}</p>}
       {view === "agent" ? <Json value={outline} /> : <Renderer {...props} />}

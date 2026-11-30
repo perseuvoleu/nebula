@@ -123,6 +123,10 @@ export const postNodeAction = (id: string, body: { type: ActionType; payload: Re
 export const listMemories = (query: { project?: string | null; kind?: MemoryKind; pinned?: boolean } = {}) => v1<{ items: Memory[] }>("GET", "memories", query);
 export const createMemory = (body: { kind: MemoryKind; scope: "global" | "project"; project?: string | null; title: string; body: string; pinned?: boolean; source_node_id?: string }) =>
   v1<Memory>("POST", "memories", {}, body);
+export const archiveCard = (id: string, unarchive = false) => v1<Card>("POST", `cards/${encodeURIComponent(id)}/archive`, {}, unarchive ? { unarchive: true } : {});
+export const deleteCard = (id: string) => v1<{ ok: boolean; deleted: boolean }>("DELETE", `cards/${encodeURIComponent(id)}`);
+export const deleteNode = (id: string) => v1<{ ok: boolean; deleted: string[] }>("DELETE", `nodes/${encodeURIComponent(id)}`);
+export const deleteMemory = (id: string) => v1<{ ok: boolean; memory: Memory }>("DELETE", `memories/${encodeURIComponent(id)}`);
 export const searchAll = (query: { q: string; project?: string | null; kind?: string; limit?: number }) => v1<{ items: SearchHit[] }>("GET", "search", query);
 
 export interface SkillItem { name: string; description: string; source: string; path: string | null; updated_at: number }

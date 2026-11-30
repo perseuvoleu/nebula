@@ -98,7 +98,7 @@ export const SearchResult = z.object({
   created_at: z.number(),
 });
 
-export const SseEventType = z.enum(["card.upsert", "node.upsert", "action.created", "memory.upsert", "ping"]);
+export const SseEventType = z.enum(["card.upsert", "card.deleted", "node.upsert", "node.deleted", "action.created", "memory.upsert", "memory.deleted", "ping"]);
 export const SseEvent = z.object({ seq: z.number(), type: SseEventType, data: z.unknown() });
 
 export const ArtifactBridgeMessage = z.discriminatedUnion("type", [

@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { authHeaders } from "@/lib/v2-api";
 
-export type V2EventType = "card.upsert" | "node.upsert" | "action.created" | "memory.upsert" | "ping";
+export type V2EventType = "card.upsert" | "card.deleted" | "node.upsert" | "node.deleted" | "action.created" | "memory.upsert" | "memory.deleted" | "ping";
 export interface V2Event { id: string | null; type: V2EventType | string; data: unknown }
 export type Connection = "connecting" | "live" | "down";
 
