@@ -3,7 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { type Card, type Node, type Stage, STAGES, createCard, describeV2Error, spawnAgent } from "@/lib/v2-api";
 import { Field, Input, Select, TextArea } from "./bits";
-import { HostOptions, useHosts } from "../HostOptions";
+import { HostOptions } from "../HostOptions";
+import { useHosts } from "@/lib/use-hosts";
 
 export interface SpawnTarget { project: string; role: string; card?: Card | null; parent?: Node | null }
 

@@ -7,7 +7,8 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { MAX_MESSAGE } from "./Composer";
-import { HostOptions, useHosts } from "./HostOptions";
+import { HostOptions } from "./HostOptions";
+import { useHosts } from "@/lib/use-hosts";
 
 const KINDS = ["pi", "claude", "codex", "cursor"] as const;
 

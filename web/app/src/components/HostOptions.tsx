@@ -1,16 +1,4 @@
-import { useEffect, useState } from "react";
-import { type HostItem, listHosts } from "@/lib/v2-api";
-
-export function useHosts(enabled = true): HostItem[] {
-  const [hosts, setHosts] = useState<HostItem[]>([]);
-  useEffect(() => {
-    if (!enabled) return;
-    let live = true;
-    listHosts().then((r) => { if (live) setHosts(r.items); }, () => {});
-    return () => { live = false; };
-  }, [enabled]);
-  return hosts;
-}
+import type { HostItem } from "@/lib/v2-api";
 
 /** This machine is the empty value, so a request without a host keeps its old meaning. */
 export function HostOptions({ hosts }: { hosts: HostItem[] }) {
