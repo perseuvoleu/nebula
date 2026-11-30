@@ -1,0 +1,290 @@
+import { Hono, type Context } from "hono";
+import { cors } from "hono/cors";
+import { streamSSE } from "hono/streaming";
+import { HTTPException } from "hono/http-exception";
+import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import type { z } from "zod";
+import * as S from "@nebula/shared";
+import { ulid, type Node } from "@nebula/shared";
+import { DB_PATH, openDb, Store } from "./db";
+import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyGrant, type Storage } from "./r2";
+import * as nebula from "./nebula";
+
+async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
+  const raw = await c.req.json().catch(() => ({}));
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw new HTTPException(400, { res: Response.json({ error: "invalid body", issues: parsed.error.issues }, { status: 400 }) });
+  return parsed.data;
+}
+
+const notFound = (what: string) => new HTTPException(404, { res: Response.json({ error: `${what} not found` }, { status: 404 }) });
+
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string } = {}) {
+  const app = new Hono();
+  const grantSecret = process.env.NH_GRANT_SECRET ?? store.setting("grant_secret", newGrantSecret);
+  const artifactUrl = (nodeId: string, entry: string) => `/a/${mintGrant(grantSecret, nodeId)}/${nodeId}/${entry}`;
+
+  const card = (ref: string) => store.getCard(ref) ?? (() => { throw notFound("card"); })();
+  const node = (id: string) => store.getNode(id) ?? (() => { throw notFound("node"); })();
+
+  app.onError((err, c) => {
+    if (err instanceof HTTPException) return err.getResponse();
+    if (err instanceof nebula.NebulaError) return c.json({ error: err.message, exit_code: err.exitCode }, 502);
+    console.error(err);
+    return c.json({ error: String(err) }, 500);
+  });
+
+  app.use("/api/*", cors({ origin: (o) => o, credentials: true, allowHeaders: ["Authorization", "Content-Type", "Last-Event-ID"] }));
+  app.use("/api/*", async (c, next) => {
+    if (!opts.token || c.req.method === "OPTIONS" || c.req.path === "/api/v1/health") return next();
+    const header = c.req.header("authorization");
+    const given = header?.startsWith("Bearer ") ? header.slice(7) : c.req.query("token");
+    if (given !== opts.token) return c.json({ error: "unauthorized" }, 401);
+    return next();
+  });
+
+  const api = new Hono();
+
+  api.get("/health", (c) => c.json({ ok: true, db: "home.db", r2: storage.remote, version: 1 }));
+
+  api.get("/projects", (c) => c.json({ items: store.listProjects() }));
+  api.post("/projects", async (c) => c.json(store.upsertProject(await body(c, S.ProjectCreate))));
+
+  api.get("/context", (c) => {
+    const project = c.req.query("project") || undefined;
+    return c.json({
+      pinned_memories: store.listMemories({ project, pinned: true }),
+      active_cards: store.listCards({ project }).filter((k) => k.stage !== "done"),
+      recent_nodes: store.recentNodes(project),
+      projects: store.listProjects(),
+    });
+  });
+
+  api.get("/search", (c) => c.json({
+    items: store.search({
+      q: c.req.query("q") ?? "", project: c.req.query("project") || undefined, kind: c.req.query("kind") || undefined,
+      limit: Number(c.req.query("limit") ?? 20) || 20,
+    }),
+  }));
+
+  api.get("/cards", (c) => c.json({
+    items: store.listCards({
+      project: c.req.query("project") || undefined, stage: c.req.query("stage") || undefined,
+      includeArchived: c.req.query("include_archived") === "true",
+    }),
+  }));
+  api.post("/cards", async (c) => c.json(store.createCard(await body(c, S.CardCreate))));
+  api.post("/cards/ensure", async (c) => c.json(store.ensureCard(await body(c, S.CardEnsure))));
+  api.get("/cards/:id", (c) => {
+    const k = card(c.req.param("id"));
+    return c.json({ card: k, nodes: store.cardNodes(k.id), actions: store.cardActions(k.id) });
+  });
+  api.get("/cards/:id/tree", (c) => {
+    const k = card(c.req.param("id"));
+    const outline = store.cardNodes(k.id).map((n) => ({
+      id: n.id, parent_id: n.parent_id, seq: n.seq, kind: n.kind, status: n.status, title: n.title, summary: n.summary,
+      artifact_url: n.artifact_url, session_host: n.session_host, session_id: n.session_id,
+    }));
+    return c.json({ card: k, outline });
+  });
+  api.patch("/cards/:id", async (c) => {
+    const k = card(c.req.param("id"));
+    return c.json(store.patchCard(k.id, await body(c, S.CardPatch)));
+  });
+
+  api.post("/cards/:cardId/nodes", async (c) => {
+    const k = card(c.req.param("cardId"));
+    return c.json(store.createNode(k.id, await body(c, S.NodeCreate)));
+  });
+  api.get("/nodes/:id", (c) => {
+    const n = node(c.req.param("id"));
+    return c.json({ node: n, children: store.childNodes(n.id), actions: store.nodeActions(n.id) });
+  });
+  api.patch("/nodes/:id", async (c) => {
+    const n = node(c.req.param("id"));
+    return c.json(store.patchNode(n.id, await body(c, S.NodePatch)));
+  });
+
+  api.post("/nodes/:id/actions", async (c) => {
+    const n = node(c.req.param("id"));
+    const input = await body(c, S.ActionCreate);
+    const p = input.payload;
+    const str = (v: unknown) => (typeof v === "string" && v.trim() ? v : undefined);
+    const by = { kind: "user" as const, name: input.actor ?? "user" };
+    return c.json(store.db.transaction(() => {
+      const action = store.createAction(n, input);
+      if (input.type === "decision") {
+        const title = str(p.title) ?? str(p.label) ?? str(p.choice) ?? `Decision on ${n.title}`;
+        const why = str(p.why) ?? str(p.body) ?? str(p.comment) ?? JSON.stringify(p);
+        const created_node = store.createNode(n.card_id, { parent_id: n.id, kind: "decision", title, summary: why, status: "done",
+          body_md: why, data_json: { action_id: action.id, ...p }, created_by: by });
+        const project = store.getCard(n.card_id)?.project ?? null;
+        const created_memory = store.createMemory({ kind: "decision", scope: project ? "project" : "global", project, title,
+          body: why, pinned: p.pinned === true, source_node_id: created_node.id });
+        return { action, created_node, created_memory };
+      }
+      if (input.type === "ticket") {
+        const title = str(p.title) ?? str(p.label) ?? `Ticket from ${n.title}`;
+        const created_node = store.createNode(n.card_id, { parent_id: n.id, kind: "ticket", title, summary: str(p.summary) ?? "",
+          status: "todo", body_md: str(p.body_md) ?? str(p.body), data_json: { action_id: action.id, ...p }, created_by: by });
+        return { action, created_node };
+      }
+      return { action };
+    })());
+  });
+
+  api.post("/cards/:cardId/plans", async (c) => {
+    const k = card(c.req.param("cardId"));
+    const input = await body(c, S.PlanCreate);
+    const n = store.createNode(k.id, { id: input.id, parent_id: input.parent_id, kind: "plan", title: input.title,
+      summary: input.summary, status: "review", body_md: input.body_md, data_json: input.data_json });
+    if (!input.html_r2_prefix) return c.json(n);
+    return c.json(store.patchNode(n.id, { r2_prefix: input.html_r2_prefix, artifact_url: artifactUrl(n.id, input.entry ?? "index.html") }));
+  });
+
+  api.post("/cards/:cardId/decisions", async (c) => {
+    const k = card(c.req.param("cardId"));
+    const input = await body(c, S.DecisionCreate);
+    const project = input.project ?? k.project;
+    return c.json(store.db.transaction(() => {
+      const n = store.createNode(k.id, { id: input.id, parent_id: input.parent_id, kind: "decision", title: input.title,
+        summary: input.why, status: "done", body_md: input.why });
+      const memory = store.createMemory({ kind: "decision", scope: project ? "project" : "global", project, title: input.title,
+        body: input.why, pinned: input.pinned, source_node_id: n.id });
+      return { node: n, memory };
+    })());
+  });
+
+  api.post("/artifacts/upload", async (c) => {
+    const form = await c.req.formData();
+    const field = (k: string) => { const v = form.get(k); return typeof v === "string" && v ? v : undefined; };
+    const files = [...form.getAll("files"), ...form.getAll("files[]")].filter((f): f is File => f instanceof File);
+    const paths = [...form.getAll("paths"), ...form.getAll("paths[]")].map(String);
+    if (!files.length) return c.json({ error: "no files" }, 400);
+    const rels = files.map((f, i) => safeRelPath(paths[i] || f.name));
+    if (rels.some((r) => !r)) return c.json({ error: "invalid file path" }, 400);
+
+    const k = card(field("card_id") ?? "");
+    const existing = field("node_id") ? store.getNode(field("node_id")!) : null;
+    const nodeId = existing?.id ?? field("node_id") ?? ulid();
+    const prefix = `artifacts/${nodeId}/`;
+    await Promise.all(files.map((f, i) => storage.put(prefix + rels[i], f)));
+
+    const names = rels as string[];
+    const entry = safeRelPath(field("entry") ?? "") ?? (names.includes("index.html") ? "index.html" : names[0]);
+    const url = artifactUrl(nodeId, entry);
+    const kind = S.NodeKind.safeParse(field("kind")).data ?? "recap";
+    const n: Node = existing
+      ? store.patchNode(existing.id, { r2_prefix: prefix, artifact_url: url, ...(field("title") ? { title: field("title") } : {}),
+        ...(field("summary") ? { summary: field("summary") } : {}) })
+      : store.createNode(k.id, { id: nodeId, parent_id: field("parent_id"), kind, title: field("title") ?? entry,
+        summary: field("summary"), status: "review", r2_prefix: prefix, artifact_url: url });
+    return c.json({ node: n, url, files: names });
+  });
+
+  api.get("/memories", (c) => {
+    const pinned = c.req.query("pinned");
+    return c.json({ items: store.listMemories({ project: c.req.query("project") || undefined, kind: c.req.query("kind") || undefined,
+      pinned: pinned === undefined ? undefined : pinned === "true" }) });
+  });
+  api.post("/memories", async (c) => c.json(store.createMemory(await body(c, S.MemoryCreate))));
+  api.post("/memories/:id/supersede", async (c) => {
+    const res = store.supersedeMemory(c.req.param("id"), await body(c, S.MemorySupersede));
+    if (!res) throw notFound("memory");
+    return c.json(res);
+  });
+
+  api.get("/events", (c) => {
+    const from = c.req.header("last-event-id") ?? c.req.query("since");
+    let seq = from !== undefined && from !== "" ? Number(from) || 0 : store.lastEventSeq();
+    return streamSSE(c, async (stream) => {
+      let alive = true;
+      stream.onAbort(() => { alive = false; });
+      let lastPing = Date.now();
+      while (alive) {
+        for (const e of store.eventsSince(seq)) {
+          await stream.writeSSE({ id: String(e.seq), event: e.type, data: JSON.stringify(e.data) });
+          seq = e.seq;
+        }
+        if (Date.now() - lastPing > 15000) {
+          await stream.writeSSE({ event: "ping", data: JSON.stringify({ t: Date.now() }) });
+          lastPing = Date.now();
+        }
+        await stream.sleep(400);
+      }
+    });
+  });
+
+  api.get("/sessions", async (c) => c.json({ items: await nebula.listSessions(c.req.query("project") || undefined) }));
+  api.get("/worktrees", async (c) => c.json({ items: await nebula.listWorktrees(c.req.query("project") || undefined) }));
+
+  api.post("/spawn", async (c) => {
+    const input = await body(c, S.SpawnRequest);
+    const title = input.title ?? input.prompt.split("\n")[0].slice(0, 80);
+    const k = input.card_id ? card(input.card_id) : store.createCard({ project: input.project, title, stage: "doing" });
+    const n = store.createNode(k.id, { parent_id: input.parent_node_id, kind: "session", title, summary: `${input.role} · ${input.kind ?? "claude"}`,
+      status: "running", session_host: input.host, data_json: { role: input.role, project: input.project, model: input.model,
+        effort: input.effort, worktree: input.worktree } });
+    try {
+      const session = await nebula.spawnSession({ ...input, title: input.title, cardId: k.id, nodeId: n.id });
+      const sessionId = (session.id ?? session.name) as string | undefined;
+      const updated = store.patchNode(n.id, { session_id: sessionId, session_host: input.host ?? "local",
+        data_json: { ...n.data_json, session } });
+      return c.json({ card: store.getCard(k.id), node: updated, session });
+    } catch (err) {
+      const failed = store.patchNode(n.id, { status: "failed", summary: String((err as Error).message).slice(0, 300) });
+      return c.json({ card: k, node: failed, session: null, error: (err as Error).message }, 502);
+    }
+  });
+
+  api.post("/sessions/:id/send", async (c) => {
+    const input = await body(c, S.SessionSend);
+    return c.json({ ok: true, output: await nebula.sendToSession(c.req.param("id"), input.text, input.project) });
+  });
+  api.post("/sessions/:id/approve", async (c) => {
+    const input = await body(c, S.SessionApprove);
+    return c.json({ ok: true, output: await nebula.approveSession(c.req.param("id"), input.project) });
+  });
+
+  app.route("/api/v1", api);
+
+  app.get("/a/:grant/:nodeId/*", async (c) => {
+    const { grant, nodeId } = c.req.param();
+    if (!verifyGrant(grantSecret, grant, nodeId)) return c.text("forbidden", 403);
+    const rest = decodeURIComponent(c.req.path.slice(`/a/${grant}/${nodeId}/`.length));
+    const rel = safeRelPath(rest || "index.html");
+    if (!rel) return c.text("bad path", 400);
+    const n = store.getNode(nodeId);
+    const blob = await storage.get((n?.r2_prefix ?? `artifacts/${nodeId}/`) + rel);
+    if (!blob) return c.text("not found", 404);
+    return new Response(blob, { headers: {
+      "Content-Type": mimeFor(rel),
+      "Content-Security-Policy": "sandbox allow-scripts",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, max-age=60",
+    } });
+  });
+
+  const staticDir = opts.staticDir;
+  if (staticDir && existsSync(join(staticDir, "index.html"))) {
+    app.get("*", async (c) => {
+      const rel = safeRelPath(decodeURIComponent(c.req.path));
+      const f = rel ? Bun.file(join(staticDir, rel)) : null;
+      if (f && (await f.exists())) return new Response(f);
+      return new Response(Bun.file(join(staticDir, "index.html")), { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    });
+  }
+
+  return app;
+}
+
+if (import.meta.main) {
+  const store = new Store(openDb());
+  const storage = createStorage();
+  const staticDir = process.env.NH_STATIC_DIR ?? resolve(import.meta.dir, "../../app/dist");
+  const app = createApp(store, storage, { token: process.env.NH_API_TOKEN || undefined, staticDir });
+  const port = Number(process.env.NH_PORT ?? 4310);
+  Bun.serve({ port, hostname: process.env.NH_HOST ?? "127.0.0.1", fetch: app.fetch, idleTimeout: 0 });
+  console.log(`nebula home on :${port} db=${DB_PATH} storage=${storage.remote ? "r2" : "disk"}`);
+}

@@ -1,0 +1,363 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import {
+  ulid,
+  type Actor, type Card, type CardWithCounts, type Memory, type Node, type NodeAction, type Project, type SseEventType,
+} from "@nebula/shared";
+
+export const DB_PATH = process.env.NH_DB_PATH ?? join(homedir(), ".local/share/nebula/home.db");
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, repo_url TEXT, default_host TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cards (
+  id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, project TEXT, title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT 'backlog', checkout_json TEXT,
+  created_by_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS cards_project ON cards(project, archived_at);
+CREATE TABLE IF NOT EXISTS nodes (
+  id TEXT PRIMARY KEY, card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  parent_id TEXT REFERENCES nodes(id) ON DELETE SET NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+  title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'todo', body_md TEXT,
+  data_json TEXT NOT NULL DEFAULT '{}', r2_prefix TEXT, artifact_url TEXT, session_host TEXT, session_id TEXT,
+  created_by_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nodes_card ON nodes(card_id, seq);
+CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent_id);
+CREATE TABLE IF NOT EXISTS node_actions (
+  id TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE, actor TEXT NOT NULL, type TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS actions_card ON node_actions(card_id, created_at);
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, project TEXT, title TEXT NOT NULL,
+  body TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',
+  superseded_by TEXT, source_node_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, data_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint TEXT PRIMARY KEY, keys_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+  owner_type UNINDEXED, owner_id UNINDEXED, card_id UNINDEXED, project UNINDEXED, kind UNINDEXED,
+  created_at UNINDEXED, title, body, tokenize = 'unicode61 remove_diacritics 2'
+);
+`;
+
+export function openDb(path = DB_PATH): Database {
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+  const db = new Database(path, { create: true, strict: true });
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;");
+  db.exec(SCHEMA);
+  return db;
+}
+
+type Row = Record<string, unknown>;
+const parse = <T>(s: unknown, fallback: T): T => (typeof s === "string" && s ? (JSON.parse(s) as T) : fallback);
+const USER: Actor = { kind: "user", name: "user" };
+
+const toProject = (r: Row): Project => ({
+  id: r.id as string, name: r.name as string, repo_url: (r.repo_url as string) ?? null,
+  default_host: (r.default_host as string) ?? null, meta_json: parse(r.meta_json, {}), updated_at: r.updated_at as number,
+});
+const toCard = (r: Row): Card => ({
+  id: r.id as string, number: r.number as number, project: (r.project as string) ?? null, title: r.title as string,
+  summary: r.summary as string, stage: r.stage as Card["stage"], checkout: parse(r.checkout_json, null),
+  created_by: parse(r.created_by_json, USER), created_at: r.created_at as number, updated_at: r.updated_at as number,
+  archived_at: (r.archived_at as number) ?? null,
+});
+const toNode = (r: Row): Node => ({
+  id: r.id as string, card_id: r.card_id as string, parent_id: (r.parent_id as string) ?? null, seq: r.seq as number,
+  kind: r.kind as Node["kind"], title: r.title as string, summary: r.summary as string, status: r.status as Node["status"],
+  body_md: (r.body_md as string) ?? null, data_json: parse(r.data_json, {}), r2_prefix: (r.r2_prefix as string) ?? null,
+  artifact_url: (r.artifact_url as string) ?? null, session_host: (r.session_host as string) ?? null,
+  session_id: (r.session_id as string) ?? null, created_by: parse(r.created_by_json, USER),
+  created_at: r.created_at as number, updated_at: r.updated_at as number,
+});
+const toAction = (r: Row): NodeAction => ({
+  id: r.id as string, node_id: r.node_id as string, card_id: r.card_id as string, actor: r.actor as string,
+  type: r.type as NodeAction["type"], payload: parse(r.payload_json, {}), created_at: r.created_at as number,
+});
+const toMemory = (r: Row): Memory => ({
+  id: r.id as string, kind: r.kind as Memory["kind"], scope: r.scope as Memory["scope"], project: (r.project as string) ?? null,
+  title: r.title as string, body: r.body as string, pinned: !!r.pinned, status: r.status as Memory["status"],
+  superseded_by: (r.superseded_by as string) ?? null, source_node_id: (r.source_node_id as string) ?? null,
+  created_at: r.created_at as number, updated_at: r.updated_at as number,
+});
+
+export class Store {
+  constructor(readonly db: Database) {}
+
+  setting(key: string, make: () => string): string {
+    const row = this.db.query("SELECT value FROM settings WHERE key = ?").get(key) as Row | null;
+    if (row) return row.value as string;
+    const value = make();
+    this.db.query("INSERT INTO settings (key, value) VALUES (?, ?)").run(key, value);
+    return value;
+  }
+
+  emit(type: SseEventType, data: unknown): void {
+    this.db.query("INSERT INTO events (type, data_json, created_at) VALUES (?, ?, ?)").run(type, JSON.stringify(data), Date.now());
+  }
+
+  eventsSince(seq: number, limit = 200): { seq: number; type: string; data: unknown }[] {
+    return (this.db.query("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?").all(seq, limit) as Row[]).map((r) => ({
+      seq: r.seq as number, type: r.type as string, data: JSON.parse(r.data_json as string),
+    }));
+  }
+
+  lastEventSeq(): number {
+    return ((this.db.query("SELECT MAX(seq) AS s FROM events").get() as Row).s as number) ?? 0;
+  }
+
+  private index(ownerType: "card" | "node" | "memory", ownerId: string, cardId: string | null, project: string | null,
+    kind: string, createdAt: number, title: string, body: string): void {
+    this.db.query("DELETE FROM chunks_fts WHERE owner_id = ?").run(ownerId);
+    this.db.query(
+      "INSERT INTO chunks_fts (owner_type, owner_id, card_id, project, kind, created_at, title, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(ownerType, ownerId, cardId, project, kind, createdAt, title, body);
+  }
+
+  listProjects(): Project[] {
+    return (this.db.query("SELECT * FROM projects ORDER BY name").all() as Row[]).map(toProject);
+  }
+
+  upsertProject(p: { name: string; repo_url?: string; default_host?: string; meta_json?: Record<string, unknown> }): Project {
+    const now = Date.now();
+    this.db.query(`INSERT INTO projects (id, name, repo_url, default_host, meta_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(name) DO UPDATE SET repo_url = COALESCE(excluded.repo_url, repo_url),
+      default_host = COALESCE(excluded.default_host, default_host), meta_json = excluded.meta_json, updated_at = excluded.updated_at`)
+      .run(ulid(), p.name, p.repo_url ?? null, p.default_host ?? null, JSON.stringify(p.meta_json ?? {}), now);
+    return toProject(this.db.query("SELECT * FROM projects WHERE name = ?").get(p.name) as Row);
+  }
+
+  getCard(ref: string): Card | null {
+    const m = /^#?(\d+)$/.exec(ref);
+    const row = m
+      ? this.db.query("SELECT * FROM cards WHERE number = ?").get(Number(m[1]))
+      : this.db.query("SELECT * FROM cards WHERE id = ?").get(ref);
+    return row ? toCard(row as Row) : null;
+  }
+
+  listCards(f: { project?: string; stage?: string; includeArchived?: boolean }): CardWithCounts[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (f.project) { where.push("c.project = ?"); args.push(f.project); }
+    if (f.stage) { where.push("c.stage = ?"); args.push(f.stage); }
+    if (!f.includeArchived) where.push("c.archived_at IS NULL");
+    const rows = this.db.query(`SELECT c.*,
+        (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id) AS node_count,
+        (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id AND n.status = 'needs') AS needs_count,
+        (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id AND n.status = 'running') AS running_count
+      FROM cards c ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY c.updated_at DESC`).all(...args) as Row[];
+    return rows.map((r) => ({
+      ...toCard(r), node_count: r.node_count as number, needs_count: r.needs_count as number, running_count: r.running_count as number,
+    }));
+  }
+
+  private indexCard(c: Card): void {
+    this.index("card", c.id, c.id, c.project, "card", c.created_at, c.title, c.summary);
+  }
+
+  createCard(input: { id?: string; project?: string; title: string; summary?: string; stage?: Card["stage"];
+    checkout?: Card["checkout"]; created_by?: Actor }): Card {
+    if (input.id) { const existing = this.getCard(input.id); if (existing) return existing; }
+    const now = Date.now();
+    const id = input.id ?? ulid();
+    const number = (((this.db.query("SELECT MAX(number) AS n FROM cards").get() as Row).n as number) ?? 0) + 1;
+    this.db.query(`INSERT INTO cards (id, number, project, title, summary, stage, checkout_json, created_by_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, number, input.project ?? null, input.title, input.summary ?? "",
+      input.stage ?? "backlog", input.checkout ? JSON.stringify(input.checkout) : null, JSON.stringify(input.created_by ?? USER), now, now);
+    return this.cardChanged(id);
+  }
+
+  ensureCard(input: { card_id?: string; project?: string; title: string; checkout?: Card["checkout"]; created_by?: Actor }) {
+    const byId = input.card_id ? this.getCard(input.card_id) : null;
+    if (byId) return { card: byId, created: false };
+    const byTitle = this.db.query(
+      "SELECT * FROM cards WHERE title = ? AND project IS ? AND archived_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    ).get(input.title, input.project ?? null) as Row | null;
+    if (byTitle) return { card: toCard(byTitle), created: false };
+    return { card: this.createCard({ ...input, id: input.card_id && !/^#?\d+$/.test(input.card_id) ? input.card_id : undefined }), created: true };
+  }
+
+  patchCard(id: string, p: { title?: string; summary?: string; stage?: string; project?: string | null; archived_at?: number | null }): Card {
+    const sets: string[] = [];
+    const args: (string | number | null)[] = [];
+    for (const k of ["title", "summary", "stage", "project", "archived_at"] as const) {
+      if (p[k] !== undefined) { sets.push(`${k} = ?`); args.push(p[k] ?? null); }
+    }
+    sets.push("updated_at = ?");
+    args.push(Date.now(), id);
+    this.db.query(`UPDATE cards SET ${sets.join(", ")} WHERE id = ?`).run(...args);
+    return this.cardChanged(id);
+  }
+
+  private cardChanged(id: string): Card {
+    const card = this.getCard(id)!;
+    this.indexCard(card);
+    this.emit("card.upsert", card);
+    return card;
+  }
+
+  private touchCard(id: string): void {
+    this.db.query("UPDATE cards SET updated_at = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  getNode(id: string): Node | null {
+    const row = this.db.query("SELECT * FROM nodes WHERE id = ?").get(id) as Row | null;
+    return row ? toNode(row) : null;
+  }
+
+  cardNodes(cardId: string): Node[] {
+    return (this.db.query("SELECT * FROM nodes WHERE card_id = ? ORDER BY seq").all(cardId) as Row[]).map(toNode);
+  }
+
+  childNodes(id: string): Node[] {
+    return (this.db.query("SELECT * FROM nodes WHERE parent_id = ? ORDER BY seq").all(id) as Row[]).map(toNode);
+  }
+
+  recentNodes(project?: string, limit = 20): Node[] {
+    const rows = project
+      ? this.db.query("SELECT n.* FROM nodes n JOIN cards c ON c.id = n.card_id WHERE c.project = ? ORDER BY n.updated_at DESC LIMIT ?").all(project, limit)
+      : this.db.query("SELECT * FROM nodes ORDER BY updated_at DESC LIMIT ?").all(limit);
+    return (rows as Row[]).map(toNode);
+  }
+
+  createNode(cardId: string, input: { id?: string; parent_id?: string | null; kind: Node["kind"]; title: string; summary?: string;
+    status?: Node["status"]; body_md?: string; data_json?: Record<string, unknown>; r2_prefix?: string; artifact_url?: string;
+    session_host?: string; session_id?: string; created_by?: Actor }): Node {
+    if (input.id) { const existing = this.getNode(input.id); if (existing) return existing; }
+    const now = Date.now();
+    const id = input.id ?? ulid();
+    const seq = (((this.db.query("SELECT MAX(seq) AS s FROM nodes WHERE card_id = ?").get(cardId) as Row).s as number) ?? 0) + 1;
+    this.db.query(`INSERT INTO nodes (id, card_id, parent_id, seq, kind, title, summary, status, body_md, data_json, r2_prefix,
+      artifact_url, session_host, session_id, created_by_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, cardId, input.parent_id ?? null, seq, input.kind, input.title, input.summary ?? "", input.status ?? "todo",
+        input.body_md ?? null, JSON.stringify(input.data_json ?? {}), input.r2_prefix ?? null, input.artifact_url ?? null,
+        input.session_host ?? null, input.session_id ?? null, JSON.stringify(input.created_by ?? USER), now, now);
+    return this.nodeChanged(id);
+  }
+
+  patchNode(id: string, p: { title?: string; summary?: string; status?: string; body_md?: string | null;
+    data_json?: Record<string, unknown>; r2_prefix?: string; artifact_url?: string; session_host?: string; session_id?: string }): Node {
+    const sets: string[] = [];
+    const args: (string | number | null)[] = [];
+    for (const k of ["title", "summary", "status", "body_md", "r2_prefix", "artifact_url", "session_host", "session_id"] as const) {
+      if (p[k] !== undefined) { sets.push(`${k} = ?`); args.push(p[k] ?? null); }
+    }
+    if (p.data_json !== undefined) { sets.push("data_json = ?"); args.push(JSON.stringify(p.data_json)); }
+    sets.push("updated_at = ?");
+    args.push(Date.now(), id);
+    this.db.query(`UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`).run(...args);
+    return this.nodeChanged(id);
+  }
+
+  private nodeChanged(id: string): Node {
+    const node = this.getNode(id)!;
+    const card = this.getCard(node.card_id)!;
+    this.touchCard(card.id);
+    this.index("node", node.id, card.id, card.project, node.kind, node.created_at, node.title,
+      [node.summary, node.body_md ?? ""].join("\n"));
+    this.emit("node.upsert", node);
+    return node;
+  }
+
+  cardActions(cardId: string): NodeAction[] {
+    return (this.db.query("SELECT * FROM node_actions WHERE card_id = ? ORDER BY created_at").all(cardId) as Row[]).map(toAction);
+  }
+
+  nodeActions(nodeId: string): NodeAction[] {
+    return (this.db.query("SELECT * FROM node_actions WHERE node_id = ? ORDER BY created_at").all(nodeId) as Row[]).map(toAction);
+  }
+
+  createAction(node: Node, input: { id?: string; actor?: string; type: NodeAction["type"]; payload: Record<string, unknown> }): NodeAction {
+    const existing = input.id ? this.db.query("SELECT * FROM node_actions WHERE id = ?").get(input.id) as Row | null : null;
+    if (existing) return toAction(existing);
+    const action: NodeAction = {
+      id: input.id ?? ulid(), node_id: node.id, card_id: node.card_id, actor: input.actor ?? "user",
+      type: input.type, payload: input.payload, created_at: Date.now(),
+    };
+    this.db.query("INSERT INTO node_actions (id, node_id, card_id, actor, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(action.id, action.node_id, action.card_id, action.actor, action.type, JSON.stringify(action.payload), action.created_at);
+    this.touchCard(node.card_id);
+    this.emit("action.created", action);
+    return action;
+  }
+
+  getMemory(id: string): Memory | null {
+    const row = this.db.query("SELECT * FROM memories WHERE id = ?").get(id) as Row | null;
+    return row ? toMemory(row) : null;
+  }
+
+  listMemories(f: { project?: string; kind?: string; pinned?: boolean; status?: string }): Memory[] {
+    const where = ["status = ?"];
+    const args: (string | number)[] = [f.status ?? "active"];
+    if (f.project) { where.push("(project = ? OR scope = 'global')"); args.push(f.project); }
+    if (f.kind) { where.push("kind = ?"); args.push(f.kind); }
+    if (f.pinned !== undefined) { where.push("pinned = ?"); args.push(f.pinned ? 1 : 0); }
+    return (this.db.query(`SELECT * FROM memories WHERE ${where.join(" AND ")} ORDER BY pinned DESC, updated_at DESC`)
+      .all(...args) as Row[]).map(toMemory);
+  }
+
+  createMemory(input: { id?: string; kind: Memory["kind"]; scope: Memory["scope"]; project?: string | null; title: string;
+    body: string; pinned?: boolean; source_node_id?: string | null }): Memory {
+    if (input.id) { const existing = this.getMemory(input.id); if (existing) return existing; }
+    const now = Date.now();
+    const id = input.id ?? ulid();
+    this.db.query(`INSERT INTO memories (id, kind, scope, project, title, body, pinned, status, source_node_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`).run(id, input.kind, input.scope, input.project ?? null, input.title,
+      input.body, input.pinned ? 1 : 0, input.source_node_id ?? null, now, now);
+    return this.memoryChanged(id);
+  }
+
+  supersedeMemory(id: string, input: { title: string; body: string; kind?: Memory["kind"] }): { old: Memory; next: Memory } | null {
+    const old = this.getMemory(id);
+    if (!old) return null;
+    return this.db.transaction(() => {
+      const next = this.createMemory({ kind: input.kind ?? old.kind, scope: old.scope, project: old.project, title: input.title,
+        body: input.body, pinned: old.pinned, source_node_id: old.source_node_id });
+      this.db.query("UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?").run(next.id, Date.now(), id);
+      this.db.query("DELETE FROM chunks_fts WHERE owner_id = ?").run(id);
+      const updated = this.getMemory(id)!;
+      this.emit("memory.upsert", updated);
+      return { old: updated, next };
+    })();
+  }
+
+  private memoryChanged(id: string): Memory {
+    const m = this.getMemory(id)!;
+    const node = m.source_node_id ? this.getNode(m.source_node_id) : null;
+    this.index("memory", m.id, node?.card_id ?? null, m.project, m.kind, m.created_at, m.title, m.body);
+    this.emit("memory.upsert", m);
+    return m;
+  }
+
+  search(f: { q: string; project?: string; kind?: string; limit?: number }) {
+    const terms = f.q.match(/[\p{L}\p{N}_]+/gu) ?? [];
+    if (!terms.length) return [];
+    const match = terms.map((t) => `"${t}"*`).join(" ");
+    const where = ["chunks_fts MATCH ?"];
+    const args: (string | number)[] = [match];
+    if (f.project) { where.push("project = ?"); args.push(f.project); }
+    if (f.kind) { where.push("(kind = ? OR owner_type = ?)"); args.push(f.kind, f.kind); }
+    args.push(Math.min(f.limit ?? 20, 100));
+    const rows = this.db.query(`SELECT owner_type, owner_id, card_id, project, title, created_at,
+        snippet(chunks_fts, 7, '[', ']', '…', 16) AS snippet, -bm25(chunks_fts) AS score
+      FROM chunks_fts WHERE ${where.join(" AND ")} ORDER BY bm25(chunks_fts) LIMIT ?`).all(...args) as Row[];
+    return rows.map((r) => ({
+      owner_type: r.owner_type as "card" | "node" | "memory", owner_id: r.owner_id as string, card_id: (r.card_id as string) ?? null,
+      project: (r.project as string) ?? null, title: r.title as string, snippet: (r.snippet as string) || "",
+      score: r.score as number, created_at: Number(r.created_at),
+    }));
+  }
+}

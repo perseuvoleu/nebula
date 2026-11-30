@@ -1,0 +1,64 @@
+const BIN = process.env.NH_NEBULA_BIN ?? "nebula";
+const ROLES = new Set(["worker", "review", "fix", "verify", "research"]);
+
+export class NebulaError extends Error {
+  constructor(message: string, readonly exitCode: number) { super(message); }
+}
+
+async function run(args: string[], env: Record<string, string> = {}): Promise<string> {
+  const proc = Bun.spawn([BIN, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  if (code !== 0) throw new NebulaError((err || out).trim() || `nebula exited ${code}`, code);
+  return out;
+}
+
+const projectArg = (project?: string, host?: string) =>
+  project ? ["--project", host && !project.includes("@") ? `${project}@${host}` : project] : [];
+
+const parseJson = (out: string): unknown => {
+  try { return JSON.parse(out); } catch { return { output: out.trim() }; }
+};
+
+export async function listSessions(project?: string): Promise<unknown> {
+  return parseJson(await run(["agent", "list", ...(project ? projectArg(project) : ["--all"])]));
+}
+
+export async function listWorktrees(project?: string): Promise<unknown> {
+  return parseJson(await run(["worktree", "list", ...(project ? projectArg(project) : ["--all"])]));
+}
+
+export interface SpawnArgs {
+  project: string; role: string; prompt: string; kind?: string; model?: string; effort?: string;
+  host?: string; worktree?: string; title?: string; cardId: string; nodeId: string;
+}
+
+/** The daemon spawns the session, so env alone does not reach it: the card and node ids also lead the prompt. */
+export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown>> {
+  const header = `[nebula-home] NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} NH_API_URL=${process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`}`;
+  const args = ["agent", "new", ...projectArg(a.project, a.host), "--prompt", `${header}\n\n${a.prompt}`];
+  if (a.worktree) args.push("--worktree", a.worktree);
+  if (a.kind) args.push("--kind", a.kind);
+  if (a.model) args.push("--model", a.model);
+  if (a.effort) args.push("--effort", a.effort);
+  if (ROLES.has(a.role)) args.push("--role", a.role);
+  if (a.title) args.push("--name", a.title);
+  const out = parseJson(await run(args, { NEBULA_CARD_ID: a.cardId, NEBULA_NODE_ID: a.nodeId }));
+  return out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };
+}
+
+export async function sendToSession(name: string, text: string, project?: string): Promise<string> {
+  const flag = text.includes("\n") || Buffer.byteLength(text) > 1000 ? ["--paste"] : [];
+  return (await run(["agent", "send", ...projectArg(project), ...flag, name, text])).trim();
+}
+
+/** `agent key` takes the stable agent id; resolve a session name through `agent list` first. */
+export async function approveSession(ref: string, project?: string): Promise<string> {
+  let id = ref;
+  if (!/^[0-9A-HJKMNP-TV-Z]{26}$/.test(ref)) {
+    const rows = (await listSessions(project)) as { id: string; name: string }[];
+    const hit = Array.isArray(rows) ? rows.find((r) => r.name === ref) : undefined;
+    if (!hit) throw new NebulaError(`no session named ${ref}`, 2);
+    id = hit.id;
+  }
+  return (await run(["agent", "key", ...projectArg(project), id, "Enter"])).trim();
+}
