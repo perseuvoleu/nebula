@@ -165,6 +165,11 @@ Your memory lives in home.db, not in files.
 - Read it at the start of every task: \`nh mem list --bot ${bot.slug}\`
 - Save what will matter next time: \`nh mem add --bot ${bot.slug} --kind fact|decision|preference|procedure|lesson --title T --body B\`
 
+## Artifacts
+Every HTML page or report you produce is published to Nebula Home; never leave a page only on disk.
+- Once per task: \`nh card ensure --title "<task>"\`, and pass its id as \`--card\`.
+- Then: \`nh artifact publish <file|dir> --kind recap|diagram|prototype --title T --card <id>\` (a directory opens at its index.html).
+
 ## Browser
 Use only your own browser profile: \`${browser} --session bot-${bot.slug} --profile ${join(bot.workspace_path, "browser")}${process.platform === "linux" ? ' --args "--no-sandbox"' : ""} …\`.
 When a site needs a login or a captcha you cannot pass, stop and ask the user to take over from the Browser view:
