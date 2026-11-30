@@ -12,6 +12,9 @@ import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyG
 import * as nebula from "./nebula";
 import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
+import { Bots, nebulaRuntime } from "./bots";
+import { Notifier, vapidKeys, webPushSender } from "./notify";
+import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 
 async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
   const raw = await c.req.json().catch(() => ({}));
@@ -22,8 +25,18 @@ async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer
 
 const notFound = (what: string) => new HTTPException(404, { res: Response.json({ error: `${what} not found` }, { status: 404 }) });
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string } = {}) {
+const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
+
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier } = {}) {
   const app = new Hono();
+  const notifier = opts.notifier ?? new Notifier(store, webPushSender(store));
+  const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl());
+  const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
+  const automation = (id: string) => store.getAutomation(id) ?? (() => { throw notFound("automation"); })();
+  const badSchedule = (schedule: string) => {
+    const error = scheduleError(schedule);
+    if (error) throw new HTTPException(400, { res: Response.json({ error }, { status: 400 }) });
+  };
   const grantSecret = process.env.NH_GRANT_SECRET ?? store.setting("grant_secret", newGrantSecret);
   const artifactUrl = (nodeId: string, entry: string) => `/a/${mintGrant(grantSecret, nodeId)}/${nodeId}/${entry}`;
 
@@ -261,7 +274,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   api.get("/memories", (c) => {
     const pinned = c.req.query("pinned");
     return c.json({ items: store.listMemories({ project: c.req.query("project") || undefined, kind: c.req.query("kind") || undefined,
-      pinned: pinned === undefined ? undefined : pinned === "true" }) });
+      pinned: pinned === undefined ? undefined : pinned === "true", bot: c.req.query("bot") || undefined }) });
   });
   api.post("/memories", async (c) => c.json(store.createMemory(await body(c, S.MemoryCreate))));
   api.delete("/memories/:id", (c) => {
@@ -273,6 +286,79 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const res = store.supersedeMemory(c.req.param("id"), await body(c, S.MemorySupersede));
     if (!res) throw notFound("memory");
     return c.json(res);
+  });
+
+  api.get("/bots", (c) => c.json({ items: store.listBots({ includeArchived: c.req.query("include_archived") === "true" }) }));
+  api.post("/bots", async (c) => {
+    const res = await bots.create(await body(c, S.BotCreate));
+    return c.json(res, 201);
+  });
+  api.get("/bots/:id", (c) => {
+    const b = bot(c.req.param("id"));
+    return c.json({ bot: b, automations: store.listAutomations(b.id), runs: store.listRuns(b.id, 20), memories: store.listMemories({ bot: b.slug }) });
+  });
+  api.patch("/bots/:id", async (c) => {
+    const b = bot(c.req.param("id"));
+    return c.json({ bot: await bots.update(b, await body(c, S.BotPatch)) });
+  });
+  api.post("/bots/:id/archive", async (c) => {
+    const b = bot(c.req.param("id"));
+    const raw = await c.req.json().catch(() => ({})) as { unarchive?: unknown };
+    return c.json({ bot: store.patchBot(b.id, { archived_at: raw.unarchive === true ? null : (b.archived_at ?? Date.now()) }) });
+  });
+  api.delete("/bots/:id", (c) => {
+    const b = store.getBot(c.req.param("id"));
+    return c.json({ ok: true, deleted: b ? store.deleteBot(b.id) : false });
+  });
+  api.post("/bots/:id/chat", async (c) => {
+    const b = bot(c.req.param("id"));
+    return c.json({ ok: true, ...(await bots.chat(b, (await body(c, S.BotChat)).text)) });
+  });
+  api.get("/bots/:id/automations", (c) => c.json({ items: store.listAutomations(bot(c.req.param("id")).id) }));
+  api.post("/bots/:id/automations", async (c) => {
+    const b = bot(c.req.param("id"));
+    const input = await body(c, S.AutomationCreate);
+    badSchedule(input.schedule);
+    const next = input.enabled === false ? null : nextRunAt(input.schedule, Date.now());
+    return c.json({ automation: store.createAutomation(b.id, { ...input, next_run_at: next }) }, 201);
+  });
+  api.patch("/automations/:id", async (c) => {
+    const a = automation(c.req.param("id"));
+    const input = await body(c, S.AutomationPatch);
+    if (input.schedule) badSchedule(input.schedule);
+    const schedule = input.schedule ?? a.schedule;
+    const enabled = input.enabled ?? a.enabled;
+    const reschedule = input.schedule !== undefined || input.enabled !== undefined;
+    return c.json({ automation: store.patchAutomation(a.id, {
+      ...input, ...(reschedule ? { next_run_at: enabled ? nextRunAt(schedule, Date.now()) : null } : {}),
+    }) });
+  });
+  api.delete("/automations/:id", (c) => c.json({ ok: true, deleted: store.deleteAutomation(c.req.param("id")) }));
+  api.post("/automations/:id/run", async (c) => c.json({ run: await bots.startRun(automation(c.req.param("id"))) }));
+  api.get("/bots/:id/runs", (c) => c.json({ items: store.listRuns(bot(c.req.param("id")).id, Number(c.req.query("limit") ?? 50) || 50) }));
+  api.post("/runs/:id/done", async (c) => {
+    const input = await body(c, S.RunDone);
+    if (!store.getRun(c.req.param("id"))) throw notFound("run");
+    return c.json({ run: bots.finishRun(c.req.param("id"), input) });
+  });
+
+  api.get("/notifications", (c) => c.json({
+    items: store.listNotifications({ unread: c.req.query("unread") === "1" || c.req.query("unread") === "true" }),
+    unread: store.unreadCount(),
+  }));
+  api.get("/notifications/unread-count", (c) => c.json({ unread: store.unreadCount() }));
+  api.post("/notifications", async (c) => {
+    const input = await body(c, S.NotificationCreate);
+    const b = input.bot ? bot(input.bot) : null;
+    return c.json({ notification: notifier.notify({ kind: "bot", bot: b, title: input.title, body: input.body, link: input.link }) }, 201);
+  });
+  api.post("/notifications/read-all", (c) => c.json({ ok: true, ids: store.markRead(), unread: store.unreadCount() }));
+  api.post("/notifications/:id/read", (c) => c.json({ ok: true, ids: store.markRead(c.req.param("id")), unread: store.unreadCount() }));
+
+  api.get("/push/vapid", (c) => c.json({ publicKey: vapidKeys(store).publicKey }));
+  api.post("/push/subscribe", async (c) => {
+    store.savePushSubscription(await body(c, S.PushSubscribe));
+    return c.json({ ok: true });
   });
 
   api.get("/events", (c) => {
@@ -478,7 +564,10 @@ if (import.meta.main) {
   const storage = createStorage();
   const token = process.env.NH_API_TOKEN || process.env.NEBULA_WEB_TOKEN || undefined;
   const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
-  const app = createApp(store, storage, { token, staticDir });
+  const notifier = new Notifier(store, webPushSender(store));
+  const bots = new Bots(store, nebulaRuntime, notifier, apiUrl());
+  const app = createApp(store, storage, { token, staticDir, bots, notifier });
+  if (process.env.NH_SCHEDULER !== "0") new Scheduler(store, bots).start();
   const port = Number(process.env.NH_PORT ?? 4310);
   Bun.serve<TermWsData>({
     port,

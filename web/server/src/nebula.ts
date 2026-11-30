@@ -60,6 +60,28 @@ export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown
   }
 }
 
+export async function addProject(path: string): Promise<string> {
+  return run(["add", path]);
+}
+
+export interface AgentInfo { id: string; name: string; status: string; archived?: boolean }
+
+export async function projectSessions(project: string): Promise<AgentInfo[]> {
+  const rows = parseJson(await run(["agent", "list", "--project", project]));
+  return Array.isArray(rows) ? (rows as AgentInfo[]) : [];
+}
+
+export async function newAgent(a: { project: string; name: string; prompt?: string; kind?: string; model?: string | null;
+  effort?: string | null; env?: Record<string, string> }): Promise<Record<string, unknown>> {
+  const args = ["agent", "new", "--project", a.project, "--worktree", "primary", "--name", a.name];
+  if (a.kind) args.push("--kind", a.kind);
+  if (a.model) args.push("--model", a.model);
+  if (a.effort) args.push("--effort", a.effort);
+  if (a.prompt) args.push("--prompt", a.prompt);
+  const out = parseJson(await run(args, a.env));
+  return out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };
+}
+
 export async function sendToSession(name: string, text: string, project?: string): Promise<string> {
   const flag = text.includes("\n") || Buffer.byteLength(text) > 1000 ? ["--paste"] : [];
   return (await run(["agent", "send", ...projectArg(project), ...flag, name, text])).trim();

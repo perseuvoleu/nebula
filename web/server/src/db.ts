@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import {
   ulid,
-  type Actor, type Card, type CardWithCounts, type Memory, type Node, type NodeAction, type Project, type SseEventType,
+  type Actor, type Automation, type Bot, type Card, type CardWithCounts, type Memory, type Node, type NodeAction,
+  type Notification, type NotificationKind, type NotifyMode, type Project, type Run, type SseEventType,
 } from "@nebula/shared";
 
 export const DB_PATH = process.env.NH_DB_PATH ?? join(homedir(), ".local/share/nebula/home.db");
@@ -54,6 +55,31 @@ CREATE TABLE IF NOT EXISTS skills (
   path TEXT,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bots (
+  id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, avatar_url TEXT, job TEXT NOT NULL DEFAULT '',
+  instructions TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'claude', model TEXT, effort TEXT,
+  projects_json TEXT NOT NULL DEFAULT '[]', chat_session_id TEXT, workspace_path TEXT NOT NULL, archived_at INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS automations (
+  id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, title TEXT NOT NULL, prompt TEXT NOT NULL,
+  schedule TEXT NOT NULL, notify TEXT NOT NULL DEFAULT 'relevant', enabled INTEGER NOT NULL DEFAULT 1, next_run_at INTEGER,
+  last_run_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS automations_due ON automations(enabled, next_run_at);
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  automation_id TEXT REFERENCES automations(id) ON DELETE SET NULL, session_id TEXT, status TEXT NOT NULL DEFAULT 'running',
+  summary TEXT NOT NULL DEFAULT '', notify INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL, finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS runs_bot ON runs(bot_id, started_at);
+CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL,
+  run_id TEXT REFERENCES runs(id) ON DELETE SET NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', link TEXT,
+  read_at INTEGER, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notifications_unread ON notifications(read_at, created_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   owner_type UNINDEXED, owner_id UNINDEXED, card_id UNINDEXED, project UNINDEXED, kind UNINDEXED,
   created_at UNINDEXED, title, body, tokenize = 'unicode61 remove_diacritics 2'
@@ -65,6 +91,9 @@ export function openDb(path = DB_PATH): Database {
   const db = new Database(path, { create: true, strict: true });
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;");
   db.exec(SCHEMA);
+  const memCols = (db.query("PRAGMA table_info(memories)").all() as { name: string }[]).map((c) => c.name);
+  if (!memCols.includes("bot")) db.exec("ALTER TABLE memories ADD COLUMN bot TEXT");
+  db.exec("CREATE INDEX IF NOT EXISTS memories_bot ON memories(bot, status)");
   return db;
 }
 
@@ -98,8 +127,38 @@ const toMemory = (r: Row): Memory => ({
   id: r.id as string, kind: r.kind as Memory["kind"], scope: r.scope as Memory["scope"], project: (r.project as string) ?? null,
   title: r.title as string, body: r.body as string, pinned: !!r.pinned, status: r.status as Memory["status"],
   superseded_by: (r.superseded_by as string) ?? null, source_node_id: (r.source_node_id as string) ?? null,
+  bot: (r.bot as string) ?? null, created_at: r.created_at as number, updated_at: r.updated_at as number,
+});
+const toBot = (r: Row): Bot => ({
+  id: r.id as string, slug: r.slug as string, name: r.name as string, avatar_url: (r.avatar_url as string) ?? null,
+  job: r.job as string, instructions: r.instructions as string, kind: r.kind as Bot["kind"], model: (r.model as string) ?? null,
+  effort: (r.effort as string) ?? null, projects: parse(r.projects_json, []), chat_session_id: (r.chat_session_id as string) ?? null,
+  workspace_path: r.workspace_path as string, archived_at: (r.archived_at as number) ?? null,
   created_at: r.created_at as number, updated_at: r.updated_at as number,
 });
+const toAutomation = (r: Row): Automation => ({
+  id: r.id as string, bot_id: r.bot_id as string, title: r.title as string, prompt: r.prompt as string,
+  schedule: r.schedule as string, notify: r.notify as NotifyMode, enabled: !!r.enabled,
+  next_run_at: (r.next_run_at as number) ?? null, last_run_at: (r.last_run_at as number) ?? null,
+  created_at: r.created_at as number, updated_at: r.updated_at as number,
+});
+const toRun = (r: Row): Run => ({
+  id: r.id as string, bot_id: r.bot_id as string, automation_id: (r.automation_id as string) ?? null,
+  session_id: (r.session_id as string) ?? null, status: r.status as Run["status"], summary: r.summary as string,
+  notify: !!r.notify, started_at: r.started_at as number, finished_at: (r.finished_at as number) ?? null,
+});
+const toNotification = (r: Row): Notification => ({
+  id: r.id as string, kind: r.kind as NotificationKind, bot_id: (r.bot_id as string) ?? null, run_id: (r.run_id as string) ?? null,
+  title: r.title as string, body: r.body as string, link: (r.link as string) ?? null, read_at: (r.read_at as number) ?? null,
+  created_at: r.created_at as number,
+});
+
+const sets = (p: Record<string, unknown>, keys: readonly string[]) => {
+  const cols: string[] = [];
+  const args: (string | number | null)[] = [];
+  for (const k of keys) if (p[k] !== undefined) { cols.push(`${k} = ?`); args.push((p[k] as string | number | null) ?? null); }
+  return { cols, args };
+};
 
 export class Store {
   constructor(readonly db: Database) {}
@@ -306,9 +365,11 @@ export class Store {
     return row ? toMemory(row) : null;
   }
 
-  listMemories(f: { project?: string; kind?: string; pinned?: boolean; status?: string }): Memory[] {
+  listMemories(f: { project?: string; kind?: string; pinned?: boolean; status?: string; bot?: string }): Memory[] {
     const where = ["status = ?"];
     const args: (string | number)[] = [f.status ?? "active"];
+    if (f.bot) { where.push("scope = 'bot' AND bot = ?"); args.push(f.bot); }
+    else where.push("scope != 'bot'");
     if (f.project) { where.push("(project = ? OR scope = 'global')"); args.push(f.project); }
     if (f.kind) { where.push("kind = ?"); args.push(f.kind); }
     if (f.pinned !== undefined) { where.push("pinned = ?"); args.push(f.pinned ? 1 : 0); }
@@ -317,13 +378,13 @@ export class Store {
   }
 
   createMemory(input: { id?: string; kind: Memory["kind"]; scope: Memory["scope"]; project?: string | null; title: string;
-    body: string; pinned?: boolean; source_node_id?: string | null }): Memory {
+    body: string; pinned?: boolean; source_node_id?: string | null; bot?: string | null }): Memory {
     if (input.id) { const existing = this.getMemory(input.id); if (existing) return existing; }
     const now = Date.now();
     const id = input.id ?? ulid();
-    this.db.query(`INSERT INTO memories (id, kind, scope, project, title, body, pinned, status, source_node_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`).run(id, input.kind, input.scope, input.project ?? null, input.title,
-      input.body, input.pinned ? 1 : 0, input.source_node_id ?? null, now, now);
+    this.db.query(`INSERT INTO memories (id, kind, scope, project, title, body, pinned, status, source_node_id, bot, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`).run(id, input.kind, input.scope, input.project ?? null, input.title,
+      input.body, input.pinned ? 1 : 0, input.source_node_id ?? null, input.bot ?? null, now, now);
     return this.memoryChanged(id);
   }
 
@@ -332,7 +393,7 @@ export class Store {
     if (!old) return null;
     return this.db.transaction(() => {
       const next = this.createMemory({ kind: input.kind ?? old.kind, scope: old.scope, project: old.project, title: input.title,
-        body: input.body, pinned: old.pinned, source_node_id: old.source_node_id });
+        body: input.body, pinned: old.pinned, source_node_id: old.source_node_id, bot: old.bot });
       this.db.query("UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?").run(next.id, Date.now(), id);
       this.db.query("DELETE FROM chunks_fts WHERE owner_id = ?").run(id);
       const updated = this.getMemory(id)!;
@@ -440,5 +501,191 @@ export class Store {
       path: (r.path as string) ?? null,
       updated_at: Number(r.updated_at),
     }));
+  }
+
+  getBot(ref: string): Bot | null {
+    const row = this.db.query("SELECT * FROM bots WHERE id = ? OR slug = ?").get(ref, ref) as Row | null;
+    return row ? toBot(row) : null;
+  }
+
+  listBots(f: { includeArchived?: boolean } = {}): Bot[] {
+    const where = f.includeArchived ? "" : "WHERE archived_at IS NULL";
+    return (this.db.query(`SELECT * FROM bots ${where} ORDER BY name`).all() as Row[]).map(toBot);
+  }
+
+  uniqueBotSlug(name: string): string {
+    const base = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "").slice(0, 40) || "bot";
+    let slug = base;
+    const taken = (s: string) => this.db.query("SELECT 1 FROM bots WHERE slug = ? UNION SELECT 1 FROM projects WHERE name = ?").get(s, s);
+    for (let i = 2; taken(slug); i++) slug = `${base}-${i}`;
+    return slug;
+  }
+
+  createBot(input: { id?: string; slug: string; name: string; avatar_url?: string | null; job: string; instructions: string;
+    kind: Bot["kind"]; model: string | null; effort: string | null; projects: string[]; workspace_path: string }): Bot {
+    const now = Date.now();
+    const id = input.id ?? ulid();
+    this.db.query(`INSERT INTO bots (id, slug, name, avatar_url, job, instructions, kind, model, effort, projects_json, workspace_path,
+      created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.slug, input.name, input.avatar_url ?? null,
+      input.job, input.instructions, input.kind, input.model, input.effort, JSON.stringify(input.projects), input.workspace_path, now, now);
+    return this.botChanged(id);
+  }
+
+  patchBot(id: string, p: { name?: string; avatar_url?: string | null; job?: string; instructions?: string; kind?: Bot["kind"];
+    model?: string | null; effort?: string | null; projects?: string[]; chat_session_id?: string | null; archived_at?: number | null }): Bot {
+    const { cols, args } = sets(p, ["name", "avatar_url", "job", "instructions", "kind", "model", "effort", "chat_session_id", "archived_at"]);
+    if (p.projects !== undefined) { cols.push("projects_json = ?"); args.push(JSON.stringify(p.projects)); }
+    cols.push("updated_at = ?");
+    args.push(Date.now(), id);
+    this.db.query(`UPDATE bots SET ${cols.join(", ")} WHERE id = ?`).run(...args);
+    return this.botChanged(id);
+  }
+
+  deleteBot(id: string): boolean {
+    const bot = this.getBot(id);
+    if (!bot) return false;
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM bots WHERE id = ?").run(bot.id);
+      this.emit("bot.deleted", { id: bot.id, slug: bot.slug });
+    })();
+    return true;
+  }
+
+  private botChanged(id: string): Bot {
+    const bot = this.getBot(id)!;
+    this.emit("bot.upsert", bot);
+    return bot;
+  }
+
+  getAutomation(id: string): Automation | null {
+    const row = this.db.query("SELECT * FROM automations WHERE id = ?").get(id) as Row | null;
+    return row ? toAutomation(row) : null;
+  }
+
+  listAutomations(botId: string): Automation[] {
+    return (this.db.query("SELECT * FROM automations WHERE bot_id = ? ORDER BY created_at").all(botId) as Row[]).map(toAutomation);
+  }
+
+  /** Enabled automations of live bots whose next run is at or before `now`. */
+  dueAutomations(now: number): Automation[] {
+    return (this.db.query(`SELECT a.* FROM automations a JOIN bots b ON b.id = a.bot_id
+      WHERE a.enabled = 1 AND b.archived_at IS NULL AND a.next_run_at IS NOT NULL AND a.next_run_at <= ? ORDER BY a.next_run_at`)
+      .all(now) as Row[]).map(toAutomation);
+  }
+
+  createAutomation(botId: string, input: { title: string; prompt: string; schedule: string; notify?: NotifyMode; enabled?: boolean;
+    next_run_at: number | null }): Automation {
+    const now = Date.now();
+    const id = ulid();
+    this.db.query(`INSERT INTO automations (id, bot_id, title, prompt, schedule, notify, enabled, next_run_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, botId, input.title, input.prompt, input.schedule, input.notify ?? "relevant",
+      input.enabled === false ? 0 : 1, input.next_run_at, now, now);
+    return this.automationChanged(id);
+  }
+
+  patchAutomation(id: string, p: { title?: string; prompt?: string; schedule?: string; notify?: NotifyMode; enabled?: boolean;
+    next_run_at?: number | null; last_run_at?: number | null }): Automation {
+    const { cols, args } = sets({ ...p, enabled: p.enabled === undefined ? undefined : p.enabled ? 1 : 0 },
+      ["title", "prompt", "schedule", "notify", "enabled", "next_run_at", "last_run_at"]);
+    cols.push("updated_at = ?");
+    args.push(Date.now(), id);
+    this.db.query(`UPDATE automations SET ${cols.join(", ")} WHERE id = ?`).run(...args);
+    return this.automationChanged(id);
+  }
+
+  deleteAutomation(id: string): boolean {
+    const a = this.getAutomation(id);
+    if (!a) return false;
+    this.db.query("DELETE FROM automations WHERE id = ?").run(id);
+    this.emit("automation.deleted", { id, bot_id: a.bot_id });
+    return true;
+  }
+
+  private automationChanged(id: string): Automation {
+    const a = this.getAutomation(id)!;
+    this.emit("automation.upsert", a);
+    return a;
+  }
+
+  getRun(id: string): Run | null {
+    const row = this.db.query("SELECT * FROM runs WHERE id = ?").get(id) as Row | null;
+    return row ? toRun(row) : null;
+  }
+
+  listRuns(botId: string, limit = 20): Run[] {
+    return (this.db.query("SELECT * FROM runs WHERE bot_id = ? ORDER BY started_at DESC, id DESC LIMIT ?").all(botId, limit) as Row[]).map(toRun);
+  }
+
+  runningRuns(): Run[] {
+    return (this.db.query("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at").all() as Row[]).map(toRun);
+  }
+
+  createRun(input: { bot_id: string; automation_id: string | null; started_at?: number }): Run {
+    const id = ulid();
+    this.db.query("INSERT INTO runs (id, bot_id, automation_id, status, started_at) VALUES (?, ?, ?, 'running', ?)")
+      .run(id, input.bot_id, input.automation_id, input.started_at ?? Date.now());
+    return this.runChanged(id);
+  }
+
+  patchRun(id: string, p: { session_id?: string | null; status?: Run["status"]; summary?: string; notify?: boolean; finished_at?: number | null }): Run {
+    const { cols, args } = sets({ ...p, notify: p.notify === undefined ? undefined : p.notify ? 1 : 0 },
+      ["session_id", "status", "summary", "notify", "finished_at"]);
+    if (!cols.length) return this.getRun(id)!;
+    args.push(id);
+    this.db.query(`UPDATE runs SET ${cols.join(", ")} WHERE id = ?`).run(...args);
+    return this.runChanged(id);
+  }
+
+  private runChanged(id: string): Run {
+    const run = this.getRun(id)!;
+    this.emit("run.upsert", run);
+    return run;
+  }
+
+  createNotification(input: { kind: NotificationKind; bot_id?: string | null; run_id?: string | null; title: string; body: string;
+    link?: string | null }): Notification {
+    const id = ulid();
+    this.db.query(`INSERT INTO notifications (id, kind, bot_id, run_id, title, body, link, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, input.kind, input.bot_id ?? null, input.run_id ?? null, input.title, input.body, input.link ?? null, Date.now());
+    const n = toNotification(this.db.query("SELECT * FROM notifications WHERE id = ?").get(id) as Row);
+    this.emit("notification.created", { notification: n, unread: this.unreadCount() });
+    return n;
+  }
+
+  listNotifications(f: { unread?: boolean; limit?: number } = {}): Notification[] {
+    const where = f.unread ? "WHERE read_at IS NULL" : "";
+    return (this.db.query(`SELECT * FROM notifications ${where} ORDER BY created_at DESC, id DESC LIMIT ?`).all(f.limit ?? 100) as Row[])
+      .map(toNotification);
+  }
+
+  unreadCount(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM notifications WHERE read_at IS NULL").get() as Row).n as number;
+  }
+
+  /** Marks one notification, or every unread one when `id` is omitted; returns the ids it changed. */
+  markRead(id?: string): string[] {
+    const now = Date.now();
+    const rows = (id
+      ? this.db.query("UPDATE notifications SET read_at = ? WHERE id = ? AND read_at IS NULL RETURNING id").all(now, id)
+      : this.db.query("UPDATE notifications SET read_at = ? WHERE read_at IS NULL RETURNING id").all(now)) as Row[];
+    const ids = rows.map((r) => r.id as string);
+    if (ids.length) this.emit("notification.read", { ids, unread: this.unreadCount() });
+    return ids;
+  }
+
+  pushSubscriptions(): { endpoint: string; keys: { p256dh: string; auth: string } }[] {
+    return (this.db.query("SELECT * FROM push_subscriptions").all() as Row[]).map((r) => ({
+      endpoint: r.endpoint as string, keys: parse(r.keys_json, { p256dh: "", auth: "" }),
+    }));
+  }
+
+  savePushSubscription(s: { endpoint: string; keys: { p256dh: string; auth: string } }): void {
+    this.db.query(`INSERT INTO push_subscriptions (endpoint, keys_json, created_at) VALUES (?, ?, ?)
+      ON CONFLICT(endpoint) DO UPDATE SET keys_json = excluded.keys_json`).run(s.endpoint, JSON.stringify(s.keys), Date.now());
+  }
+
+  deletePushSubscription(endpoint: string): void {
+    this.db.query("DELETE FROM push_subscriptions WHERE endpoint = ?").run(endpoint);
   }
 }

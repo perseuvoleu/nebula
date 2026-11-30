@@ -7,7 +7,7 @@ export const NodeKind = z.enum(["session", "plan", "ticket", "decision", "recap"
 export const NodeStatus = z.enum(["todo", "doing", "running", "needs", "review", "done", "failed"]);
 export const ActionType = z.enum(["approve", "reject", "comment", "decision", "ticket", "select"]);
 export const MemoryKind = z.enum(["fact", "decision", "preference", "procedure", "lesson"]);
-export const MemoryScope = z.enum(["global", "project"]);
+export const MemoryScope = z.enum(["global", "project", "bot"]);
 export const MemoryStatus = z.enum(["active", "superseded", "deleted"]);
 
 export const Actor = z.object({ kind: z.enum(["user", "agent"]), name: z.string() });
@@ -83,8 +83,70 @@ export const Memory = z.object({
   status: MemoryStatus,
   superseded_by: z.string().nullable(),
   source_node_id: z.string().nullable(),
+  bot: z.string().nullable(),
   created_at: z.number(),
   updated_at: z.number(),
+});
+
+export const BotKind = z.enum(["claude", "codex", "antigravity"]);
+export const NotifyMode = z.enum(["always", "relevant", "never"]);
+export const RunStatus = z.enum(["running", "ok", "failed"]);
+export const NotificationKind = z.enum(["run.ok", "run.failed", "bot"]);
+
+export const Bot = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  avatar_url: z.string().nullable(),
+  job: z.string(),
+  instructions: z.string(),
+  kind: BotKind,
+  model: z.string().nullable(),
+  effort: z.string().nullable(),
+  projects: z.array(z.string()),
+  chat_session_id: z.string().nullable(),
+  workspace_path: z.string(),
+  archived_at: z.number().nullable(),
+  created_at: z.number(),
+  updated_at: z.number(),
+});
+
+export const Automation = z.object({
+  id: z.string(),
+  bot_id: z.string(),
+  title: z.string(),
+  prompt: z.string(),
+  schedule: z.string(),
+  notify: NotifyMode,
+  enabled: z.boolean(),
+  next_run_at: z.number().nullable(),
+  last_run_at: z.number().nullable(),
+  created_at: z.number(),
+  updated_at: z.number(),
+});
+
+export const Run = z.object({
+  id: z.string(),
+  bot_id: z.string(),
+  automation_id: z.string().nullable(),
+  session_id: z.string().nullable(),
+  status: RunStatus,
+  summary: z.string(),
+  notify: z.boolean(),
+  started_at: z.number(),
+  finished_at: z.number().nullable(),
+});
+
+export const Notification = z.object({
+  id: z.string(),
+  kind: NotificationKind,
+  bot_id: z.string().nullable(),
+  run_id: z.string().nullable(),
+  title: z.string(),
+  body: z.string(),
+  link: z.string().nullable(),
+  read_at: z.number().nullable(),
+  created_at: z.number(),
 });
 
 export const SearchResult = z.object({
@@ -98,7 +160,8 @@ export const SearchResult = z.object({
   created_at: z.number(),
 });
 
-export const SseEventType = z.enum(["card.upsert", "card.deleted", "node.upsert", "node.deleted", "action.created", "memory.upsert", "memory.deleted", "ping"]);
+export const SseEventType = z.enum(["card.upsert", "card.deleted", "node.upsert", "node.deleted", "action.created", "memory.upsert", "memory.deleted",
+  "bot.upsert", "bot.deleted", "automation.upsert", "automation.deleted", "run.upsert", "notification.created", "notification.read", "ping"]);
 export const SseEvent = z.object({ seq: z.number(), type: SseEventType, data: z.unknown() });
 
 export const ArtifactBridgeMessage = z.discriminatedUnion("type", [
@@ -150,8 +213,32 @@ export const DecisionCreate = z.object({
 });
 export const MemoryCreate = z.object({
   id: z.string().optional(), kind: MemoryKind, scope: MemoryScope, project: z.string().optional(), title: z.string().min(1),
-  body: z.string(), pinned: z.boolean().optional(), source_node_id: z.string().optional(),
+  body: z.string(), pinned: z.boolean().optional(), source_node_id: z.string().optional(), bot: z.string().optional(),
+}).refine((m) => (m.scope === "bot") === !!m.bot, { message: "scope bot needs bot, and bot needs scope bot", path: ["bot"] });
+export const BotCreate = z.object({
+  name: z.string().trim().min(1), job: z.string().default(""), instructions: z.string().default(""), kind: BotKind.optional(),
+  model: z.string().nullable().optional(), effort: z.string().nullable().optional(), projects: z.array(z.string()).optional(),
+  avatar_url: z.string().nullable().optional(),
 });
+export const BotPatch = z.object({
+  name: z.string().trim().min(1).optional(), job: z.string().optional(), instructions: z.string().optional(), kind: BotKind.optional(),
+  model: z.string().nullable().optional(), effort: z.string().nullable().optional(), projects: z.array(z.string()).optional(),
+  avatar_url: z.string().nullable().optional(),
+});
+export const BotChat = z.object({ text: z.string().min(1) });
+export const AutomationCreate = z.object({
+  title: z.string().trim().min(1), prompt: z.string().min(1), schedule: z.string().trim().min(1), notify: NotifyMode.optional(),
+  enabled: z.boolean().optional(),
+});
+export const AutomationPatch = z.object({
+  title: z.string().trim().min(1).optional(), prompt: z.string().min(1).optional(), schedule: z.string().trim().min(1).optional(),
+  notify: NotifyMode.optional(), enabled: z.boolean().optional(),
+});
+export const RunDone = z.object({ summary: z.string(), notify: z.boolean(), ok: z.boolean().default(true) });
+export const NotificationCreate = z.object({
+  title: z.string().min(1), body: z.string().default(""), bot: z.string().optional(), link: z.string().optional(),
+});
+export const PushSubscribe = z.object({ endpoint: z.string().url(), keys: z.object({ p256dh: z.string(), auth: z.string() }) });
 export const MemorySupersede = z.object({ title: z.string().min(1), body: z.string(), kind: MemoryKind.optional() });
 export const SpawnRequest = z.object({
   card_id: z.string().optional(), parent_node_id: z.string().optional(), project: z.string().nullable().optional(), role: z.string().min(1),
@@ -175,6 +262,14 @@ export type OutlineItem = z.infer<typeof OutlineItem>;
 export type NodeAction = z.infer<typeof NodeAction>;
 export type Memory = z.infer<typeof Memory>;
 export type SearchResult = z.infer<typeof SearchResult>;
+export type BotKind = z.infer<typeof BotKind>;
+export type NotifyMode = z.infer<typeof NotifyMode>;
+export type RunStatus = z.infer<typeof RunStatus>;
+export type NotificationKind = z.infer<typeof NotificationKind>;
+export type Bot = z.infer<typeof Bot>;
+export type Automation = z.infer<typeof Automation>;
+export type Run = z.infer<typeof Run>;
+export type Notification = z.infer<typeof Notification>;
 export type SseEventType = z.infer<typeof SseEventType>;
 export type SseEvent = z.infer<typeof SseEvent>;
 export type ArtifactBridgeMessage = z.infer<typeof ArtifactBridgeMessage>;
