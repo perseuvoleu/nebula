@@ -9,13 +9,15 @@ import { UsageNavbar } from "@/components/UsageNavbar";
 
 const TABS: { tab: Tab; label: string; key: string; href: string }[] = [
   { tab: "home", label: "⌂ HOME", key: "1", href: "/" },
-  { tab: "code", label: "CODE", key: "2", href: "/code" },
-  { tab: "rag", label: "RAG", key: "3", href: "/rag" },
-  { tab: "decisions", label: "DECISIONS", key: "4", href: "/decisions" },
+  { tab: "features", label: "◆ FEATURES", key: "2", href: "/features" },
+  { tab: "code", label: "CODE", key: "3", href: "/code" },
+  { tab: "rag", label: "RAG", key: "4", href: "/rag" },
+  { tab: "decisions", label: "DECISIONS", key: "5", href: "/decisions" },
 ];
 
 const CHIP: Record<Tab, { label: string; className: string }> = {
   home: { label: "HOME", className: "bg-primary" },
+  features: { label: "FEATURES", className: "bg-warn" },
   code: { label: "CODE", className: "bg-ok" },
   rag: { label: "RAG", className: "bg-info" },
   decisions: { label: "DECISIONS", className: "bg-special" },
@@ -209,11 +211,11 @@ export function TabBar({ tab, onKanban = false, counts, totalCount, projectScope
             </a>
           );
         })}
-        <a href="/board" aria-current={onKanban ? "page" : undefined} aria-keyshortcuts="5 b"
+        <a href="/board" aria-current={onKanban ? "page" : undefined} aria-keyshortcuts="6 b"
           onClick={(e) => { if (plain(e)) { e.preventDefault(); onBoard(); } }}
           className={cn("inline-flex items-center gap-1 rounded-xs px-2 py-0.5 tracking-[0.04em] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
             onKanban ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
-          <span>BOARD</span><span className={cn("text-[9px]", onKanban ? "text-primary" : "text-dim")}>5</span>
+          <span>BOARD</span><span className={cn("text-[9px]", onKanban ? "text-primary" : "text-dim")}>6</span>
         </a>
       </nav>
       {counts && (

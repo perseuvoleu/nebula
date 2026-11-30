@@ -13,11 +13,13 @@ import { OpenCodeDialog, OpenCodeToast } from "@/components/board/CardActions";
 import { StatusDot } from "@/components/ui/status-dot";
 import { KeysHelp, ModeLine, TabBar } from "./AppFrame";
 import { CommandPalette } from "./CommandPalette";
+import { FeaturesTab } from "./FeaturesTab";
 import { HomePage } from "./HomePage";
 import { SearchMemoryView } from "@/components/v2/SearchMemoryView";
 
 const TAB_ROUTE: Record<Tab, Selection> = {
   home: { project: null, session: null, all: false, view: "home", card: null },
+  features: { project: null, session: null, all: false, view: "features" },
   code: { project: null, session: null, all: false },
   rag: { project: null, session: null, all: false, view: "rag" },
   decisions: { project: null, session: null, all: false, view: "decisions" },
@@ -26,9 +28,10 @@ const BOARD: Selection = { project: null, session: null, all: false, board: { pr
 
 const HINTS: Record<Tab, [string, string][]> = {
   home: [["i", "reply"], ["c", "code"], ["⏎", "open"], ["v", "artifacts"], ["a", "approve"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
-  code: [["1", "home"], ["3", "rag"], ["4", "decisions"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
-  rag: [["1", "home"], ["2", "code"], ["4", "decisions"], ["0", "all"]],
-  decisions: [["1", "home"], ["2", "code"], ["3", "rag"], ["0", "all"], ["?", "keys"]],
+  features: [["1", "home"], ["3", "code"], ["4", "rag"], ["5", "decisions"], ["6", "board"], ["?", "keys"]],
+  code: [["1", "home"], ["2", "features"], ["4", "rag"], ["5", "decisions"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
+  rag: [["1", "home"], ["2", "features"], ["3", "code"], ["5", "decisions"], ["0", "all"]],
+  decisions: [["1", "home"], ["2", "features"], ["3", "code"], ["4", "rag"], ["0", "all"], ["?", "keys"]],
 };
 
 function DecisionsTab({ workspace, board, cards, projectScope }: {
@@ -241,7 +244,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     if (TAB_KEYS[key]) { goTab(TAB_KEYS[key]); return true; }
     if (key === "0") { setScope(null); return true; }
     if (key === "?") { setHelp(true); return true; }
-    if (key === "b" || key === "5") { navigate(BOARD); return true; }
+    if (key === "b" || key === "6") { navigate(BOARD); return true; }
     if (key === "c") { goTab(tab === "code" ? "home" : "code"); return true; }
     if (tab !== "home") return false;
     if (key === "j" || key === "k" || key === "ArrowDown" || key === "ArrowUp") {
@@ -302,6 +305,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
                 stage={stage} onStage={setStage} picked={picked} onPick={setPicked} universalTrigger={universalTrigger} closeTrigger={closeTrigger}
                 onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
             )}
+            {tab === "features" && <FeaturesTab projectScope={projectScope} projects={workspace.projects} />}
             {tab === "code" && code}
             {tab === "rag" && <RagTab projectScope={projectScope} />}
             {tab === "decisions" && <DecisionsTab workspace={workspace} board={board} cards={board?.cards ?? []} projectScope={projectScope} />}

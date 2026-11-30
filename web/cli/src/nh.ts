@@ -219,6 +219,44 @@ const commands: Record<string, Handler> = {
 
   "card move": (p) => api("PATCH", "/api/v1/cards/" + encodeURIComponent(cardId({}, needPos(p, 0, "card"))), { stage: needPos(p, 1, "stage") }),
 
+  "card update": (p, f) => api("PATCH", "/api/v1/cards/" + encodeURIComponent(cardId(f, p[0])), {
+    title: str(f, "title"),
+    summary: str(f, "summary"),
+    stage: str(f, "stage"),
+    project: str(f, "project"),
+  }),
+
+  "grill publish": async (_p, f) => {
+    const title = need(f, "title");
+    const summary = need(f, "summary");
+    const proj = str(f, "project") ?? (f.global ? undefined : gitCtx().project);
+    const existingCard = str(f, "card") ?? env("NEBULA_CARD_ID");
+    const ensured = existingCard
+      ? { card: await api("PATCH", "/api/v1/cards/" + encodeURIComponent(existingCard.replace(/^#/, "")), { title, summary, stage: str(f, "stage") ?? "next" }), created: false }
+      : await api("POST", "/api/v1/cards/ensure", { project: proj, title, created_by: createdBy() });
+    const cId = ensured.card.id;
+    if (!existingCard) {
+      await api("PATCH", "/api/v1/cards/" + encodeURIComponent(cId), { summary, stage: str(f, "stage") ?? "next" });
+    }
+    const mdFile = str(f, "md");
+    const htmlFile = str(f, "html");
+    const body_md = mdFile ? await readText(mdFile) : summary;
+    let grillNode: any;
+    if (htmlFile) {
+      const up = await upload(htmlFile, {
+        card_id: cId, kind: "recap", title: `Grill · ${title}`, summary,
+        entry: statSync(resolve(htmlFile)).isDirectory() ? (str(f, "entry") ?? "index.html") : basename(htmlFile),
+      });
+      grillNode = await api("PATCH", "/api/v1/nodes/" + encodeURIComponent(up.node.id), { body_md, status: "done" });
+    } else {
+      grillNode = await api("POST", "/api/v1/cards/" + encodeURIComponent(cId) + "/nodes", {
+        kind: "plan", title: `Grill · ${title}`, summary, status: "done", body_md, created_by: createdBy(),
+      });
+    }
+    const baseUrl = (env("NH_PUBLIC_URL") ?? "https://code.possu.dev").replace(/\/$/, "");
+    return { card: ensured.card, node: grillNode, url: `${baseUrl}/features?card=${encodeURIComponent(cId)}` };
+  },
+
   "tree": (p, f) => api("GET", "/api/v1/cards/" + encodeURIComponent(cardId(f, p[0])) + "/tree"),
 
   "node add": async (_p, f) => {
