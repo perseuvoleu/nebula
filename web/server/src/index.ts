@@ -282,7 +282,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 if (import.meta.main) {
   const store = new Store(openDb());
   const storage = createStorage();
-  const staticDir = process.env.NH_STATIC_DIR ?? resolve(import.meta.dir, "../../app/dist");
+  const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
   const app = createApp(store, storage, { token: process.env.NH_API_TOKEN || undefined, staticDir });
   const port = Number(process.env.NH_PORT ?? 4310);
   Bun.serve({ port, hostname: process.env.NH_HOST ?? "127.0.0.1", fetch: app.fetch, idleTimeout: 0 });
