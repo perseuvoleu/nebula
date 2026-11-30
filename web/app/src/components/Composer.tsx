@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowUpIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
@@ -8,7 +8,7 @@ export const MAX_MESSAGE = 16000;
 // keep Enter as newline and rely on the explicit send button. IME composition never sends.
 const coarse = () => window.matchMedia("(pointer: coarse)").matches;
 
-export function Composer({ draft, onDraft, onSend, disabled, busy, placeholder, autoFocus }: {
+export function Composer({ draft, onDraft, onSend, disabled, busy, placeholder, autoFocus, accessory }: {
   draft: string;
   onDraft: (value: string) => void;
   onSend: (text: string) => void;
@@ -16,6 +16,7 @@ export function Composer({ draft, onDraft, onSend, disabled, busy, placeholder, 
   busy?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
+  accessory?: ReactNode;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [touch] = useState(coarse);
@@ -38,10 +39,11 @@ export function Composer({ draft, onDraft, onSend, disabled, busy, placeholder, 
 
   return (
     <form
-      className="flex items-end gap-2 border-t bg-bg0 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="flex flex-wrap items-end gap-2 border-t bg-bg0 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
       onSubmit={(event) => { event.preventDefault(); submit(); }}
       aria-label="Trimite un mesaj agentului"
     >
+      {accessory}
       <label className="sr-only" htmlFor="composer">Mesaj către agent</label>
       <textarea
         id="composer"

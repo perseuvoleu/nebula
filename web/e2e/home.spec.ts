@@ -1,5 +1,7 @@
 import { expect, type Page } from "@playwright/test";
-import { test, changeBoard, login, noHorizontalOverflow, sends, shot, TOKEN } from "./helpers";
+import fs from "node:fs";
+import path from "node:path";
+import { test, changeBoard, login, noHorizontalOverflow, readAgents, sends, setStatus, shot, STATE, TOKEN, writeAgents } from "./helpers";
 
 const CARD12 = "01JD0000000000000000000012";
 const WORKER = "01JF0000000000000000000002";
@@ -123,7 +125,7 @@ test("open in code from HOME: a session this gateway lists opens in CODE, shows 
   await page.route("**/api/cards/77", (route) => route.fulfill({ json: { ...card, sessions: [session], artifacts: [], log: [] } }));
   await login(page, "/");
   const pane = page.getByRole("region", { name: "Card #77" });
-  await expect(pane).toContainText("Da — am adăugat `test_expired_token` și trece.");
+  await expect(pane.locator("code", { hasText: "test_expired_token" })).toBeVisible();
   await pane.getByRole("button", { name: /deschide în cod/ }).click();
   await expect(page).toHaveURL(/\/p\/alpha\/s\/pi-1$/);
   const composer = page.getByLabel("Mesaj către agent");
@@ -221,7 +223,7 @@ test("held a (repeat keydown) is ignored and does not approve", async ({ page })
   expect(sends().filter((s) => s.approve)).toHaveLength(0);
 });
 
-test("inline reply on HOME focuses with i, sends to gateway-listed session, clears input and refreshes latest", async ({ page }) => {
+test("HOME replies to a gateway-listed session through the CODE composer: i focuses it, Send delivers, and the message joins the conversation", async ({ page }) => {
   const host = await (await page.request.get("/api/projects", { headers: { Authorization: `Bearer ${TOKEN}` } })).json().then((d) => d.host as string);
   const card = { id: "01JD0000000000000000000079", number: 79, ref: "#79", title: "Inline reply card", stage: "doing", project: "alpha", proposed: false, archived: false,
     created_by: { host, agent: null, name: "you" }, checkout: { host, branch: "main", path: "/srv/alpha", worktree: false }, blocked_by: [], cleared_blockers: [], created_at: 1, updated_at: 1 };
@@ -231,7 +233,7 @@ test("inline reply on HOME focuses with i, sends to gateway-listed session, clea
   await page.route("**/api/cards/79", (route) => route.fulfill({ json: { ...card, sessions: [session], artifacts: [], log: [] } }));
   await login(page, "/");
   const pane = page.getByRole("region", { name: "Card #79" });
-  const input = pane.getByPlaceholder("Răspunde lui Refactor auth… (i)");
+  const input = pane.getByLabel("Mesaj către agent");
   await expect(input).toBeVisible();
   await page.locator("body").press("i");
   await expect(input).toBeFocused();
@@ -241,9 +243,9 @@ test("inline reply on HOME focuses with i, sends to gateway-listed session, clea
   await pane.getByRole("button", { name: "Trimite" }).click();
   await expect.poll(() => sends().slice(before).some((s) => s.text === "Salut direct din HOME")).toBe(true);
   await expect(input).toHaveValue("");
-  const chat = pane.getByRole("region", { name: "Chat" });
-  await expect(chat).toContainText("Salut direct din HOME");
-  await expect(chat).toContainText("Da — am adăugat");
+  const log = pane.getByRole("log");
+  await expect(log).toContainText("Salut direct din HOME");
+  await expect(log).toContainText("Da — am adăugat");
 });
 
 test("project scope via PROIECTE and topbar picker filters HOME, persists across DECISIONS/RAG/CODE, and resets via × or 0", async ({ page }) => {
@@ -311,7 +313,7 @@ test("a card with no session starts one from HOME's chat: i focuses, Enter sends
   await input.press("Enter");
   await expect.poll(() => sends().find((s) => s.new && s.text === "Verifică rollout-ul")).toMatchObject({ kind: "claude", card: "01JD0000000000000000000090" });
   await expect(pane.getByRole("list", { name: "Lanț de sesiuni" }).getByRole("button")).toHaveCount(1);
-  await expect(pane.getByRole("textbox", { name: /^Răspunde lui Mobile / })).toBeVisible();
+  await expect(pane.getByLabel("Mesaj către agent")).toBeVisible();
   expect(page.url()).not.toMatch(/\/p\//);
 });
 
@@ -354,4 +356,45 @@ test("HOME chat shows the user message instantly on the right and an agent loade
   expect(userBox!.x).toBeGreaterThan(loaderBox!.x);
   release();
   await expect(pane.getByRole("list", { name: "Lanț de sesiuni" }).getByRole("button")).toHaveCount(1);
+});
+
+test("a HOME card's Claude session switches model next to the composer once its turn ends, and keeps its conversation", async ({ page }) => {
+  const host = await (await page.request.get("/api/projects", { headers: { Authorization: `Bearer ${TOKEN}` } })).json().then((d) => d.host as string);
+  const sid = "eeeeeeee-5555-4555-8555-eeeeeeeeeeee";
+  const rows = readAgents();
+  rows.find((row) => row.id === "claude-1")!.session_id = sid;
+  writeAgents(rows);
+  const directory = path.join(STATE, "claude", "projects", "-srv-alpha-wt");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, `${sid}.jsonl`), [
+    { type: "user", uuid: "u1", parentUuid: null, sessionId: sid, cwd: "/srv/alpha-wt", timestamp: "2026-11-30T10:00:00Z", message: { role: "user", content: "Verifică homepage-ul" } },
+    { type: "assistant", uuid: "a1", parentUuid: "u1", sessionId: sid, cwd: "/srv/alpha-wt", timestamp: "2026-11-30T10:00:05Z",
+      message: { role: "assistant", content: [{ type: "text", text: "Homepage-ul are **două** probleme de layout." }] } },
+  ].map((e) => JSON.stringify(e) + "\n").join(""));
+  const card = { id: "01JD0000000000000000000080", number: 80, ref: "#80", title: "Homepage check", stage: "doing", project: "alpha", proposed: false, archived: false,
+    created_by: { host, agent: null, name: "you" }, checkout: { host, branch: "feature/homepage", path: "/srv/alpha-wt", worktree: true }, blocked_by: [], cleared_blockers: [], created_at: 1, updated_at: 1 };
+  const session = { host, id: "claude-1", name: "Claude pe feature", role: "worker", kind: "claude", status: "running", status_changed_at: 1, writer: true, alive: true, stale: false };
+  const board = { version: "B.1", board: { cards: [card], hosts: [], needs_you: [], away: { finished: [], needs_you: [], decisions: [] } }, next: null };
+  await page.route("**/api/board?*", (route) => route.fulfill({ json: board }));
+  await page.route("**/api/board", (route) => route.fulfill({ json: board }));
+  await page.route("**/api/cards/80", (route) => route.fulfill({ json: { ...card, sessions: [session], artifacts: [], log: [] } }));
+  await login(page, "/");
+  const pane = page.getByRole("region", { name: "Card #80" });
+  await expect(pane.locator("strong", { hasText: "două" })).toBeVisible();
+  const model = pane.getByRole("combobox", { name: "Model" });
+  await expect(model).toBeDisabled();
+  await expect(model).toHaveAttribute("title", "se poate schimba când termină");
+  setStatus("claude-1", "finished");
+  await expect(model).toBeEnabled();
+  await model.selectOption("sonnet");
+  await expect.poll(() => sends().find((s) => s.restart)).toMatchObject({ restart: "Claude pe feature", model: "sonnet" });
+  await expect(model).toHaveValue("sonnet");
+  await expect(pane.locator("strong", { hasText: "două" })).toBeVisible();
+  await expect(pane).toContainText("Verifică homepage-ul");
+  await shot(page, "home-conversation");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: /Homepage check/ }).click();
+  await expect(model).toBeVisible();
+  await noHorizontalOverflow(page);
+  await shot(page, "home-conversation-390");
 });

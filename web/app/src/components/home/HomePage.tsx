@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeftIcon } from "lucide-react";
-import { api, attemptId, describeError } from "@/lib/api";
+import { api, describeError } from "@/lib/api";
 import { compactAge } from "@/lib/activity-age";
 import { cardAction, ulid } from "@/lib/board-actions";
 import { type Artifact, type Card, type CardSession, type CardShow, type NeedsYou, STAGES, STAGE_LABEL, type Stage, type Workspace, firstWait, openTarget, projectName, sessionProject } from "@/lib/board";
 import { type Decision, useHomeSessions } from "@/lib/board-reads";
-import { type ChatLine, type HomeBoard, type HomeProject, STAGE_LETTER, STAGE_TEXT, chatThread, refHost } from "@/lib/home";
+import { useConversation } from "@/lib/conversation";
+import { type HomeBoard, type HomeProject, STAGE_LETTER, STAGE_TEXT, refHost } from "@/lib/home";
 import { sessionDot, statusLabel } from "@/lib/status";
-import type { ConversationResponse, NewResponse, SendResponse, Worktree } from "@/lib/types";
+import type { NewResponse, Worktree } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { MAX_MESSAGE } from "@/components/Composer";
+import { ConversationView } from "@/components/ConversationView";
 import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ArtifactItem } from "@/components/board/CardArtifacts";
@@ -137,21 +139,6 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   );
 }
 
-/** The last text turns of a session this gateway lists; null when it lists none or shows only a terminal. */
-function useThread(project: string | null, session: CardSession | null, version: unknown, refreshTick: number): ChatLine[] | null {
-  const key = project && session ? `${project}/${session.id}` : null;
-  const [thread, setThread] = useState<{ key: string; lines: ChatLine[] } | null>(null);
-  useEffect(() => {
-    if (!key || !project || !session) return;
-    const abort = new AbortController();
-    api<ConversationResponse>("conversation", { project, id: session.id, limit: "30" }, undefined, { signal: abort.signal })
-      .then((data) => setThread({ key, lines: "snapshot" in data ? chatThread(data.snapshot.messages) : [] }))
-      .catch(() => { if (!abort.signal.aborted) setThread({ key, lines: [] }); });
-    return () => abort.abort();
-  }, [key, project, session, version, refreshTick]);
-  return thread?.key === key ? thread.lines : null;
-}
-
 function CardChat({ label, placeholder, disabled = false, send }: { label: string; placeholder: string; disabled?: boolean; send: (text: string) => Promise<void> }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -239,7 +226,7 @@ function ArtifactDialog({ artifact, onClose }: { artifact: Artifact | null; onCl
   );
 }
 
-export function CardPane({ card, show, home, workspace, decisions, picked, onPick, onApprove, onOpenCode, onRefresh, onBack, version }: {
+export function CardPane({ card, show, home, workspace, decisions, picked, onPick, onApprove, onOpenCode, onRefresh, onBack }: {
   card: Card;
   show: CardShow | null;
   home: HomeBoard;
@@ -251,7 +238,6 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   onOpenCode: (card: Card, sessions: CardSession[] | null, session?: CardSession | null) => void;
   onRefresh: () => void;
   onBack?: () => void;
-  version: unknown;
 }) {
   const sessions = show?.sessions ?? [];
   const wait = firstWait(home.waiting.filter((w) => w.card === card.id));
@@ -263,23 +249,12 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
   const project = session
     ? (card.project ? sessionProject(card.project, session.host, workspace) : homeSessions.get(`${session.host}/${session.id}`) ?? null)
     : null;
-  const [refreshTick, setRefreshTick] = useState(0);
   const [pendingMsgs, setPendingMsgs] = useState<{ id: string; text: string; state: "sending" | "sent" }[]>([]);
-  const thread = useThread(project, session, version, refreshTick);
+  const live = show && session && project ? { project, id: session.id } : null;
+  const { state, controller } = useConversation(live?.project ?? null, live?.id ?? null);
   const startProject = card.project
     ? sessionProject(card.project, card.checkout?.host ?? workspace.host, workspace) ?? sessionProject(card.project, workspace.host, workspace)
     : null;
-  const visiblePending = pendingMsgs.filter((p) => {
-    const norm = p.text.trim();
-    return !(thread ?? []).some((line) => line.role === "user" && line.text.trim() === norm);
-  });
-  const agentWorking = visiblePending.length > 0 || (session?.status === "running" && !wait);
-  useEffect(() => {
-    if (!project || !session) return;
-    if (visiblePending.length === 0 && session.status !== "running") return;
-    const timer = window.setInterval(() => setRefreshTick((n) => n + 1), 1500);
-    return () => window.clearInterval(timer);
-  }, [project, session, visiblePending.length]);
   const [openArt, setOpenArt] = useState<Artifact | null>(null);
   const artifacts = (show?.artifacts ?? []).filter((a) => a.kind !== "decision");
   const now = Date.now();
@@ -332,8 +307,8 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
           ))}
         </ol>
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {(session || visiblePending.length > 0) && (
+      <div className={cn("min-h-0 overflow-y-auto", live ? "max-h-[40%] shrink-0" : "flex-1")}>
+        {!live && (session || pendingMsgs.length > 0) && (
           <section aria-label="Chat" className="max-w-[820px] px-2.5 py-2">
             {session && (
               <div className="mb-1.5 flex items-center gap-1.5 text-[10px] text-dim">
@@ -343,22 +318,7 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
             )}
             {session && !project && <p className="mb-1.5 text-dim">Mesajele sesiunii se văd în CODE, pe laptopul ei.</p>}
             <ol className="flex flex-col gap-1.5">
-              {thread?.map((line) => {
-                const isUser = line.role === "user";
-                return (
-                  <li key={line.id} data-role={line.role}
-                    className={cn(
-                      "max-w-[85%] rounded-sm border px-2.5 py-1.5",
-                      isUser ? "self-end border-primary/40 bg-sel2" : "self-start border-edge bg-bg1",
-                    )}>
-                    <div className={cn("mb-0.5 text-[10px]", isUser ? "text-right text-primary/80" : "text-dim")}>
-                      {isUser ? "tu" : (session?.name ?? "agent")}{line.at && ` · ${compactAge(Date.parse(line.at), now)}`}
-                    </div>
-                    <p className="leading-[1.45] break-words whitespace-pre-wrap text-foreground">{line.text}</p>
-                  </li>
-                );
-              })}
-              {visiblePending.map((p) => (
+              {pendingMsgs.map((p) => (
                 <li key={p.id} data-role="user" data-pending=""
                   className="max-w-[85%] self-end rounded-sm border border-primary/40 bg-sel2 px-2.5 py-1.5">
                   <div className="mb-0.5 text-right text-[10px] text-primary/80">
@@ -367,7 +327,7 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
                   <p className="leading-[1.45] break-words whitespace-pre-wrap text-foreground">{p.text}</p>
                 </li>
               ))}
-              {agentWorking && (
+              {pendingMsgs.length > 0 && (
                 <li role="status" aria-live="polite" data-role="assistant-loader"
                   className="max-w-[85%] self-start rounded-sm border border-edge bg-bg1 px-2.5 py-1.5 text-muted-foreground">
                   <div className="flex items-center gap-1.5 text-[10.5px]">
@@ -437,12 +397,10 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
       </div>
       {!show ? (
         <CardChat key="loading" label="Mesaj" placeholder="Se încarcă…" disabled send={async () => {}} />
-      ) : session && project ? (
-        <CardChat key={`${project}/${session.id}`} label={`Răspunde lui ${session.name}`} placeholder={`Răspunde lui ${session.name}… (i)`}
-          send={(text) => sendWithOptimistic(text, async () => {
-            await api<SendResponse>("send", {}, { project, id: session.id, text, attempt: attemptId() });
-            setRefreshTick((n) => n + 1);
-          })} />
+      ) : live ? (
+        <div className="flex min-h-0 flex-1 flex-col border-t font-sans text-base leading-normal">
+          {state && controller && <ConversationView key={`${controller.project}/${controller.sessionId}`} project={controller.project} row={null} state={state} controller={controller} chrome={null} />}
+        </div>
       ) : !session && startProject ? (
         <CardChat key={`start/${startProject}`} label={`Pornește o sesiune pe ${card.ref}`} placeholder={`Scrie primul mesaj, pornește o sesiune în ${startProject}… (i)`}
           send={(text) => sendWithOptimistic(text, async () => {
@@ -504,7 +462,7 @@ function DecisionsRail({ card, cards, decisions, workspace, onDecisions, onSelec
   );
 }
 
-export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions, version }: {
+export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -528,14 +486,13 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   onOpenCode: (card: Card, sessions: CardSession[] | null, session?: CardSession | null) => void;
   onRefresh: () => void;
   onDecisions: () => void;
-  version: unknown;
 }) {
   if (!loaded) return (
     <p role={stale ? "alert" : undefined} aria-busy={!stale} className="p-4 font-mono text-dim">{stale ? "Board-ul nu poate fi citit acum." : "Se încarcă…"}</p>
   );
   const pane = card ? (
     <CardPane key={card.id} card={card} show={show?.id === card.id ? show : null} home={home} workspace={workspace} decisions={decisions}
-      picked={picked} onPick={onPick} onApprove={onApprove} onOpenCode={onOpenCode} onRefresh={onRefresh} onBack={phone ? onBack : undefined} version={version} />
+      picked={picked} onPick={onPick} onApprove={onApprove} onOpenCode={onOpenCode} onRefresh={onRefresh} onBack={phone ? onBack : undefined} />
   ) : null;
   const missing = missingCard ? (
     <section aria-label="Card negăsit" className="flex min-h-0 flex-1 flex-col p-4">

@@ -16,6 +16,14 @@ export interface SessionRow {
   status_changed_at?: number;
 }
 
+/** `GET/POST /api/sessions/model`: the session's launch settings and what its kind accepts. */
+export interface ModelRow {
+  model: string | null;
+  effort: string | null;
+  model_choices: string[];
+  effort_choices: string[];
+}
+
 export interface Worktree {
   id?: string; // Older CLIs cannot safely delete checkouts.
   path: string;

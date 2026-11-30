@@ -4,13 +4,14 @@ import { ArrowLeftIcon, ExternalLinkIcon, RefreshCwIcon, TerminalIcon } from "lu
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation";
 import { Button } from "@/components/ui/button";
+import { api, describeError } from "@/lib/api";
 import type { Attempt, ConversationController, ConversationState } from "@/lib/conversation";
 import { draftKey, getDraft, setDraft } from "@/lib/drafts";
 import { echoWatch } from "@/lib/echo";
 import { formatTime, kindLabel, sessionDot, statusLabel } from "@/lib/status";
 import { StatusDot } from "@/components/ui/status-dot";
 import { BranchTag } from "@/components/ui/tags";
-import type { SessionRow } from "@/lib/types";
+import type { ModelRow, SessionRow } from "@/lib/types";
 import { Composer } from "./Composer";
 import { MessageItem } from "./MessageItem";
 import { TerminalKeys } from "./TerminalKeys";
@@ -100,13 +101,55 @@ function ConnectionLine({ state }: { state: ConversationState }) {
   );
 }
 
-export function ConversationView({ project, previewUrl, row, state, controller, onBack, showBack, sessions, unseen, onSelect, showProjects }: {
-  project: string;
+const modelRow = (row: ModelRow): ModelRow => ({ ...row, model_choices: row.model_choices ?? [], effort_choices: row.effort_choices ?? [] });
+
+function ModelSelect({ project, session, running }: { project: string; session: string; running: boolean }) {
+  const [row, setRow] = useState<ModelRow | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const abort = new AbortController();
+    api<ModelRow>("sessions/model", { project, id: session }, undefined, { signal: abort.signal }).then((r) => setRow(modelRow(r)), () => {});
+    return () => abort.abort();
+  }, [project, session]);
+  if (!row || (row.model_choices.length === 0 && row.effort_choices.length === 0)) return null;
+  const change = async (patch: { model: string } | { effort: string }) => {
+    setSaving(true);
+    setError(null);
+    try {
+      setRow(modelRow(await api<ModelRow>("sessions/model", {}, { project, id: session, ...patch }, { timeoutMs: 40000 })));
+    } catch (failure) {
+      setError(describeError(failure));
+    } finally {
+      setSaving(false);
+    }
+  };
+  const title = running ? "se poate schimba când termină" : undefined;
+  const cls = "field h-7 max-w-40 px-1.5 font-mono text-[11px] disabled:opacity-60";
+  return (
+    <div className="flex min-w-0 basis-full items-center gap-2 font-mono text-[11px] text-muted-foreground">
+      {row.model_choices.length > 0 && (
+        <select aria-label="Model" title={title} value={row.model ?? "default"} disabled={running || saving}
+          onChange={(e) => void change({ model: e.target.value })} className={cls}>
+          {row.model_choices.map((m) => <option key={m} value={m}>{m === "default" ? "model implicit" : m}</option>)}
+        </select>
+      )}
+      {row.effort_choices.length > 0 && (
+        <select aria-label="Efort" title={title} value={row.effort ?? "default"} disabled={running || saving}
+          onChange={(e) => void change({ effort: e.target.value })} className={cls}>
+          {row.effort_choices.map((m) => <option key={m} value={m}>{m === "default" ? "efort implicit" : `efort ${m}`}</option>)}
+        </select>
+      )}
+      {saving && <span role="status">Repornește sesiunea…</span>}
+      {error && <span role="alert" className="min-w-0 truncate text-err">{error}</span>}
+    </div>
+  );
+}
+
+/** Header and session tabs, as CODE shows them; HOME's card pane passes none. */
+type Chrome = {
   /** Running preview published for this session’s project, or null when unavailable. */
   previewUrl: string | null;
-  row: SessionRow | null;
-  state: ConversationState;
-  controller: ConversationController;
   onBack: () => void;
   showBack: boolean;
   sessions: SessionRow[];
@@ -114,6 +157,14 @@ export function ConversationView({ project, previewUrl, row, state, controller, 
   /** Label tabs with their source project in the aggregate view. */
   showProjects: boolean;
   onSelect: (row: SessionRow) => void;
+};
+
+export function ConversationView({ project, row, state, controller, chrome }: {
+  project: string;
+  row: SessionRow | null;
+  state: ConversationState;
+  controller: ConversationController;
+  chrome: Chrome | null;
 }) {
   const session = state.session ?? row;
   const sessionId = controller.sessionId;
@@ -146,10 +197,11 @@ export function ConversationView({ project, previewUrl, row, state, controller, 
   )), [state.messages, project, sessionId]);
 
   return (
-    <section id="conversation-panel" role="tabpanel" className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label={`Conversație: ${title}`}>
+    <section id="conversation-panel" role={chrome ? "tabpanel" : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label={`Conversație: ${title}`}>
+      {chrome && (<>
       <header className="flex min-h-14 items-center gap-2 border-b bg-bg0 px-2 sm:px-4">
-        {showBack && (
-          <Button type="button" variant="ghost" size="icon-lg" aria-label="Înapoi la sesiuni" onClick={onBack} className="size-11">
+        {chrome.showBack && (
+          <Button type="button" variant="ghost" size="icon-lg" aria-label="Înapoi la sesiuni" onClick={chrome.onBack} className="size-11">
             <ArrowLeftIcon aria-hidden className="size-5" />
           </Button>
         )}
@@ -165,9 +217,9 @@ export function ConversationView({ project, previewUrl, row, state, controller, 
             </p>
           )}
         </div>
-        {previewUrl && (
+        {chrome.previewUrl && (
           <Button asChild variant="outline" size="icon-lg" className="size-11">
-            <a href={previewUrl} target="_blank" rel="noopener noreferrer" aria-label="Deschide preview-ul sesiunii" title={previewUrl}>
+            <a href={chrome.previewUrl} target="_blank" rel="noopener noreferrer" aria-label="Deschide preview-ul sesiunii" title={chrome.previewUrl}>
               <ExternalLinkIcon aria-hidden className="size-5" />
             </a>
           </Button>
@@ -179,7 +231,8 @@ export function ConversationView({ project, previewUrl, row, state, controller, 
           </Button>
         )}
       </header>
-      <SessionTabs sessions={sessions} selected={sessionKey({ project, id: sessionId })} showProjects={showProjects} unseen={unseen} onSelect={onSelect} />
+      <SessionTabs sessions={chrome.sessions} selected={sessionKey({ project, id: sessionId })} showProjects={chrome.showProjects} unseen={chrome.unseen} onSelect={chrome.onSelect} />
+      </>)}
 
       {state.phase === "loading" && (
         <div className="flex-1 space-y-4 px-4 py-6" aria-busy="true" aria-label="Se încarcă conversația">
@@ -234,7 +287,8 @@ export function ConversationView({ project, previewUrl, row, state, controller, 
           <ConnectionLine state={state} />
           {state.capabilities?.terminal && <TerminalKeys project={project} session={sessionId} />}
           <Composer draft={draft} onDraft={onDraft} onSend={(text) => void send(text)} busy={sending}
-            disabled={!state.capabilities?.send || state.connection === "offline"} autoFocus={!showBack} />
+            disabled={!state.capabilities?.send || state.connection === "offline"} autoFocus={chrome !== null && !chrome.showBack}
+            accessory={<ModelSelect project={project} session={sessionId} running={session?.status === "running"} />} />
         </>
       )}
     </section>

@@ -17,6 +17,8 @@ from pathlib import Path
 
 STATE = Path(os.environ["FAKE_NEBULA_STATE"])
 DECISION_PAGE = 2
+CHOICES = {"claude": (["default", "fable", "opus", "sonnet", "haiku"], ["default", "low", "medium", "high", "xhigh", "max"]),
+           "pi": (["default", "gpt-5.5"], ["default", "low", "high"])}
 
 
 def load(name):
@@ -210,7 +212,21 @@ def main(argv):
         if len(hits) != 1:
             print("no such session", file=sys.stderr)
             return 1
-        print(json.dumps(hits[0]))  # includes session_id, like `agent show` on this branch
+        models, efforts = CHOICES.get(hits[0]["kind"], ([], []))
+        print(json.dumps({"model": None, "effort": None, **hits[0], "model_choices": models, "effort_choices": efforts}))
+    elif command == ("agent", "restart"):
+        name = positionals(argv[2:])[0]
+        agent = next(a for a in agents if a["project"] == project and a["name"] == name and not a["archived"])
+        if agent["status"] == "running":
+            print(f"{name} is running — switch its model once the turn finishes", file=sys.stderr)
+            return 1
+        for key in ("model", "effort"):
+            value = arg(f"--{key}", options(argv))
+            if value is not None:
+                agent[key] = None if value == "default" else value
+        save("agents.json", agents)
+        with open(STATE / "sends.log", "a") as handle:
+            handle.write(json.dumps({"restart": name, "model": arg("--model", options(argv)), "effort": arg("--effort", options(argv))}) + "\n")
     elif command == ("agent", "read"):
         name = positionals(argv[2:])[0]
         count = int((STATE / "output-lines").read_text()) if (STATE / "output-lines").exists() else 40

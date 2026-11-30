@@ -298,7 +298,8 @@ function Shell({ workspace, route }: { workspace: Workspace; route: ReturnType<t
 
   const closeServerless = () => navigate({ ...listOrigin, session: null });
   const conversation = selection.serverless ? <ServerlessRuns onBack={desktop ? undefined : closeServerless} /> : sessionId && controller && state ? (
-    <ConversationView key={`${project}/${sessionId}`} project={project} previewUrl={previewUrl} row={row} state={state} controller={controller} sessions={orderedRows} unseen={unseenFinished} onSelect={select} showProjects={selection.all} showBack={!desktop} onBack={() => navigate({ project, session: null, all: selection.all })} />
+    <ConversationView key={`${project}/${sessionId}`} project={project} row={row} state={state} controller={controller}
+      chrome={{ previewUrl, sessions: orderedRows, unseen: unseenFinished, onSelect: select, showProjects: selection.all, showBack: !desktop, onBack: () => navigate({ project, session: null, all: selection.all }) }} />
   ) : (
     <section className="flex min-h-0 flex-1 flex-col">
       {!desktop && (
