@@ -162,8 +162,8 @@ enum Command {
         command: RemoteCommand,
     },
     /// Knowledge base for agents: notes, shared know-how and every app's
-    /// markdown docs, searched semantically. Lives on findl; elsewhere this
-    /// runs `ssh findl nebula rag …`.
+    /// markdown docs, searched semantically. Lives on leaseweb; elsewhere this
+    /// runs `ssh leaseweb nebula rag …`.
     Rag(nebula_rag::cli::RagArgs),
     /// Collect a settled remote checkout through origin, preserving both
     /// checkouts and all sessions. Prints JSON on success, dry-run, and refusal.
