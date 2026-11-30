@@ -157,12 +157,33 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     const onKeyDown = (e: KeyboardEvent) => {
       const code = e.code;
       const inFullscreen = Boolean(document.fullscreenElement);
-      // ⌥W / ⌃W anywhere, or ⌘W in fullscreen (Keyboard Lock): close current chat/session, never the browser tab
+      // ⌥W / ⌃W anywhere, or ⌘W in fullscreen (Keyboard Lock): close ONLY the active session tab
       if (code === "KeyW" && ((e.altKey && !e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey && !e.altKey) || (inFullscreen && e.metaKey && !e.altKey && !e.ctrlKey))) {
         e.preventDefault();
         e.stopPropagation();
         if (tab === "code" && selection.session) {
           navigate({ project: selection.project, session: null, all: selection.all });
+        } else if (tab === "home" && card && show) {
+          const sessions = show.sessions;
+          const activeIdx = picked?.card === card.id ? picked.idx : Math.max(0, sessions.length - 1);
+          const active = sessions[activeIdx];
+          if (active) {
+            const proj = card.project ? sessionProject(card.project, active.host, workspace) : null;
+            void api("sessions/archive", {}, { id: active.id, ...(proj ? { project: proj } : {}) })
+              .then(() => {
+                setNotice(`Arhivat ${active.name}`);
+                shown?.refresh();
+                const nextIdx = activeIdx > 0 ? activeIdx - 1 : 0;
+                setPicked({ card: card.id, idx: nextIdx });
+              })
+              .catch((err) => setNotice(describeError(err)));
+          } else if (sessions.length > 1 && activeIdx > 0) {
+            setPicked({ card: card.id, idx: activeIdx - 1 });
+          } else {
+            setClosed(true);
+            setCloseTrigger((n) => n + 1);
+            if (selection.card) navigate(TAB_ROUTE.home, true);
+          }
         } else if (tab === "home") {
           setClosed(true);
           setCloseTrigger((n) => n + 1);
@@ -172,8 +193,20 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
         }
         return;
       }
-      // ⌥N anywhere, or ⌘T in fullscreen: new universal chat
-      if ((code === "KeyN" && e.altKey && !e.metaKey && !e.ctrlKey) || (inFullscreen && code === "KeyT" && e.metaKey && !e.altKey && !e.ctrlKey)) {
+      // ⌥T anywhere, or ⌘T in fullscreen: + chat nou on current card (or universal chat if no card open)
+      if ((code === "KeyT" && e.altKey && !e.metaKey && !e.ctrlKey) || (inFullscreen && code === "KeyT" && e.metaKey && !e.altKey && !e.ctrlKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (tab === "home" && card && show) {
+          setPicked({ card: card.id, idx: show.sessions.length });
+        } else {
+          if (tab !== "home") goTab("home");
+          setUniversalTrigger((n) => n + 1);
+        }
+        return;
+      }
+      // ⌥N anywhere: new universal chat
+      if (code === "KeyN" && e.altKey && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         e.stopPropagation();
         if (tab !== "home") goTab("home");

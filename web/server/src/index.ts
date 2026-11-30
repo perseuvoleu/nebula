@@ -296,6 +296,19 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return new Response(res.body, { status: res.status, headers: res.headers });
   };
 
+  app.post("/api/sessions/archive", async (c) => {
+    const raw = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!raw || typeof raw.id !== "string") return c.json({ error: "id required" }, 400);
+    const bin = process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula";
+    const args = ["agent", "archive"];
+    if (typeof raw.project === "string" && raw.project) args.push("--project", raw.project);
+    args.push("--", raw.id);
+    const p = Bun.spawn([bin, ...args], { stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    if (code !== 0) return c.json({ error: (err || out).trim() || `nebula exited ${code}` }, 502);
+    return c.json({ ok: true, id: raw.id });
+  });
+
   app.post("/api/new", async (c) => {
     const raw = await c.req.json().catch(() => null) as Record<string, unknown> | null;
     if (!raw || typeof raw.project !== "string" || typeof raw.worktree !== "string" || typeof raw.text !== "string") {
