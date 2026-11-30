@@ -4,6 +4,7 @@ import { ArrowLeftIcon, ExternalLinkIcon, RefreshCwIcon, TerminalIcon } from "lu
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import { Conversation, ConversationContent, ConversationScrollButton } from "@/components/ai-elements/conversation";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, describeError } from "@/lib/api";
 import type { Attempt, ConversationController, ConversationState } from "@/lib/conversation";
 import { draftKey, getDraft, setDraft } from "@/lib/drafts";
@@ -182,28 +183,44 @@ function ModelSelect({ project, session, kind, running, inline = false, onSwitch
     }
   };
   const title = running ? "se poate schimba când termină" : undefined;
-  const cls = "field h-7 max-w-44 px-1.5 font-mono text-[11px] disabled:opacity-60";
   const otherProviders = onSwitchProvider ? CROSS_PROVIDERS.filter((p) => p.kind !== kind) : [];
   return (
     <div className={inline ? "flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground" : "flex min-w-0 basis-full items-center justify-end gap-1.5 font-mono text-[11px] text-muted-foreground"}>
       {row.model_choices.length > 0 && (
-        <select aria-label="Model" title={title} value={row.model ?? "default"} disabled={running || saving}
-          onChange={(e) => void change({ model: e.target.value })} className={cls}>
-          <optgroup label={`Sesiune curentă (${kind})`}>
-            {row.model_choices.map((m) => <option key={m} value={m}>{m === "default" ? "model implicit" : m}</option>)}
-          </optgroup>
-          {otherProviders.map((g) => (
-            <optgroup key={g.kind} label={`Sesiune nouă · ${g.group}`}>
-              {g.items.map(([id, label]) => <option key={`${g.kind}:${id}`} value={`switch:${g.kind}:${id}`}>{label}</option>)}
-            </optgroup>
-          ))}
-        </select>
+        <Select value={row.model ?? "default"} disabled={running || saving} onValueChange={(v) => void change({ model: v })}>
+          <SelectTrigger size="sm" aria-label="Model" title={title} className="max-w-44">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent align="end">
+            <SelectGroup>
+              <SelectLabel>Sesiune curentă ({kind})</SelectLabel>
+              {row.model_choices.map((m) => (
+                <SelectItem key={m} value={m}>{m === "default" ? "model implicit" : m}</SelectItem>
+              ))}
+            </SelectGroup>
+            {otherProviders.map((g) => (
+              <SelectGroup key={g.kind}>
+                <SelectSeparator />
+                <SelectLabel>Sesiune nouă · {g.group}</SelectLabel>
+                {g.items.map(([id, label]) => (
+                  <SelectItem key={`${g.kind}:${id}`} value={`switch:${g.kind}:${id}`}>{label}</SelectItem>
+                ))}
+              </SelectGroup>
+            ))}
+          </SelectContent>
+        </Select>
       )}
       {row.effort_choices.length > 0 && (
-        <select aria-label="Efort" title={title} value={row.effort ?? "default"} disabled={running || saving}
-          onChange={(e) => void change({ effort: e.target.value })} className={cls}>
-          {row.effort_choices.map((m) => <option key={m} value={m}>{m === "default" ? "efort implicit" : `efort ${m}`}</option>)}
-        </select>
+        <Select value={row.effort ?? "default"} disabled={running || saving} onValueChange={(v) => void change({ effort: v })}>
+          <SelectTrigger size="sm" aria-label="Efort" title={title} className="max-w-36">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent align="end">
+            {row.effort_choices.map((m) => (
+              <SelectItem key={m} value={m}>{m === "default" ? "efort implicit" : `efort ${m}`}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       )}
       {saving && <span role="status">Pornește…</span>}
       {error && <span role="alert" className="min-w-0 truncate text-err">{error}</span>}

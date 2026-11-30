@@ -1,4 +1,6 @@
 import type { ComponentProps } from "react";
+import { Input as ShadcnInput } from "@/components/ui/input";
+import { Textarea as ShadcnTextarea } from "@/components/ui/textarea";
 import { Pill, type PillTone } from "@/components/ui/pill";
 import { StatusDot } from "@/components/ui/status-dot";
 import type { Dot } from "@/lib/status";
@@ -32,15 +34,15 @@ export function Field({ label, className, children }: { label: string; className
 }
 
 export function Input(props: ComponentProps<"input">) {
-  return <input {...props} className={cn("field h-8 px-2 text-ui text-foreground", props.className)} />;
+  return <ShadcnInput {...props} />;
 }
 
 export function TextArea(props: ComponentProps<"textarea">) {
-  return <textarea {...props} className={cn("field min-h-20 px-2 py-1.5 text-ui text-foreground", props.className)} />;
+  return <ShadcnTextarea {...props} className={cn("min-h-20", props.className)} />;
 }
 
 export function Select(props: ComponentProps<"select">) {
-  return <select {...props} className={cn("field h-8 px-2 text-ui text-foreground", props.className)} />;
+  return <select {...props} className={cn("field h-8 cursor-pointer px-2 text-ui text-foreground hover:border-edge-hover", props.className)} />;
 }
 
 export const when = (ms: number): string => new Date(ms).toLocaleString("ro-RO", { dateStyle: "short", timeStyle: "short" });

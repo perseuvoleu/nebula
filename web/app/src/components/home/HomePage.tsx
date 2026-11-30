@@ -14,6 +14,9 @@ import { MAX_MESSAGE } from "@/components/Composer";
 import { ConversationView } from "@/components/ConversationView";
 import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { ArtifactItem } from "@/components/board/CardArtifacts";
 import { CardTreePane } from "@/components/v2/CardTreePane";
 import { type CardDetail as V2CardDetail, type CardRow as V2CardRow, describeV2Error, getCard as getV2Card, listCards as listV2Cards, spawnAgent as spawnV2Agent } from "@/lib/v2-api";
@@ -217,7 +220,7 @@ function CardChat({ label, placeholder, disabled = false, autoFocus = false, sho
     setError(null);
     try {
       const parsed = parseModelPick(modelPick);
-      await send(payload, showModel ? { ...parsed, ...(effort ? { effort } : {}) } : undefined);
+      await send(payload, showModel ? { ...parsed, ...(effort && effort !== "default" ? { effort } : {}) } : undefined);
     } catch (failure) {
       if (!mounted.current) return;
       setText(payload);
@@ -248,19 +251,8 @@ function CardChat({ label, placeholder, disabled = false, autoFocus = false, sho
         />
         {showModel && (
           <>
-            <select value={modelPick} onChange={(e) => setModelPick(e.target.value)} aria-label="Model"
-              className="h-5 max-w-36 rounded-xs border bg-bg0 px-1 font-mono text-[10px] text-muted-foreground outline-none max-md:h-8">
-              <ModelPickOptions />
-            </select>
-            <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
-              className="h-5 rounded-xs border bg-bg0 px-1 font-mono text-[10px] text-muted-foreground outline-none max-md:h-8">
-              <option value="">efort</option>
-              <option value="low">low</option>
-              <option value="medium">med</option>
-              <option value="high">high</option>
-              <option value="xhigh">xhigh</option>
-              <option value="max">max</option>
-            </select>
+            <ModelSelectShadcn value={modelPick} onChange={setModelPick} size="xs" />
+            <EffortSelectShadcn value={effort} onChange={setEffort} size="xs" />
           </>
         )}
         <button
@@ -585,42 +577,72 @@ function DecisionsRail({ card, cards, decisions, workspace, onDecisions, onSelec
 }
 
 function parseModelPick(pick: string): { kind?: string; model?: string } {
-  if (!pick) return {};
+  if (!pick || pick === "default") return {};
   const [kind, model] = pick.split(":");
   return { ...(kind ? { kind } : {}), ...(model && model !== "default" ? { model } : {}) };
 }
 
-function ModelPickOptions() {
+function ModelSelectShadcn({ value, onChange, size = "sm" }: { value: string; onChange: (v: string) => void; size?: "xs" | "sm" }) {
   return (
-    <>
-      <option value="">Claude (implicit)</option>
-      <optgroup label="Claude">
-        <option value="claude:claude-opus-5-5">Claude Opus 5.5</option>
-        <option value="claude:claude-sonnet-5-5">Claude Sonnet 5.5</option>
-        <option value="claude:claude-haiku-5-5">Claude Haiku 5.5</option>
-        <option value="claude:claude-fable-5-2">Claude Fable 5.2</option>
-      </optgroup>
-      <optgroup label="Codex">
-        <option value="codex:default">Codex (implicit)</option>
-        <option value="codex:gpt-6.2-astra">Codex GPT-6.2 Astra</option>
-        <option value="codex:gpt-6-luna">Codex GPT-6 Luna</option>
-      </optgroup>
-      <optgroup label="Antigravity / Gemini">
-        <option value="antigravity:gemini-4-neon-medium">Gemini 4 Neon (Medium)</option>
-        <option value="antigravity:gemini-4-neon-high">Gemini 4 Neon (High)</option>
-        <option value="antigravity:default">Antigravity (implicit)</option>
-      </optgroup>
-      <optgroup label="Altele">
-        <option value="pi:default">Pi (implicit)</option>
-      </optgroup>
-    </>
+    <Select value={value || "default"} onValueChange={onChange}>
+      <SelectTrigger size={size} aria-label="Model" className={size === "xs" ? "max-w-36" : "max-w-48"}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent align="end">
+        <SelectGroup>
+          <SelectLabel>Claude</SelectLabel>
+          <SelectItem value="default">Claude (implicit)</SelectItem>
+          <SelectItem value="claude:claude-opus-5-5">Claude Opus 5.5</SelectItem>
+          <SelectItem value="claude:claude-sonnet-5-5">Claude Sonnet 5.5</SelectItem>
+          <SelectItem value="claude:claude-haiku-5-5">Claude Haiku 5.5</SelectItem>
+          <SelectItem value="claude:claude-fable-5-2">Claude Fable 5.2</SelectItem>
+        </SelectGroup>
+        <SelectSeparator />
+        <SelectGroup>
+          <SelectLabel>Codex</SelectLabel>
+          <SelectItem value="codex:default">Codex (implicit)</SelectItem>
+          <SelectItem value="codex:gpt-6.2-astra">Codex GPT-6.2 Astra</SelectItem>
+          <SelectItem value="codex:gpt-6-luna">Codex GPT-6 Luna</SelectItem>
+        </SelectGroup>
+        <SelectSeparator />
+        <SelectGroup>
+          <SelectLabel>Antigravity / Gemini</SelectLabel>
+          <SelectItem value="antigravity:gemini-4-neon-medium">Gemini 4 Neon (Medium)</SelectItem>
+          <SelectItem value="antigravity:gemini-4-neon-high">Gemini 4 Neon (High)</SelectItem>
+          <SelectItem value="antigravity:default">Antigravity (implicit)</SelectItem>
+        </SelectGroup>
+        <SelectSeparator />
+        <SelectGroup>
+          <SelectLabel>Altele</SelectLabel>
+          <SelectItem value="pi:default">Pi (implicit)</SelectItem>
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+  );
+}
+
+function EffortSelectShadcn({ value, onChange, size = "sm" }: { value: string; onChange: (v: string) => void; size?: "xs" | "sm" }) {
+  return (
+    <Select value={value || "default"} onValueChange={onChange}>
+      <SelectTrigger size={size} aria-label="Efort">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent align="end">
+        <SelectItem value="default">efort implicit</SelectItem>
+        <SelectItem value="low">efort low</SelectItem>
+        <SelectItem value="medium">efort medium</SelectItem>
+        <SelectItem value="high">efort high</SelectItem>
+        <SelectItem value="xhigh">efort xhigh</SelectItem>
+        <SelectItem value="max">efort max</SelectItem>
+      </SelectContent>
+    </Select>
   );
 }
 
 function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, nodeId: string) => void; onBack?: () => void }) {
   const [text, setText] = useState("");
-  const [modelPick, setModelPick] = useState("");
-  const [effort, setEffort] = useState("");
+  const [modelPick, setModelPick] = useState("default");
+  const [effort, setEffort] = useState("default");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = async () => {
@@ -629,7 +651,7 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
     setBusy(true); setError(null);
     try {
       const { kind, model } = parseModelPick(modelPick);
-      const res = await spawnV2Agent({ role: "home", project: null, prompt, ...(kind ? { kind } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+      const res = await spawnV2Agent({ role: "home", project: null, prompt, ...(kind ? { kind } : {}), ...(model ? { model } : {}), ...(effort && effort !== "default" ? { effort } : {}) });
       setText("");
       onStarted(res.card.id, res.node.id);
     } catch (e) { setError(describeV2Error(e)); } finally { setBusy(false); }
@@ -651,34 +673,22 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
           <p className="mb-3 text-muted-foreground">
             Scrie direct ce vrei să verifici, planifici sau delegi — agentul universal citește contextul global (<code>home.db</code> + <code>nh</code>) și poate porni orchestratori pe orice proiect.
           </p>
-          <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="flex flex-col border bg-bg1">
-            <textarea
+          <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="flex flex-col overflow-hidden rounded-md border border-edge bg-bg1">
+            <Textarea
               value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); } }}
               placeholder="Scrie un mesaj... (Enter trimite, Shift+Enter rând nou)"
               rows={4}
               autoFocus
-              className="w-full resize-none bg-transparent p-2.5 text-foreground outline-none placeholder:text-dim"
+              className="resize-none rounded-none border-0 bg-transparent p-3 font-sans text-sm focus-visible:ring-0"
             />
-            <div className="flex items-center justify-end gap-1.5 border-t bg-bg0 px-2 py-1.5">
-              <select value={modelPick} onChange={(e) => setModelPick(e.target.value)} aria-label="Model"
-                className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
-                <ModelPickOptions />
-              </select>
-              <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
-                className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
-                <option value="">efort implicit</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-                <option value="max">max</option>
-              </select>
-              <button type="submit" disabled={busy || !text.trim()}
-                className="inline-flex h-6 items-center rounded-xs border border-primary/50 bg-sel2 px-2.5 text-[10.5px] font-semibold text-foreground hover:border-primary disabled:opacity-40">
+            <div className="flex items-center justify-end gap-1.5 border-t border-edge bg-bg0 px-2.5 py-2">
+              <ModelSelectShadcn value={modelPick} onChange={setModelPick} size="sm" />
+              <EffortSelectShadcn value={effort} onChange={setEffort} size="sm" />
+              <Button type="submit" size="sm" disabled={busy || !text.trim()}>
                 {busy ? "Se pornește…" : "Trimite ↑"}
-              </button>
+              </Button>
             </div>
           </form>
           {error && <p role="alert" className="mt-2 text-err">{error}</p>}
