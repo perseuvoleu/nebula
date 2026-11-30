@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import { streamSSE } from "hono/streaming";
 import { HTTPException } from "hono/http-exception";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import type { z } from "zod";
 import type { Server, ServerWebSocket } from "bun";
@@ -13,6 +13,7 @@ import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyG
 import * as nebula from "./nebula";
 import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
+import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
 import { Notifier, vapidKeys, webPushSender } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
@@ -29,10 +30,11 @@ const notFound = (what: string) => new HTTPException(404, { res: Response.json({
 
 const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier } = {}) {
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions } = {}) {
   const app = new Hono();
   const notifier = opts.notifier ?? new Notifier(store, webPushSender(store));
   const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl());
+  const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
   const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
   const automation = (id: string) => store.getAutomation(id) ?? (() => { throw notFound("automation"); })();
   const badSchedule = (schedule: string) => {
@@ -48,6 +50,8 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   app.onError((err, c) => {
     if (err instanceof HTTPException) return err.getResponse();
     if (err instanceof nebula.NebulaError) return c.json({ error: err.message, exit_code: err.exitCode }, 502);
+    if (err instanceof HostOffline) return c.json({ error: err.message }, 503);
+    if (err instanceof RemoteError) return c.json({ error: err.message }, 502);
     console.error(err);
     return c.json({ error: String(err) }, 500);
   });
@@ -390,6 +394,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 
   api.post("/spawn", async (c) => {
     const input = await body(c, S.SpawnRequest);
+    if (input.host) await hostSessions.assertOnline(input.host);
     const isHome = input.role === "home" || !input.project;
     const title = input.title ?? input.prompt.split("\n")[0].slice(0, 80);
     const k = input.card_id ? card(input.card_id) : store.createCard({ project: isHome ? undefined : (input.project ?? undefined), title, stage: "doing" });
@@ -406,7 +411,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       return c.json({ card: store.getCard(k.id), node: updated, session });
     } catch (err) {
       const failed = store.patchNode(n.id, { status: "failed", summary: String((err as Error).message).slice(0, 300) });
-      return c.json({ card: k, node: failed, session: null, error: (err as Error).message }, 502);
+      return c.json({ card: k, node: failed, session: null, error: (err as Error).message }, err instanceof HostOffline ? 503 : 502);
     }
   });
 
@@ -494,14 +499,17 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const kind = typeof raw.kind === "string" ? raw.kind : "claude";
     const model = typeof raw.model === "string" && raw.model && raw.model !== "default" ? raw.model : undefined;
     const effort = typeof raw.effort === "string" && raw.effort && raw.effort !== "default" ? raw.effort : undefined;
-    if (!model && !effort && kind !== "antigravity" && legacyUpstream) return proxyLegacy(c);
+    const host = typeof raw.host === "string" && (await hostSessions.remoteHost(raw.host)) ? raw.host : null;
+    if (!host && !model && !effort && kind !== "antigravity" && legacyUpstream) return proxyLegacy(c);
     const bin = process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula";
     const runCli = async (args: string[]) => {
+      if (host) return hostSessions.run(host, args, 40_000);
       const p = Bun.spawn([bin, ...args], { stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       if (code !== 0) throw new Error((err || out).trim() || `nebula exited ${code}`);
       return out;
     };
+    if (host) await hostSessions.assertOnline(host);
     try {
       const trees = JSON.parse(await runCli(["worktree", "list", "--project", raw.project])) as Array<{ path: string; branch: string; is_main?: boolean }>;
       const sel = trees.find((w) => w.path === raw.worktree);
@@ -517,8 +525,39 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       try { id = (JSON.parse(out) as { id?: string }).id; } catch { /* plain output */ }
       return c.json({ ok: true, name, id });
     } catch (e) {
-      return c.json({ error: (e as Error).message }, 502);
+      return c.json({ error: (e as Error).message }, e instanceof HostOffline ? 503 : 502);
     }
+  });
+
+  app.get("/api/sessions", async (c) => {
+    const res = await proxyLegacy(c);
+    const project = c.req.query("project");
+    if (!res.ok || !project) return res;
+    const local = (await res.json()) as { sessions: unknown[] };
+    return c.json({ sessions: [...local.sessions, ...await hostSessions.rows(project)] });
+  });
+  const remoteConversation = (s: RemoteSession) => ({ session: s.row, capabilities: {
+    structured: false, reason: `Sesiune pe ${s.host}${s.row.offline ? " (offline, ultima stare cunoscută)" : ""}: se vede terminalul`,
+    liveText: false, liveTextReason: "", tools: false, send: false, terminal: true, kind: s.row.kind } });
+  for (const path of ["/api/conversation", "/api/conversation/updates"]) {
+    app.get(path, async (c) => {
+      const s = hostSessions.find(c.req.query("id") ?? "");
+      return s ? c.json(remoteConversation(s)) : proxyLegacy(c);
+    });
+  }
+  app.get("/api/output", async (c) => {
+    const s = hostSessions.find(c.req.query("id") ?? "");
+    if (!s) return proxyLegacy(c);
+    const lines = c.req.query("lines") ?? "250";
+    if (!/^\d+$/.test(lines) || Number(lines) < 250 || Number(lines) > 10000) return c.json({ error: "Output limit must be between 250 and 10000 lines" }, 400);
+    const output = await hostSessions.read(s, lines);
+    return c.json({ output, hasMore: output.split("\n").length >= Number(lines) && Number(lines) < 10000 });
+  });
+  app.get("/api/worktrees", async (c) => {
+    const host = c.req.query("host");
+    const project = c.req.query("project");
+    if (!host || !project || !(await hostSessions.remoteHost(host))) return proxyLegacy(c);
+    return c.json({ worktrees: JSON.parse(await hostSessions.run(host, ["worktree", "list", "--project", project])) });
   });
 
   app.get("/api/usage", async (c) => (legacyUpstream ? proxyLegacy(c) : c.json(await readUsage())));
@@ -569,7 +608,8 @@ if (import.meta.main) {
   const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
   const notifier = new Notifier(store, webPushSender(store));
   const bots = new Bots(store, nebulaRuntime, notifier, apiUrl());
-  const app = createApp(store, storage, { token, staticDir, bots, notifier });
+  const hostSessions = new HostSessions(listHosts, undefined, 5000, join(dirname(DB_PATH), "host-sessions.json"));
+  const app = createApp(store, storage, { token, staticDir, bots, notifier, hostSessions });
   if (process.env.NH_SCHEDULER !== "0") new Scheduler(store, bots).start();
   const port = Number(process.env.NH_PORT ?? 4310);
   type WsData = TermWsData | BrowserWsData;
