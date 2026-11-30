@@ -198,6 +198,15 @@ type Handler = (pos: string[], f: Record<string, string | boolean>) => Promise<u
 const commands: Record<string, Handler> = {
   "health": () => api("GET", "/api/v1/health"),
 
+  "project list": () => api("GET", "/api/v1/projects"),
+
+  "project add": (p, f) => api("POST", "/api/v1/projects/register", {
+    name: p[0] ?? str(f, "name") ?? gitCtx().project,
+    path: str(f, "path"),
+    repo_url: str(f, "repo") ?? str(f, "repo-url"),
+    default_host: str(f, "host") ?? "leaseweb",
+  }),
+
   "context": (_p, f) => api("GET", "/api/v1/context" + qs({ project: project(f) })),
 
   "search": (p, f) => api("GET", "/api/v1/search" + qs({
@@ -374,7 +383,21 @@ function renderTree(r: any): string {
 }
 
 async function main() {
-  const { pos, flags } = parseArgs(Bun.argv.slice(2));
+  const rawArgv = Bun.argv.slice(2);
+  const sshHost = env("NH_SSH_HOST");
+  if (sshHost && !env("NH_LOCAL_EXEC") && rawArgv.length > 0 && rawArgv[0] !== "help" && rawArgv[0] !== "-h" && rawArgv[0] !== "--help") {
+    const quoted = rawArgv.map((a) => "'" + a.replace(/'/g, "'\\''") + "'").join(" ");
+    const envPrefix = ["NEBULA_CARD_ID", "NEBULA_NODE_ID", "NEBULA_AGENT_ID"]
+      .filter((k) => process.env[k])
+      .map((k) => `${k}='${process.env[k]!.replace(/'/g, "'\\''")}'`)
+      .join(" ");
+    const cmd = `${envPrefix ? envPrefix + " " : ""}NH_LOCAL_EXEC=1 ~/.local/bin/nh ${quoted}`;
+    const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", sshHost, cmd], {
+      stdout: "inherit", stderr: "inherit",
+    });
+    process.exit(await proc.exited);
+  }
+  const { pos, flags } = parseArgs(rawArgv);
   if (flags.help || !pos.length || pos[0] === "help") { console.log(HELP); return; }
   const two = pos[0] + " " + (pos[1] ?? "");
   const [name, rest] = commands[two] ? [two, pos.slice(2)] : [pos[0]!, pos.slice(1)];
