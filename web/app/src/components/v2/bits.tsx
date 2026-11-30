@@ -33,11 +33,11 @@ export function Field({ label, className, children }: { label: string; className
   );
 }
 
-export function Input(props: ComponentProps<"input">) {
+export function Input(props: ComponentProps<typeof ShadcnInput>) {
   return <ShadcnInput {...props} />;
 }
 
-export function TextArea(props: ComponentProps<"textarea">) {
+export function TextArea(props: ComponentProps<typeof ShadcnTextarea>) {
   return <ShadcnTextarea {...props} className={cn("min-h-20", props.className)} />;
 }
 

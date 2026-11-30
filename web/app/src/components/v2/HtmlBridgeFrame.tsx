@@ -55,8 +55,8 @@ export function HtmlBridgeFrame({ nodeId, src, title, onAction, onNav }: {
       <div className="flex items-center gap-2 border-b border-border bg-bg2 px-2 py-1 text-meta text-muted-foreground">
         <span className="font-mono">HTML interactiv · {PROTOCOL}</span>
         <span className="flex-1" />
-        <Button asChild variant="ghost" size="icon-xs">
-          <a href={src} target="_blank" rel="noopener noreferrer" aria-label="Deschide separat"><ExternalLinkIcon /></a>
+        <Button variant="ghost" size="icon-xs" render={<a href={src} target="_blank" rel="noopener noreferrer" aria-label="Deschide separat" />}>
+          <ExternalLinkIcon />
         </Button>
       </div>
       <iframe ref={frame} src={src} title={title} sandbox="allow-scripts" referrerPolicy="no-referrer" className="block h-[60dvh] min-h-80 w-full bg-background" />

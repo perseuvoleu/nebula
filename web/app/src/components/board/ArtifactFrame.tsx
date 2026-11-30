@@ -69,8 +69,8 @@ export function ArtifactFrame({ artifact, content, onClose }: {
         </span>
         <span className="flex-1" />
         {content.view === "html" && (
-          <Button asChild variant="ghost" size="icon-sm">
-            <a href={content.src} target="_blank" rel="noopener noreferrer" aria-label="Deschide separat"><ExternalLinkIcon aria-hidden /></a>
+          <Button variant="ghost" size="icon-sm" render={<a href={content.src} target="_blank" rel="noopener noreferrer" aria-label="Deschide separat" />}>
+            <ExternalLinkIcon aria-hidden />
           </Button>
         )}
         {onClose && (

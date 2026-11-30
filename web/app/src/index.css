@@ -254,7 +254,8 @@
   }
 }
 
-@layer base {
+/* In components, not base, so it also beats web.css's cursor: default on list items. */
+@layer components {
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"]:not([aria-disabled="true"]),

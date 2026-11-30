@@ -89,10 +89,9 @@ function usePreview(project: string | null): string | null {
 
 function PreviewButton({ url, className }: { url: string | null; className: string }) {
   return url && (
-    <Button asChild variant="outline" size="icon-lg" className={className}>
-      <a href={url} target="_blank" rel="noopener noreferrer" aria-label="Deschide preview-ul proiectului" title={url}>
-        <ExternalLinkIcon aria-hidden />
-      </a>
+    <Button variant="outline" size="icon-lg" className={className}
+      render={<a href={url} target="_blank" rel="noopener noreferrer" aria-label="Deschide preview-ul proiectului" title={url} />}>
+      <ExternalLinkIcon aria-hidden />
     </Button>
   );
 }

@@ -148,11 +148,9 @@ export function OpenCodeDialog({ fallback }: { fallback: () => HTMLElement | nul
   const remembered = rememberedLaptop();
   const laptops = [...new Set([...(shown?.hosts ?? []), ...(remembered ? [remembered] : []), ...(shown ? [shown.on] : [])])];
   return (
-    <Dialog open={dialog !== null} onOpenChange={(next) => { if (!next) openCode.cancel(); }}>
-      <DialogContent className="sm:max-w-sm" onCloseAutoFocus={(e) => {
-        e.preventDefault();
-        focusBack(shown?.opener ?? null, shown?.label ?? null, shown?.scope ?? null, fallback, true);
-      }}>
+    <Dialog open={dialog !== null} onOpenChange={(next) => { if (!next) openCode.cancel(); }}
+      onOpenChangeComplete={(open) => { if (!open) focusBack(shown?.opener ?? null, shown?.label ?? null, shown?.scope ?? null, fallback, true); }}>
+      <DialogContent className="sm:max-w-sm" finalFocus="none">
         <DialogHeader>
           <DialogTitle>Deschide în cod <span className="font-mono">{shown?.cardRef}</span></DialogTitle>
           <DialogDescription>Laptopul pe care TUI-ul deschide sesiunea.</DialogDescription>

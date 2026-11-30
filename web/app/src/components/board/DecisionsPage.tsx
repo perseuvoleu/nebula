@@ -22,8 +22,8 @@ export function DecisionsPage({ project, backHref, query, onQueryChange, decisio
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="flex flex-wrap items-center gap-2 border-b bg-bg0 px-3.5 py-1.5">
         {backHref && (
-          <Button asChild variant="ghost" size="sm">
-            <a href={backHref}><ArrowLeftIcon aria-hidden />{project ? <span className="font-mono">@{project}</span> : "Board"}</a>
+          <Button variant="ghost" size="sm" render={<a href={backHref} />}>
+            <ArrowLeftIcon aria-hidden />{project ? <span className="font-mono">@{project}</span> : "Board"}
           </Button>
         )}
         <h1 className="flex items-center gap-1.5 text-sm font-semibold"><span aria-hidden className="size-2 rotate-45 rounded-[1px] bg-special" />Decizii</h1>

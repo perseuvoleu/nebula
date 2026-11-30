@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import { normalizeUsage, quotaLabel, startUsagePolling } from '@/lib/usage';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { Button } from '@/components/ui/button';
+import { buttonVariants } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 
 const reasons: Record<string, string> = {
   account_unavailable: 'Contul CLI nu este autentificat pentru abonament sau accesul a fost refuzat.',
@@ -45,18 +46,24 @@ export function UsageNavbar({ compact = false }: { compact?: boolean } = {}) {
   const data = normalizeUsage(snapshot, now);
   const dialog = (
     <Dialog>
-      <DialogTrigger asChild>
+      <DialogTrigger
+        render={compact ? (
+          <button type="button" className="inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-mono text-[10px] text-muted-foreground outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" aria-label="Detalii cote săptămânale Codex și Claude" />
+        ) : (
+          <button type="button" className="mx-auto flex min-h-9 w-full max-w-lg items-center justify-center gap-2 rounded-sm px-2 py-1 text-xs hover:bg-bg1 focus-visible:outline-2 focus-visible:outline-ring" aria-label="Detalii cote săptămânale Codex și Claude" />
+        )}
+      >
         {compact ? (
-          <button type="button" className="inline-flex shrink-0 items-center gap-1 rounded-xs px-1 py-px font-mono text-[10px] text-muted-foreground outline-none hover:bg-bg2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" aria-label="Detalii cote săptămânale Codex și Claude">
+          <>
             <span className="rounded-xs border border-border/80 bg-bg1 px-1.5 py-px tabular-nums">{quotaLabel('Codex', data.codex)}</span>
             <span className="rounded-xs border border-border/80 bg-bg1 px-1.5 py-px tabular-nums">{quotaLabel('Claude', data.claude)}</span>
-          </button>
+          </>
         ) : (
-          <button type="button" className="mx-auto flex min-h-9 w-full max-w-lg items-center justify-center gap-2 rounded-sm px-2 py-1 text-xs hover:bg-bg1 focus-visible:outline-2 focus-visible:outline-ring" aria-label="Detalii cote săptămânale Codex și Claude">
+          <>
             <span className="label-caps">Săptămână rămase</span>
             <span className="rounded-full border bg-bg1 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">{quotaLabel('Codex', data.codex)}</span>
             <span className="rounded-full border bg-bg1 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">{quotaLabel('Claude', data.claude)}</span>
-          </button>
+          </>
         )}
       </DialogTrigger>
       <DialogContent showCloseButton={false} className="max-h-[85dvh] overflow-y-auto">
@@ -73,7 +80,7 @@ export function UsageNavbar({ compact = false }: { compact?: boolean } = {}) {
           </section>;
         })}
         <p className="text-xs text-muted-foreground">Verificare la 5 minute, cât timp aplicația este vizibilă și online. Claude folosește un endpoint OAuth nedocumentat, care poate deveni indisponibil.</p>
-        <DialogClose asChild><Button variant="outline" className="min-h-11">Închide</Button></DialogClose>
+        <DialogClose className={cn(buttonVariants({ variant: "outline" }), "min-h-11")}>Închide</DialogClose>
       </DialogContent>
     </Dialog>
   );

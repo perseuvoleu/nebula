@@ -302,10 +302,9 @@ export function ConversationView({ project, row, state, controller, chrome, onSw
           )}
         </div>
         {chrome.previewUrl && (
-          <Button asChild variant="outline" size="icon-lg" className="size-11">
-            <a href={chrome.previewUrl} target="_blank" rel="noopener noreferrer" aria-label="Deschide preview-ul sesiunii" title={chrome.previewUrl}>
-              <ExternalLinkIcon aria-hidden className="size-5" />
-            </a>
+          <Button variant="outline" size="icon-lg" className="size-11"
+            render={<a href={chrome.previewUrl} target="_blank" rel="noopener noreferrer" aria-label="Deschide preview-ul sesiunii" title={chrome.previewUrl} />}>
+            <ExternalLinkIcon aria-hidden className="size-5" />
           </Button>
         )}
         {state.capabilities?.structured && (
