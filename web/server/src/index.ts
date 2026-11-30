@@ -10,6 +10,8 @@ import { ulid, type Node } from "@nebula/shared";
 import { DB_PATH, openDb, Store } from "./db";
 import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyGrant, type Storage } from "./r2";
 import * as nebula from "./nebula";
+import { scanLocalSkills } from "./skills";
+import { listHosts, termWebsocket, type TermWsData } from "./term";
 
 async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
   const raw = await c.req.json().catch(() => ({}));
@@ -47,6 +49,13 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   const api = new Hono();
 
   api.get("/health", (c) => c.json({ ok: true, db: "home.db", r2: storage.remote, version: 1 }));
+  api.get("/skills", (c) => c.json({ items: store.listSkills(c.req.query("q") || undefined) }));
+  api.post("/skills/sync", (c) => {
+    const items = scanLocalSkills();
+    const count = store.syncSkills(items);
+    return c.json({ ok: true, count });
+  });
+  api.get("/hosts", async (c) => c.json({ items: await listHosts() }));
 
   api.get("/projects", (c) => c.json({ items: store.listProjects() }));
   api.post("/projects", async (c) => c.json(store.upsertProject(await body(c, S.ProjectCreate))));
@@ -444,10 +453,33 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 
 if (import.meta.main) {
   const store = new Store(openDb());
+  try { store.syncSkills(scanLocalSkills()); } catch { /* ignore scan errors on boot */ }
   const storage = createStorage();
+  const token = process.env.NH_API_TOKEN || process.env.NEBULA_WEB_TOKEN || undefined;
   const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
-  const app = createApp(store, storage, { token: process.env.NH_API_TOKEN || process.env.NEBULA_WEB_TOKEN || undefined, staticDir });
+  const app = createApp(store, storage, { token, staticDir });
   const port = Number(process.env.NH_PORT ?? 4310);
-  Bun.serve({ port, hostname: process.env.NH_HOST ?? "127.0.0.1", fetch: app.fetch, idleTimeout: 0 });
-  console.log(`nebula home on :${port} db=${DB_PATH} storage=${storage.remote ? "r2" : "disk"}`);
+  Bun.serve<TermWsData>({
+    port,
+    hostname: process.env.NH_HOST ?? "127.0.0.1",
+    idleTimeout: 0,
+    fetch(req, server) {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/v1/term") {
+        if (token) {
+          const auth = req.headers.get("authorization");
+          const given = auth?.startsWith("Bearer ") ? auth.slice(7) : url.searchParams.get("token");
+          if (given !== token) return new Response("unauthorized", { status: 401 });
+        }
+        const host = url.searchParams.get("host") || "leaseweb";
+        const cols = Math.max(20, Math.min(400, Number(url.searchParams.get("cols")) || 120));
+        const rows = Math.max(5, Math.min(200, Number(url.searchParams.get("rows")) || 36));
+        if (server.upgrade(req, { data: { host, cols, rows } })) return undefined;
+        return new Response("upgrade failed", { status: 400 });
+      }
+      return app.fetch(req);
+    },
+    websocket: termWebsocket,
+  });
+  console.log(`nebula home on :${port} db=${DB_PATH} storage=${storage.remote ? "r2" : "disk"} skills=${store.listSkills().length}`);
 }

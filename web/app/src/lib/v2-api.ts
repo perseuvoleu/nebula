@@ -125,6 +125,13 @@ export const createMemory = (body: { kind: MemoryKind; scope: "global" | "projec
   v1<Memory>("POST", "memories", {}, body);
 export const searchAll = (query: { q: string; project?: string | null; kind?: string; limit?: number }) => v1<{ items: SearchHit[] }>("GET", "search", query);
 
+export interface SkillItem { name: string; description: string; source: string; path: string | null; updated_at: number }
+export interface HostItem { name: string; label: string; ssh: string | null; online: boolean; local: boolean }
+
+export const listSkills = (q?: string) => v1<{ items: SkillItem[] }>("GET", "skills", q ? { q } : {});
+export const syncSkills = () => v1<{ ok: boolean; count: number }>("POST", "skills/sync");
+export const listHosts = () => v1<{ items: HostItem[] }>("GET", "hosts");
+
 export interface SpawnRequest { card_id?: string; parent_node_id?: string; project?: string | null; role: string; kind?: string; model?: string; effort?: string; host?: string; worktree?: boolean | string; prompt: string; title?: string }
 export const spawnAgent = (body: SpawnRequest) => v1<{ card: Card; node: Node; session: unknown }>("POST", "spawn", {}, {
   ...body,

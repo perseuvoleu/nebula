@@ -21,7 +21,7 @@ export function CommandPalette({ open, onOpenChange, projects, cards, onNewUnive
   cards: Card[];
   onNewUniversal: () => void;
   onNewCardChat: (() => void) | null;
-  onTab: (tab: "home" | "features" | "code" | "rag" | "decisions") => void;
+  onTab: (tab: "home" | "features" | "term" | "code" | "rag" | "decisions") => void;
   onBoard: () => void;
   onProject: (project: string | null) => void;
   onCard: (card: Card) => void;
@@ -44,10 +44,11 @@ export function CommandPalette({ open, onOpenChange, projects, cards, onNewUnive
       ...(onNewCardChat ? [{ id: "act-card-chat", group: "Acțiuni" as const, label: "+ Chat nou pe cardul curent", meta: "⌥T / ⌘T", run: onNewCardChat }] : []),
       { id: "nav-home", group: "Navigare", label: "⌂ HOME", meta: "1", run: () => onTab("home") },
       { id: "nav-features", group: "Navigare", label: "◆ FEATURES (Arbori & Recaps)", meta: "2", run: () => onTab("features") },
-      { id: "nav-code", group: "Navigare", label: "CODE (Sesiuni & Terminal)", meta: "3", run: () => onTab("code") },
-      { id: "nav-rag", group: "Navigare", label: "RAG & Memorie (Căutare globală)", meta: "4", run: () => onTab("rag") },
-      { id: "nav-decisions", group: "Navigare", label: "DECISIONS", meta: "5", run: () => onTab("decisions") },
-      { id: "nav-board", group: "Navigare", label: "BOARD (Kanban)", meta: "6 / b", run: onBoard },
+      { id: "nav-term", group: "Navigare", label: ">_ TERM (Terminal nativ pe server/laptop)", meta: "3", run: () => onTab("term") },
+      { id: "nav-code", group: "Navigare", label: "CODE (Sesiuni & Terminal)", meta: "4", run: () => onTab("code") },
+      { id: "nav-rag", group: "Navigare", label: "RAG & Memorie (Căutare globală)", meta: "5", run: () => onTab("rag") },
+      { id: "nav-decisions", group: "Navigare", label: "DECISIONS", meta: "6", run: () => onTab("decisions") },
+      { id: "nav-board", group: "Navigare", label: "BOARD (Kanban)", meta: "7 / b", run: onBoard },
       { id: "proj-all", group: "Proiecte", label: "Toate proiectele", meta: "0", run: () => onProject(null) },
       ...projects.map((p): PaletteItem => ({
         id: `proj-${p.name}`,

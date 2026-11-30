@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowUpIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { SlashMenu, useSlashAutocomplete } from "./SlashMenu";
 
 export const MAX_MESSAGE = 16000;
 
@@ -31,7 +32,13 @@ export function Composer({ draft, onDraft, onSend, disabled, busy, placeholder, 
     onSend(draft);
   };
 
+  const slash = useSlashAutocomplete(draft, (next) => {
+    onDraft(next);
+    ref.current?.focus();
+  });
+
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slash.onKeyDown(event)) return;
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || touch) return;
     event.preventDefault();
     submit();
@@ -39,10 +46,11 @@ export function Composer({ draft, onDraft, onSend, disabled, busy, placeholder, 
 
   return (
     <form
-      className="flex flex-wrap items-end gap-2 border-t bg-bg0 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
+      className="relative flex flex-wrap items-end gap-2 border-t bg-bg0 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
       onSubmit={(event) => { event.preventDefault(); submit(); }}
       aria-label="Trimite un mesaj agentului"
     >
+      {slash.open && <SlashMenu items={slash.items} idx={slash.idx} onHover={slash.setIdx} onPick={slash.pick} />}
       {accessory}
       <label className="sr-only" htmlFor="composer">Mesaj către agent</label>
       <textarea

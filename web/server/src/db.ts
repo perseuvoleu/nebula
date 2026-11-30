@@ -47,6 +47,13 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
   endpoint TEXT PRIMARY KEY, keys_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS skills (
+  name TEXT PRIMARY KEY,
+  description TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'claude',
+  path TEXT,
+  updated_at INTEGER NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   owner_type UNINDEXED, owner_id UNINDEXED, card_id UNINDEXED, project UNINDEXED, kind UNINDEXED,
   created_at UNINDEXED, title, body, tokenize = 'unicode61 remove_diacritics 2'
@@ -358,6 +365,31 @@ export class Store {
       owner_type: r.owner_type as "card" | "node" | "memory", owner_id: r.owner_id as string, card_id: (r.card_id as string) ?? null,
       project: (r.project as string) ?? null, title: r.title as string, snippet: (r.snippet as string) || "",
       score: r.score as number, created_at: Number(r.created_at),
+    }));
+  }
+
+  syncSkills(items: { name: string; description: string; source: string; path: string }[]): number {
+    const now = Date.now();
+    this.db.transaction(() => {
+      const stmt = this.db.query(`INSERT INTO skills (name, description, source, path, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET description=excluded.description, source=excluded.source, path=excluded.path, updated_at=excluded.updated_at`);
+      for (const s of items) stmt.run(s.name, s.description, s.source, s.path, now);
+    })();
+    return items.length;
+  }
+
+  listSkills(q?: string): { name: string; description: string; source: string; path: string | null; updated_at: number }[] {
+    const query = q?.trim().toLowerCase();
+    const rows = (query
+      ? this.db.query("SELECT * FROM skills WHERE lower(name) LIKE ? OR lower(description) LIKE ? ORDER BY name ASC LIMIT 250").all(`%${query}%`, `%${query}%`)
+      : this.db.query("SELECT * FROM skills ORDER BY name ASC").all()) as Row[];
+    return rows.map((r) => ({
+      name: r.name as string,
+      description: r.description as string,
+      source: r.source as string,
+      path: (r.path as string) ?? null,
+      updated_at: Number(r.updated_at),
     }));
   }
 }

@@ -11,6 +11,7 @@ import { sessionDot, statusLabel } from "@/lib/status";
 import type { NewResponse, Worktree } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { MAX_MESSAGE } from "@/components/Composer";
+import { SlashMenu, useSlashAutocomplete } from "@/components/SlashMenu";
 import { ConversationView } from "@/components/ConversationView";
 import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -645,6 +646,7 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
   const [effort, setEffort] = useState("default");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const slash = useSlashAutocomplete(text, setText);
   const submit = async () => {
     const prompt = text.trim();
     if (!prompt || busy) return;
@@ -666,19 +668,23 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
         )}
         <span className="text-primary">◆</span>
         <h1 className="font-semibold text-foreground">Chat universal (Home Agent)</h1>
-        <span className="text-dim">· toate proiectele, fără proiect/worktree de ales</span>
+        <span className="text-dim">· toate proiectele · tastează / pentru comenzi &amp; skill-uri</span>
       </div>
       <div className="flex flex-1 flex-col items-center justify-center p-4">
         <div className="w-full max-w-2xl">
           <p className="mb-3 text-muted-foreground">
-            Scrie direct ce vrei să verifici, planifici sau delegi — agentul universal citește contextul global (<code>home.db</code> + <code>nh</code>) și poate porni orchestratori pe orice proiect.
+            Scrie direct sau începe cu <code>/grill-with-docs</code>, <code>/perseu</code>, etc. — agentul universal citește contextul global și poate trimite task-uri pe <code>leaseweb</code>, laptopuri sau <code>findl</code>.
           </p>
-          <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="flex flex-col overflow-hidden rounded-md border border-edge bg-bg1">
+          <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="relative flex flex-col rounded-md border border-edge bg-bg1">
+            {slash.open && <SlashMenu items={slash.items} idx={slash.idx} onHover={slash.setIdx} onPick={slash.pick} />}
             <Textarea
               value={text}
               onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); } }}
-              placeholder="Scrie un mesaj... (Enter trimite, Shift+Enter rând nou)"
+              onKeyDown={(e) => {
+                if (slash.onKeyDown(e)) return;
+                if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); }
+              }}
+              placeholder="Scrie un mesaj sau / pentru comenzi... (Enter trimite, Shift+Enter rând nou)"
               rows={4}
               autoFocus
               className="resize-none rounded-none border-0 bg-transparent p-3 font-sans text-sm focus-visible:ring-0"

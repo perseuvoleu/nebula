@@ -36,15 +36,28 @@ export interface SpawnArgs {
 export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown>> {
   const isHome = a.role === "home" || !a.project;
   const targetProject = a.project || process.env.NH_HOME_PROJECT || "nebula";
-  const header = `[nebula-home] NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} NH_API_URL=${process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`}${isHome ? " MODE=universal-home (all projects; use nh context, nh search, nh tree, nh spawn --project <p> --role orchestrator)" : ""}`;
-  const args = ["agent", "new", ...projectArg(targetProject, a.host), "--worktree", a.worktree || "primary", "--prompt", `${header}\n\n${a.prompt}`];
-  if (a.kind) args.push("--kind", a.kind);
-  if (a.model) args.push("--model", a.model);
-  if (a.effort) args.push("--effort", a.effort);
-  if (ROLES.has(a.role)) args.push("--role", a.role);
-  if (a.title) args.push("--name", a.title);
-  const out = parseJson(await run(args, { NEBULA_CARD_ID: a.cardId, NEBULA_NODE_ID: a.nodeId }));
-  return out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };
+  const header = `[nebula-home] NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} NH_API_URL=${process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`}${isHome ? " MODE=universal-home (all projects; use nh context, nh search, nh tree, nh project create, nh spawn --project <p> --host <leaseweb|host> --role orchestrator)" : ""}`;
+  const isRemoteHost = Boolean(a.host && a.host !== "local" && a.host !== "leaseweb");
+  const baseArgs = ["agent", "new", "--worktree", a.worktree || "primary", "--prompt", `${header}\n\n${a.prompt}`];
+  if (a.kind) baseArgs.push("--kind", a.kind);
+  if (a.model) baseArgs.push("--model", a.model);
+  if (a.effort) baseArgs.push("--effort", a.effort);
+  if (ROLES.has(a.role)) baseArgs.push("--role", a.role);
+  if (a.title) baseArgs.push("--name", a.title);
+
+  try {
+    const out = parseJson(await run([...baseArgs.slice(0, 2), ...projectArg(targetProject, a.host), ...baseArgs.slice(2)], { NEBULA_CARD_ID: a.cardId, NEBULA_NODE_ID: a.nodeId }));
+    return out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };
+  } catch (err) {
+    if (!isRemoteHost || !a.host) throw err;
+    const remoteArgs = ["nebula", ...baseArgs.slice(0, 2), "--project", targetProject, ...baseArgs.slice(2)];
+    const quoted = remoteArgs.map((x) => "'" + x.replace(/'/g, "'\\''") + "'").join(" ");
+    const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", a.host, `PATH=$HOME/.local/bin:$HOME/.cargo/bin:$PATH NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} ${quoted}`], { stdout: "pipe", stderr: "pipe" });
+    const [out, serr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    if (code !== 0) throw new NebulaError((serr || out).trim() || `remote nebula exited ${code}`, code);
+    const parsed = parseJson(out);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : { output: parsed };
+  }
 }
 
 export async function sendToSession(name: string, text: string, project?: string): Promise<string> {
