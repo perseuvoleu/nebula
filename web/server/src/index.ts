@@ -5,6 +5,7 @@ import { HTTPException } from "hono/http-exception";
 import { join, resolve } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import type { z } from "zod";
+import type { Server, ServerWebSocket } from "bun";
 import * as S from "@nebula/shared";
 import { ulid, type Node } from "@nebula/shared";
 import { DB_PATH, openDb, Store } from "./db";
@@ -15,6 +16,7 @@ import { listHosts, termWebsocket, type TermWsData } from "./term";
 import { Bots, nebulaRuntime } from "./bots";
 import { Notifier, vapidKeys, webPushSender } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
+import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
 
 async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
   const raw = await c.req.json().catch(() => ({}));
@@ -60,6 +62,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   });
 
   const api = new Hono();
+  mountBrowserRoutes(api, (id) => { const b = store.getBot(id); return b ? { slug: b.slug, workspace_path: b.workspace_path } : null; });
 
   api.get("/health", (c) => c.json({ ok: true, db: "home.db", r2: storage.remote, version: 1 }));
   api.get("/skills", (c) => c.json({ items: store.listSkills(c.req.query("q") || undefined) }));
@@ -569,18 +572,27 @@ if (import.meta.main) {
   const app = createApp(store, storage, { token, staticDir, bots, notifier });
   if (process.env.NH_SCHEDULER !== "0") new Scheduler(store, bots).start();
   const port = Number(process.env.NH_PORT ?? 4310);
-  Bun.serve<TermWsData>({
+  type WsData = TermWsData | BrowserWsData;
+  const isBrowser = (ws: ServerWebSocket<WsData>): ws is ServerWebSocket<BrowserWsData> => "botId" in ws.data;
+  Bun.serve<WsData>({
     port,
     hostname: process.env.NH_HOST ?? "127.0.0.1",
     idleTimeout: 0,
     fetch(req, server) {
       const url = new URL(req.url);
-      if (url.pathname === "/api/v1/term") {
-        if (token) {
-          const auth = req.headers.get("authorization");
-          const given = auth?.startsWith("Bearer ") ? auth.slice(7) : url.searchParams.get("token");
-          if (given !== token) return new Response("unauthorized", { status: 401 });
-        }
+      const isTerm = url.pathname === "/api/v1/term";
+      const isBrowserWs = !isTerm && url.pathname.startsWith("/api/v1/bots/") && url.pathname.endsWith("/browser")
+        && req.headers.get("upgrade")?.toLowerCase() === "websocket";
+      if ((isTerm || isBrowserWs) && token) {
+        const auth = req.headers.get("authorization");
+        const given = auth?.startsWith("Bearer ") ? auth.slice(7) : url.searchParams.get("token");
+        if (given !== token) return new Response("unauthorized", { status: 401 });
+      }
+      if (isBrowserWs) {
+        const res = upgradeBrowserWs(req, url, server as unknown as Server<BrowserWsData>);
+        if (res !== null) return res;
+      }
+      if (isTerm) {
         const host = url.searchParams.get("host") || "leaseweb";
         const cols = Math.max(20, Math.min(400, Number(url.searchParams.get("cols")) || 120));
         const rows = Math.max(5, Math.min(200, Number(url.searchParams.get("rows")) || 36));
@@ -589,7 +601,11 @@ if (import.meta.main) {
       }
       return app.fetch(req);
     },
-    websocket: termWebsocket,
+    websocket: {
+      open: (ws) => (isBrowser(ws) ? browserWebsocket.open(ws) : termWebsocket.open(ws as ServerWebSocket<TermWsData>)),
+      message: (ws, msg) => (isBrowser(ws) ? browserWebsocket.message(ws, msg) : termWebsocket.message(ws as ServerWebSocket<TermWsData>, msg)),
+      close: (ws) => (isBrowser(ws) ? browserWebsocket.close(ws) : termWebsocket.close(ws as ServerWebSocket<TermWsData>)),
+    },
   });
   console.log(`nebula home on :${port} db=${DB_PATH} storage=${storage.remote ? "r2" : "disk"} skills=${store.listSkills().length}`);
 }
