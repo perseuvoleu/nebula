@@ -13,6 +13,7 @@ import { OpenCodeDialog, OpenCodeToast } from "@/components/board/CardActions";
 import { StatusDot } from "@/components/ui/status-dot";
 import { KeysHelp, ModeLine, TabBar } from "./AppFrame";
 import { HomePage } from "./HomePage";
+import { SearchMemoryView } from "@/components/v2/SearchMemoryView";
 
 const TAB_ROUTE: Record<Tab, Selection> = {
   home: { project: null, session: null, all: false, view: "home", card: null },
@@ -46,14 +47,11 @@ function DecisionsTab({ workspace, board, cards, projectScope }: {
 }
 
 function RagTab({ projectScope }: { projectScope: string | null }) {
+  const [query, setQuery] = useState("");
   return (
-    <section aria-label="RAG" className="min-h-0 flex-1 overflow-y-auto px-5 py-3.5 font-mono text-[11.5px]">
-      <h1 className="mb-2 font-bold text-primary">RAG · Shared Knowledge Store</h1>
-      <p className="mb-1 text-muted-foreground">
-        Filtru activ: <span className="font-semibold text-foreground">{projectScope ? `@${projectScope}` : "toate proiectele"}</span>
-      </p>
-      <p className="text-muted-foreground">În curând: căutare în <code>nebula rag</code> (note și documente din {projectScope ? `@${projectScope}` : "toate proiectele"}).</p>
-    </section>
+    <div className="flex min-h-0 flex-1 flex-col font-mono text-[11.5px]">
+      <SearchMemoryView query={query} onQuery={setQuery} project={projectScope} memoryVersion={0} onOpen={(cardId) => window.location.assign(`/v2?card=${encodeURIComponent(cardId)}`)} />
+    </div>
   );
 }
 

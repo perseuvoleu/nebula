@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeftIcon } from "lucide-react";
 import { api, describeError } from "@/lib/api";
 import { compactAge } from "@/lib/activity-age";
@@ -15,6 +15,9 @@ import { ConversationView } from "@/components/ConversationView";
 import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { ArtifactItem } from "@/components/board/CardArtifacts";
+import { CardTreePane } from "@/components/v2/CardTreePane";
+import { type CardDetail as V2CardDetail, type CardRow as V2CardRow, describeV2Error, getCard as getV2Card, listCards as listV2Cards, spawnAgent as spawnV2Agent } from "@/lib/v2-api";
+import { useV2Events } from "@/lib/v2-sse";
 
 const ART_ICON: Record<string, [string, string]> = {
   recap: ["◆", "text-special"], "e2e-run": ["▣", "text-ok"], diagram: ["◇", "text-info"], ticket: ["▤", "text-warn"],
@@ -44,7 +47,7 @@ function CardRow({ card, selected, needs, onSelect }: { card: Card; selected: bo
   );
 }
 
-function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect }: {
+function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -54,11 +57,58 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   stage: Stage | null;
   onStage: (stage: Stage | null) => void;
   onSelect: (card: Card) => void;
+  v2Cards: V2CardRow[];
+  v2Selected: string | "new-universal" | null;
+  onSelectV2: (id: string) => void;
+  onNewUniversal: () => void;
 }) {
   const [leftTab, setLeftTab] = useState<"board" | "projects">("board");
   const shown = stage ? [stage] : STAGES;
+  const universalChats = v2Cards.filter((c) => !c.archived_at && c.project === null);
+  const treeCards = v2Cards.filter((c) => !c.archived_at && c.project !== null && (!projectScope || c.project === projectScope));
   return (
     <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto md:w-[245px] md:flex-none md:shrink-0 md:overflow-hidden md:border-r">
+      <section aria-label="Chaturi universale" className="shrink-0 border-b bg-bg1">
+        <SecHead>
+          <span className="text-primary">◆</span>universal<span className="font-semibold text-muted-foreground tabular-nums">{universalChats.length}</span>
+          <span className="flex-1" />
+          <button type="button" onClick={onNewUniversal}
+            className={cn("rounded-xs px-1 text-[9.5px] tracking-normal normal-case outline-none hover:bg-bg2 focus-visible:ring-1 focus-visible:ring-ring",
+              v2Selected === "new-universal" ? "bg-sel2 font-semibold text-foreground" : "text-primary")}>
+            + chat nou
+          </button>
+        </SecHead>
+        {universalChats.length > 0 && (
+          <ul className="max-h-28 overflow-y-auto">
+            {universalChats.map((c) => (
+              <li key={c.id}>
+                <button type="button" onClick={() => onSelectV2(c.id)} aria-current={v2Selected === c.id ? "true" : undefined} className={rowCls(v2Selected === c.id)}>
+                  <StatusDot dot={c.needs_count ? "needs" : c.running_count ? "running" : c.stage === "done" ? "done" : "off"} className="size-1.5" />
+                  <span className="min-w-0 flex-1 truncate text-foreground">{c.title}</span>
+                  <span className="shrink-0 text-[9.5px] text-dim tabular-nums">{c.node_count}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      {treeCards.length > 0 && (
+        <section aria-label="Carduri arbore (home.db)" className="shrink-0 border-b bg-bg1 md:max-h-32 md:overflow-y-auto">
+          <SecHead><span className="text-info">◈</span>trees<span className="font-semibold text-muted-foreground tabular-nums">{treeCards.length}</span></SecHead>
+          <ul>
+            {treeCards.map((c) => (
+              <li key={c.id}>
+                <button type="button" onClick={() => onSelectV2(c.id)} aria-current={v2Selected === c.id ? "true" : undefined} className={rowCls(v2Selected === c.id)}>
+                  <StatusDot dot={c.needs_count ? "needs" : c.running_count ? "running" : c.stage === "done" ? "done" : "off"} className="size-1.5" />
+                  <span className="w-5 shrink-0 text-[9.5px] text-dim tabular-nums">#{c.number}</span>
+                  <span className="min-w-0 flex-1 truncate text-foreground">{c.title}</span>
+                  <span className="shrink-0 text-[9.5px] text-dim tabular-nums">{c.node_count}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {home.needs.length > 0 && (
         <section aria-label="Te așteaptă" className="shrink-0 border-b bg-bg1 md:max-h-[40%] md:overflow-y-auto">
           <SecHead><StatusDot dot="needs" label={null} className="size-1.5" />needs<span className="font-semibold text-muted-foreground tabular-nums">{home.needs.length}</span></SecHead>
@@ -509,6 +559,80 @@ function DecisionsRail({ card, cards, decisions, workspace, onDecisions, onSelec
   );
 }
 
+function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, nodeId: string) => void; onBack?: () => void }) {
+  const [text, setText] = useState("");
+  const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    const prompt = text.trim();
+    if (!prompt || busy) return;
+    setBusy(true); setError(null);
+    try {
+      const res = await spawnV2Agent({ role: "home", project: null, prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+      setText("");
+      onStarted(res.card.id, res.node.id);
+    } catch (e) { setError(describeV2Error(e)); } finally { setBusy(false); }
+  };
+  return (
+    <section aria-label="Chat universal" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-[27px] shrink-0 items-center gap-1.5 border-b px-2 py-1">
+        {onBack && (
+          <button type="button" onClick={onBack} className="-ml-1 inline-flex size-9 items-center justify-center rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="Înapoi">
+            <ArrowLeftIcon aria-hidden className="size-4" />
+          </button>
+        )}
+        <span className="text-primary">◆</span>
+        <h1 className="font-semibold text-foreground">Chat universal (Home Agent)</h1>
+        <span className="text-dim">· toate proiectele, fără proiect/worktree de ales</span>
+      </div>
+      <div className="flex flex-1 flex-col items-center justify-center p-4">
+        <div className="w-full max-w-2xl">
+          <p className="mb-3 text-muted-foreground">
+            Scrie direct ce vrei să verifici, planifici sau delegi — agentul universal citește contextul global (<code>home.db</code> + <code>nh</code>) și poate porni orchestratori pe orice proiect.
+          </p>
+          <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="flex flex-col border bg-bg1">
+            <textarea
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); } }}
+              placeholder="Scrie un mesaj... (Enter trimite, Shift+Enter rând nou)"
+              rows={4}
+              autoFocus
+              className="w-full resize-none bg-transparent p-2.5 text-foreground outline-none placeholder:text-dim"
+            />
+            <div className="flex items-center justify-between gap-2 border-t bg-bg0 px-2 py-1.5">
+              <div className="flex items-center gap-1.5">
+                <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model"
+                  className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
+                  <option value="">model implicit</option>
+                  <option value="claude-opus-5-5">opus 5.5</option>
+                  <option value="claude-sonnet-5-5">sonnet 5.5</option>
+                  <option value="claude-haiku-5-5">haiku 5.5</option>
+                </select>
+                <select value={effort} onChange={(e) => setEffort(e.target.value)} aria-label="Efort"
+                  className="rounded-xs border bg-bg1 px-1.5 py-0.5 text-[10.5px] text-muted-foreground outline-none">
+                  <option value="">efort implicit</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="max">max</option>
+                </select>
+              </div>
+              <button type="submit" disabled={busy || !text.trim()}
+                className="inline-flex h-6 items-center rounded-xs border border-primary/50 bg-sel2 px-2.5 text-[10.5px] font-semibold text-foreground hover:border-primary disabled:opacity-40">
+                {busy ? "Se pornește…" : "Trimite ↑"}
+              </button>
+            </div>
+          </form>
+          {error && <p role="alert" className="mt-2 text-err">{error}</p>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions }: {
   home: HomeBoard;
   projects: HomeProject[];
@@ -534,14 +658,44 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   onRefresh: () => void;
   onDecisions: () => void;
 }) {
-  if (!loaded) return (
+  const [v2Cards, setV2Cards] = useState<V2CardRow[]>([]);
+  const [v2Selected, setV2Selected] = useState<string | "new-universal" | null>(null);
+  const [v2Detail, setV2Detail] = useState<V2CardDetail | null>(null);
+  const [v2NodeId, setV2NodeId] = useState<string | null>(null);
+  const refreshV2 = useCallback(() => {
+    listV2Cards().then((r) => setV2Cards(r.items)).catch(() => undefined);
+  }, []);
+  useEffect(() => { refreshV2(); }, [refreshV2]);
+  useEffect(() => {
+    if (!v2Selected || v2Selected === "new-universal") { setV2Detail(null); return; }
+    getV2Card(v2Selected).then((d) => {
+      setV2Detail(d);
+      setV2NodeId((cur) => cur && d.nodes.some((n) => n.id === cur) ? cur : d.nodes[0]?.id ?? null);
+    }).catch(() => undefined);
+  }, [v2Selected]);
+  useV2Events(useCallback(() => {
+    refreshV2();
+    if (v2Selected && v2Selected !== "new-universal") getV2Card(v2Selected).then(setV2Detail).catch(() => undefined);
+  }, [refreshV2, v2Selected]));
+
+  if (!loaded && v2Cards.length === 0) return (
     <p role={stale ? "alert" : undefined} aria-busy={!stale} className="p-4 font-mono text-dim">{stale ? "Board-ul nu poate fi citit acum." : "Se încarcă…"}</p>
   );
-  const pane = card ? (
+  const v2Pane = v2Selected === "new-universal" ? (
+    <UniversalComposer onBack={phone ? () => setV2Selected(null) : undefined} onStarted={(cId, nId) => { refreshV2(); setV2Selected(cId); setV2NodeId(nId); }} />
+  ) : v2Selected && v2Detail ? (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col font-sans text-base leading-normal">
+      <CardTreePane detail={v2Detail} selected={v2NodeId} onSelect={setV2NodeId}
+        onCard={(c) => { setV2Detail((d) => d && { ...d, card: { ...d.card, ...c } }); refreshV2(); }}
+        onNode={(n) => setV2Detail((d) => d && { ...d, nodes: d.nodes.some((x) => x.id === n.id) ? d.nodes.map((x) => x.id === n.id ? n : x) : [...d.nodes, n] })}
+        onAction={(a) => setV2Detail((d) => d && { ...d, actions: [...d.actions, a] })} />
+    </div>
+  ) : null;
+  const pane = v2Pane ?? (card ? (
     <CardPane key={card.id} card={card} show={show?.id === card.id ? show : null} home={home} workspace={workspace} decisions={decisions}
       picked={picked} onPick={onPick} onApprove={onApprove} onOpenCode={onOpenCode} onRefresh={onRefresh} onBack={phone ? onBack : undefined} />
-  ) : null;
-  const missing = missingCard ? (
+  ) : null);
+  const missing = !v2Pane && missingCard ? (
     <section aria-label="Card negăsit" className="flex min-h-0 flex-1 flex-col p-4">
       {phone && (
         <button type="button" onClick={onBack} className="-ml-1 mb-2 inline-flex size-9 items-center justify-center self-start rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="Înapoi">
@@ -558,10 +712,14 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
       totalCount={totalCount}
       projectScope={projectScope}
       onProjectScope={onProjectScope}
-      selected={phone ? null : card?.id ?? null}
+      selected={phone || v2Selected ? null : card?.id ?? null}
       stage={stage}
       onStage={onStage}
-      onSelect={onSelect}
+      onSelect={(c) => { setV2Selected(null); onSelect(c); }}
+      v2Cards={v2Cards}
+      v2Selected={v2Selected}
+      onSelectV2={(id) => { setV2Selected(id); setV2NodeId(null); }}
+      onNewUniversal={() => setV2Selected("new-universal")}
     />
   );
   if (phone) return <div className="flex min-h-0 flex-1 flex-col font-mono text-[12.5px] leading-[1.35]">{pane ?? missing ?? left}</div>;

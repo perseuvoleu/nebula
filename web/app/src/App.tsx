@@ -27,7 +27,7 @@ import { WorkspaceV2 } from "./components/v2/WorkspaceV2";
 import { getHealth } from "@/lib/v2-api";
 
 type V2State = "checking" | "up" | "down";
-const isV2Path = (): boolean => /^\/(v2\/?)?$/.test(window.location.pathname);
+const isV2Path = (): boolean => /^\/v2\/?$/.test(window.location.pathname);
 
 function useV2Health(): V2State {
   const [state, setState] = useState<V2State>("checking");

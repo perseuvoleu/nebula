@@ -223,12 +223,12 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const input = await body(c, S.SpawnRequest);
     const isHome = input.role === "home" || !input.project;
     const title = input.title ?? input.prompt.split("\n")[0].slice(0, 80);
-    const k = input.card_id ? card(input.card_id) : store.createCard({ project: isHome ? null : input.project, title, stage: "doing" });
+    const k = input.card_id ? card(input.card_id) : store.createCard({ project: isHome ? undefined : (input.project ?? undefined), title, stage: "doing" });
     const n = store.createNode(k.id, { parent_id: input.parent_node_id, kind: "session", title,
       summary: isHome ? `Home Agent universal · ${input.kind ?? "claude"}` : `${input.role} · ${input.kind ?? "claude"}`,
       status: "running", body_md: input.prompt, session_host: input.host,
       data_json: { role: input.role, project: isHome ? null : input.project, model: input.model, effort: input.effort, worktree: input.worktree } });
-    store.createAction(n.id, { actor: "user", type: "comment", payload: { text: input.prompt } });
+    store.createAction(n, { actor: "user", type: "comment", payload: { text: input.prompt } });
     try {
       const session = await nebula.spawnSession({ ...input, title: input.title, cardId: k.id, nodeId: n.id });
       const sessionId = (session.id ?? session.name) as string | undefined;
@@ -275,18 +275,38 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     }
     return usageInFlight;
   };
-  app.get("/api/usage", async (c) => c.json(await readUsage()));
-  app.get("/api/v1/usage", async (c) => c.json(await readUsage()));
+  const legacyUpstream = process.env.NH_LEGACY_UPSTREAM?.replace(/\/$/, "");
+  const proxyLegacy = async (c: Context) => {
+    if (!legacyUpstream) return c.json({ error: "not found" }, 404);
+    const url = new URL(c.req.url);
+    const target = `${legacyUpstream}${url.pathname}${url.search}`;
+    const headers = new Headers(c.req.raw.headers);
+    headers.delete("host");
+    const init: RequestInit = { method: c.req.method, headers };
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") init.body = await c.req.arrayBuffer();
+    const res = await fetch(target, init);
+    return new Response(res.body, { status: res.status, headers: res.headers });
+  };
+
+  app.get("/api/usage", async (c) => (legacyUpstream ? proxyLegacy(c) : c.json(await readUsage())));
+  app.get("/api/v1/usage", async (c) => (legacyUpstream ? proxyLegacy(c) : c.json(await readUsage())));
+  app.all("/api/*", async (c) => proxyLegacy(c));
 
   app.get("/a/:grant/:nodeId/*", async (c) => {
     const { grant, nodeId } = c.req.param();
-    if (!verifyGrant(grantSecret, grant, nodeId)) return c.text("forbidden", 403);
+    if (!verifyGrant(grantSecret, grant, nodeId)) {
+      if (legacyUpstream) return proxyLegacy(c);
+      return c.text("forbidden", 403);
+    }
     const rest = decodeURIComponent(c.req.path.slice(`/a/${grant}/${nodeId}/`.length));
     const rel = safeRelPath(rest || "index.html");
     if (!rel) return c.text("bad path", 400);
     const n = store.getNode(nodeId);
     const blob = await storage.get((n?.r2_prefix ?? `artifacts/${nodeId}/`) + rel);
-    if (!blob) return c.text("not found", 404);
+    if (!blob) {
+      if (legacyUpstream) return proxyLegacy(c);
+      return c.text("not found", 404);
+    }
     return new Response(blob, { headers: {
       "Content-Type": mimeFor(rel),
       "Content-Security-Policy": "sandbox allow-scripts",
@@ -312,7 +332,7 @@ if (import.meta.main) {
   const store = new Store(openDb());
   const storage = createStorage();
   const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
-  const app = createApp(store, storage, { token: process.env.NH_API_TOKEN || undefined, staticDir });
+  const app = createApp(store, storage, { token: process.env.NH_API_TOKEN || process.env.NEBULA_WEB_TOKEN || undefined, staticDir });
   const port = Number(process.env.NH_PORT ?? 4310);
   Bun.serve({ port, hostname: process.env.NH_HOST ?? "127.0.0.1", fetch: app.fetch, idleTimeout: 0 });
   console.log(`nebula home on :${port} db=${DB_PATH} storage=${storage.remote ? "r2" : "disk"}`);
