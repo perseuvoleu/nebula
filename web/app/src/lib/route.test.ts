@@ -79,3 +79,17 @@ test("the app's tabs: / is HOME, a selected card is /c/<ref>, CODE is /code and 
   assert.equal(tabOf(parseSelection("/decisions")), "decisions");
   assert.equal(tabOf(parseSelection("/board")), null);
 });
+
+test("bots and notifications are their own tabs; a bot page and its sub-tab survive a reload", () => {
+  const bots = { project: null, session: null, all: false, view: "bots" as const };
+  assert.deepEqual(parseSelection("/bots"), { ...bots, bot: null });
+  assert.equal(selectionPath({ ...bots, bot: null }), "/bots");
+  for (const selection of [{ ...bots, bot: "b1" }, { ...bots, bot: "b1", botTab: "automations" as const }, { ...bots, bot: "b1", botTab: "browser" as const }]) {
+    assert.deepEqual(parseSelection(selectionPath(selection)), selection);
+  }
+  assert.equal(selectionPath({ ...bots, bot: "b1", botTab: "chat" }), "/bots/b1", "chat is the bot page's default");
+  assert.deepEqual(parseSelection("/bots/b1/nope"), { project: null, session: null, all: false }, "an unknown sub-tab is not a bot route");
+  assert.equal(tabOf(parseSelection("/bots/b1")), "bots");
+  assert.deepEqual(parseSelection("/notifications"), { project: null, session: null, all: false, view: "notifications" });
+  assert.equal(tabOf(parseSelection("/notifications")), "notifications");
+});

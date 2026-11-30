@@ -241,13 +241,14 @@ type Chrome = {
   onSelect: (row: SessionRow) => void;
 };
 
-export function ConversationView({ project, row, state, controller, chrome, onSwitchProvider }: {
+export function ConversationView({ project, row, state, controller, chrome, onSwitchProvider, deliver }: {
   project: string;
   row: SessionRow | null;
   state: ConversationState;
   controller: ConversationController;
   chrome: Chrome | null;
   onSwitchProvider?: (kind: string, model: string, effort: string) => Promise<void>;
+  deliver?: (text: string) => Promise<unknown>;
 }) {
   const session = state.session ?? row;
   const sessionId = controller.sessionId;
@@ -262,7 +263,7 @@ export function ConversationView({ project, row, state, controller, chrome, onSw
   const onDraft = (value: string) => { setDraftState(value); setDraft(key, value); };
   const send = async (text: string) => {
     onDraft("");
-    const attempt = await controller.send(text);
+    const attempt = await controller.send(text, deliver);
     if (attempt.state === "failed" && !getDraft(key)) onDraft(text);
   };
   // Terminal output echoes what was typed, so a delivered bubble would only sit below newer output.

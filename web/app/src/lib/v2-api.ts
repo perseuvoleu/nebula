@@ -55,8 +55,10 @@ export interface NodeAction { id: string; node_id: string; card_id: string; acto
 export interface Memory {
   id: string;
   kind: MemoryKind;
-  scope: "global" | "project";
+  scope: "global" | "project" | "bot";
   project: string | null;
+  /** The bot's slug for scope "bot". */
+  bot?: string | null;
   title: string;
   body: string;
   pinned: boolean;
@@ -83,7 +85,7 @@ export function authHeaders(): Record<string, string> {
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
-async function v1<T>(method: string, path: string, query: Query = {}, body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function v1<T>(method: string, path: string, query: Query = {}, body?: unknown, signal?: AbortSignal): Promise<T> {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) if (value !== undefined && value !== null && value !== "") params.set(key, String(value));
   const url = `/api/v1/${path}${params.size ? `?${params}` : ""}`;
