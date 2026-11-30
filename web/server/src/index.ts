@@ -320,6 +320,8 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const url = new URL(c.req.url);
     const target = `${legacyUpstream}${url.pathname}${url.search}`;
     const headers = new Headers(c.req.raw.headers);
+    for (const h of ["connection", "keep-alive", "transfer-encoding", "content-length", "accept-encoding", "upgrade"]) headers.delete(h);
+    headers.set("connection", "close");
     const incomingHost = c.req.header("host");
     if (incomingHost && !incomingHost.startsWith("127.0.0.1") && !incomingHost.startsWith("localhost")) {
       headers.set("host", incomingHost);
@@ -328,10 +330,16 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     } else {
       headers.delete("host");
     }
-    const init: RequestInit = { method: c.req.method, headers };
-    if (c.req.method !== "GET" && c.req.method !== "HEAD") init.body = await c.req.arrayBuffer();
-    const res = await fetch(target, init);
-    return new Response(res.body, { status: res.status, headers: res.headers });
+    const bodyBuf = c.req.method !== "GET" && c.req.method !== "HEAD" ? await c.req.arrayBuffer() : undefined;
+    try {
+      const res = await fetch(target, { method: c.req.method, headers, ...(bodyBuf ? { body: bodyBuf } : {}) });
+      const resHeaders = new Headers(res.headers);
+      resHeaders.delete("transfer-encoding");
+      resHeaders.delete("connection");
+      return new Response(res.body, { status: res.status, headers: resHeaders });
+    } catch (err) {
+      return c.json({ error: `Legacy upstream error: ${(err as Error).message}` }, 502);
+    }
   };
 
   app.post("/api/sessions/archive", async (c) => {
