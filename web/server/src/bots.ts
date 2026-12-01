@@ -29,7 +29,8 @@ export interface BotRuntime {
   /** Respawns a session whose PTY is gone, resuming its conversation. */
   restart(bot: Bot, id: string): Promise<void>;
   read(bot: Bot, id: string): Promise<string>;
-  send(bot: Bot, session: string, text: string): Promise<void>;
+  /** `timeoutMs` kills the CLI call, so a send never lands after the chat has answered. */
+  send(bot: Bot, session: string, text: string, timeoutMs?: number): Promise<void>;
 }
 
 export class Bots {
@@ -66,10 +67,11 @@ export class Bots {
   /** Sends to the bot's chat session, reviving its PTY when the idle reaper, a daemon restart or a never-started prewarm left none;
    * starts a new session with the text as its first prompt when the old one is gone. */
   async chat(bot: Bot, text: string): Promise<{ session_id: string | null; restarted: boolean }> {
-    const s = bot.chat_session_id ? await this.runtime.session(bot, bot.chat_session_id) : null;
+    const deadline = Date.now() + this.timing.timeoutMs;
+    const s = bot.chat_session_id ? await within(this.runtime.session(bot, bot.chat_session_id), deadline) : null;
     if (s && !s.archived && s.status !== "terminated") {
-      if (s.alive) await this.runtime.send(bot, s.id, text);
-      else await this.reviveAndSend(bot, s.id, text);
+      if (s.alive) await within(this.runtime.send(bot, s.id, text, deadline - Date.now()), deadline);
+      else await this.reviveAndSend(bot, s.id, text, deadline);
       return { session_id: s.id, restarted: false };
     }
     const id = await this.runtime.spawn(bot, { name: bot.name, prompt: text });
@@ -79,14 +81,13 @@ export class Bots {
 
   /** The screen settling is only a guess that the CLI can take input, so delivery counts once the session's status moves,
    * which the CLI's prompt-submit hook (or its busy progress edge) does as soon as it starts the turn. */
-  private async reviveAndSend(bot: Bot, id: string, text: string): Promise<void> {
-    await this.runtime.restart(bot, id);
-    await untilScreenSettles(() => this.runtime.read(bot, id), this.timing);
-    const before = await this.runtime.session(bot, id);
-    await this.runtime.send(bot, id, text);
-    const deadline = Date.now() + this.timing.timeoutMs;
+  private async reviveAndSend(bot: Bot, id: string, text: string, deadline: number): Promise<void> {
+    await within(this.runtime.restart(bot, id), deadline);
+    await untilScreenSettles(() => within(this.runtime.read(bot, id), deadline), deadline - this.timing.confirmMs, this.timing);
+    const before = await within(this.runtime.session(bot, id), deadline);
+    await within(this.runtime.send(bot, id, text, deadline - Date.now()), deadline);
     while (Date.now() < deadline) {
-      const now = await this.runtime.session(bot, id);
+      const now = await within(this.runtime.session(bot, id), deadline);
       if (now?.status !== before?.status || now?.status_changed_at !== before?.status_changed_at) return;
       await Bun.sleep(this.timing.pollMs);
     }
@@ -239,24 +240,37 @@ export const nebulaRuntime: BotRuntime = {
   session: (bot, id) => nebula.showSession(id, botProject(bot)),
   restart: (bot, id) => nebula.restartSession(id, botProject(bot)),
   read: (bot, id) => nebula.readSession(id, botProject(bot)),
-  async send(bot, session, text) {
-    await nebula.sendToSession(session, text, botProject(bot));
+  async send(bot, session, text, timeoutMs) {
+    await nebula.sendToSession(session, text, botProject(bot), timeoutMs);
   },
 };
 
-export const CHAT_TIMING = { settleMs: 1_200, pollMs: 300, timeoutMs: 30_000 };
+/** `timeoutMs` bounds the whole chat send under the browser's 30 s abort (web/app/src/lib/v2-api.ts); `confirmMs` of it
+ * is kept for the send and its turn to start. */
+export const CHAT_TIMING = { settleMs: 1_200, pollMs: 300, confirmMs: 5_000, timeoutMs: 20_000 };
+
+async function within<T>(work: Promise<T>, deadline: number): Promise<T> {
+  let timer: Timer | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new nebula.NebulaError("the bot's session did not answer in time", 1)), Math.max(0, deadline - Date.now()));
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** A respawned CLI drops what is typed while it boots, and the daemon reports no readiness, so input waits until its
  * screen has drawn and held still: measured on Claude, a send after 1 s of an unchanged screen is delivered. */
-async function untilScreenSettles(read: () => Promise<string>, { settleMs, pollMs, timeoutMs }: typeof CHAT_TIMING): Promise<void> {
-  const start = Date.now();
+async function untilScreenSettles(read: () => Promise<string>, until: number, { settleMs, pollMs }: typeof CHAT_TIMING): Promise<void> {
   let last = "";
   let since = 0;
-  while (Date.now() - start < timeoutMs) {
+  while (Date.now() < until) {
     const screen = (await read().catch(() => "")).trim();
     if (!screen || screen !== last) { last = screen; since = Date.now(); }
     else if (Date.now() - since >= settleMs) return;
     await Bun.sleep(pollMs);
   }
-  throw new nebula.NebulaError(`the session did not come up within ${timeoutMs / 1000}s`, 1);
+  throw new nebula.NebulaError("the bot's session did not come up in time; nothing was sent", 1);
 }

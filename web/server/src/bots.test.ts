@@ -12,7 +12,7 @@ import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import type { Storage } from "./r2";
 import { NebulaError } from "./nebula";
 
-const TIMING = { settleMs: 30, pollMs: 10, timeoutMs: 500 };
+const TIMING = { settleMs: 30, pollMs: 10, confirmMs: 200, timeoutMs: 500 };
 const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
 
 function fakeRuntime() {
@@ -138,6 +138,20 @@ describe("bots", () => {
     rt.boot.reads = Infinity;
     const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
     expect(res.status).toBe(502);
+    expect(rt.sent).toEqual([]);
+  });
+
+  test("a revive slower than the chat budget fails in time and sends nothing after the answer", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "finished");
+    rt.alive.set("S1", false);
+    const restart = rt.runtime.restart;
+    rt.runtime.restart = async (b, id) => { await Bun.sleep(TIMING.timeoutMs * 2); await restart(b, id); };
+    const started = Date.now();
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(502);
+    expect(Date.now() - started).toBeLessThan(TIMING.timeoutMs + 200);
+    await Bun.sleep(TIMING.timeoutMs * 3);
     expect(rt.sent).toEqual([]);
   });
 
