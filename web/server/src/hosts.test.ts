@@ -33,6 +33,7 @@ let calls: { host: string; args: string[] }[];
 let listing: Record<string, unknown>[];
 let refuseIds: boolean;
 let idReadFailure: string | null;
+let showReply: (() => string) | undefined;
 let app: ReturnType<typeof createApp>;
 
 beforeEach(() => {
@@ -42,6 +43,7 @@ beforeEach(() => {
   calls = [];
   refuseIds = false;
   idReadFailure = null;
+  showReply = undefined;
   listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", name: "old login", archived: true })];
   const hosts = async (): Promise<HostInfo[]> => [
     { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
@@ -56,10 +58,15 @@ beforeEach(() => {
       if (idReadFailure && args.at(-1) !== "fix login") throw new RemoteError(idReadFailure);
       return "screen of fix login\n";
     }
+    if (args[0] === "agent" && args[1] === "show" && showReply) return showReply();
+    if (args[0] === "agent" && args[1] === "show") {
+      const row = listing.find((r) => r.id === args.at(-1) || r.name === args.at(-1));
+      return JSON.stringify({ model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"], ...row });
+    }
     if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
     throw new Error(`unexpected ${args.join(" ")}`);
   };
-  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0) });
+  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0), projects: async () => ["nebula"] });
 });
 
 const get = async (path: string) => {
@@ -141,6 +148,57 @@ describe("sessions on other hosts", () => {
       }
       expect(calls.filter((c) => c.args[1] === "read")).toEqual([]);
     });
+
+  test("a remote session's model and effort are its own, read on its host without its native id, even beside an archived namesake", async () => {
+    listing = [findlRow({ id: "01FINDL0000000000000000003", archived: true, model: "claude-fable-5-2" }), ...listing];
+    await get("/api/sessions?project=nebula");
+    const { status, json } = await get("/api/sessions/model?project=nebula&id=01FINDL0000000000000000000");
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"] });
+    expect(JSON.stringify(json)).not.toContain("native-secret");
+  });
+
+  test("a remote session's model is not served for a project that is not enabled or not its own", async () => {
+    await get("/api/sessions?project=nebula");
+    for (const path of ["/api/sessions/model?project=logistica&id=01FINDL0000000000000000001", "/api/sessions/model?project=nebula&id=01FINDL0000000000000000001"]) {
+      expect((await get(path)).json.model).toBeUndefined();
+    }
+    expect(calls.some((c) => c.args[1] === "show")).toBe(false);
+  });
+
+  test("an offline host's session answers with no model choices, so the chip hides, without asking the host", async () => {
+    await get("/api/sessions?project=nebula");
+    online.findl = false;
+    await get("/api/sessions?project=nebula");
+    const before = calls.length;
+    const { status, json } = await get("/api/sessions/model?project=nebula&id=01FINDL0000000000000000000");
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ model_choices: [], effort_choices: [] });
+    expect(calls.length).toBe(before);
+  });
+
+  test.each([
+    ["the host's build refuses the id", () => { showReply = () => { throw new RemoteError("no agent named 01FINDL0000000000000000000"); }; }],
+    ["the host prints something other than JSON", () => { showReply = () => "warning: config moved\n{"; }],
+    ["the host answers for another agent", () => { showReply = () => JSON.stringify({ id: "01FINDL0000000000000000009", model: "gpt-6-luna", model_choices: ["gpt-6-luna"] }); }],
+    ["the host went offline after the last listing", () => { online.findl = false; }],
+  ])("when %s, the model answers with no choices and a reason, so the chip hides", async (_case, breakHost) => {
+    await get("/api/sessions?project=nebula");
+    breakHost();
+    const { status, json } = await get("/api/sessions/model?project=nebula&id=01FINDL0000000000000000000");
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ model: null, model_choices: [], effort_choices: [] });
+    expect(json.unavailable).toBeString();
+  });
+
+  test("changing a remote session's model is refused and restarts nothing", async () => {
+    await get("/api/sessions?project=nebula");
+    const res = await app.request("/api/sessions/model", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: "nebula", id: "01FINDL0000000000000000000", model: "default" }) });
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as any).error).toContain("findl");
+    expect(calls.some((c) => c.args[1] === "restart")).toBe(false);
+  });
 
   test("spawning on an offline host fails fast with a clear message and starts nothing", async () => {
     const res = await app.request("/api/v1/spawn", { method: "POST", headers: { "content-type": "application/json" },

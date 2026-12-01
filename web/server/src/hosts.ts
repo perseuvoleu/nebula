@@ -102,6 +102,12 @@ export class HostSessions {
     }
   }
 
+  async show(s: RemoteSession): Promise<Record<string, unknown>> {
+    const { session_id: _native, ...detail } = JSON.parse(await this.run(s.host, ["agent", "show", "--project", s.row.project, "--", s.row.id])) as Record<string, unknown>;
+    if (detail.id !== s.row.id) throw new RemoteError(`${s.host} answered for another agent than ${s.row.id}`);
+    return detail;
+  }
+
   /** Blocks only when nothing is known about the host yet; otherwise the last listing answers and a refresh runs behind it. */
   private refresh(h: HostInfo): Promise<void> {
     const k = this.known.get(h.name);
