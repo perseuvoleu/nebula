@@ -32,6 +32,7 @@ let online: Record<string, boolean>;
 let calls: { host: string; args: string[] }[];
 let listing: Record<string, unknown>[];
 let refuseIds: boolean;
+let idReadFailure: string | null;
 let app: ReturnType<typeof createApp>;
 
 beforeEach(() => {
@@ -40,6 +41,7 @@ beforeEach(() => {
   online = { findl: true, "apples-macbook-pro": false };
   calls = [];
   refuseIds = false;
+  idReadFailure = null;
   listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", archived: true })];
   const hosts = async (): Promise<HostInfo[]> => [
     { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
@@ -51,6 +53,7 @@ beforeEach(() => {
     if (args[0] === "agent" && args[1] === "list") return JSON.stringify(listing);
     if (args[0] === "agent" && args[1] === "read") {
       if (refuseIds && args.at(-1) !== "fix login") throw new RemoteError(`no agent named "${args.at(-1)}" in nebula`);
+      if (idReadFailure && args.at(-1) !== "fix login") throw new RemoteError(idReadFailure);
       return "screen of fix login\n";
     }
     if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
@@ -96,6 +99,14 @@ describe("sessions on other hosts", () => {
     await get("/api/sessions?project=nebula");
     const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
     expect(out.json.output).toBe("screen of fix login\n");
+  });
+
+  test("a host that accepts ids reports its read failure instead of reading a namesake", async () => {
+    idReadFailure = `"fix login" holds no live PTY (status: terminated)`;
+    await get("/api/sessions?project=nebula");
+    const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
+    expect(out.status).toBe(502);
+    expect(calls.filter((c) => c.args[1] === "read").map((c) => c.args.at(-1))).toEqual(["01FINDL0000000000000000000"]);
   });
 
   test("another host's relay copy of a session of this host neither duplicates it nor takes over its reads", async () => {

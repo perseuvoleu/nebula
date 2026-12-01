@@ -93,7 +93,7 @@ export class HostSessions {
     if (s.row.offline) throw new HostOffline(`${s.host} is offline; its sessions show their last known state`);
     const read = (ref: string) => this.run(s.host, ["agent", "read", "--project", s.row.project, "--lines", lines, "--", ref]);
     return read(s.row.id).catch((e) => {
-      if (e instanceof RemoteError) return read(s.row.name);
+      if (e instanceof RemoteError && e.message.includes(`no agent named "${s.row.id}"`)) return read(s.row.name);
       throw e;
     });
   }
