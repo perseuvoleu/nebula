@@ -36,7 +36,7 @@ beforeEach(() => {
     if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
     throw new Error(`unexpected ${args.join(" ")}`);
   };
-  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0) });
+  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0), projects: async () => ["nebula"] });
 });
 
 const get = async (path: string) => {
@@ -78,6 +78,14 @@ describe("sessions on other hosts", () => {
     expect(json).toMatchObject({ model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"] });
     expect(JSON.stringify(json)).not.toContain("native-secret");
     expect(calls.at(-1)).toEqual({ host: "findl", args: ["agent", "show", "--project", "nebula", "--", "fix login"] });
+  });
+
+  test("a remote session's model is not served for a project that is not enabled or not its own", async () => {
+    await get("/api/sessions?project=nebula");
+    for (const path of ["/api/sessions/model?project=logistica&id=01FINDL0000000000000000001", "/api/sessions/model?project=nebula&id=01FINDL0000000000000000001"]) {
+      expect((await get(path)).json.model).toBeUndefined();
+    }
+    expect(calls.some((c) => c.args[1] === "show")).toBe(false);
   });
 
   test("an offline host's session answers with no model choices, so the chip hides, without asking the host", async () => {

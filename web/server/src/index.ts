@@ -15,7 +15,7 @@ import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
 import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
-import { legacyAllowlist, type Allowlist } from "./allowlist";
+import { legacyAllowlist, legacyProjects, type Allowlist } from "./allowlist";
 import { Notifier, vapidKeys, webPushSender } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
@@ -31,10 +31,11 @@ const notFound = (what: string) => new HTTPException(404, { res: Response.json({
 
 const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist } = {}) {
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]> } = {}) {
   const app = new Hono();
   const notifier = opts.notifier ?? new Notifier(store, webPushSender(store));
   const allowlist = opts.allowlist ?? legacyAllowlist();
+  const enabledProjects = opts.projects ?? legacyProjects();
   const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
   const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
@@ -541,7 +542,8 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   });
   app.get("/api/sessions/model", async (c) => {
     const s = hostSessions.find(c.req.query("id") ?? "");
-    if (!s) return proxyLegacy(c);
+    const project = c.req.query("project");
+    if (!s || s.row.project !== project || !(await enabledProjects()).includes(project)) return proxyLegacy(c);
     if (s.row.offline) return c.json({ model: null, effort: null, model_choices: [], effort_choices: [] });
     const { session_id: _native, ...detail } = JSON.parse(await hostSessions.run(s.host, ["agent", "show", "--project", s.row.project, "--", s.row.name])) as Record<string, unknown>;
     return c.json(detail);
