@@ -13,7 +13,7 @@ import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyG
 import * as nebula from "./nebula";
 import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
-import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
+import { HostOffline, HostSessions, LocalListError, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
 import { legacyAllowlist, type Allowlist } from "./allowlist";
 import { Notifier, vapidKeys, webPushSender } from "./notify";
@@ -53,7 +53,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     if (err instanceof HTTPException) return err.getResponse();
     if (err instanceof nebula.NebulaError) return c.json({ error: err.message, exit_code: err.exitCode }, 502);
     if (err instanceof HostOffline) return c.json({ error: err.message }, 503);
-    if (err instanceof RemoteError) return c.json({ error: err.message }, 502);
+    if (err instanceof RemoteError || err instanceof LocalListError) return c.json({ error: err.message }, 502);
     console.error(err);
     return c.json({ error: String(err) }, 500);
   });

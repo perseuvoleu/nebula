@@ -1,4 +1,7 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openDb, Store } from "./db";
 import { createApp } from "./index";
 import { HostSessions, RemoteError } from "./hosts";
@@ -9,7 +12,18 @@ const storage: Storage = { remote: false, put: async () => {}, get: async () => 
 const localRow = { id: "01LOCAL0000000000000000000", name: "local one", kind: "claude", status: "running", project: "nebula", worktree: "main", path: "/home/andrei/nebula", archived: false };
 const legacy = Bun.serve({ port: 0, fetch: (req) => Response.json({ sessions: [localRow], legacy: new URL(req.url).pathname }) });
 process.env.NH_LEGACY_UPSTREAM = `http://127.0.0.1:${legacy.port}`;
-afterAll(() => legacy.stop(true));
+const binDir = mkdtempSync(join(tmpdir(), "hosts-test-"));
+let fakes = 0;
+const fakeNebula = (script: string) => {
+  const path = join(binDir, `nebula-${fakes++}`);
+  writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return path;
+};
+const listsLocalRow = fakeNebula(`echo '${JSON.stringify([localRow])}'`);
+afterAll(() => {
+  legacy.stop(true);
+  rmSync(binDir, { recursive: true, force: true });
+});
 
 const findlRow = (over: Record<string, unknown> = {}) => ({ id: "01FINDL0000000000000000000", name: "fix login", kind: "pi", status: "running", project: "nebula",
   worktree: "main", path: "/home/andrei/nebula", archived: false, session_id: "native-secret", ...over });
@@ -21,6 +35,8 @@ let refuseIds: boolean;
 let app: ReturnType<typeof createApp>;
 
 beforeEach(() => {
+  process.env.NEBULA_WEB_BINARY = listsLocalRow;
+  process.env.NH_NEBULA_BIN = join(binDir, "not-the-gateway-binary");
   online = { findl: true, "apples-macbook-pro": false };
   calls = [];
   refuseIds = false;
@@ -40,7 +56,7 @@ beforeEach(() => {
     if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
     throw new Error(`unexpected ${args.join(" ")}`);
   };
-  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0, undefined, async () => new Set([localRow.id])) });
+  app = createApp(new Store(openDb(":memory:")), storage, { hostSessions: new HostSessions(hosts, remote, 0) });
 });
 
 const get = async (path: string) => {
@@ -94,6 +110,17 @@ describe("sessions on other hosts", () => {
     }
     expect(calls.filter((c) => c.args[1] === "read")).toEqual([]);
   });
+
+  test.each([["fails", "exit 1"], ["prints no listing", "echo starting"], ["is missing", null]])(
+    "when this host's own session listing %s, a relay copy of its session answers for nothing", async (_, script) => {
+      listing.push(findlRow({ id: localRow.id, name: localRow.name }));
+      await get("/api/sessions?project=nebula");
+      process.env.NEBULA_WEB_BINARY = script === null ? join(binDir, "missing") : fakeNebula(script);
+      for (const path of ["/api/sessions", "/api/output", "/api/conversation", "/api/conversation/updates"]) {
+        expect((await get(`${path}?project=nebula&lines=250&id=${localRow.id}`)).status).toBe(502);
+      }
+      expect(calls.filter((c) => c.args[1] === "read")).toEqual([]);
+    });
 
   test("spawning on an offline host fails fast with a clear message and starts nothing", async () => {
     const res = await app.request("/api/v1/spawn", { method: "POST", headers: { "content-type": "application/json" },
