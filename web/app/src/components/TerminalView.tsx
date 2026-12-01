@@ -83,6 +83,8 @@ export function TerminalView({ project, session, children, revealKey = 0, onOutp
     if (revealKey && element) requestAnimationFrame(() => { element.scrollTop = element.scrollHeight; });
   }, [revealKey]);
 
+  const placeholder = error ? "" : "Se încarcă outputul…";
+
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Output de terminal">
       <div className="flex shrink-0 flex-wrap items-center gap-1 border-b bg-bg0 px-2 py-1">
@@ -99,8 +101,8 @@ export function TerminalView({ project, session, children, revealKey = 0, onOutp
             {loadingOlder ? "Se încarcă…" : "Output mai vechi"}
           </Button> : <span title="Doar scrollback-ul păstrat de daemon; nu reconstruim mesaje din text">Istoric păstrat de terminal</span>}
         </div>
-        {reading ? <Markdown text={output ?? "Se încarcă outputul…"} /> :
-          <pre className="font-mono text-ui leading-[1.45] whitespace-pre-wrap break-words">{output ?? "Se încarcă outputul…"}</pre>}
+        {reading ? <Markdown text={output ?? placeholder} /> :
+          <pre className="font-mono text-ui leading-[1.45] whitespace-pre-wrap break-words">{output ?? placeholder}</pre>}
         {children}
       </div>
     </section>

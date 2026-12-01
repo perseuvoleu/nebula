@@ -21,6 +21,21 @@ export const sshNebula: RemoteRun = async (host, args, timeoutMs, env = {}) => {
   return out;
 };
 
+export class LocalListError extends Error {}
+
+/** A peer's relay mirrors this host's sessions without marking them, so these ids must never resolve to that peer. */
+export const localSessionIds = async (): Promise<Set<string>> => {
+  const bin = process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula";
+  try {
+    const proc = Bun.spawn([bin, "agent", "list", "--all"], { stdout: "pipe", stderr: "pipe", timeout: 5000 });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    if (code !== 0) throw new Error((err || out).trim() || `exited ${code}`);
+    return new Set((JSON.parse(out) as { id: string }[]).map((r) => r.id));
+  } catch (e) {
+    throw new LocalListError(`cannot tell this host's sessions from a peer's copies: ${bin} agent list --all: ${(e as Error).message}`);
+  }
+};
+
 interface Known { rows: RemoteRow[]; at: number; online: boolean }
 
 /** Sessions of every other tailnet host, read from that host's own daemon; the last listing stays shown while the host is away. */
@@ -41,16 +56,19 @@ export class HostSessions {
   async rows(project?: string): Promise<RemoteRow[]> {
     const remotes = (await this.hosts()).filter((h) => !h.local && h.ssh);
     await Promise.all(remotes.map((h) => this.refresh(h)));
-    return remotes.flatMap((h) => {
+    const rows = remotes.flatMap((h) => {
       const k = this.known.get(h.name);
       return (k?.rows ?? []).filter((r) => !project || r.project === project).map((r) => ({ ...r, offline: !k?.online }));
     });
+    if (!rows.length) return rows;
+    const local = await localSessionIds();
+    return rows.filter((r) => !local.has(r.id));
   }
 
-  find(id: string): RemoteSession | undefined {
+  async find(id: string): Promise<RemoteSession | undefined> {
     for (const [host, k] of this.known) {
       const row = k.rows.find((r) => r.id === id);
-      if (row) return { host, row: { ...row, offline: !k.online } };
+      if (row) return (await localSessionIds()).has(id) ? undefined : { host, row: { ...row, offline: !k.online } };
     }
     return undefined;
   }
@@ -73,7 +91,15 @@ export class HostSessions {
 
   async read(s: RemoteSession, lines: string): Promise<string> {
     if (s.row.offline) throw new HostOffline(`${s.host} is offline; its sessions show their last known state`);
-    return this.run(s.host, ["agent", "read", "--project", s.row.project, "--lines", lines, "--", s.row.name]);
+    const read = (ref: string) => this.run(s.host, ["agent", "read", "--project", s.row.project, "--lines", lines, "--", ref]);
+    try {
+      return await read(s.row.id);
+    } catch (e) {
+      if (!(e instanceof RemoteError && e.message.includes(`no agent named "${s.row.id}"`))) throw e;
+      const all = JSON.parse(await this.run(s.host, ["agent", "list", "--all"], 8000)) as { name: string; project: string }[];
+      if (all.filter((r) => r.project === s.row.project && r.name === s.row.name).length !== 1) throw e;
+      return read(s.row.name);
+    }
   }
 
   /** Blocks only when nothing is known about the host yet; otherwise the last listing answers and a refresh runs behind it. */

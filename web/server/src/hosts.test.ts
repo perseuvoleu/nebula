@@ -1,15 +1,29 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openDb, Store } from "./db";
 import { createApp } from "./index";
-import { HostSessions } from "./hosts";
+import { HostSessions, RemoteError } from "./hosts";
 import type { HostInfo } from "./term";
 import type { Storage } from "./r2";
 
 const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
 const localRow = { id: "01LOCAL0000000000000000000", name: "local one", kind: "claude", status: "running", project: "nebula", worktree: "main", path: "/home/andrei/nebula", archived: false };
-const legacy = Bun.serve({ port: 0, fetch: () => Response.json({ sessions: [localRow] }) });
+const legacy = Bun.serve({ port: 0, fetch: (req) => Response.json({ sessions: [localRow], legacy: new URL(req.url).pathname }) });
 process.env.NH_LEGACY_UPSTREAM = `http://127.0.0.1:${legacy.port}`;
-afterAll(() => legacy.stop(true));
+const binDir = mkdtempSync(join(tmpdir(), "hosts-test-"));
+let fakes = 0;
+const fakeNebula = (script: string) => {
+  const path = join(binDir, `nebula-${fakes++}`);
+  writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  return path;
+};
+const listsLocalRow = fakeNebula(`echo '${JSON.stringify([localRow])}'`);
+afterAll(() => {
+  legacy.stop(true);
+  rmSync(binDir, { recursive: true, force: true });
+});
 
 const findlRow = (over: Record<string, unknown> = {}) => ({ id: "01FINDL0000000000000000000", name: "fix login", kind: "pi", status: "running", project: "nebula",
   worktree: "main", path: "/home/andrei/nebula", archived: false, session_id: "native-secret", ...over });
@@ -17,12 +31,18 @@ const findlRow = (over: Record<string, unknown> = {}) => ({ id: "01FINDL00000000
 let online: Record<string, boolean>;
 let calls: { host: string; args: string[] }[];
 let listing: Record<string, unknown>[];
+let refuseIds: boolean;
+let idReadFailure: string | null;
 let app: ReturnType<typeof createApp>;
 
 beforeEach(() => {
+  process.env.NEBULA_WEB_BINARY = listsLocalRow;
+  process.env.NH_NEBULA_BIN = join(binDir, "not-the-gateway-binary");
   online = { findl: true, "apples-macbook-pro": false };
   calls = [];
-  listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", archived: true })];
+  refuseIds = false;
+  idReadFailure = null;
+  listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", name: "old login", archived: true })];
   const hosts = async (): Promise<HostInfo[]> => [
     { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
     ...Object.entries(online).map(([name, on]) => ({ name, label: name, ssh: name, online: on, local: false })),
@@ -31,7 +51,11 @@ beforeEach(() => {
     calls.push({ host, args });
     if (!online[host]) throw new Error("ssh: connect timed out");
     if (args[0] === "agent" && args[1] === "list") return JSON.stringify(listing);
-    if (args[0] === "agent" && args[1] === "read") return "screen of fix login\n";
+    if (args[0] === "agent" && args[1] === "read") {
+      if (refuseIds && args.at(-1) !== "fix login") throw new RemoteError(`no agent named "${args.at(-1)}" in nebula`);
+      if (idReadFailure && args.at(-1) !== "fix login") throw new RemoteError(idReadFailure);
+      return "screen of fix login\n";
+    }
     if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
     throw new Error(`unexpected ${args.join(" ")}`);
   };
@@ -67,8 +91,56 @@ describe("sessions on other hosts", () => {
     expect(conv.json.capabilities).toMatchObject({ structured: false, terminal: true });
     const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
     expect(out.json.output).toBe("screen of fix login\n");
-    expect(calls.at(-1)).toEqual({ host: "findl", args: ["agent", "read", "--project", "nebula", "--lines", "250", "--", "fix login"] });
+    expect(calls.at(-1)).toEqual({ host: "findl", args: ["agent", "read", "--project", "nebula", "--lines", "250", "--", "01FINDL0000000000000000000"] });
   });
+
+  test("a host whose nebula refuses session ids is read by name instead", async () => {
+    refuseIds = true;
+    await get("/api/sessions?project=nebula");
+    const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
+    expect(out.json.output).toBe("screen of fix login\n");
+  });
+
+  test("a host that refuses ids is not read by a name its archived sessions share", async () => {
+    refuseIds = true;
+    listing.push(findlRow({ id: "01FINDL0000000000000000003", archived: true }));
+    await get("/api/sessions?project=nebula");
+    const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
+    expect(out.status).toBe(502);
+    expect(calls.filter((c) => c.args[1] === "read").map((c) => c.args.at(-1))).toEqual(["01FINDL0000000000000000000"]);
+  });
+
+  test("a host that accepts ids reports its read failure instead of reading a namesake", async () => {
+    idReadFailure = `"fix login" holds no live PTY (status: terminated)`;
+    await get("/api/sessions?project=nebula");
+    const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
+    expect(out.status).toBe(502);
+    expect(calls.filter((c) => c.args[1] === "read").map((c) => c.args.at(-1))).toEqual(["01FINDL0000000000000000000"]);
+  });
+
+  test("another host's relay copy of a session of this host neither duplicates it nor takes over its reads", async () => {
+    listing.push(findlRow({ id: localRow.id, name: localRow.name }));
+    const { json } = await get("/api/sessions?project=nebula");
+    expect(json.sessions.map((s: any) => [s.id, s.host ?? null])).toEqual([
+      [localRow.id, null],
+      ["01FINDL0000000000000000000", "findl"],
+    ]);
+    for (const path of ["/api/output", "/api/conversation", "/api/conversation/updates"]) {
+      expect((await get(`${path}?project=nebula&lines=250&id=${localRow.id}`)).json.legacy).toBe(path);
+    }
+    expect(calls.filter((c) => c.args[1] === "read")).toEqual([]);
+  });
+
+  test.each([["fails", "exit 1"], ["prints no listing", "echo starting"], ["is missing", null]])(
+    "when this host's own session listing %s, a relay copy of its session answers for nothing", async (_, script) => {
+      listing.push(findlRow({ id: localRow.id, name: localRow.name }));
+      await get("/api/sessions?project=nebula");
+      process.env.NEBULA_WEB_BINARY = script === null ? join(binDir, "missing") : fakeNebula(script);
+      for (const path of ["/api/sessions", "/api/output", "/api/conversation", "/api/conversation/updates"]) {
+        expect((await get(`${path}?project=nebula&lines=250&id=${localRow.id}`)).status).toBe(502);
+      }
+      expect(calls.filter((c) => c.args[1] === "read")).toEqual([]);
+    });
 
   test("spawning on an offline host fails fast with a clear message and starts nothing", async () => {
     const res = await app.request("/api/v1/spawn", { method: "POST", headers: { "content-type": "application/json" },

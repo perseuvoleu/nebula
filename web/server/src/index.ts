@@ -13,7 +13,7 @@ import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyG
 import * as nebula from "./nebula";
 import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
-import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
+import { HostOffline, HostSessions, LocalListError, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
 import { legacyAllowlist, type Allowlist } from "./allowlist";
 import { Notifier, vapidKeys, webPushSender } from "./notify";
@@ -53,7 +53,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     if (err instanceof HTTPException) return err.getResponse();
     if (err instanceof nebula.NebulaError) return c.json({ error: err.message, exit_code: err.exitCode }, 502);
     if (err instanceof HostOffline) return c.json({ error: err.message }, 503);
-    if (err instanceof RemoteError) return c.json({ error: err.message }, 502);
+    if (err instanceof RemoteError || err instanceof LocalListError) return c.json({ error: err.message }, 502);
     console.error(err);
     return c.json({ error: String(err) }, 500);
   });
@@ -527,12 +527,12 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     liveText: false, liveTextReason: "", tools: false, send: false, terminal: true, kind: s.row.kind } });
   for (const path of ["/api/conversation", "/api/conversation/updates"]) {
     app.get(path, async (c) => {
-      const s = hostSessions.find(c.req.query("id") ?? "");
+      const s = await hostSessions.find(c.req.query("id") ?? "");
       return s ? c.json(remoteConversation(s)) : proxyLegacy(c);
     });
   }
   app.get("/api/output", async (c) => {
-    const s = hostSessions.find(c.req.query("id") ?? "");
+    const s = await hostSessions.find(c.req.query("id") ?? "");
     if (!s) return proxyLegacy(c);
     const lines = c.req.query("lines") ?? "250";
     if (!/^\d+$/.test(lines) || Number(lines) < 250 || Number(lines) > 10000) return c.json({ error: "Output limit must be between 250 and 10000 lines" }, 400);
