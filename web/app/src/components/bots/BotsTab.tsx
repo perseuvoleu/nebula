@@ -8,7 +8,7 @@ import { CLOSE_ACTIVE_EVENT, ConfirmDialog, type ConfirmTarget, EntityActions } 
 import { when } from "@/components/v2/bits";
 import { useConversation } from "@/lib/conversation";
 import {
-  type Automation, type Bot, type BotDetail, NOTIFY_LABEL, type Run, type RunStatus, archiveBot, botAvatar, botProject, deleteAutomation, deleteBot,
+  type Automation, type Bot, type BotDetail, NOTIFY_LABEL, type Run, type RunStatus, archiveBot, botAvatar, deleteAutomation, deleteBot,
   getBot, listBots, patchAutomation, runAutomation, scheduleLabel, sendBotChat,
 } from "@/lib/bots";
 import type { Dot } from "@/lib/status";
@@ -193,13 +193,12 @@ function BotPage({ detail, tab, onTab, onBack, onChanged, remove }: {
 }
 
 function BotChat({ bot, onStarted }: { bot: Bot; onStarted: () => void }) {
-  const project = botProject(bot);
-  const { state, controller } = useConversation(bot.chat_session_id ? project : null, bot.chat_session_id);
+  const { state, controller } = useConversation(bot.chat_session_id ? bot.project : null, bot.chat_session_id);
   if (bot.chat_session_id) {
     return (
       <div className="flex min-h-0 flex-1 flex-col font-sans text-base leading-normal">
         {state && controller && (
-          <ConversationView key={`${project}/${bot.chat_session_id}`} project={project} row={null} state={state} controller={controller} chrome={null}
+          <ConversationView key={`${bot.project}/${bot.chat_session_id}`} project={bot.project} row={null} state={state} controller={controller} chrome={null}
             deliver={(text) => sendBotChat(bot.id, text)} />
         )}
       </div>
@@ -286,7 +285,7 @@ function Runs({ bot, runs, automations }: { bot: Bot; runs: Run[]; automations: 
             <span className="text-[10.5px] text-dim">{RUN_LABEL[r.status]} · {when(r.started_at)}{r.finished_at ? ` · ${Math.max(1, Math.round((r.finished_at - r.started_at) / 60000))} min` : ""}</span>
             {r.notify && <Pill tone="next">notificat</Pill>}
             <span className="flex-1" />
-            {r.session_id && <a href={`/p/${encodeURIComponent(botProject(bot))}/s/${encodeURIComponent(r.session_id)}`} className="text-[10.5px] text-primary hover:underline">sesiunea ↗</a>}
+            {r.session_id && <a href={`/p/${encodeURIComponent(bot.project)}/s/${encodeURIComponent(r.session_id)}`} className="text-[10.5px] text-primary hover:underline">sesiunea ↗</a>}
           </div>
           {r.summary && <p className="text-ui whitespace-pre-wrap text-muted-foreground">{r.summary}</p>}
         </li>

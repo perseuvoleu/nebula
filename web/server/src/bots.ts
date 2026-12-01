@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { homedir } from "node:os";
 import type { Automation, Bot, Run } from "@nebula/shared";
 import type { Store } from "./db";
@@ -17,7 +17,7 @@ const DEFAULTS: Record<Bot["kind"], { model: string | null; effort: string | nul
 };
 
 export const botsDir = () => process.env.NH_BOTS_DIR ?? join(homedir(), "bots");
-export const botProject = (bot: Pick<Bot, "workspace_path">) => basename(bot.workspace_path);
+export const botProject = (bot: Pick<Bot, "project">) => bot.project;
 const avatarFor = (slug: string) => `https://api.dicebear.com/9.x/bottts-neutral/svg?seed=${encodeURIComponent(slug)}`;
 
 /** The nebula side of a bot: its workspace project and its sessions. Tests substitute it. */

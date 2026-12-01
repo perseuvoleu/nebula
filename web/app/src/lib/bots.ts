@@ -27,6 +27,8 @@ export interface Bot {
   projects: string[];
   chat_session_id: string | null;
   workspace_path: string;
+  /** The nebula project the bot's sessions live in, as the server names it. */
+  project: string;
   archived_at: number | null;
   created_at: number;
   updated_at: number;
@@ -106,9 +108,6 @@ export async function sendBotChat(botId: string, text: string): Promise<void> {
     throw e instanceof V2Error ? new ApiError(e.message, e.status) : e;
   }
 }
-
-/** The nebula project a bot's sessions live in. */
-export const botProject = (bot: Pick<Bot, "slug">): string => `bot-${bot.slug}`;
 
 export const botAvatar = (bot: Pick<Bot, "slug" | "avatar_url">): string =>
   bot.avatar_url || `https://api.dicebear.com/9.x/bottts-neutral/svg?seed=${encodeURIComponent(bot.slug)}`;

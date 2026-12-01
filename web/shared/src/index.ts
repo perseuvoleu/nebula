@@ -106,6 +106,7 @@ export const Bot = z.object({
   projects: z.array(z.string()),
   chat_session_id: z.string().nullable(),
   workspace_path: z.string(),
+  project: z.string(),
   archived_at: z.number().nullable(),
   created_at: z.number(),
   updated_at: z.number(),

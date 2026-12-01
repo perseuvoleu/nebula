@@ -77,6 +77,19 @@ describe("bots", () => {
     expect(restarts).toBe(1);
   });
 
+  test("the bot payload names the nebula project its sessions live in: its workspace directory", async () => {
+    const prev = process.env.NH_BOTS_DIR;
+    process.env.NH_BOTS_DIR = "/x/bots";
+    try {
+      await makeBot("Tester");
+      const [bot] = (await call("GET", "/bots")).json.items;
+      expect(bot.workspace_path).toBe("/x/bots/tester");
+      expect(bot.project).toBe("tester");
+    } finally {
+      if (prev === undefined) delete process.env.NH_BOTS_DIR; else process.env.NH_BOTS_DIR = prev;
+    }
+  });
+
   test("chat goes to the live session, and restarts it with the text when it is gone", async () => {
     const bot = await makeBot();
     expect((await call("POST", `/bots/${bot.id}/chat`, { text: "hi" })).json).toMatchObject({ restarted: false, session_id: "S1" });

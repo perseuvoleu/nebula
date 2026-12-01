@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import {
   ulid,
@@ -133,7 +133,7 @@ const toBot = (r: Row): Bot => ({
   id: r.id as string, slug: r.slug as string, name: r.name as string, avatar_url: (r.avatar_url as string) ?? null,
   job: r.job as string, instructions: r.instructions as string, kind: r.kind as Bot["kind"], model: (r.model as string) ?? null,
   effort: (r.effort as string) ?? null, projects: parse(r.projects_json, []), chat_session_id: (r.chat_session_id as string) ?? null,
-  workspace_path: r.workspace_path as string, archived_at: (r.archived_at as number) ?? null,
+  workspace_path: r.workspace_path as string, project: basename(r.workspace_path as string), archived_at: (r.archived_at as number) ?? null,
   created_at: r.created_at as number, updated_at: r.updated_at as number,
 });
 const toAutomation = (r: Row): Automation => ({
