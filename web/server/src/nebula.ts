@@ -62,11 +62,29 @@ export async function addProject(path: string): Promise<string> {
   return run(["add", path]);
 }
 
-export interface AgentInfo { id: string; name: string; status: string; archived?: boolean }
+export interface AgentInfo { id: string; name: string; status: string; archived?: boolean; alive?: boolean }
 
 export async function projectSessions(project: string): Promise<AgentInfo[]> {
   const rows = parseJson(await run(["agent", "list", "--project", project]));
   return Array.isArray(rows) ? (rows as AgentInfo[]) : [];
+}
+
+/** `agent show` by id, the only listing that says whether the PTY is live; null when the id is gone. */
+export async function showSession(id: string, project: string): Promise<AgentInfo | null> {
+  try {
+    return parseJson(await run(["agent", "show", "--project", project, "--", id])) as AgentInfo;
+  } catch (err) {
+    if (err instanceof NebulaError && /no agent named/.test(err.message)) return null;
+    throw err;
+  }
+}
+
+export async function restartSession(id: string, project: string): Promise<void> {
+  await run(["agent", "restart", "--project", project, "--", id]);
+}
+
+export async function readSession(id: string, project: string): Promise<string> {
+  return run(["agent", "read", "--project", project, "--", id]);
 }
 
 export async function newAgent(a: { project: string; name: string; prompt?: string; kind?: string; model?: string | null;
@@ -82,7 +100,7 @@ export async function newAgent(a: { project: string; name: string; prompt?: stri
 
 export async function sendToSession(name: string, text: string, project?: string): Promise<string> {
   const flag = text.includes("\n") || Buffer.byteLength(text) > 1000 ? ["--paste"] : [];
-  return (await run(["agent", "send", ...projectArg(project), ...flag, name, text])).trim();
+  return (await run(["agent", "send", ...projectArg(project), ...flag, "--", name, text])).trim();
 }
 
 /** `agent key` takes the stable agent id; resolve a session name through `agent list` first. */

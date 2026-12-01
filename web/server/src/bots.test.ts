@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { Notifier, shouldNotify, type PushPayload } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import type { Storage } from "./r2";
+import { NebulaError } from "./nebula";
 
 const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
 
@@ -17,13 +18,20 @@ function fakeRuntime() {
   const spawned: { name: string; prompt?: string; env?: Record<string, string> }[] = [];
   const sent: { session: string; text: string }[] = [];
   const status = new Map<string, string>();
+  const alive = new Map<string, boolean>();
+  const row = (id: string) => ({ id, name: id, status: status.get(id)!, alive: alive.get(id) });
   const runtime: BotRuntime = {
     prepareWorkspace: async () => {},
-    spawn: async (_bot, a) => { spawned.push(a); const id = `S${spawned.length}`; status.set(id, "running"); return id; },
-    sessions: async () => [...status].map(([id, s]) => ({ id, name: id, status: s })),
-    send: async (_bot, session, text) => { sent.push({ session, text }); },
+    spawn: async (_bot, a) => { spawned.push(a); const id = `S${spawned.length}`; status.set(id, "running"); alive.set(id, true); return id; },
+    sessions: async () => [...status.keys()].map(row),
+    session: async (_bot, id) => (status.has(id) ? row(id) : null),
+    revive: async (_bot, id) => { alive.set(id, true); },
+    send: async (_bot, session, text) => {
+      if (!alive.get(session)) throw new NebulaError(`"${session}" holds no live PTY`, 1);
+      sent.push({ session, text });
+    },
   };
-  return { runtime, spawned, sent, status };
+  return { runtime, spawned, sent, status, alive };
 }
 
 let store: Store;
@@ -97,6 +105,17 @@ describe("bots", () => {
     rt.status.set("S1", "terminated");
     expect((await call("POST", `/bots/${bot.id}/chat`, { text: "again" })).json).toMatchObject({ restarted: true, session_id: "S2" });
     expect(rt.spawned.at(-1)?.prompt).toBe("again");
+  });
+
+  test("chat to a session whose PTY is gone (never started, or reaped) brings it back and delivers the text there", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "fresh");
+    rt.alive.set("S1", false);
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ restarted: false, session_id: "S1" });
+    expect(rt.sent).toEqual([{ session: "S1", text: "hi" }]);
+    expect(rt.spawned).toHaveLength(1);
   });
 
   test("bot memories are listed only under their bot", async () => {
