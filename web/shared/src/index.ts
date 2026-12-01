@@ -244,8 +244,12 @@ export const MemorySupersede = z.object({ title: z.string().min(1), body: z.stri
 export const SpawnRequest = z.object({
   card_id: z.string().optional(), parent_node_id: z.string().optional(), project: z.string().nullable().optional(), role: z.string().min(1),
   kind: z.string().optional(), model: z.string().optional(), effort: z.string().optional(), host: z.string().optional(),
-  worktree: z.string().optional(), prompt: z.string().min(1), title: z.string().optional(),
+  worktree: z.string().optional(), prompt: z.string().optional(), title: z.string().optional(),
+  new_worktree: z.string().optional(), from: z.string().optional(), parent_session_id: z.string().optional(),
 });
+export const WorktreeCreate = z.object({ project: z.string().min(1), host: z.string().optional(), branch: z.string().min(1), from: z.string().optional() });
+export const AgentWait = z.object({ agents: z.array(z.string().min(1)).min(1), project: z.string().optional(), host: z.string().optional(),
+  timeout: z.number().int().positive().max(3600).optional(), any: z.boolean().optional() });
 export const SessionSend = z.object({ text: z.string().min(1), project: z.string().optional() });
 export const SessionApprove = z.object({ project: z.string().optional() });
 

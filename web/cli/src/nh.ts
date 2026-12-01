@@ -38,7 +38,19 @@ Usage: nh <command> [args] [--json | --pretty] [--field a.b,c]
   auto run <automation_id>
   run done [run_id] --summary S --notify true|false [--failed]   (run_id defaults to NH_RUN_ID)
   notify --title T --body B [--bot SLUG] [--link /path]
-  spawn --project P --role orchestrator|worker|review|fix|verify --prompt "..." [--card ID] [--parent ID] [--host H] [--worktree W] [--model M] [--effort E] [--title T]
+  spawn --project P --role orchestrator|worker|review|fix|verify [--prompt "..."] [--card ID] [--parent ID] [--host H]
+        [--worktree W | --new-worktree B [--from BASE]] [--kind claude|codex|antigravity|pi] [--model M] [--effort E] [--title T]
+
+Cross-host (every host's daemon, through the Home server):
+  status                                   hosts, projects, agent counts, active agents, usage
+  hosts
+  projects
+  worktrees [--project P] [--host H] [--tree] [--archived]
+  worktree new <branch> --project P [--host H] [--from BASE]
+  agents [--project P] [--host H] [--tree] [--archived]
+  agent show|read|approve|archive|delete <id|name> [--project P] [--host H]   (read: [--lines N]; archive: [--unarchive])
+  agent send <id|name> "<text>" [--project P] [--host H]
+  agent wait <id|name>... [--project P] [--host H] [--timeout S] [--any]
 
 Config: NH_API_URL (default http://127.0.0.1:4310), NH_API_TOKEN, NH_TIMEOUT_MS; also read from ~/.config/nebula-home.env.
 Ambient: NEBULA_CARD_ID, NEBULA_NODE_ID, NEBULA_AGENT_ID; the git repo and branch give the default project and checkout.
@@ -47,7 +59,7 @@ Output: JSON; pretty JSON when stdout is a TTY or with --pretty; --json forces c
 
 class UsageError extends Error {}
 
-const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init", "unarchive", "failed"]);
+const BOOL_FLAGS = new Set(["json", "pretty", "pin", "pinned", "global", "help", "init", "unarchive", "failed", "tree", "archived", "any"]);
 
 function parseArgs(argv: string[]) {
   const jsonTakesFile = argv[0] === "plan" && argv[1] === "save";
@@ -145,7 +157,7 @@ class ApiError extends Error {
   }
 }
 
-async function api(method: string, path: string, body?: unknown): Promise<any> {
+async function api(method: string, path: string, body?: unknown, timeoutMs = TIMEOUT): Promise<any> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (TOKEN) headers.authorization = "Bearer " + TOKEN;
   let payload: BodyInit | undefined;
@@ -154,7 +166,7 @@ async function api(method: string, path: string, body?: unknown): Promise<any> {
     headers["content-type"] = "application/json";
     payload = JSON.stringify(stripUndefined(body));
   }
-  const res = await fetch(API + path, { method, headers, body: payload, signal: AbortSignal.timeout(TIMEOUT) });
+  const res = await fetch(API + path, { method, headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
   const text = await res.text();
   let data: unknown = text;
   try { data = text ? JSON.parse(text) : null; } catch {}
@@ -456,13 +468,86 @@ const commands: Record<string, Handler> = {
     });
   },
 
-  "spawn": (_p, f) => api("POST", "/api/v1/spawn", {
-    card_id: str(f, "card") ?? env("NEBULA_CARD_ID"), parent_node_id: parentId(f),
-    project: str(f, "project") ?? need(f, "project"), role: need(f, "role"), prompt: need(f, "prompt"),
-    host: str(f, "host"), worktree: str(f, "worktree"), model: str(f, "model"), effort: str(f, "effort"),
-    title: str(f, "title"), kind: str(f, "kind"),
-  }),
+  "spawn": (_p, f) => {
+    if (str(f, "worktree") && str(f, "new-worktree")) throw new UsageError("pass --worktree or --new-worktree, not both");
+    if (str(f, "from") && !str(f, "new-worktree")) throw new UsageError("--from needs --new-worktree");
+    return api("POST", "/api/v1/spawn", {
+      card_id: str(f, "card") ?? env("NEBULA_CARD_ID"), parent_node_id: parentId(f), parent_session_id: env("NEBULA_AGENT_ID"),
+      project: need(f, "project"), role: need(f, "role"), prompt: str(f, "prompt"),
+      host: str(f, "host"), worktree: str(f, "worktree"), new_worktree: str(f, "new-worktree"), from: str(f, "from"),
+      model: str(f, "model"), effort: str(f, "effort"), title: str(f, "title"), kind: str(f, "kind"),
+    }, Math.max(TIMEOUT, 90_000));
+  },
+
+  "status": () => api("GET", "/api/v1/status", undefined, Math.max(TIMEOUT, 30_000)),
+  "hosts": () => api("GET", "/api/v1/hosts?live=1", undefined, Math.max(TIMEOUT, 30_000)),
+  "projects": () => api("GET", "/api/v1/projects?live=1", undefined, Math.max(TIMEOUT, 30_000)),
+  "worktrees": (_p, f) => api("GET", "/api/v1/worktrees" + fleetQs(f), undefined, Math.max(TIMEOUT, 30_000)),
+  "worktree new": (p, f) => api("POST", "/api/v1/worktrees", {
+    project: need(f, "project"), host: str(f, "host"), branch: p.length ? p.join(" ") : need(f, "branch"), from: str(f, "from"),
+  }, Math.max(TIMEOUT, 90_000)),
+  "agents": (_p, f) => api("GET", "/api/v1/agents" + fleetQs(f), undefined, Math.max(TIMEOUT, 30_000)),
+  "agent show": (p, f) => api("GET", agentPath(p, f)),
+  "agent read": (p, f) => api("GET", agentPath(p, f, "/read", { lines: str(f, "lines") }), undefined, Math.max(TIMEOUT, 30_000)),
+  "agent send": (p, f) => {
+    const text = p.slice(1).join(" ") || str(f, "text");
+    if (!text) throw new UsageError("missing <text>");
+    return api("POST", agentPath(p, f, "/send"), { text }, Math.max(TIMEOUT, 45_000));
+  },
+  "agent approve": (p, f) => api("POST", agentPath(p, f, "/approve"), {}),
+  "agent archive": (p, f) => api("POST", agentPath(p, f, "/archive"), { unarchive: f.unarchive === true }),
+  "agent delete": (p, f) => api("DELETE", agentPath(p, f)),
+  "agent wait": (p, f) => {
+    if (!p.length) throw new UsageError("missing <id|name>...");
+    const timeout = Number(str(f, "timeout") ?? 600);
+    if (!Number.isInteger(timeout) || timeout <= 0) throw new UsageError("--timeout must be a positive number of seconds");
+    return api("POST", "/api/v1/agents/wait", { agents: p, project: str(f, "project"), host: str(f, "host"), timeout, any: f.any === true || undefined },
+      (timeout + 30) * 1000);
+  },
 };
+
+function fleetQs(f: Record<string, string | boolean>) {
+  return qs({ project: str(f, "project"), host: str(f, "host"), tree: f.tree === true ? "1" : undefined, archived: f.archived === true ? "1" : undefined });
+}
+
+function agentPath(p: string[], f: Record<string, string | boolean>, suffix = "", extra: Record<string, string | undefined> = {}) {
+  return "/api/v1/agents/" + encodeURIComponent(needPos(p, 0, "id|name")) + suffix + qs({ project: str(f, "project"), host: str(f, "host"), ...extra });
+}
+
+const DOT: Record<string, string> = { needs: "●!", running: "●", done: "✓", queued: "○", off: "·" };
+
+/** The TUI's connectors: `├─` for a sibling below, `└─` for the last, `│` carried down while a parent has more children. */
+function renderLineage(items: any[]): string {
+  const lines: string[] = [];
+  const label = (n: any) => {
+    const wt = n.type === "worktree" ? `(wt) ${n.label}${n.is_main ? " [main]" : ""}` : `${n.label}${n.kind ? " · " + n.kind : ""}`;
+    return `${DOT[n.dot] ?? "·"} ${wt} @${n.host}${n.type === "agent" ? "  " + n.id : ""}${n.archived ? " (archived)" : ""}`;
+  };
+  const walk = (ns: any[], prefix: string) => ns.forEach((n, i) => {
+    const last = i === ns.length - 1;
+    lines.push(prefix + (last ? "└─ " : "├─ ") + label(n));
+    const inner = prefix + (last ? "   " : "│  ");
+    if (n.type === "worktree" && n.from) lines.push(inner + "   from " + n.from);
+    walk(n.children ?? [], inner);
+  });
+  let group = "";
+  for (const r of items) {
+    const g = r.project + "@" + r.host;
+    if (g !== group) { lines.push((group ? "\n" : "") + g); group = g; }
+    walk([r], "");
+  }
+  return lines.join("\n");
+}
+
+function renderStatus(r: any): string {
+  const n = (a: any) => `${a.running} running · ${a.needs} needs · ${a.total} total`;
+  const out = ["hosts:"];
+  for (const h of r.hosts ?? []) out.push(`  ${h.reachable ? "●" : "·"} ${h.name}${h.local ? " (local)" : ""}  ${h.reachable ? n(h.agents) : h.error ?? "unreachable"}`);
+  out.push(`agents: ${n(r.agents)}    cards in doing/review: ${r.cards}`);
+  out.push("projects: " + (r.projects ?? []).map((p: any) => `${p.name}@${p.hosts.join(",") || "-"}`).join("  "));
+  if ((r.active ?? []).length) out.push("active:", ...r.active.map((a: any) => `  ${DOT[a.dot]} ${a.name}  ${a.project}@${a.host} ${a.worktree}  ${a.id}`));
+  return out.join("\n");
+}
 
 function pick(v: unknown, path: string): unknown {
   return path.split(".").reduce<any>((o, k) => (o == null ? undefined : o[k]), v);
@@ -538,6 +623,9 @@ async function run(rawArgv: string[]) {
   }
   const human = flags.json !== true && (flags.pretty === true || process.stdout.isTTY);
   if (human && name === "tree") console.log(renderTree(out));
+  else if (human && (name === "agents" || name === "worktrees") && flags.tree === true) console.log(renderLineage((out as any).items ?? []));
+  else if (human && name === "status") console.log(renderStatus(out));
+  else if (human && name === "agent read") console.log((out as any).output);
   else console.log(human ? JSON.stringify(out, null, 2) : JSON.stringify(out));
 }
 

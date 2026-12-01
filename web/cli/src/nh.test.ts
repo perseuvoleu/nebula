@@ -33,7 +33,7 @@ beforeAll(() => {
         const form = await req.formData();
         for (const [k, v] of form.entries()) {
           if (typeof v === "string") { if (k !== "paths[]") s.fields[k] = v; }
-          else s.files[v.name] = new Uint8Array(await v.arrayBuffer());
+          else { const file = v as unknown as File; s.files[file.name] = new Uint8Array(await file.arrayBuffer()); }
         }
       } else if (req.method !== "GET") s.json = await req.json();
       seen.push(s);

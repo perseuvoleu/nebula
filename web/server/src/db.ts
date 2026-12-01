@@ -295,6 +295,15 @@ export class Store {
     return (this.db.query("SELECT * FROM nodes WHERE parent_id = ? ORDER BY seq").all(id) as Row[]).map(toNode);
   }
 
+  sessionNodes(): Node[] {
+    return (this.db.query("SELECT * FROM nodes WHERE kind = 'session' AND session_id IS NOT NULL").all() as Row[]).map(toNode);
+  }
+
+  nodeBySession(sessionId: string): Node | null {
+    const row = this.db.query("SELECT * FROM nodes WHERE kind = 'session' AND session_id = ? ORDER BY created_at DESC LIMIT 1").get(sessionId) as Row | null;
+    return row ? toNode(row) : null;
+  }
+
   recentNodes(project?: string, limit = 20): Node[] {
     const rows = project
       ? this.db.query("SELECT n.* FROM nodes n JOIN cards c ON c.id = n.card_id WHERE c.project = ? ORDER BY n.updated_at DESC LIMIT ?").all(project, limit)

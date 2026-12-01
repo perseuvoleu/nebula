@@ -1,0 +1,207 @@
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDb, Store } from "./db";
+import { createApp } from "./index";
+import { buildLineage, Fleet, homeLinks, type AgentRow, type LineageNode, type WorktreeRow } from "./fleet";
+import { HostOffline } from "./hosts";
+import type { HostInfo } from "./term";
+import type { Storage } from "./r2";
+
+const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
+const HOSTS: HostInfo[] = [
+  { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
+  { name: "findl", label: "findl", ssh: "findl", online: true, local: false },
+  { name: "laptop", label: "laptop", ssh: "laptop", online: false, local: false },
+];
+
+const agent = (over: Partial<AgentRow> & { id: string }): Record<string, unknown> => ({
+  name: over.id, kind: "claude", status: "running", project: "nebula", worktree: "main", archived: false, spawned_by: null, session_id: "native", ...over,
+});
+const tree = (over: Partial<WorktreeRow> & { branch: string }): Record<string, unknown> => ({
+  id: `wt-${over.branch}`, path: `/p/${over.branch}`, project: "nebula", is_main: over.branch === "main", created_from: null, sessions: [], ...over,
+});
+
+let local: { agents: Record<string, unknown>[]; trees: Record<string, unknown>[] };
+let remote: { agents: Record<string, unknown>[]; trees: Record<string, unknown>[] };
+let calls: { host: string; args: string[] }[];
+let fleet: Fleet;
+
+const reply = (host: string, args: string[], side: typeof local) => {
+  calls.push({ host, args });
+  const [verb, sub] = args;
+  if (verb === "agent" && sub === "list") return JSON.stringify(side.agents);
+  if (verb === "worktree" && sub === "list") return JSON.stringify(side.trees);
+  if (verb === "agent" && sub === "show") return JSON.stringify(side.agents.find((a) => a.id === args.at(-1)));
+  if (verb === "agent" && sub === "read") return `screen of ${args.at(-1)}`;
+  if (verb === "agent" && sub === "wait") return JSON.stringify(side.agents.filter((a) => args.includes(a.id as string)).map((a) => ({ ...a, status: "finished" })));
+  if (verb === "worktree" && sub === "new") {
+    const row = tree({ branch: args.at(-1)!, created_from: args.includes("--from") ? args[args.indexOf("--from") + 1]! : null });
+    side.trees.push(row);
+    return JSON.stringify(row);
+  }
+  return "ok";
+};
+
+beforeEach(() => {
+  calls = [];
+  local = {
+    agents: [agent({ id: "01A", name: "lead" }), agent({ id: "01B", name: "worker", worktree: "feat-x", spawned_by: "01A" }),
+      agent({ id: "01OLD", name: "old", archived: true, status: "finished" })],
+    trees: [tree({ branch: "main" }), tree({ branch: "feat-x", created_from: "main" }), tree({ branch: "feat-x-2", created_from: "origin/feat-x" })],
+  };
+  remote = {
+    agents: [agent({ id: "01R", name: "remote one", project: "vela", status: "needs_feedback" }), agent({ id: "01A", name: "lead" })],
+    trees: [tree({ branch: "main", project: "vela", id: "wt-vela" })],
+  };
+  fleet = new Fleet(async () => HOSTS, async (args) => reply("leaseweb", args, local), async (host, args) => {
+    if (host === "laptop") throw new HostOffline("laptop");
+    return reply(host, args, remote);
+  }, 0);
+});
+
+const app = (store = new Store(openDb(":memory:"))) => ({ store, app: createApp(store, storage, { fleet }) });
+const get = async (a: ReturnType<typeof createApp>, path: string) => {
+  const res = await a.request(`/api/v1${path}`);
+  return { status: res.status, body: (await res.json()) as any };
+};
+const post = async (a: ReturnType<typeof createApp>, path: string, body: unknown = {}) => {
+  const res = await a.request(`/api/v1${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return { status: res.status, body: (await res.json()) as any };
+};
+const labels = (ns: LineageNode[], depth = 0): string[] => ns.flatMap((n) => [`${"  ".repeat(depth)}${n.type === "worktree" ? "wt " : ""}${n.label}@${n.host} ${n.dot}`, ...labels(n.children, depth + 1)]);
+
+describe("cross-host listings", () => {
+  test("agents from every reachable host, a peer's mirror of a local id dropped, archived hidden unless asked", async () => {
+    const { app: a } = app();
+    const { body } = await get(a, "/agents");
+    expect(body.items.map((r: AgentRow) => `${r.id}@${r.host}`).sort()).toEqual(["01A@leaseweb", "01B@leaseweb", "01R@findl"]);
+    expect(body.items.find((r: AgentRow) => r.id === "01R").session_id).toBeUndefined();
+    expect(body.hosts.find((h: { name: string }) => h.name === "laptop")).toMatchObject({ reachable: false, error: "offline" });
+    expect((await get(a, "/agents?archived=1&host=local")).body.items.map((r: AgentRow) => r.id)).toEqual(["01A", "01B", "01OLD"]);
+  });
+
+  test("status counts needs and running per host and lists the active agents needs-first", async () => {
+    const { app: a } = app();
+    const { body } = await get(a, "/status");
+    expect(body.agents).toEqual({ total: 3, running: 2, needs: 1 });
+    expect(body.active[0]).toMatchObject({ id: "01R", host: "findl", dot: "needs" });
+    expect(body.hosts.find((h: { name: string }) => h.name === "findl").agents).toEqual({ total: 1, running: 0, needs: 1 });
+    expect(body.projects.map((p: { name: string; hosts: string[] }) => `${p.name}:${p.hosts.join(",")}`)).toEqual(["nebula:leaseweb", "vela:findl"]);
+  });
+
+  test("POST /worktrees creates on the named host with --from", async () => {
+    const { app: a } = app();
+    const res = await post(a, "/worktrees", { project: "vela", host: "findl", branch: "fix-login", from: "main" });
+    expect(res.status).toBe(201);
+    expect(res.body.worktree).toMatchObject({ branch: "fix-login", host: "findl", created_from: "main" });
+    expect(calls.find((c) => c.args[1] === "new")).toEqual({ host: "findl", args: ["worktree", "new", "--project", "vela", "--from", "main", "fix-login"] });
+  });
+
+  test("a worktree on an offline host is refused before anything runs", async () => {
+    const { app: a } = app();
+    const res = await post(a, "/worktrees", { project: "vela", host: "laptop", branch: "x" });
+    expect(res.status).toBe(503);
+    expect(calls.some((c) => c.args[1] === "new")).toBe(false);
+  });
+});
+
+describe("agent control", () => {
+  test("read, send, approve, archive and delete run on the agent's own host", async () => {
+    const { app: a } = app();
+    expect((await get(a, "/agents/01R/read?lines=50")).body.output).toBe("screen of 01R");
+    await post(a, "/agents/remote%20one/send", { text: "go on" });
+    await post(a, "/agents/01R/approve");
+    await post(a, "/agents/01R/archive");
+    await a.request("/api/v1/agents/01R", { method: "DELETE" });
+    expect(calls.filter((c) => c.args[0] === "agent" && c.args[1] !== "list").map((c) => `${c.host} ${c.args.join(" ")}`)).toEqual([
+      "findl agent read --project vela --lines 50 -- 01R",
+      "findl agent send --project vela -- 01R go on",
+      "findl agent key --project vela 01R Enter",
+      "findl agent archive --project vela -- 01R",
+      "findl agent delete-id --project vela 01R",
+    ]);
+  });
+
+  test("an unknown agent is 404 and an ambiguous name is 409", async () => {
+    local.agents.push(agent({ id: "01C", name: "worker", project: "other" }));
+    const { app: a } = app();
+    expect((await get(a, "/agents/nobody")).status).toBe(404);
+    expect((await get(a, "/agents/worker")).status).toBe(409);
+    expect((await get(a, "/agents/worker?project=other")).body.agent.id).toBe("01C");
+  });
+
+  test("wait groups agents per host and returns the settled rows", async () => {
+    const { app: a } = app();
+    const { body } = await post(a, "/agents/wait", { agents: ["01B", "01R"], timeout: 5 });
+    expect(body.settled.map((r: AgentRow) => `${r.id}@${r.host}:${r.dot}`).sort()).toEqual(["01B@leaseweb:done", "01R@findl:done"]);
+    expect(calls.filter((c) => c.args[1] === "wait").map((c) => c.args.join(" ")).sort()).toEqual([
+      "agent wait --project nebula --timeout 5 -- 01B", "agent wait --project vela --timeout 5 -- 01R"]);
+  });
+});
+
+describe("lineage", () => {
+  test("worktrees nest by created_from, agents by spawner then worktree, dots bubble up", async () => {
+    const { app: a } = app();
+    expect(labels((await get(a, "/lineage")).body.items)).toEqual([
+      "wt main@leaseweb running",
+      "  lead@leaseweb running",
+      "    worker@leaseweb running",
+      "  wt feat-x@leaseweb off",
+      "    wt feat-x-2@leaseweb off",
+      "wt main@findl needs",
+      "  remote one@findl needs",
+    ]);
+  });
+
+  test("a cycle in created_from never loops", () => {
+    const trees = [tree({ branch: "a", created_from: "b" }), tree({ branch: "b", created_from: "a" })].map((w) => ({ ...w, host: "h" }) as WorktreeRow);
+    const out = buildLineage(trees, [], { parent: new Map(), home: new Map() });
+    expect(labels(out)).toEqual(["wt b@h off", "  wt a@h off"]);
+  });
+
+  test("home.db links a cross-host child under its parent node and the card endpoint shows it", async () => {
+    const { store, app: a } = app();
+    const k = store.createCard({ project: "nebula", title: "lead card", stage: "doing" });
+    const lead = store.createNode(k.id, { kind: "session", title: "lead", status: "running", session_id: "01A" });
+    const other = store.createCard({ project: "vela", title: "child card", stage: "doing" });
+    store.createNode(other.id, { kind: "session", parent_id: lead.id, title: "remote one", status: "running", session_id: "01R", session_host: "findl" });
+    const links = homeLinks(store.sessionNodes(), (id) => store.getNode(id));
+    expect(links.parent.get("01R")).toBe("01A");
+
+    const { body } = await get(a, `/lineage/card/${k.id}`);
+    expect(labels(body.items)).toEqual(["lead@leaseweb running", "  remote one@findl needs", "  worker@leaseweb running"]);
+    expect(body.items[0].children[0]).toMatchObject({ project: "vela", home: { card_id: other.id } });
+  });
+});
+
+describe("spawn", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-spawn-"));
+  const log = join(dir, "args.log");
+  const bin = join(dir, "nebula");
+  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\037' "$@" >> ${log}\nprintf '\\036' >> ${log}\nif [ "$2" = new ] && [ "$1" = worktree ]; then echo '{"branch":"feat-y"}'; else echo '{"id":"01NEW"}'; fi\n`, { mode: 0o755 });
+  const spawned = () => readFileSync(log, "utf8").split("\x1e").filter(Boolean).map((l) => l.split("\x1f").filter(Boolean));
+  beforeEach(() => { writeFileSync(log, ""); process.env.NH_NEBULA_BIN = bin; });
+  afterAll(() => { delete process.env.NH_NEBULA_BIN; rmSync(dir, { recursive: true, force: true }); });
+
+  test("the parent session id finds the parent node and its card; a blank prompt spawns a blank session", async () => {
+    const { store, app: a } = app();
+    const k = store.createCard({ project: "nebula", title: "lead card", stage: "doing" });
+    const lead = store.createNode(k.id, { kind: "session", title: "lead", status: "running", session_id: "01A" });
+    const { body } = await post(a, "/spawn", { project: "nebula", role: "worker", parent_session_id: "01A", host: "leaseweb" });
+    expect(body.node).toMatchObject({ card_id: k.id, parent_id: lead.id, title: "worker · nebula", session_id: "01NEW", session_host: "local" });
+    expect(spawned()).toEqual([["agent", "new", "--project", "nebula", "--worktree", "primary", "--role", "worker"]]);
+  });
+
+  test("this host's own name never becomes a name@host project; --new-worktree creates it from the base first", async () => {
+    const { app: a } = app();
+    const { body } = await post(a, "/spawn", { project: "nebula", role: "orchestrator", host: "leaseweb", prompt: "go", kind: "codex", new_worktree: "feat y", from: "main" });
+    expect(body.session).toMatchObject({ id: "01NEW", created_worktree: { branch: "feat-y" } });
+    const [wt, agentNew] = spawned();
+    expect(wt).toEqual(["worktree", "new", "--project", "nebula", "--from", "main", "feat y"]);
+    expect(agentNew!.slice(0, 6)).toEqual(["agent", "new", "--project", "nebula", "--worktree", "feat-y"]);
+    expect(agentNew).toContain("codex");
+    expect(agentNew!.find((x) => x.startsWith("[nebula-home]"))).toContain(`NEBULA_NODE_ID=${body.node.id}`);
+  });
+});

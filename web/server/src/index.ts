@@ -13,7 +13,8 @@ import { createStorage, mimeFor, mintGrant, newGrantSecret, safeRelPath, verifyG
 import * as nebula from "./nebula";
 import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
-import { HostOffline, HostSessions, LocalListError, RemoteError, type RemoteSession } from "./hosts";
+import { HostOffline, HostSessions, LocalListError, RemoteError, sshNebula, type RemoteSession } from "./hosts";
+import { AmbiguousAgent, buildLineage, Fleet, homeLinks, nebulaLocal, nodeLineage, statusDot, type AgentRow, type LineageNode } from "./fleet";
 import { Bots, nebulaRuntime } from "./bots";
 import { legacyAllowlist, legacyProjects, type Allowlist } from "./allowlist";
 import { Notifier, pushSender, vapidKeys } from "./notify";
@@ -31,13 +32,14 @@ const notFound = (what: string) => new HTTPException(404, { res: Response.json({
 
 const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]> } = {}) {
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]>; fleet?: Fleet } = {}) {
   const app = new Hono();
   const notifier = opts.notifier ?? new Notifier(store, pushSender(store));
   const allowlist = opts.allowlist ?? legacyAllowlist();
   const enabledProjects = opts.projects ?? legacyProjects();
   const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
+  const fleet = opts.fleet ?? new Fleet(listHosts, nebulaLocal(() => process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula"), sshNebula);
   const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
   const automation = (id: string) => store.getAutomation(id) ?? (() => { throw notFound("automation"); })();
   const badSchedule = (schedule: string) => {
@@ -54,6 +56,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     if (err instanceof HTTPException) return err.getResponse();
     if (err instanceof nebula.NebulaError) return c.json({ error: err.message, exit_code: err.exitCode }, 502);
     if (err instanceof HostOffline) return c.json({ error: err.message }, 503);
+    if (err instanceof AmbiguousAgent) return c.json({ error: err.message }, 409);
     if (err instanceof RemoteError || err instanceof LocalListError) return c.json({ error: err.message }, 502);
     console.error(err);
     return c.json({ error: String(err) }, 500);
@@ -78,9 +81,49 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const count = store.syncSkills(items);
     return c.json({ ok: true, count });
   });
-  api.get("/hosts", async (c) => c.json({ items: await listHosts() }));
+  const live = (c: Context) => ["1", "true"].includes(c.req.query("live") ?? "");
+  const fleetFilter = (c: Context) => ({ project: c.req.query("project") || undefined, host: c.req.query("host") || undefined,
+    archived: ["1", "true"].includes(c.req.query("archived") ?? "") });
+  const countAgents = (agents: AgentRow[]) => ({ total: agents.length, running: agents.filter((a) => a.dot === "running").length,
+    needs: agents.filter((a) => a.dot === "needs").length });
+  const liveProjects = async () => {
+    const { agents, worktrees } = await fleet.snapshot();
+    const names = new Set([...store.listProjects().map((p) => p.name), ...worktrees.map((w) => w.project)]);
+    return [...names].sort().map((name) => {
+      const hosts = [...new Set(worktrees.filter((w) => w.project === name).map((w) => w.host))].map((host) => {
+        const trees = worktrees.filter((w) => w.project === name && w.host === host);
+        return { host, path: trees.find((w) => w.is_main)?.path ?? null, worktrees: trees.length,
+          agents: countAgents(agents.filter((a) => a.project === name && a.host === host)) };
+      });
+      return { name, home: store.listProjects().find((p) => p.name === name) ?? null, hosts };
+    });
+  };
+  api.get("/hosts", async (c) => {
+    if (!live(c)) return c.json({ items: await listHosts() });
+    const { hosts, agents, worktrees } = await fleet.snapshot();
+    return c.json({ items: hosts.map((h) => ({ ...h, projects: [...new Set(worktrees.filter((w) => w.host === h.name).map((w) => w.project))].sort(),
+      agents: countAgents(agents.filter((a) => a.host === h.name)) })) });
+  });
 
-  api.get("/projects", (c) => c.json({ items: store.listProjects() }));
+  api.get("/status", async (c) => {
+    const { hosts, agents } = await fleet.snapshot();
+    const usage = await Promise.race([readUsage().catch(() => null), Bun.sleep(3000).then(() => null)]);
+    const rank = { needs: 0, running: 1, queued: 2, done: 3, off: 4 } as const;
+    const active = agents.filter((a) => a.dot === "needs" || a.dot === "running")
+      .sort((a, b) => rank[a.dot] - rank[b.dot] || (b.status_changed_at ?? 0) - (a.status_changed_at ?? 0));
+    return c.json({
+      hosts: hosts.map((h) => ({ ...h, agents: countAgents(agents.filter((a) => a.host === h.name)) })),
+      projects: (await liveProjects()).map((p) => ({ name: p.name, hosts: p.hosts.map((h) => h.host),
+        agents: countAgents(agents.filter((a) => a.project === p.name)) })).filter((p) => p.hosts.length || p.agents.total),
+      agents: countAgents(agents),
+      active: active.slice(0, 40).map(({ id, name, kind, status, dot, project, host, worktree, status_changed_at }) =>
+        ({ id, name, kind, status, dot, project, host, worktree, status_changed_at })),
+      cards: store.listCards({}).filter((k) => k.stage === "doing" || k.stage === "review").length,
+      usage,
+    });
+  });
+
+  api.get("/projects", async (c) => c.json({ items: live(c) ? await liveProjects() : store.listProjects() }));
   api.post("/projects", async (c) => c.json(store.upsertProject(await body(c, S.ProjectCreate))));
   api.delete("/projects/:name", (c) => c.json({ ok: true, deleted: store.deleteProject(c.req.param("name")) }));
   api.post("/projects/register", async (c) => {
@@ -395,24 +438,126 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   });
 
   api.get("/sessions", async (c) => c.json({ items: await nebula.listSessions(c.req.query("project") || undefined) }));
-  api.get("/worktrees", async (c) => c.json({ items: await nebula.listWorktrees(c.req.query("project") || undefined) }));
+  const links = () => homeLinks(store.sessionNodes(), (id) => store.getNode(id));
+  const lineage = async (c: Context) => {
+    const f = fleetFilter(c);
+    const { hosts, agents, worktrees } = await fleet.snapshot(f);
+    return c.json({ items: buildLineage(worktrees, agents, links()), hosts });
+  };
+  api.get("/worktrees", async (c) => {
+    if (["1", "true"].includes(c.req.query("tree") ?? "")) return lineage(c);
+    const { hosts, worktrees } = await fleet.snapshot(fleetFilter(c));
+    return c.json({ items: worktrees, hosts });
+  });
+  api.post("/worktrees", async (c) => {
+    const input = await body(c, S.WorktreeCreate);
+    const host = await fleet.hostName(input.host);
+    if (host !== await fleet.localName()) await hostSessions.assertOnline(host);
+    return c.json({ worktree: await fleet.newWorktree({ ...input, host }) }, 201);
+  });
+  api.get("/lineage", lineage);
+  api.get("/lineage/node/:id", async (c) => {
+    const n = node(c.req.param("id"));
+    const { agents } = await fleet.snapshot({ archived: true });
+    return c.json({ node_id: n.id, items: nodeLineage(n, (id) => store.childNodes(id), agents, fleetFilter(c).archived) });
+  });
+  api.get("/lineage/card/:id", async (c) => {
+    const k = card(c.req.param("id"));
+    const { agents } = await fleet.snapshot({ archived: true });
+    const archived = fleetFilter(c).archived;
+    const nodes = store.cardNodes(k.id);
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const underSession = (n: typeof nodes[number]) => {
+      for (let up = n.parent_id ? byId.get(n.parent_id) : undefined; up; up = up.parent_id ? byId.get(up.parent_id) : undefined) if (up.kind === "session") return true;
+      return false;
+    };
+    const live = new Map(agents.map((a) => [a.id, a]));
+    const items: LineageNode[] = nodes.filter((n) => n.kind === "session" && !underSession(n)).map((n) => {
+      const a = n.session_id ? live.get(n.session_id) : undefined;
+      return { key: `node:${n.id}`, type: "agent" as const, id: n.session_id ?? n.id, host: a?.host ?? n.session_host ?? "local",
+        project: a?.project ?? String((n.data_json as Record<string, unknown> | null)?.project ?? k.project ?? ""), label: n.title,
+        status: a?.status ?? n.status, dot: a?.dot ?? statusDot(n.status),
+        archived: a?.archived ?? false, branch: a?.worktree, kind: a?.kind, home: { node_id: n.id, card_id: n.card_id },
+        children: nodeLineage(n, (id) => store.childNodes(id), agents, archived) };
+    }).filter((n) => archived || !n.archived);
+    return c.json({ card_id: k.id, items });
+  });
+
+  const agentRef = async (c: Context) => {
+    const f = fleetFilter(c);
+    const a = await fleet.resolve(c.req.param("ref") ?? "", { project: f.project, host: f.host });
+    if (!a) throw notFound("agent");
+    return a;
+  };
+  api.get("/agents", async (c) => {
+    if (["1", "true"].includes(c.req.query("tree") ?? "")) return lineage(c);
+    const { hosts, agents } = await fleet.snapshot(fleetFilter(c));
+    return c.json({ items: agents, hosts });
+  });
+  api.post("/agents/wait", async (c) => {
+    const input = await body(c, S.AgentWait);
+    const rows = await Promise.all(input.agents.map(async (ref) => {
+      const a = await fleet.resolve(ref, { project: input.project, host: input.host });
+      if (!a) throw notFound(`agent ${ref}`);
+      return a;
+    }));
+    const settled = await fleet.wait(rows, { timeoutS: input.timeout ?? 600, any: input.any });
+    return c.json({ ok: true, settled });
+  });
+  api.get("/agents/:ref", async (c) => {
+    const a = await agentRef(c);
+    const home = store.nodeBySession(a.id);
+    return c.json({ agent: await fleet.show(a), home: home ? { node_id: home.id, card_id: home.card_id, parent_id: home.parent_id } : null });
+  });
+  api.get("/agents/:ref/read", async (c) => {
+    const lines = c.req.query("lines");
+    if (lines && !/^\d{1,5}$/.test(lines)) return c.json({ error: "lines must be a number" }, 400);
+    const a = await agentRef(c);
+    return c.json({ id: a.id, host: a.host, project: a.project, output: await fleet.read(a, lines ? Number(lines) : undefined) });
+  });
+  api.post("/agents/:ref/send", async (c) => {
+    const input = await body(c, S.SessionSend);
+    const a = await agentRef(c);
+    return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.send(a, input.text) });
+  });
+  api.post("/agents/:ref/approve", async (c) => {
+    const a = await agentRef(c);
+    return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.approve(a) });
+  });
+  api.post("/agents/:ref/archive", async (c) => {
+    const raw = await c.req.json().catch(() => ({})) as { unarchive?: unknown };
+    const a = await agentRef(c);
+    return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.archive(a, raw.unarchive === true) });
+  });
+  api.delete("/agents/:ref", async (c) => {
+    const a = await agentRef(c);
+    return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.remove(a) });
+  });
 
   api.post("/spawn", async (c) => {
     const input = await body(c, S.SpawnRequest);
-    if (input.host) await hostSessions.assertOnline(input.host);
+    const target = await fleet.hostName(input.host);
+    const remote = target !== await fleet.localName() ? target : undefined;
+    if (remote) await hostSessions.assertOnline(remote);
     const isHome = input.role === "home" || !input.project;
-    const title = input.title ?? input.prompt.split("\n")[0].slice(0, 80);
-    const k = input.card_id ? card(input.card_id) : store.createCard({ project: isHome ? undefined : (input.project ?? undefined), title, stage: "doing" });
-    const n = store.createNode(k.id, { parent_id: input.parent_node_id, kind: "session", title,
+    const parent = (input.parent_node_id ? store.getNode(input.parent_node_id) : null)
+      ?? (input.parent_session_id ? store.nodeBySession(input.parent_session_id) : null);
+    const prompt = input.prompt?.trim() ? input.prompt : undefined;
+    const title = input.title ?? prompt?.split("\n")[0]!.slice(0, 80) ?? `${input.role} · ${input.project ?? "home"}${input.new_worktree ? ` · ${input.new_worktree}` : ""}`;
+    const cardRef = input.card_id ?? parent?.card_id;
+    const k = cardRef ? card(cardRef) : store.createCard({ project: isHome ? undefined : (input.project ?? undefined), title, stage: "doing" });
+    const n = store.createNode(k.id, { parent_id: parent?.id, kind: "session", title,
       summary: isHome ? `Home Agent universal · ${input.kind ?? "claude"}` : `${input.role} · ${input.kind ?? "claude"}`,
-      status: "running", body_md: input.prompt, session_host: input.host,
-      data_json: { role: input.role, project: isHome ? null : input.project, model: input.model, effort: input.effort, worktree: input.worktree } });
-    store.createAction(n, { actor: "user", type: "comment", payload: { text: input.prompt } });
+      status: "running", body_md: prompt ?? "", session_host: remote,
+      data_json: { role: input.role, project: isHome ? null : input.project, model: input.model, effort: input.effort,
+        worktree: input.new_worktree ?? input.worktree, new_worktree: input.new_worktree, from: input.from } });
+    if (prompt) store.createAction(n, { actor: "user", type: "comment", payload: { text: prompt } });
     try {
-      const session = await nebula.spawnSession({ ...input, title: input.title, cardId: k.id, nodeId: n.id });
+      const session = await nebula.spawnSession({ ...input, prompt, host: remote, newWorktree: input.new_worktree, title: input.title, cardId: k.id, nodeId: n.id });
       const sessionId = (session.id ?? session.name) as string | undefined;
-      const updated = store.patchNode(n.id, { session_id: sessionId, session_host: input.host ?? "local",
+      const updated = store.patchNode(n.id, { session_id: sessionId, session_host: remote ?? "local",
         data_json: { ...n.data_json, session } });
+      fleet.forget();
       return c.json({ card: store.getCard(k.id), node: updated, session });
     } catch (err) {
       const failed = store.patchNode(n.id, { status: "failed", summary: String((err as Error).message).slice(0, 300) });
