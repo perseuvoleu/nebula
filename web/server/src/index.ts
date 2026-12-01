@@ -15,6 +15,7 @@ import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
 import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
+import { legacyAllowlist, type Allowlist } from "./allowlist";
 import { Notifier, vapidKeys, webPushSender } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
@@ -30,10 +31,11 @@ const notFound = (what: string) => new HTTPException(404, { res: Response.json({
 
 const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions } = {}) {
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist } = {}) {
   const app = new Hono();
   const notifier = opts.notifier ?? new Notifier(store, webPushSender(store));
-  const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl());
+  const allowlist = opts.allowlist ?? legacyAllowlist();
+  const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
   const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
   const automation = (id: string) => store.getAutomation(id) ?? (() => { throw notFound("automation"); })();
@@ -111,22 +113,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
         const add = Bun.spawn([bin, "add", path], { stdout: "pipe", stderr: "pipe" });
         if ((await add.exited) === 0) actions.push("nebula-add");
       }
-      const envPath = `${process.env.HOME ?? ""}/.config/nebula-web.env`;
-      if (existsSync(envPath)) {
-        const text = await Bun.file(envPath).text();
-        const m = text.match(/^NEBULA_WEB_PROJECTS=(.*)$/m);
-        if (m) {
-          const list = m[1].split(",").map((s) => s.trim()).filter(Boolean);
-          if (!list.includes(name)) {
-            list.push(name);
-            const next = text.replace(/^NEBULA_WEB_PROJECTS=.*$/m, `NEBULA_WEB_PROJECTS=${list.join(",")}`);
-            await Bun.write(envPath, next);
-            actions.push("nebula-web.env");
-            const restart = Bun.spawn(["systemctl", "--user", "restart", "nebula-web-legacy.service"], { stdout: "pipe", stderr: "pipe" });
-            if ((await restart.exited) === 0) actions.push("restarted-legacy");
-          }
-        }
-      }
+      actions.push(...await allowlist(name));
     }
     return c.json({ project, actions }, 201);
   });
@@ -606,9 +593,10 @@ if (import.meta.main) {
   const token = process.env.NH_API_TOKEN || process.env.NEBULA_WEB_TOKEN || undefined;
   const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
   const notifier = new Notifier(store, webPushSender(store));
-  const bots = new Bots(store, nebulaRuntime, notifier, apiUrl());
+  const allowlist = legacyAllowlist();
+  const bots = new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = new HostSessions(listHosts, undefined, 5000, join(dirname(DB_PATH), "host-sessions.json"));
-  const app = createApp(store, storage, { token, staticDir, bots, notifier, hostSessions });
+  const app = createApp(store, storage, { token, staticDir, bots, notifier, hostSessions, allowlist });
   if (process.env.NH_SCHEDULER !== "0") new Scheduler(store, bots).start();
   const port = Number(process.env.NH_PORT ?? 4310);
   type WsData = TermWsData | BrowserWsData;

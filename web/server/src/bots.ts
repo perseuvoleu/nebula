@@ -6,6 +6,7 @@ import type { Store } from "./db";
 import type { Notifier } from "./notify";
 import { shouldNotify } from "./notify";
 import * as nebula from "./nebula";
+import type { Allowlist } from "./allowlist";
 
 export const RUN_TIMEOUT_MS = 30 * 60_000;
 const SETTLED = new Set(["finished", "terminated", "disconnected"]);
@@ -28,7 +29,8 @@ export interface BotRuntime {
 }
 
 export class Bots {
-  constructor(private store: Store, private runtime: BotRuntime, private notifier: Notifier, private apiUrl: string) {}
+  constructor(private store: Store, private runtime: BotRuntime, private notifier: Notifier, private apiUrl: string,
+    private allowlist: Allowlist = async () => []) {}
 
   async create(input: { name: string; job: string; instructions: string; kind?: Bot["kind"]; model?: string | null;
     effort?: string | null; projects?: string[]; avatar_url?: string | null }): Promise<{ bot: Bot; error?: string }> {
@@ -42,6 +44,7 @@ export class Bots {
     });
     try {
       await this.runtime.prepareWorkspace(bot, this.docs(bot));
+      await this.allowlist(botProject(bot));
       const id = await this.runtime.spawn(bot, { name: bot.name });
       if (id) bot = this.store.patchBot(bot.id, { chat_session_id: id });
       return { bot };

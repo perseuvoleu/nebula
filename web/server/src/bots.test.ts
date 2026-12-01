@@ -2,7 +2,11 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import type { Automation, Bot } from "@nebula/shared";
 import { openDb, Store } from "./db";
 import { createApp } from "./index";
-import { Bots, RUN_TIMEOUT_MS, type BotRuntime } from "./bots";
+import { Bots, botProject, RUN_TIMEOUT_MS, type BotRuntime } from "./bots";
+import { legacyAllowlist } from "./allowlist";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Notifier, shouldNotify, type PushPayload } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import type { Storage } from "./r2";
@@ -58,6 +62,19 @@ describe("bots", () => {
     expect(bot).toMatchObject({ kind: "claude", model: "claude-sonnet-5-5", effort: "medium", chat_session_id: "S1" });
     expect(bot.avatar_url).toContain("stefan-bot");
     expect((await makeBot("Ștefan Bot")).slug).toBe("stefan-bot-2");
+  });
+
+  test("creating a bot adds its project to the legacy gateway allowlist and restarts it once", async () => {
+    const envPath = join(mkdtempSync(join(tmpdir(), "nh-env-")), "nebula-web.env");
+    writeFileSync(envPath, "NEBULA_WEB_TOKEN=t\nNEBULA_WEB_PROJECTS=nebula,vela\n");
+    let restarts = 0;
+    const allowlist = legacyAllowlist(envPath, async () => { restarts++; return true; });
+    app = createApp(store, storage, { bots: new Bots(store, rt.runtime, new Notifier(store, async () => {}), "http://test", allowlist) });
+    const bot = await makeBot("Tester");
+    expect(readFileSync(envPath, "utf8")).toBe(`NEBULA_WEB_TOKEN=t\nNEBULA_WEB_PROJECTS=nebula,vela,${botProject(bot)}\n`);
+    expect(restarts).toBe(1);
+    expect(await allowlist(botProject(bot))).toEqual([]);
+    expect(restarts).toBe(1);
   });
 
   test("chat goes to the live session, and restarts it with the text when it is gone", async () => {
