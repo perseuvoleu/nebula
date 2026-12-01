@@ -12,6 +12,7 @@ import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import type { Storage } from "./r2";
 import { NebulaError } from "./nebula";
 
+const TIMING = { settleMs: 30, pollMs: 10, timeoutMs: 500 };
 const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
 
 function fakeRuntime() {
@@ -25,7 +26,8 @@ function fakeRuntime() {
     spawn: async (_bot, a) => { spawned.push(a); const id = `S${spawned.length}`; status.set(id, "running"); alive.set(id, true); return id; },
     sessions: async () => [...status.keys()].map(row),
     session: async (_bot, id) => (status.has(id) ? row(id) : null),
-    revive: async (_bot, id) => { alive.set(id, true); },
+    restart: async (_bot, id) => { alive.set(id, true); },
+    read: async () => "> ",
     send: async (_bot, session, text) => {
       if (!alive.get(session)) throw new NebulaError(`"${session}" holds no live PTY`, 1);
       sent.push({ session, text });
@@ -52,7 +54,7 @@ beforeEach(() => {
   pushes = [];
   rt = fakeRuntime();
   const notifier = new Notifier(store, async (p) => { pushes.push(p); });
-  bots = new Bots(store, rt.runtime, notifier, "http://test");
+  bots = new Bots(store, rt.runtime, notifier, "http://test", undefined, TIMING);
   app = createApp(store, storage, { bots, notifier });
 });
 
