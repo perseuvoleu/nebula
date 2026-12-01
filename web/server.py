@@ -318,6 +318,16 @@ class Gateway:
             raise Problem(403, "Project is not enabled")
         return value
 
+    def known_projects(self):
+        """The allowlist minus local projects this host's daemon does not know; `name@host` entries pass, since the
+        daemon lists remote projects by bare name. A daemon that cannot answer leaves the allowlist whole."""
+        try:
+            trees = self.run("worktree", "list", "--all")
+        except Problem:
+            return self.projects
+        known = {tree.get("project") for tree in trees if isinstance(tree, dict)} if isinstance(trees, list) else set()
+        return [p for p in self.projects if "@" in p or p in known]
+
     def sessions(self, project):
         return self.run("agent", "list", "--project", project)
 
@@ -521,7 +531,7 @@ class Gateway:
             except serverless.ServerlessError as error:
                 raise Problem(error.status, error.message)
         if path == "/api/projects":
-            return {"projects": self.projects, "host": self.hostname}
+            return {"projects": self.known_projects(), "host": self.hostname}
         if path == "/api/push":
             return {"available": self.push is not None,
                     "publicKey": self.push.public_key if self.push else None}

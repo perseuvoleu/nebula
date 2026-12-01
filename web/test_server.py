@@ -105,6 +105,23 @@ class GatewayTests(unittest.TestCase):
                 gateway = Gateway(TOKEN, "https://example.com", ["p"], usage_service=None)
                 self.assertEqual(gateway.get("/api/projects", {})["host"], host)
 
+    def test_projects_lists_only_allowlisted_projects_the_daemon_knows(self):
+        state = Path(self.tmp.name) / "fake"
+        state.mkdir()
+        (state / "agents.json").write_text("[]")
+        def register(*projects):
+            (state / "worktrees.json").write_text(json.dumps([
+                {"id": f"wt-{p}", "path": f"/srv/{p}", "branch": "main", "is_main": True, "project": p} for p in projects]))
+        fake = str(Path(__file__).resolve().parent / "e2e" / "fake_nebula.py")
+        gateway = Gateway(TOKEN, "http://127.0.0.1:8765", ["alpha", "perseu-stack", "beta@findl"], binary=fake, usage_service=None)
+        with patch.dict("os.environ", {"FAKE_NEBULA_STATE": str(state)}):
+            register("alpha", "unlisted")
+            self.assertEqual(gateway.get("/api/projects", {})["projects"], ["alpha", "beta@findl"])
+            register("alpha", "unlisted", "perseu-stack")
+            self.assertEqual(gateway.get("/api/projects", {})["projects"], ["alpha", "perseu-stack", "beta@findl"])
+        down = Gateway(TOKEN, "http://127.0.0.1:8765", ["alpha", "perseu-stack"], binary=str(state / "missing"), usage_service=None)
+        self.assertEqual(down.get("/api/projects", {})["projects"], ["alpha", "perseu-stack"])
+
     def test_project_allowlist(self):
         for path in ["/api/sessions", "/api/conversation", "/api/conversation/updates", "/api/preview"]:
             with self.assertRaises(Problem) as ctx:
@@ -515,7 +532,8 @@ class HTTPTests(unittest.TestCase):
 
     def test_auth_and_no_cache(self):
         self.assertEqual(self.request("/api/projects")[0], 401)
-        status, headers, body = self.request("/api/projects", headers=self.auth())
+        with patch("server.subprocess.run", return_value=cli([{"project": "project"}])):
+            status, headers, body = self.request("/api/projects", headers=self.auth())
         self.assertEqual(status, 200)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(json.loads(body)["projects"], ["project"])
