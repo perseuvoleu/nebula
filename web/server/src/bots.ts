@@ -25,7 +25,10 @@ export interface BotRuntime {
   prepareWorkspace(bot: Bot, docs: string): Promise<void>;
   spawn(bot: Bot, a: { name: string; prompt?: string; env?: Record<string, string> }): Promise<string | null>;
   sessions(bot: Bot): Promise<nebula.AgentInfo[]>;
-  send(bot: Bot, sessionName: string, text: string): Promise<void>;
+  session(bot: Bot, id: string): Promise<nebula.AgentInfo | null>;
+  /** Respawns a session whose PTY is gone (resuming its conversation) and resolves once its CLI can take input. */
+  revive(bot: Bot, id: string): Promise<void>;
+  send(bot: Bot, session: string, text: string): Promise<void>;
 }
 
 export class Bots {
@@ -59,15 +62,14 @@ export class Bots {
     return next;
   }
 
-  /** Sends to the bot's chat session, or starts a new one with the text as its first prompt when the old one is gone. */
+  /** Sends to the bot's chat session, reviving its PTY when the idle reaper (or a never-started prewarm) left none;
+   * starts a new session with the text as its first prompt when the old one is gone. */
   async chat(bot: Bot, text: string): Promise<{ session_id: string | null; restarted: boolean }> {
-    const live = bot.chat_session_id
-      ? (await this.runtime.sessions(bot).catch(() => [])).find((s) => s.id === bot.chat_session_id && !s.archived
-        && s.status !== "terminated" && s.status !== "disconnected")
-      : undefined;
-    if (live) {
-      await this.runtime.send(bot, live.name, text);
-      return { session_id: live.id, restarted: false };
+    const s = bot.chat_session_id ? await this.runtime.session(bot, bot.chat_session_id).catch(() => null) : null;
+    if (s && !s.archived && s.status !== "terminated" && s.status !== "disconnected") {
+      if (!s.alive) await this.runtime.revive(bot, s.id);
+      await this.runtime.send(bot, s.id, text);
+      return { session_id: s.id, restarted: false };
     }
     const id = await this.runtime.spawn(bot, { name: bot.name, prompt: text });
     this.store.patchBot(bot.id, { chat_session_id: id });
@@ -217,7 +219,27 @@ export const nebulaRuntime: BotRuntime = {
     return typeof out.id === "string" ? out.id : null;
   },
   sessions: (bot) => nebula.projectSessions(botProject(bot)),
-  async send(bot, sessionName, text) {
-    await nebula.sendToSession(sessionName, text, botProject(bot));
+  session: (bot, id) => nebula.showSession(id, botProject(bot)),
+  async revive(bot, id) {
+    await nebula.restartSession(id, botProject(bot));
+    await untilScreenSettles(() => nebula.readSession(id, botProject(bot)));
+  },
+  async send(bot, session, text) {
+    await nebula.sendToSession(session, text, botProject(bot));
   },
 };
+
+/** A respawned CLI drops what is typed while it boots, and the daemon reports no readiness, so input waits until its
+ * screen has drawn and held still: measured on Claude, a send after 1 s of an unchanged screen is delivered. */
+async function untilScreenSettles(read: () => Promise<string>, settleMs = 1_200, pollMs = 300, timeoutMs = 30_000): Promise<void> {
+  const start = Date.now();
+  let last = "";
+  let since = 0;
+  while (Date.now() - start < timeoutMs) {
+    const screen = (await read().catch(() => "")).trim();
+    if (!screen || screen !== last) { last = screen; since = Date.now(); }
+    else if (Date.now() - since >= settleMs) return;
+    await Bun.sleep(pollMs);
+  }
+  throw new nebula.NebulaError(`the session did not come up within ${timeoutMs / 1000}s`, 1);
+}

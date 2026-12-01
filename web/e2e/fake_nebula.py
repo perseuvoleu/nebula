@@ -57,6 +57,22 @@ def session_file(agent):
     return hits[0] if hits else None
 
 
+def named(agent, ref):
+    return ref in (agent["name"], agent["id"])
+
+
+def claude_turn(agent, text):
+    """Persist a sent prompt and a canned reply where the gateway's Claude adapter reads them."""
+    import re
+    directory = STATE / "claude" / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", os.path.realpath(agent["path"]))
+    directory.mkdir(parents=True, exist_ok=True)
+    sid, stamp = agent["session_id"], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with open(directory / f"{sid}.jsonl", "a") as handle:
+        for role, body in (("user", text), ("assistant", [{"type": "text", "text": f"Am primit: {text}"}])):
+            handle.write(json.dumps({"type": role, "uuid": uuid.uuid4().hex, "sessionId": sid, "cwd": agent["path"],
+                                     "timestamp": stamp, "message": {"role": role, "content": body}}) + "\n")
+
+
 def append(agent, entry):
     path = session_file(agent)
     entries = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
@@ -208,22 +224,23 @@ def main(argv):
         print(json.dumps([a for a in agents if a["project"] == project]))  # rows carry session_id, as on this branch
     elif command == ("agent", "show"):
         name = positionals(argv[2:])[0]
-        hits = [a for a in agents if a["project"] == project and a["name"] == name and not a["archived"]]
+        hits = [a for a in agents if a["project"] == project and named(a, name) and not a["archived"]]
         if len(hits) != 1:
-            print("no such session", file=sys.stderr)
+            print(f'no agent named "{name}" in {project}', file=sys.stderr)
             return 1
         models, efforts = CHOICES.get(hits[0]["kind"], ([], []))
-        print(json.dumps({"model": None, "effort": None, **hits[0], "model_choices": models, "effort_choices": efforts}))
+        print(json.dumps({"model": None, "effort": None, "alive": True, **hits[0], "model_choices": models, "effort_choices": efforts}))
     elif command == ("agent", "restart"):
         name = positionals(argv[2:])[0]
-        agent = next(a for a in agents if a["project"] == project and a["name"] == name and not a["archived"])
-        if agent["status"] == "running":
+        agent = next(a for a in agents if a["project"] == project and named(a, name) and not a["archived"])
+        if agent["status"] == "running" and (arg("--model", options(argv)) or arg("--effort", options(argv))):
             print(f"{name} is running — switch its model once the turn finishes", file=sys.stderr)
             return 1
         for key in ("model", "effort"):
             value = arg(f"--{key}", options(argv))
             if value is not None:
                 agent[key] = None if value == "default" else value
+        agent["alive"] = True
         save("agents.json", agents)
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"restart": name, "model": arg("--model", options(argv)), "effort": arg("--effort", options(argv))}) + "\n")
@@ -275,7 +292,11 @@ def main(argv):
             with open(STATE / "sends.log", "a") as handle: handle.write(json.dumps({"action": "delete-safe", "id": id}) + "\n")
         print(json.dumps({"ok": True}))
     elif command == ("agent", "send"):
-        name, text = positionals(argv[2:])[:2]
+        name, text = [a for a in positionals(argv[2:]) if a != "--paste"][:2]
+        agent = next(a for a in agents if a["project"] == project and named(a, name))
+        if agent.get("alive") is False:
+            print(f'"{name}" holds no live PTY (status: {agent["status"]})', file=sys.stderr)
+            return 1
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"name": name, "text": text}) + "\n")
         if behaviour == "fail":
@@ -283,7 +304,8 @@ def main(argv):
             return 1
         if behaviour == "hang":
             time.sleep(30)
-        agent = next(a for a in agents if a["project"] == project and a["name"] == name)
+        if agent["kind"] == "claude" and agent.get("session_id"):
+            claude_turn(agent, text)
         # "silent": the PTY accepted the text but Pi has not persisted a user entry (yet).
         if agent["kind"] == "pi" and session_file(agent) and behaviour != "silent":
             append(agent, {"role": "user", "content": text, "timestamp": int(time.time() * 1000)})
@@ -314,7 +336,15 @@ def main(argv):
                           [user("n1", None, prompt), assistant("n2", "n1", [{"type": "text", "text": "Am început sarcina."}])])
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"new": name, "kind": kind, "text": prompt, "card": arg("--card", argv)}) + "\n")
-        print(json.dumps({"ok": True}))
+        print(json.dumps({"ok": True, "id": row["id"]}))
+    elif argv[0] == "add":
+        path = os.path.realpath(argv[1])
+        trees = load("worktrees.json")
+        if not any(w["path"] == path for w in trees):
+            trees.append({"id": f"wt-{uuid.uuid4().hex[:8]}", "path": path, "branch": "main", "is_main": True,
+                          "project": Path(path).name, "pinned": False, "created_from": None})
+            save("worktrees.json", trees)
+        print(f"added {path}")
     elif command == ("worktree", "new") or argv[0] == "switch":
         name, base = positionals(argv)[-1], arg("--from", argv)
         trees = load("worktrees.json")
