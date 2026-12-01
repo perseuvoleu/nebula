@@ -348,7 +348,7 @@ def main(argv):
             return code
         print(json.dumps(output))
     elif command == ("worktree", "list"):
-        trees = [w for w in load("worktrees.json") if "--all" in argv or w["project"] == project]
+        trees = [w for w in load("worktrees.json") if w["project"] == project]
         for tree in trees:
             tree["sessions"] = [{"name": a["name"], "kind": a["kind"], "status": a["status"], "alive": True}
                                 for a in agents if a["path"] == tree["path"] and not a["archived"]]
