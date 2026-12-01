@@ -604,6 +604,35 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(self.sent, [("https://web.push.apple.com/one", payload),
                                      ("https://fcm.googleapis.com/two", payload)])
 
+    def test_a_bot_run_pushes_once_through_v2_while_other_sessions_still_push_on_finish(self):
+        bots = Path(self.tmp.name) / "bots"
+        with patch.dict(os.environ, {"NH_BOTS_DIR": str(bots)}):
+            push = PushService(None, "https://example.com", self.push.storage,
+                               sender=lambda subscription, data: self.sent.append((subscription["endpoint"], data)),
+                               public_key="B" * 87)
+        self.server.gateway.push = push
+        status = {"value": "running"}
+        gateway = SimpleNamespace(projects=["raport", "project"], sessions=lambda project: [
+            {"id": "run", "name": "Raport · zilnic", "status": status["value"], "archived": False, "path": str(bots / "raport")}
+        ] if project == "raport" else [
+            {"id": "two", "name": "Agent", "status": status["value"], "archived": False, "path": "/home/someone/project"}
+        ])
+        push.poll(gateway)
+        self.notify({"title": "Raport · zilnic", "body": "3 rânduri noi", "url": "/bots/raport", "tag": "nebula-run-ok"})
+        status["value"] = "finished"
+        push.poll(gateway)
+        self.assertEqual([data["url"] for endpoint, data in self.sent if endpoint == "https://web.push.apple.com/one"],
+                         ["/bots/raport", "/p/project/s/two"])
+
+    def test_click_opens_the_given_path_of_this_app_only(self):
+        self.assertEqual(self.notify({"title": "Raport", "body": "gata", "url": "/bots/raport?run=1"}), (200, {"sent": 2}))
+        self.assertEqual({data["url"] for _, data in self.sent}, {"/bots/raport?run=1"})
+        self.sent.clear()
+        for url in ["https://evil.example/x", "//evil.example/x", "/\\evil.example", "bots", "/a\nb", "/" + "a" * 512, 3, None]:
+            with self.subTest(url=url):
+                self.assertEqual(self.notify({"title": "Raport", "body": "gata", "url": url})[0], 400)
+        self.assertEqual(self.sent, [])
+
     def test_tag_defaults_and_expired_devices_are_not_counted(self):
         class Gone(Exception):
             response = SimpleNamespace(status_code=410)
