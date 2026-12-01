@@ -72,6 +72,7 @@ class PushService:
         self.storage = Path(storage)
         self.lock = threading.Lock()
         self.statuses = {}
+        self.bots_dir = Path(os.environ.get("NH_BOTS_DIR") or Path.home() / "bots")
         if sender is None:
             try:
                 from cryptography.hazmat.primitives import serialization
@@ -210,6 +211,8 @@ class PushService:
                 continue
             present = set()
             for row in rows:
+                if Path(row.get("path") or "/").is_relative_to(self.bots_dir):
+                    continue
                 key = (project, row["id"])
                 present.add(key)
                 previous = self.statuses.get(key)
