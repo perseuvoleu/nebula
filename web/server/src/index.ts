@@ -16,7 +16,7 @@ import { listHosts, termWebsocket, type TermWsData } from "./term";
 import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
 import { legacyAllowlist, type Allowlist } from "./allowlist";
-import { Notifier, saveSubscription, vapidKeys, webPushSender } from "./notify";
+import { Notifier, vapidKeys, webPushSender } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
 
@@ -351,7 +351,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
 
   api.get("/push/vapid", (c) => c.json({ publicKey: vapidKeys(store).publicKey }));
   api.post("/push/subscribe", async (c) => {
-    saveSubscription(store, await body(c, S.PushSubscribe));
+    store.savePushSubscription(await body(c, S.PushSubscribe));
     return c.json({ ok: true });
   });
 
