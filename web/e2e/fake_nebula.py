@@ -221,7 +221,7 @@ def main(argv):
         else:
             return 2
     elif command == ("agent", "list"):
-        print(json.dumps([a for a in agents if a["project"] == project]))  # rows carry session_id, as on this branch
+        print(json.dumps([a for a in agents if "--all" in argv or a["project"] == project]))  # rows carry session_id, as on this branch
     elif command == ("agent", "show"):
         name = positionals(argv[2:])[0]
         hits = [a for a in agents if a["project"] == project and named(a, name) and not a["archived"]]
@@ -261,6 +261,12 @@ def main(argv):
         lines = [f"$ terminal snapshot for {name}"] + [f"line {i}: build step {i} ok" for i in range(1, count)]
         if (STATE / "output.txt").exists():
             lines = (STATE / "output.txt").read_text().splitlines()
+        agent = next((a for a in agents if a["project"] == project and named(a, name)), {})
+        if agent.get("read_error"):
+            print(agent["read_error"], file=sys.stderr)
+            return 1
+        if agent.get("alive") is False:
+            lines = ["[nebula] session not running — last screen saved when it stopped:"] + lines
         print("\n".join(lines[-int(arg("--lines", argv) or len(lines)):]))
     elif command in {("agent", "key"), ("agent", "delete-id")}:
         values = positionals(argv[2:])

@@ -169,6 +169,33 @@ def main():
     os.execve(sys.executable, [sys.executable, "-c", SLOW_ARTIFACTS + SERVE], env)
 
 
+PEERS = {
+    "laptop": [
+        {"id": "claude-1", "name": "Claude pe feature", "kind": "claude", "status": "running", "project": "alpha",
+         "worktree": "feature/homepage", "path": "/srv/alpha-wt", "archived": False, "session_id": None},
+        {"id": "lap-1", "name": "Review pe laptop", "kind": "claude", "status": "finished", "project": "alpha",
+         "worktree": "main", "path": "/Users/e2e/alpha", "archived": False, "session_id": None, "model": "opus"},
+    ],
+    "oldbox": [
+        {"id": "box-1", "name": "Migrare pe oldbox", "kind": "claude", "status": "finished", "project": "alpha",
+         "worktree": "main", "path": "/home/e2e/alpha", "archived": False, "session_id": None},
+    ],
+}
+
+
+def seed_peers(peers):
+    peers.mkdir()
+    status = {name: {"HostName": name, "DNSName": f"{name}.tail-e2e.ts.net.", "Online": True} for name in PEERS}
+    (peers / "tailscale.json").write_text(json.dumps({"Peer": status}))
+    (peers / "ssh.log").write_text("")
+    for name, agents in PEERS.items():
+        (peers / name / "state").mkdir(parents=True)
+        (peers / name / "state" / "agents.json").write_text(json.dumps(agents, indent=1))
+        (peers / name / "home" / ".local" / "bin").mkdir(parents=True)
+        (peers / name / "home" / ".local" / "bin" / "nebula").symlink_to(HERE / "fake_nebula.py")
+    (peers / "oldbox" / "old-build").touch()
+
+
 def serve_bots():
     """The bots lane: the Bun server (/api/v1, bots) in front of the fake lane's gateway, which it proxies the rest to.
 
@@ -179,16 +206,24 @@ def serve_bots():
     lane = WEB.parent / ".scratch" / "bots-e2e"
     shutil.rmtree(lane, ignore_errors=True)
     (lane / "home").mkdir(parents=True)
+    (lane / "bin").mkdir()
+    for tool in ("tailscale", "ssh"):
+        (lane / "bin" / tool).symlink_to(HERE / "fake_peer.py")
+    seed_peers(lane / "peers")
     os.chmod(HERE / "fake_nebula.py", 0o755)
+    os.chmod(HERE / "fake_peer.py", 0o755)
     upstream = PORT + 100
     origin = f"http://127.0.0.1:{PORT}"
-    legacy_env = gateway_env(STATE, HERE / "fake_nebula.py", STATE / "artifacts", "alpha,beta,scout", "nebula,vela,alpha",
+    projects = "alpha,beta,scout"
+    legacy_env = gateway_env(STATE, HERE / "fake_nebula.py", STATE / "artifacts", projects, "nebula,vela,alpha",
                              FAKE_NEBULA_STATE=str(STATE), PATH=str(STATE / "bin") + os.pathsep + os.environ["PATH"])
     legacy = subprocess.Popen([sys.executable, "-c", SLOW_ARTIFACTS + SERVE], env={**legacy_env, "NEBULA_WEB_PORT": str(upstream),
                                                                                   "NEBULA_WEB_ORIGIN": origin})
     bun = os.environ.get("BUN") or shutil.which("bun", path=str(Path.home() / ".local/share/mise/installs/bun/latest/bin")) or "bun"
     static = os.environ.get("E2E_STATIC_DIR") or str(WEB / "static")
-    env = {**{k: os.environ[k] for k in ("PATH", "USER", "LANG") if k in os.environ}, "HOME": str(lane / "home"),
+    env = {**{k: os.environ[k] for k in ("USER", "LANG") if k in os.environ}, "HOME": str(lane / "home"),
+           "PATH": str(lane / "bin") + os.pathsep + os.environ["PATH"], "FAKE_PEERS_DIR": str(lane / "peers"),
+           "NEBULA_WEB_PROJECTS": projects,
            "NH_PORT": str(PORT), "NH_DB_PATH": str(lane / "home.db"), "NH_BOTS_DIR": str(lane / "bots"), "NH_SCHEDULER": "0",
            "NH_API_TOKEN": TOKEN, "NH_STATIC_DIR": static, "NH_LEGACY_UPSTREAM": f"http://127.0.0.1:{upstream}",
            "NEBULA_WEB_ORIGIN": origin, "NH_NEBULA_BIN": str(HERE / "fake_nebula.py"), "FAKE_NEBULA_STATE": str(STATE),
