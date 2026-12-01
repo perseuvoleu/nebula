@@ -18,22 +18,33 @@ const storage: Storage = { remote: false, put: async () => {}, get: async () => 
 function fakeRuntime() {
   const spawned: { name: string; prompt?: string; env?: Record<string, string> }[] = [];
   const sent: { session: string; text: string }[] = [];
+  const dropped: string[] = [];
   const status = new Map<string, string>();
+  const changedAt = new Map<string, number>();
   const alive = new Map<string, boolean>();
-  const row = (id: string) => ({ id, name: id, status: status.get(id)!, alive: alive.get(id) });
+  const booting = new Map<string, number>();
+  const boot = { reads: 0 };
+  const row = (id: string) => ({ id, name: id, status: status.get(id)!, status_changed_at: changedAt.get(id) ?? 0, alive: alive.get(id) });
   const runtime: BotRuntime = {
     prepareWorkspace: async () => {},
     spawn: async (_bot, a) => { spawned.push(a); const id = `S${spawned.length}`; status.set(id, "running"); alive.set(id, true); return id; },
     sessions: async () => [...status.keys()].map(row),
     session: async (_bot, id) => (status.has(id) ? row(id) : null),
-    restart: async (_bot, id) => { alive.set(id, true); },
-    read: async () => "> ",
+    restart: async (_bot, id) => { alive.set(id, true); booting.set(id, boot.reads); },
+    read: async (_bot, id) => {
+      const left = booting.get(id) ?? 0;
+      booting.set(id, left - 1);
+      return left > 0 ? "Starting agent…" : "> ";
+    },
     send: async (_bot, session, text) => {
       if (!alive.get(session)) throw new NebulaError(`"${session}" holds no live PTY`, 1);
+      if ((booting.get(session) ?? 0) > 0) { dropped.push(text); return; }
       sent.push({ session, text });
+      status.set(session, "running");
+      changedAt.set(session, Date.now());
     },
   };
-  return { runtime, spawned, sent, status, alive };
+  return { runtime, spawned, sent, dropped, status, alive, boot };
 }
 
 let store: Store;
@@ -118,6 +129,16 @@ describe("bots", () => {
     expect(res.json).toMatchObject({ restarted: false, session_id: "S1" });
     expect(rt.sent).toEqual([{ session: "S1", text: "hi" }]);
     expect(rt.spawned).toHaveLength(1);
+  });
+
+  test("a revived session whose CLI is still on its startup screen fails the send instead of reporting it delivered", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "fresh");
+    rt.alive.set("S1", false);
+    rt.boot.reads = Infinity;
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(502);
+    expect(rt.sent).toEqual([]);
   });
 
   test("chat to a session the daemon restart left disconnected brings it back and keeps its conversation", async () => {

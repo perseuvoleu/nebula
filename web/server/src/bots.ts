@@ -68,16 +68,29 @@ export class Bots {
   async chat(bot: Bot, text: string): Promise<{ session_id: string | null; restarted: boolean }> {
     const s = bot.chat_session_id ? await this.runtime.session(bot, bot.chat_session_id) : null;
     if (s && !s.archived && s.status !== "terminated") {
-      if (!s.alive) {
-        await this.runtime.restart(bot, s.id);
-        await untilScreenSettles(() => this.runtime.read(bot, s.id), this.timing);
-      }
-      await this.runtime.send(bot, s.id, text);
+      if (s.alive) await this.runtime.send(bot, s.id, text);
+      else await this.reviveAndSend(bot, s.id, text);
       return { session_id: s.id, restarted: false };
     }
     const id = await this.runtime.spawn(bot, { name: bot.name, prompt: text });
     this.store.patchBot(bot.id, { chat_session_id: id });
     return { session_id: id, restarted: true };
+  }
+
+  /** The screen settling is only a guess that the CLI can take input, so delivery counts once the session's status moves,
+   * which the CLI's prompt-submit hook (or its busy progress edge) does as soon as it starts the turn. */
+  private async reviveAndSend(bot: Bot, id: string, text: string): Promise<void> {
+    await this.runtime.restart(bot, id);
+    await untilScreenSettles(() => this.runtime.read(bot, id), this.timing);
+    const before = await this.runtime.session(bot, id);
+    await this.runtime.send(bot, id, text);
+    const deadline = Date.now() + this.timing.timeoutMs;
+    while (Date.now() < deadline) {
+      const now = await this.runtime.session(bot, id);
+      if (now?.status !== before?.status || now?.status_changed_at !== before?.status_changed_at) return;
+      await Bun.sleep(this.timing.pollMs);
+    }
+    throw new nebula.NebulaError("the bot's session came back but did not take the message; check its Chat tab before sending again", 1);
   }
 
   async startRun(a: Automation, now = Date.now()): Promise<Run> {
@@ -231,10 +244,10 @@ export const nebulaRuntime: BotRuntime = {
   },
 };
 
-/** A respawned CLI drops what is typed while it boots, and the daemon reports no readiness, so input waits until its
- * screen has drawn and held still: measured on Claude, a send after 1 s of an unchanged screen is delivered. */
 export const CHAT_TIMING = { settleMs: 1_200, pollMs: 300, timeoutMs: 30_000 };
 
+/** A respawned CLI drops what is typed while it boots, and the daemon reports no readiness, so input waits until its
+ * screen has drawn and held still: measured on Claude, a send after 1 s of an unchanged screen is delivered. */
 async function untilScreenSettles(read: () => Promise<string>, { settleMs, pollMs, timeoutMs }: typeof CHAT_TIMING): Promise<void> {
   const start = Date.now();
   let last = "";

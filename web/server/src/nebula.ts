@@ -62,7 +62,7 @@ export async function addProject(path: string): Promise<string> {
   return run(["add", path]);
 }
 
-export interface AgentInfo { id: string; name: string; status: string; archived?: boolean; alive?: boolean }
+export interface AgentInfo { id: string; name: string; status: string; status_changed_at?: number; archived?: boolean; alive?: boolean }
 
 export async function projectSessions(project: string): Promise<AgentInfo[]> {
   const rows = parseJson(await run(["agent", "list", "--project", project]));
