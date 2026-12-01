@@ -120,6 +120,15 @@ describe("bots", () => {
     expect(rt.spawned).toHaveLength(1);
   });
 
+  test("a session lookup that fails without saying the session is gone fails the send and keeps the bot's conversation", async () => {
+    const bot = await makeBot();
+    rt.runtime.session = async () => { throw new NebulaError("daemon did not answer", 1); };
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(502);
+    expect(rt.spawned).toHaveLength(1);
+    expect((await call("GET", `/bots/${bot.id}`)).json.bot.chat_session_id).toBe("S1");
+  });
+
   test("bot memories are listed only under their bot", async () => {
     const bot = await makeBot();
     await call("POST", "/memories", { kind: "fact", scope: "bot", bot: bot.slug, title: "likes", body: "cheap flights" });

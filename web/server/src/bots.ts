@@ -66,7 +66,7 @@ export class Bots {
   /** Sends to the bot's chat session, reviving its PTY when the idle reaper (or a never-started prewarm) left none;
    * starts a new session with the text as its first prompt when the old one is gone. */
   async chat(bot: Bot, text: string): Promise<{ session_id: string | null; restarted: boolean }> {
-    const s = bot.chat_session_id ? await this.runtime.session(bot, bot.chat_session_id).catch(() => null) : null;
+    const s = bot.chat_session_id ? await this.runtime.session(bot, bot.chat_session_id) : null;
     if (s && !s.archived && s.status !== "terminated" && s.status !== "disconnected") {
       if (!s.alive) {
         await this.runtime.restart(bot, s.id);
