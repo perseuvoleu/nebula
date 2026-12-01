@@ -539,6 +539,18 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const output = await hostSessions.read(s, lines);
     return c.json({ output, hasMore: output.split("\n").length >= Number(lines) && Number(lines) < 10000 });
   });
+  app.get("/api/sessions/model", async (c) => {
+    const s = hostSessions.find(c.req.query("id") ?? "");
+    if (!s) return proxyLegacy(c);
+    if (s.row.offline) return c.json({ model: null, effort: null, model_choices: [], effort_choices: [] });
+    const { session_id: _native, ...detail } = JSON.parse(await hostSessions.run(s.host, ["agent", "show", "--project", s.row.project, "--", s.row.name])) as Record<string, unknown>;
+    return c.json(detail);
+  });
+  app.post("/api/sessions/model", async (c) => {
+    const body = (await c.req.raw.clone().json().catch(() => ({}))) as { id?: unknown };
+    const s = typeof body.id === "string" ? hostSessions.find(body.id) : undefined;
+    return s ? c.json({ error: `Sesiunile de pe ${s.host} se văd doar aici; modelul se schimbă pe ${s.host}` }, 403) : proxyLegacy(c);
+  });
   app.get("/api/worktrees", async (c) => {
     const host = c.req.query("host");
     const project = c.req.query("project");
