@@ -109,10 +109,19 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
           actions.push("git-init");
         }
       }
-      if (existsSync(path)) {
-        const add = Bun.spawn([bin, "add", path], { stdout: "pipe", stderr: "pipe" });
-        if ((await add.exited) === 0) actions.push("nebula-add");
+      const runCli = async (args: string[]) => {
+        const p = Bun.spawn([bin, ...args], { stdout: "pipe", stderr: "pipe" });
+        const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+        return { ok: code === 0, why: (err || out).trim() || `nebula exited ${code}` };
+      };
+      let refused = `nebula add ${path} succeeded, but nebula names a project after its repo directory, not ${name}`;
+      if (!existsSync(path)) refused = `${path} does not exist`;
+      else {
+        const add = await runCli(["add", path]);
+        if (add.ok) actions.push("nebula-add");
+        else refused = `nebula add ${path} failed: ${add.why}`;
       }
+      if (!(await runCli(["worktree", "list", "--project", name])).ok) return c.json({ error: refused, project, actions }, 422);
       actions.push(...await allowlist(name));
     }
     return c.json({ project, actions }, 201);
