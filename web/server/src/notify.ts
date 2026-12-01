@@ -35,6 +35,23 @@ export function webPushSender(store: Store): PushSender {
   };
 }
 
+function legacyPushSender(upstream: string): PushSender {
+  const headers: Record<string, string> = { "content-type": "application/json", authorization: `Bearer ${process.env.NEBULA_WEB_NOTIFY_TOKEN ?? ""}` };
+  const origin = process.env.NEBULA_WEB_ORIGIN;
+  if (origin && URL.canParse(origin)) headers.host = new URL(origin).host;
+  return async (payload) => {
+    const res = await fetch(`${upstream}/api/notify`, { method: "POST", headers,
+      body: JSON.stringify({ title: payload.title.slice(0, 100), body: payload.body || payload.title.slice(0, 300), tag: payload.tag, url: payload.url }) });
+    if (!res.ok) throw new Error(`legacy /api/notify answered ${res.status}`);
+  };
+}
+
+/** Behind the legacy gateway, it owns the VAPID key and the subscriptions, so v2 pushes through it. */
+export function pushSender(store: Store): PushSender {
+  const upstream = process.env.NH_LEGACY_UPSTREAM?.replace(/\/$/, "");
+  return upstream ? legacyPushSender(upstream) : webPushSender(store);
+}
+
 export class Notifier {
   constructor(private store: Store, private push: PushSender) {}
 

@@ -16,7 +16,7 @@ import { listHosts, termWebsocket, type TermWsData } from "./term";
 import { HostOffline, HostSessions, RemoteError, type RemoteSession } from "./hosts";
 import { Bots, nebulaRuntime } from "./bots";
 import { legacyAllowlist, type Allowlist } from "./allowlist";
-import { Notifier, vapidKeys, webPushSender } from "./notify";
+import { Notifier, pushSender, vapidKeys } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
 
@@ -33,7 +33,7 @@ const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.en
 
 export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist } = {}) {
   const app = new Hono();
-  const notifier = opts.notifier ?? new Notifier(store, webPushSender(store));
+  const notifier = opts.notifier ?? new Notifier(store, pushSender(store));
   const allowlist = opts.allowlist ?? legacyAllowlist();
   const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
@@ -349,8 +349,15 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   api.post("/notifications/read-all", (c) => c.json({ ok: true, ids: store.markRead(), unread: store.unreadCount() }));
   api.post("/notifications/:id/read", (c) => c.json({ ok: true, ids: store.markRead(c.req.param("id")), unread: store.unreadCount() }));
 
-  api.get("/push/vapid", (c) => c.json({ publicKey: vapidKeys(store).publicKey }));
+  api.get("/push/vapid", async (c) => {
+    if (!legacyUpstream) return c.json({ publicKey: vapidKeys(store).publicKey });
+    const res = await proxyLegacy(c, "/api/push");
+    if (!res.ok) return res;
+    const { publicKey } = (await res.json()) as { publicKey?: string | null };
+    return publicKey ? c.json({ publicKey }) : c.json({ error: "Push notifications are not configured" }, 503);
+  });
   api.post("/push/subscribe", async (c) => {
+    if (legacyUpstream) return proxyLegacy(c, "/api/push/subscribe", JSON.stringify({ subscription: await c.req.json() }));
     store.savePushSubscription(await body(c, S.PushSubscribe));
     return c.json({ ok: true });
   });
@@ -438,10 +445,10 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   };
   const legacyUpstream = process.env.NH_LEGACY_UPSTREAM?.replace(/\/$/, "");
   const legacyHost = (() => { try { return process.env.NEBULA_WEB_ORIGIN ? new URL(process.env.NEBULA_WEB_ORIGIN).host : null; } catch { return null; } })();
-  const proxyLegacy = async (c: Context) => {
+  const proxyLegacy = async (c: Context, path?: string, replacement?: string) => {
     if (!legacyUpstream) return c.json({ error: "not found" }, 404);
     const url = new URL(c.req.url);
-    const target = `${legacyUpstream}${url.pathname}${url.search}`;
+    const target = `${legacyUpstream}${path ?? url.pathname + url.search}`;
     const headers = new Headers(c.req.raw.headers);
     for (const h of ["connection", "keep-alive", "transfer-encoding", "content-length", "accept-encoding", "upgrade"]) headers.delete(h);
     headers.set("connection", "close");
@@ -453,7 +460,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     } else {
       headers.delete("host");
     }
-    const bodyBuf = c.req.method !== "GET" && c.req.method !== "HEAD" ? await c.req.arrayBuffer() : undefined;
+    const bodyBuf = replacement ?? (c.req.method !== "GET" && c.req.method !== "HEAD" ? await c.req.arrayBuffer() : undefined);
     try {
       const res = await fetch(target, { method: c.req.method, headers, ...(bodyBuf ? { body: bodyBuf } : {}) });
       const resHeaders = new Headers(res.headers);
@@ -592,7 +599,7 @@ if (import.meta.main) {
   const storage = createStorage();
   const token = process.env.NH_API_TOKEN || process.env.NEBULA_WEB_TOKEN || undefined;
   const staticDir = process.env.NH_STATIC_DIR ?? [resolve(import.meta.dir, "../../static"), resolve(import.meta.dir, "../../app/dist")].find((d) => existsSync(join(d, "index.html")));
-  const notifier = new Notifier(store, webPushSender(store));
+  const notifier = new Notifier(store, pushSender(store));
   const allowlist = legacyAllowlist();
   const bots = new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = new HostSessions(listHosts, undefined, 5000, join(dirname(DB_PATH), "host-sessions.json"));
