@@ -18,7 +18,6 @@ const storage: Storage = { remote: false, put: async () => {}, get: async () => 
 function fakeRuntime() {
   const spawned: { name: string; prompt?: string; env?: Record<string, string> }[] = [];
   const sent: { session: string; text: string }[] = [];
-  const dropped: string[] = [];
   const status = new Map<string, string>();
   const changedAt = new Map<string, number>();
   const alive = new Map<string, boolean>();
@@ -38,13 +37,13 @@ function fakeRuntime() {
     },
     send: async (_bot, session, text) => {
       if (!alive.get(session)) throw new NebulaError(`"${session}" holds no live PTY`, 1);
-      if ((booting.get(session) ?? 0) > 0) { dropped.push(text); return; }
+      if ((booting.get(session) ?? 0) > 0) return;
       sent.push({ session, text });
       status.set(session, "running");
       changedAt.set(session, Date.now());
     },
   };
-  return { runtime, spawned, sent, dropped, status, alive, boot };
+  return { runtime, spawned, sent, status, alive, boot };
 }
 
 let store: Store;

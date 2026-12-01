@@ -70,7 +70,7 @@ export class Bots {
     const deadline = Date.now() + this.timing.timeoutMs;
     const s = bot.chat_session_id ? await within(this.runtime.session(bot, bot.chat_session_id), deadline) : null;
     if (s && !s.archived && s.status !== "terminated") {
-      if (s.alive) await within(this.runtime.send(bot, s.id, text, deadline - Date.now()), deadline);
+      if (s.alive) await this.sendBy(bot, s.id, text, deadline);
       else await this.reviveAndSend(bot, s.id, text, deadline);
       return { session_id: s.id, restarted: false };
     }
@@ -85,13 +85,20 @@ export class Bots {
     await within(this.runtime.restart(bot, id), deadline);
     await untilScreenSettles(() => within(this.runtime.read(bot, id), deadline), deadline - this.timing.confirmMs, this.timing);
     const before = await within(this.runtime.session(bot, id), deadline);
-    await within(this.runtime.send(bot, id, text, deadline - Date.now()), deadline);
+    await this.sendBy(bot, id, text, deadline);
     while (Date.now() < deadline) {
       const now = await within(this.runtime.session(bot, id), deadline);
       if (now?.status !== before?.status || now?.status_changed_at !== before?.status_changed_at) return;
       await Bun.sleep(this.timing.pollMs);
     }
     throw new nebula.NebulaError("the bot's session came back but did not take the message; check its Chat tab before sending again", 1);
+  }
+
+  /** Bun.spawn reads a 0 timeout as none, so a send is not started once the deadline has passed. */
+  private async sendBy(bot: Bot, id: string, text: string, deadline: number): Promise<void> {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new nebula.NebulaError("the bot's session did not answer in time; nothing was sent", 1);
+    await within(this.runtime.send(bot, id, text, left), deadline);
   }
 
   async startRun(a: Automation, now = Date.now()): Promise<Run> {
