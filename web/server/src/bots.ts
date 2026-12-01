@@ -25,12 +25,12 @@ export interface BotRuntime {
   prepareWorkspace(bot: Bot, docs: string): Promise<void>;
   spawn(bot: Bot, a: { name: string; prompt?: string; env?: Record<string, string> }): Promise<string | null>;
   sessions(bot: Bot): Promise<nebula.AgentInfo[]>;
-  session(bot: Bot, id: string): Promise<nebula.AgentInfo | null>;
+  session(project: string, id: string): Promise<nebula.AgentInfo | null>;
   /** Respawns a session whose PTY is gone, resuming its conversation. */
-  restart(bot: Bot, id: string): Promise<void>;
-  read(bot: Bot, id: string): Promise<string>;
+  restart(project: string, id: string): Promise<void>;
+  read(project: string, id: string): Promise<string>;
   /** `timeoutMs` kills the CLI call, so a send never lands after the chat has answered. */
-  send(bot: Bot, session: string, text: string, timeoutMs?: number): Promise<void>;
+  send(project: string, session: string, text: string, timeoutMs?: number): Promise<void>;
 }
 
 export class Bots {
@@ -68,10 +68,11 @@ export class Bots {
    * starts a new session with the text as its first prompt when the old one is gone. */
   async chat(bot: Bot, text: string): Promise<{ session_id: string | null; restarted: boolean }> {
     const deadline = Date.now() + this.timing.timeoutMs;
-    const s = bot.chat_session_id ? await within(this.runtime.session(bot, bot.chat_session_id), deadline) : null;
+    const project = botProject(bot);
+    const s = bot.chat_session_id ? await within(this.runtime.session(project, bot.chat_session_id), deadline) : null;
     if (s && !s.archived && s.status !== "terminated") {
-      if (s.alive) await this.sendBy(bot, s.id, text, deadline);
-      else await this.reviveAndSend(bot, s.id, text, deadline);
+      if (s.alive) await this.sendBy(project, s.id, text, deadline);
+      else await this.reviveAndSend(project, s.id, text, deadline);
       return { session_id: s.id, restarted: false };
     }
     const id = await this.runtime.spawn(bot, { name: bot.name, prompt: text });
@@ -79,26 +80,36 @@ export class Bots {
     return { session_id: id, restarted: true };
   }
 
+  /** Sends to a session of this host whose PTY is gone, after reviving it; false, with nothing sent, when the session is
+   * live, archived or unknown. */
+  async revive(project: string, id: string, text: string): Promise<boolean> {
+    const deadline = Date.now() + this.timing.timeoutMs;
+    const s = await within(this.runtime.session(project, id), deadline);
+    if (!s || s.archived || s.alive) return false;
+    await this.reviveAndSend(project, s.id, text, deadline);
+    return true;
+  }
+
   /** The screen settling is only a guess that the CLI can take input, so delivery counts once the session's status moves,
    * which the CLI's prompt-submit hook (or its busy progress edge) does as soon as it starts the turn. */
-  private async reviveAndSend(bot: Bot, id: string, text: string, deadline: number): Promise<void> {
-    await within(this.runtime.restart(bot, id), deadline);
-    await untilScreenSettles(() => within(this.runtime.read(bot, id), deadline), deadline - this.timing.confirmMs, this.timing);
-    const before = await within(this.runtime.session(bot, id), deadline);
-    await this.sendBy(bot, id, text, deadline);
+  private async reviveAndSend(project: string, id: string, text: string, deadline: number): Promise<void> {
+    await within(this.runtime.restart(project, id), deadline);
+    await untilScreenSettles(() => within(this.runtime.read(project, id), deadline), deadline - this.timing.confirmMs, this.timing);
+    const before = await within(this.runtime.session(project, id), deadline);
+    await this.sendBy(project, id, text, deadline);
     while (Date.now() < deadline) {
-      const now = await within(this.runtime.session(bot, id), deadline);
+      const now = await within(this.runtime.session(project, id), deadline);
       if (now?.status !== before?.status || now?.status_changed_at !== before?.status_changed_at) return;
       await Bun.sleep(this.timing.pollMs);
     }
-    throw new nebula.NebulaError("the bot's session came back but did not take the message; check its Chat tab before sending again", 1);
+    throw new nebula.NebulaError("the session came back but did not take the message; check its terminal before sending again", 1);
   }
 
   /** Bun.spawn reads a 0 timeout as none, so a send is not started once the deadline has passed. */
-  private async sendBy(bot: Bot, id: string, text: string, deadline: number): Promise<void> {
+  private async sendBy(project: string, id: string, text: string, deadline: number): Promise<void> {
     const left = deadline - Date.now();
-    if (left <= 0) throw new nebula.NebulaError("the bot's session did not answer in time; nothing was sent", 1);
-    await within(this.runtime.send(bot, id, text, left), deadline);
+    if (left <= 0) throw new nebula.NebulaError("the session did not answer in time; nothing was sent", 1);
+    await within(this.runtime.send(project, id, text, left), deadline);
   }
 
   async startRun(a: Automation, now = Date.now()): Promise<Run> {
@@ -244,11 +255,11 @@ export const nebulaRuntime: BotRuntime = {
     return typeof out.id === "string" ? out.id : null;
   },
   sessions: (bot) => nebula.projectSessions(botProject(bot)),
-  session: (bot, id) => nebula.showSession(id, botProject(bot)),
-  restart: (bot, id) => nebula.restartSession(id, botProject(bot)),
-  read: (bot, id) => nebula.readSession(id, botProject(bot)),
-  async send(bot, session, text, timeoutMs) {
-    await nebula.sendToSession(session, text, botProject(bot), timeoutMs);
+  session: (project, id) => nebula.showSession(id, project),
+  restart: (project, id) => nebula.restartSession(id, project),
+  read: (project, id) => nebula.readSession(id, project),
+  async send(project, session, text, timeoutMs) {
+    await nebula.sendToSession(session, text, project, timeoutMs);
   },
 };
 
@@ -259,7 +270,7 @@ export const CHAT_TIMING = { settleMs: 1_200, pollMs: 300, confirmMs: 5_000, tim
 async function within<T>(work: Promise<T>, deadline: number): Promise<T> {
   let timer: Timer | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new nebula.NebulaError("the bot's session did not answer in time", 1)), Math.max(0, deadline - Date.now()));
+    timer = setTimeout(() => reject(new nebula.NebulaError("the session did not answer in time", 1)), Math.max(0, deadline - Date.now()));
   });
   try {
     return await Promise.race([work, late]);
@@ -279,5 +290,5 @@ async function untilScreenSettles(read: () => Promise<string>, until: number, { 
     else if (Date.now() - since >= settleMs) return;
     await Bun.sleep(pollMs);
   }
-  throw new nebula.NebulaError("the bot's session did not come up in time; nothing was sent", 1);
+  throw new nebula.NebulaError("the session did not come up in time; nothing was sent", 1);
 }

@@ -532,6 +532,19 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     }
   });
 
+  /** Every composer send lands here; legacy sends only to a live PTY, so a session of this host that lost its PTY is revived first. */
+  app.post("/api/send", async (c) => {
+    const raw = (await c.req.raw.clone().json().catch(() => null)) as Record<string, unknown> | null;
+    const { project, id, text, attempt } = raw ?? {};
+    if (typeof project !== "string" || typeof id !== "string" || typeof text !== "string"
+      || typeof attempt !== "string" || !/^[A-Za-z0-9_-]{4,64}$/.test(attempt)) return proxyLegacy(c);
+    const remote = await hostSessions.find(id);
+    if (remote?.row.offline) return c.json({ error: `${remote.host} is offline (asleep or off the tailnet); nothing was sent` }, 503);
+    if (remote || !text.trim() || text.length > 16000 || text.includes("\0") || !(await enabledProjects()).includes(project)) return proxyLegacy(c);
+    if (!(await bots.revive(project, id, text))) return proxyLegacy(c);
+    return c.json({ ok: true, attempt, acceptedAt: new Date().toISOString() });
+  });
+
   app.get("/api/sessions", async (c) => {
     const res = await proxyLegacy(c);
     const project = c.req.query("project");
