@@ -545,8 +545,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const project = c.req.query("project");
     if (!s || s.row.project !== project || !(await enabledProjects()).includes(project)) return proxyLegacy(c);
     if (s.row.offline) return c.json({ model: null, effort: null, model_choices: [], effort_choices: [] });
-    const { session_id: _native, ...detail } = JSON.parse(await hostSessions.run(s.host, ["agent", "show", "--project", s.row.project, "--", s.row.name])) as Record<string, unknown>;
-    return c.json(detail);
+    return c.json(await hostSessions.show(s));
   });
   app.post("/api/sessions/model", async (c) => {
     const body = (await c.req.raw.clone().json().catch(() => ({}))) as { id?: unknown };

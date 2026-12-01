@@ -32,7 +32,10 @@ beforeEach(() => {
     if (!online[host]) throw new Error("ssh: connect timed out");
     if (args[0] === "agent" && args[1] === "list") return JSON.stringify(listing);
     if (args[0] === "agent" && args[1] === "read") return "screen of fix login\n";
-    if (args[0] === "agent" && args[1] === "show") return JSON.stringify({ ...findlRow(), model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"] });
+    if (args[0] === "agent" && args[1] === "show") {
+      const row = listing.find((r) => r.id === args.at(-1) || r.name === args.at(-1));
+      return JSON.stringify({ model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"], ...row });
+    }
     if (args[0] === "agent" && args[1] === "new") return JSON.stringify({ id: "01FINDLNEW0000000000000000", name: "new" });
     throw new Error(`unexpected ${args.join(" ")}`);
   };
@@ -71,13 +74,13 @@ describe("sessions on other hosts", () => {
     expect(calls.at(-1)).toEqual({ host: "findl", args: ["agent", "read", "--project", "nebula", "--lines", "250", "--", "fix login"] });
   });
 
-  test("a remote session's model and effort are read on its host, without its native id", async () => {
+  test("a remote session's model and effort are its own, read on its host without its native id, even beside an archived namesake", async () => {
+    listing = [findlRow({ id: "01FINDL0000000000000000003", archived: true, model: "claude-fable-5-2" }), ...listing];
     await get("/api/sessions?project=nebula");
     const { status, json } = await get("/api/sessions/model?project=nebula&id=01FINDL0000000000000000000");
     expect(status).toBe(200);
     expect(json).toMatchObject({ model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"] });
     expect(JSON.stringify(json)).not.toContain("native-secret");
-    expect(calls.at(-1)).toEqual({ host: "findl", args: ["agent", "show", "--project", "nebula", "--", "fix login"] });
   });
 
   test("a remote session's model is not served for a project that is not enabled or not its own", async () => {
