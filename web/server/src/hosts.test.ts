@@ -42,7 +42,7 @@ beforeEach(() => {
   calls = [];
   refuseIds = false;
   idReadFailure = null;
-  listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", archived: true })];
+  listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", name: "old login", archived: true })];
   const hosts = async (): Promise<HostInfo[]> => [
     { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
     ...Object.entries(online).map(([name, on]) => ({ name, label: name, ssh: name, online: on, local: false })),
@@ -99,6 +99,15 @@ describe("sessions on other hosts", () => {
     await get("/api/sessions?project=nebula");
     const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
     expect(out.json.output).toBe("screen of fix login\n");
+  });
+
+  test("a host that refuses ids is not read by a name its archived sessions share", async () => {
+    refuseIds = true;
+    listing.push(findlRow({ id: "01FINDL0000000000000000003", archived: true }));
+    await get("/api/sessions?project=nebula");
+    const out = await get("/api/output?project=nebula&id=01FINDL0000000000000000000&lines=250");
+    expect(out.status).toBe(502);
+    expect(calls.filter((c) => c.args[1] === "read").map((c) => c.args.at(-1))).toEqual(["01FINDL0000000000000000000"]);
   });
 
   test("a host that accepts ids reports its read failure instead of reading a namesake", async () => {
