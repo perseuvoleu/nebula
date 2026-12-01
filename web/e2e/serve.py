@@ -169,6 +169,38 @@ def main():
     os.execve(sys.executable, [sys.executable, "-c", SLOW_ARTIFACTS + SERVE], env)
 
 
+def serve_bots():
+    """The bots lane: the Bun server (/api/v1, bots) in front of the fake lane's gateway, which it proxies the rest to.
+
+    Its DB, bot workspaces and HOME live in .scratch/bots-e2e, so bot creation never edits a real nebula-web.env
+    or restarts a systemd unit. The Bun server drives the same fake CLI the gateway does.
+    """
+    seed()
+    lane = WEB.parent / ".scratch" / "bots-e2e"
+    shutil.rmtree(lane, ignore_errors=True)
+    (lane / "home").mkdir(parents=True)
+    os.chmod(HERE / "fake_nebula.py", 0o755)
+    upstream = PORT + 100
+    origin = f"http://127.0.0.1:{PORT}"
+    legacy_env = gateway_env(STATE, HERE / "fake_nebula.py", STATE / "artifacts", "alpha,beta,scout", "nebula,vela,alpha",
+                             FAKE_NEBULA_STATE=str(STATE), PATH=str(STATE / "bin") + os.pathsep + os.environ["PATH"])
+    legacy = subprocess.Popen([sys.executable, "-c", SLOW_ARTIFACTS + SERVE], env={**legacy_env, "NEBULA_WEB_PORT": str(upstream),
+                                                                                  "NEBULA_WEB_ORIGIN": origin})
+    bun = os.environ.get("BUN") or shutil.which("bun", path=str(Path.home() / ".local/share/mise/installs/bun/latest/bin")) or "bun"
+    static = os.environ.get("E2E_STATIC_DIR") or str(WEB / "static")
+    env = {**{k: os.environ[k] for k in ("PATH", "USER", "LANG") if k in os.environ}, "HOME": str(lane / "home"),
+           "NH_PORT": str(PORT), "NH_DB_PATH": str(lane / "home.db"), "NH_BOTS_DIR": str(lane / "bots"), "NH_SCHEDULER": "0",
+           "NH_API_TOKEN": TOKEN, "NH_STATIC_DIR": static, "NH_LEGACY_UPSTREAM": f"http://127.0.0.1:{upstream}",
+           "NEBULA_WEB_ORIGIN": origin, "NH_NEBULA_BIN": str(HERE / "fake_nebula.py"), "FAKE_NEBULA_STATE": str(STATE),
+           "PYTHONPATH": str(WEB), "PYTHONDONTWRITEBYTECODE": "1"}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        subprocess.run([bun, "src/index.ts"], cwd=WEB / "server", env=env)
+    finally:
+        legacy.terminate()
+        legacy.wait(10)
+
+
 def owns_socket(state, daemon):
     """The socket is up and the pidfile names the daemon this run started, so no CLI call can spawn another."""
     try:
@@ -229,4 +261,4 @@ def serve_real():
 
 
 if __name__ == "__main__":
-    serve_real() if sys.argv[1:] == ["--real"] else main()
+    {"--real": serve_real, "--bots": serve_bots}.get(sys.argv[1] if sys.argv[1:] else "", main)()
