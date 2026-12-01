@@ -120,6 +120,16 @@ describe("bots", () => {
     expect(rt.spawned).toHaveLength(1);
   });
 
+  test("chat to a session the daemon restart left disconnected brings it back and keeps its conversation", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "disconnected");
+    rt.alive.set("S1", false);
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.json).toMatchObject({ restarted: false, session_id: "S1" });
+    expect(rt.sent).toEqual([{ session: "S1", text: "hi" }]);
+    expect(rt.spawned).toHaveLength(1);
+  });
+
   test("a session lookup that fails without saying the session is gone fails the send and keeps the bot's conversation", async () => {
     const bot = await makeBot();
     rt.runtime.session = async () => { throw new NebulaError("daemon did not answer", 1); };
