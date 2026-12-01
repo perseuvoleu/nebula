@@ -35,7 +35,7 @@ export const Card = z.object({
   updated_at: z.number(),
   archived_at: z.number().nullable(),
 });
-export const CardWithCounts = Card.extend({ node_count: z.number(), needs_count: z.number(), running_count: z.number() });
+export const CardWithCounts = Card.extend({ node_count: z.number(), needs_count: z.number(), running_count: z.number(), decision_count: z.number() });
 
 export const Node = z.object({
   id: z.string(),

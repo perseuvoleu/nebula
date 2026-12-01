@@ -28,7 +28,7 @@ export interface Card {
   archived_at: number | null;
 }
 
-export interface CardRow extends Card { node_count: number; needs_count: number; running_count: number }
+export interface CardRow extends Card { node_count: number; needs_count: number; running_count: number; decision_count: number }
 
 export interface Node {
   id: string;
@@ -111,7 +111,7 @@ export const describeV2Error = (error: unknown): string => error instanceof Erro
 export const getHealth = (signal?: AbortSignal) => v1<{ ok: boolean; version: number }>("GET", "health", {}, undefined, signal);
 export const getContext = (project?: string | null) => v1<Context>("GET", "context", { project });
 export const listProjects = () => v1<{ items: Project[] }>("GET", "projects");
-export const listCards = (query: { project?: string | null; stage?: Stage; include_archived?: boolean } = {}) => v1<{ items: CardRow[] }>("GET", "cards", query);
+export const listCards = (query: { project?: string | null; stage?: Stage; include_archived?: boolean; has_decisions?: boolean } = {}) => v1<{ items: CardRow[] }>("GET", "cards", query);
 export const getCard = (id: string) => v1<CardDetail>("GET", `cards/${encodeURIComponent(id)}`);
 export const getCardTree = (id: string) => v1<{ card: Card; outline: unknown[] }>("GET", `cards/${encodeURIComponent(id)}/tree`);
 export const createCard = (body: { project?: string | null; title: string; summary?: string; stage?: Stage }) => v1<Card>("POST", "cards", {}, body);

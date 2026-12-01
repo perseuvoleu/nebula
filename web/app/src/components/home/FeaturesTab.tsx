@@ -30,7 +30,7 @@ export function FeaturesTab({ projectScope, projects }: { projectScope: string |
   const [confirm, setConfirm] = useState<ConfirmTarget | null>(null);
 
   const refresh = useCallback(() => {
-    listCards().then((r) => {
+    listCards({ has_decisions: true }).then((r) => {
       setCards(r.items);
       setError(null);
       setSelectedId((cur) => cur ?? r.items.find((c) => !c.archived_at)?.id ?? null);

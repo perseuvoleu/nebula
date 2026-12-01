@@ -149,6 +149,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     items: store.listCards({
       project: c.req.query("project") || undefined, stage: c.req.query("stage") || undefined,
       includeArchived: c.req.query("include_archived") === "true",
+      hasDecisions: c.req.query("has_decisions") === "true",
     }),
   }));
   api.post("/cards", async (c) => c.json(store.createCard(await body(c, S.CardCreate))));

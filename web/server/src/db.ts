@@ -214,19 +214,22 @@ export class Store {
     return row ? toCard(row as Row) : null;
   }
 
-  listCards(f: { project?: string; stage?: string; includeArchived?: boolean }): CardWithCounts[] {
+  listCards(f: { project?: string; stage?: string; includeArchived?: boolean; hasDecisions?: boolean }): CardWithCounts[] {
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (f.project) { where.push("c.project = ?"); args.push(f.project); }
     if (f.stage) { where.push("c.stage = ?"); args.push(f.stage); }
     if (!f.includeArchived) where.push("c.archived_at IS NULL");
+    if (f.hasDecisions) where.push("EXISTS (SELECT 1 FROM nodes n WHERE n.card_id = c.id AND n.kind = 'decision')");
     const rows = this.db.query(`SELECT c.*,
         (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id) AS node_count,
         (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id AND n.status = 'needs') AS needs_count,
-        (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id AND n.status = 'running') AS running_count
+        (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id AND n.status = 'running') AS running_count,
+        (SELECT COUNT(*) FROM nodes n WHERE n.card_id = c.id AND n.kind = 'decision') AS decision_count
       FROM cards c ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY c.updated_at DESC`).all(...args) as Row[];
     return rows.map((r) => ({
       ...toCard(r), node_count: r.node_count as number, needs_count: r.needs_count as number, running_count: r.running_count as number,
+      decision_count: r.decision_count as number,
     }));
   }
 
