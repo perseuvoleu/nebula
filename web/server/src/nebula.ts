@@ -7,8 +7,8 @@ export class NebulaError extends Error {
   constructor(message: string, readonly exitCode: number) { super(message); }
 }
 
-async function run(args: string[], env: Record<string, string> = {}): Promise<string> {
-  const proc = Bun.spawn([BIN, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+async function run(args: string[], env: Record<string, string> = {}, timeoutMs?: number): Promise<string> {
+  const proc = Bun.spawn([BIN, ...args], { env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code !== 0) throw new NebulaError((err || out).trim() || `nebula exited ${code}`, code);
   return out;
@@ -62,7 +62,7 @@ export async function addProject(path: string): Promise<string> {
   return run(["add", path]);
 }
 
-export interface AgentInfo { id: string; name: string; status: string; archived?: boolean; alive?: boolean }
+export interface AgentInfo { id: string; name: string; status: string; status_changed_at?: number; archived?: boolean; alive?: boolean }
 
 export async function projectSessions(project: string): Promise<AgentInfo[]> {
   const rows = parseJson(await run(["agent", "list", "--project", project]));
@@ -98,9 +98,9 @@ export async function newAgent(a: { project: string; name: string; prompt?: stri
   return out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };
 }
 
-export async function sendToSession(name: string, text: string, project?: string): Promise<string> {
+export async function sendToSession(name: string, text: string, project?: string, timeoutMs?: number): Promise<string> {
   const flag = text.includes("\n") || Buffer.byteLength(text) > 1000 ? ["--paste"] : [];
-  return (await run(["agent", "send", ...projectArg(project), ...flag, "--", name, text])).trim();
+  return (await run(["agent", "send", ...projectArg(project), ...flag, "--", name, text], {}, timeoutMs)).trim();
 }
 
 /** `agent key` takes the stable agent id; resolve a session name through `agent list` first. */

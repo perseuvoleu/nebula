@@ -12,26 +12,38 @@ import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import type { Storage } from "./r2";
 import { NebulaError } from "./nebula";
 
+const TIMING = { settleMs: 30, pollMs: 10, confirmMs: 200, timeoutMs: 500 };
 const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
 
 function fakeRuntime() {
   const spawned: { name: string; prompt?: string; env?: Record<string, string> }[] = [];
   const sent: { session: string; text: string }[] = [];
   const status = new Map<string, string>();
+  const changedAt = new Map<string, number>();
   const alive = new Map<string, boolean>();
-  const row = (id: string) => ({ id, name: id, status: status.get(id)!, alive: alive.get(id) });
+  const booting = new Map<string, number>();
+  const boot = { reads: 0 };
+  const row = (id: string) => ({ id, name: id, status: status.get(id)!, status_changed_at: changedAt.get(id) ?? 0, alive: alive.get(id) });
   const runtime: BotRuntime = {
     prepareWorkspace: async () => {},
     spawn: async (_bot, a) => { spawned.push(a); const id = `S${spawned.length}`; status.set(id, "running"); alive.set(id, true); return id; },
     sessions: async () => [...status.keys()].map(row),
     session: async (_bot, id) => (status.has(id) ? row(id) : null),
-    revive: async (_bot, id) => { alive.set(id, true); },
+    restart: async (_bot, id) => { alive.set(id, true); booting.set(id, boot.reads); },
+    read: async (_bot, id) => {
+      const left = booting.get(id) ?? 0;
+      booting.set(id, left - 1);
+      return left > 0 ? "Starting agent…" : "> ";
+    },
     send: async (_bot, session, text) => {
       if (!alive.get(session)) throw new NebulaError(`"${session}" holds no live PTY`, 1);
+      if ((booting.get(session) ?? 0) > 0) return;
       sent.push({ session, text });
+      status.set(session, "running");
+      changedAt.set(session, Date.now());
     },
   };
-  return { runtime, spawned, sent, status, alive };
+  return { runtime, spawned, sent, status, alive, boot };
 }
 
 let store: Store;
@@ -52,7 +64,7 @@ beforeEach(() => {
   pushes = [];
   rt = fakeRuntime();
   const notifier = new Notifier(store, async (p) => { pushes.push(p); });
-  bots = new Bots(store, rt.runtime, notifier, "http://test");
+  bots = new Bots(store, rt.runtime, notifier, "http://test", undefined, TIMING);
   app = createApp(store, storage, { bots, notifier });
 });
 
@@ -116,6 +128,49 @@ describe("bots", () => {
     expect(res.json).toMatchObject({ restarted: false, session_id: "S1" });
     expect(rt.sent).toEqual([{ session: "S1", text: "hi" }]);
     expect(rt.spawned).toHaveLength(1);
+  });
+
+  test("a revived session whose CLI is still on its startup screen fails the send instead of reporting it delivered", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "fresh");
+    rt.alive.set("S1", false);
+    rt.boot.reads = Infinity;
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(502);
+    expect(rt.sent).toEqual([]);
+  });
+
+  test("a revive slower than the chat budget fails in time and sends nothing after the answer", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "finished");
+    rt.alive.set("S1", false);
+    const restart = rt.runtime.restart;
+    rt.runtime.restart = async (b, id) => { await Bun.sleep(TIMING.timeoutMs * 2); await restart(b, id); };
+    const started = Date.now();
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(502);
+    expect(Date.now() - started).toBeLessThan(TIMING.timeoutMs + 200);
+    await Bun.sleep(TIMING.timeoutMs * 3);
+    expect(rt.sent).toEqual([]);
+  });
+
+  test("chat to a session the daemon restart left disconnected brings it back and keeps its conversation", async () => {
+    const bot = await makeBot();
+    rt.status.set("S1", "disconnected");
+    rt.alive.set("S1", false);
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.json).toMatchObject({ restarted: false, session_id: "S1" });
+    expect(rt.sent).toEqual([{ session: "S1", text: "hi" }]);
+    expect(rt.spawned).toHaveLength(1);
+  });
+
+  test("a session lookup that fails without saying the session is gone fails the send and keeps the bot's conversation", async () => {
+    const bot = await makeBot();
+    rt.runtime.session = async () => { throw new NebulaError("daemon did not answer", 1); };
+    const res = await call("POST", `/bots/${bot.id}/chat`, { text: "hi" });
+    expect(res.status).toBe(502);
+    expect(rt.spawned).toHaveLength(1);
+    expect((await call("GET", `/bots/${bot.id}`)).json.bot.chat_session_id).toBe("S1");
   });
 
   test("bot memories are listed only under their bot", async () => {

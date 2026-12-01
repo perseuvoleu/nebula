@@ -14,12 +14,13 @@ cargo fmt --check
 [web/**,.agents/checks/commands] web/checks-python.sh
 [web/app/**,web/e2e/e2e-run-reporter.ts,crates/nebula-core/tests/fixtures/board/e2e_run_result.json,crates/nebula-core/tests/fixtures/board/e2e_run_reporter.json,.agents/checks/commands] pnpm --dir web/app test:unit
 [web/app/**,web/e2e/**,web/*.py,.agents/checks/commands] pnpm --dir web/app build && pnpm --dir web/app test:e2e
-[web/server/src/*,web/server/package.json,web/app/**,web/e2e/bots/*,web/e2e/serve.py,web/e2e/fake_nebula.py,web/e2e/fake_peer.py,web/e2e/helpers.ts,web/server.py,.agents/checks/commands] pnpm --dir web/app build && pnpm --dir web/app test:e2e --project bots
+[web/server/src/bots.ts,web/server/src/nebula.ts,web/server/src/index.ts,web/app/src/components/bots/*,web/app/src/lib/bots.ts,web/e2e/bots/*,web/e2e/serve.py,web/e2e/fake_nebula.py,web/e2e/helpers.ts,web/app/playwright.config.ts,web/server/src/*,web/server/package.json,web/app/**,web/e2e/fake_peer.py,web/server.py,.agents/checks/commands] pnpm --dir web/app build && pnpm --dir web/app test:e2e --project bots
 [Cargo.toml,Cargo.lock,crates/nebula-core/*,crates/nebula-daemon/*,crates/nebula-tui/*,crates/nebula-rag/*,crates/nebula/Cargo.toml,crates/nebula/build.rs,crates/nebula/src/*,crates/nebula/tests/replay/*,web/app/**,web/e2e/real/**,web/e2e/real_nebula.sh,web/e2e/build_real_nebula.sh,.agents/checks/cargo,web/e2e/serve.py,web/e2e/helpers.ts,web/e2e/e2e-run-reporter.ts,web/server.py,.agents/checks/commands] web/e2e/build_real_nebula.sh && pnpm --dir web/app build && pnpm --dir web/app test:e2e board.spec.ts board-artifacts.spec.ts && pnpm --dir web/app test:e2e --project real
 [web/deploy/prep-release.sh,.agents/checks/commands] bash -n web/deploy/prep-release.sh
 [web/cli/**,.agents/checks/commands] cd web/cli && bun test && bash -n install-remote.sh
 [web/server/src/history.ts,web/server/src/history.test.ts,web/server/src/backup.ts,web/server/src/r2.ts,.agents/checks/commands] cd web/server && bun test src/history.test.ts
 [web/server/src/allowlist.ts,web/server/src/hosts.ts,web/server/src/hosts.test.ts,web/server/src/index.ts,web/server/src/nebula.ts,web/server/src/term.ts,.agents/checks/commands] cd web/server && bun test src/hosts.test.ts
+[web/server/src/bots.ts,web/server/src/bots.test.ts,web/server/src/nebula.ts,web/server/src/index.ts,web/server/src/allowlist.ts,web/server/src/notify.ts,web/server/src/scheduler.ts,.agents/checks/commands] cd web/server && bun test src/bots.test.ts
 [web/deploy/history-push.sh,.agents/checks/commands] bash -n web/deploy/history-push.sh
 [scripts/**,.agents/checks/commands] sh scripts/sync-skills.test.sh
 [.agents/skills/verify-nebula/*,.agents/checks/commands] bash .agents/skills/verify-nebula/test-vn.sh
