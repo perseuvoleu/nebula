@@ -40,7 +40,7 @@ test("a dead local session shows its saved last screen, read here rather than ov
 test("an output read that fails shows the error and stops loading", async ({ page }) => {
   patchLocal("pi-3", { read_error: "the PTY snapshot is gone" });
   const output = await open(page, /Pi fără identitate/);
-  await expect(output.getByRole("alert")).toBeVisible();
+  await expect(output.getByRole("alert")).toContainText("the PTY snapshot is gone");
   await expect(output).not.toContainText("Se încarcă outputul…");
 });
 
@@ -50,7 +50,7 @@ test("a laptop session shows the laptop's model, and choosing another one is ref
   await expect(chip).toHaveText("opus");
   await chip.click();
   await page.getByRole("option", { name: "sonnet", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("laptop");
+  await expect(page.getByRole("alert")).toContainText("modelul se schimbă pe laptop");
   await expect(chip).toHaveText("opus");
   expect(sshCalls().filter((c) => c.command.includes("'restart'"))).toEqual([]);
 });
@@ -58,8 +58,10 @@ test("a laptop session shows the laptop's model, and choosing another one is ref
 test("a session on a host that cannot report its model shows no chip and no error", async ({ page }) => {
   const asked = page.waitForResponse((r) => r.url().includes("/api/sessions/model") && r.url().includes("box-1"));
   const output = await open(page, /Migrare pe oldbox/);
-  await expect(output).toContainText("terminal snapshot for");
-  expect((await asked).ok()).toBe(true);
+  await expect(output).toContainText("terminal snapshot for box-1");
+  const reply = await asked;
+  expect(reply.status()).toBe(200);
+  expect(await reply.json()).toMatchObject({ model_choices: [], unavailable: expect.stringMatching(/\S/) });
   await expect(page.getByRole("combobox", { name: "Model" })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
