@@ -35,13 +35,15 @@ export function webPushSender(store: Store): PushSender {
   };
 }
 
+const legacyClickPath = /^\/(?![/\\])[^\x00-\x20\x7f\\]{0,511}$/;
+
 function legacyPushSender(upstream: string): PushSender {
   const headers: Record<string, string> = { "content-type": "application/json", authorization: `Bearer ${process.env.NEBULA_WEB_NOTIFY_TOKEN ?? ""}` };
   const origin = process.env.NEBULA_WEB_ORIGIN;
   if (origin && URL.canParse(origin)) headers.host = new URL(origin).host;
   return async (payload) => {
     const res = await fetch(`${upstream}/api/notify`, { method: "POST", headers,
-      body: JSON.stringify({ title: payload.title.slice(0, 100), body: payload.body || payload.title.slice(0, 300), tag: payload.tag, url: payload.url }) });
+      body: JSON.stringify({ title: payload.title.slice(0, 100), body: payload.body || payload.title.slice(0, 300), tag: payload.tag, url: legacyClickPath.test(payload.url) ? payload.url : "/notifications" }) });
     if (!res.ok) throw new Error(`legacy /api/notify answered ${res.status}`);
   };
 }

@@ -80,6 +80,14 @@ describe("the legacy gateway owns push when v2 runs in front of it", () => {
       body: { title: "Raport gata", body: "3 rânduri noi", tag: `nebula-${notification.id}`, url: "/bots/raport" } }]);
     expect(ownSend).not.toHaveBeenCalled();
   });
+
+  test("a notification whose link legacy cannot open is still pushed, opening the notifications page, and keeps its link", async () => {
+    const links = ["https://example.com/raport", `/${"r".repeat(512)}`, "/bots/raport x"];
+    for (const link of links) expect((await post("/api/v1/notifications", { title: "Raport gata", body: "gata", link })).status).toBe(201);
+    await until(() => notifyCalls().length === links.length);
+    expect(notifyCalls().map((r) => (r.body as { url: string }).url)).toEqual(links.map(() => "/notifications"));
+    expect(store.listNotifications({ unread: false }).map((n) => n.link).sort()).toEqual([...links].sort());
+  });
 });
 
 describe("push failures never take v2 down", () => {
