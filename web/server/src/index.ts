@@ -527,12 +527,12 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     liveText: false, liveTextReason: "", tools: false, send: false, terminal: true, kind: s.row.kind } });
   for (const path of ["/api/conversation", "/api/conversation/updates"]) {
     app.get(path, async (c) => {
-      const s = hostSessions.find(c.req.query("id") ?? "");
+      const s = await hostSessions.find(c.req.query("id") ?? "");
       return s ? c.json(remoteConversation(s)) : proxyLegacy(c);
     });
   }
   app.get("/api/output", async (c) => {
-    const s = hostSessions.find(c.req.query("id") ?? "");
+    const s = await hostSessions.find(c.req.query("id") ?? "");
     if (!s) return proxyLegacy(c);
     const lines = c.req.query("lines") ?? "250";
     if (!/^\d+$/.test(lines) || Number(lines) < 250 || Number(lines) > 10000) return c.json({ error: "Output limit must be between 250 and 10000 lines" }, 400);
