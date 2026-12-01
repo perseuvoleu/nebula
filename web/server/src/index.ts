@@ -461,6 +461,14 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const { agents } = await fleet.snapshot({ archived: true });
     return c.json({ node_id: n.id, items: nodeLineage(n, (id) => store.childNodes(id), agents, fleetFilter(c).archived) });
   });
+  api.get("/lineage/agent/:ref", async (c) => {
+    const f = fleetFilter(c);
+    const { agents } = await fleet.snapshot({ archived: true });
+    const a = await fleet.resolve(c.req.param("ref"), { project: f.project, host: f.host });
+    if (!a) return c.json({ agent: null, items: [] });
+    const root = store.nodeBySession(a.id) ?? ({ id: `agent:${a.id}`, session_id: a.id } as Node);
+    return c.json({ agent: a, items: nodeLineage(root, (id) => store.childNodes(id), agents, f.archived) });
+  });
   api.get("/lineage/card/:id", async (c) => {
     const k = card(c.req.param("id"));
     const { agents } = await fleet.snapshot({ archived: true });

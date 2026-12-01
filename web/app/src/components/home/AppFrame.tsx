@@ -264,7 +264,7 @@ export function ModeLine({ tab, hints, right }: { tab: Tab; hints: [string, stri
 }
 
 const KEYS: [string, [string, string][]][] = [
-  ["Global", [["1 / 2 / 3 / 4 / 5 / 6", "HOME / FEATURES / TERM / CODE / RAG / DECISIONS"], ["8 / 9", "BOTS / NOTIFICĂRI"], ["c", "HOME ↔ CODE"], ["0", "toate proiectele (reset filtru)"], ["b", "kanban (/board)"], ["?", "tastele acestea"]]],
+  ["Global", [["1 / 2 / 3 / 4 / 5 / 6", "HOME / FEATURES / TERM / CODE / RAG / DECISIONS"], ["8 / 9", "BOTS / NOTIFICĂRI"], ["c", "HOME ↔ CODE"], ["0", "toate proiectele (reset filtru)"], ["b", "kanban (/board)"], ["⌘K", "Popout Chat peste orice pagină"], ["⌘P", "Command Palette"], ["?", "tastele acestea"]]],
   ["HOME", [["j / k  ↑ / ↓", "cardul următor / anterior"], ["i", "răspunde direct sesiunii"], ["Enter", "deschide sesiunea cardului în CODE"], ["a", "aprobă sesiunea care așteaptă"], ["v", "primul artefact al cardului"]]],
 ];
 

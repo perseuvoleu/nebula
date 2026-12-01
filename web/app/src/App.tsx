@@ -23,6 +23,9 @@ import { ServerlessRuns } from "./components/ServerlessRuns";
 import { BoardPage } from "./components/board/BoardPage";
 import { AgentApp } from "./components/home/AgentApp";
 import { WorkspaceV2 } from "./components/v2/WorkspaceV2";
+import { LineageTree } from "./components/LineageTree";
+import { openLineageNode, WorkspaceContext } from "@/lib/lineage-live";
+import { codeProject, splitProject } from "@/lib/lineage";
 import { getHealth } from "@/lib/v2-api";
 
 type V2State = "checking" | "up" | "down";
@@ -229,12 +232,29 @@ function Routes({ workspace }: { workspace: Workspace }) {
   const [selection, navigate] = route;
   const desktop = useMediaQuery("(min-width: 768px)");
   return (
-    <AgentApp selection={selection} navigate={navigate} workspace={workspace} phone={!desktop}
-      code={<Shell workspace={workspace} route={route} />}
-      boardView={selection.board ? (
-        <BoardPage route={selection.board} workspace={workspace} onSessions={() => navigate({ project: null, session: null, all: false })}
-          onNavigate={(board) => navigate({ project: null, session: null, all: false, board })} />
-      ) : null} />
+    <WorkspaceContext.Provider value={workspace}>
+      <AgentApp selection={selection} navigate={navigate} workspace={workspace} phone={!desktop}
+        code={<Shell workspace={workspace} route={route} />}
+        boardView={selection.board ? (
+          <BoardPage route={selection.board} workspace={workspace} onSessions={() => navigate({ project: null, session: null, all: false })}
+            onNavigate={(board) => navigate({ project: null, session: null, all: false, board })} />
+        ) : null} />
+    </WorkspaceContext.Provider>
+  );
+}
+
+const TREE_KEY = "nebula.code.tree";
+
+/** CODE's lineage tree folds away: its rows repeat the session list's names, and closed it reads no host. */
+function CodeTree({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: React.ReactNode }) {
+  return (
+    <div className="shrink-0 border-b border-sidebar-border">
+      <button type="button" aria-expanded={open} onClick={onToggle}
+        className="flex h-7 w-full items-center gap-1.5 px-3 text-left font-mono text-[10px] tracking-[0.06em] text-dim uppercase outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+        <span aria-hidden className="text-warn">{open ? "▾" : "▸"}</span>Arbore worktree-uri &amp; agenți
+      </button>
+      {open && children}
+    </div>
   );
 }
 
@@ -261,6 +281,8 @@ function Shell({ workspace, route }: { workspace: Workspace; route: ReturnType<t
   const [created, setCreated] = useState<string | null>(null);
   const [checkout, setCheckout] = useState<{ project: string; path: string } | null>(null);
   const [unseenState, setUnseenState] = useState(loadUnseen);
+  const [treeOpen, setTreeOpen] = useState(() => { try { return localStorage.getItem(TREE_KEY) === "1"; } catch { return false; } });
+  const toggleTree = () => setTreeOpen((was) => { try { localStorage.setItem(TREE_KEY, was ? "0" : "1"); } catch { /* per-browser convenience */ } return !was; });
 
   // Normalise the URL to a valid project once the allowlist is known.
   useEffect(() => {
@@ -281,6 +303,18 @@ function Shell({ workspace, route }: { workspace: Workspace; route: ReturnType<t
     setMenuOpen(false);
   };
   const checkoutPanel = !selection.all && <CheckoutPanel key={project} project={project} currentPath={currentPath} onSelect={chooseCheckout} />;
+  const lineage = !selection.all && (
+    <CodeTree open={treeOpen} onToggle={toggleTree}>
+      <LineageTree key={`tree-${project}`} source={{ kind: "fleet", ...splitProject(project) }} contextProject={splitProject(project).project}
+        selected={sessionId} title="Arbore" empty="Niciun worktree încă." className="max-h-[38vh]"
+        onOpen={(n) => {
+          const local = codeProject(n, workspace) === project;
+          if (local && n.type === "worktree" && n.path) chooseCheckout({ path: n.path, branch: n.label, is_main: !!n.is_main, project, sessions: [] });
+          else if (local && n.type === "agent") { navigate({ project, session: n.id, all: false }); setMenuOpen(false); }
+          else openLineageNode(n, workspace);
+        }} />
+    </CodeTree>
+  );
   const missing = sessionId !== null && sessions.phase === "ready" && sessions.loaded.includes(project) && !row;
   const { state, controller } = useConversation(project, sessionId && !missing ? sessionId : null);
   useEffect(() => {
@@ -350,6 +384,7 @@ function Shell({ workspace, route }: { workspace: Workspace; route: ReturnType<t
       </div>
       {targetNotice}
       {checkoutPanel}
+      {lineage}
       {created && <p role="status" className="border-b border-sidebar-border px-3 py-2 text-xs">Agent pornit ca „{created}”. Identitatea nu a putut fi confirmată încă: alege-l din listă.</p>}
       <SessionList sessions={orderedRows} phase={sessions.phase} error={sessions.error} selected={selectedKey} unseen={unseenFinished} onSelect={select} onNew={newAgent} project={selection.all ? "All" : project} showProject={selection.all} onDeleted={onDeleted} />
       {boardLink}
@@ -417,6 +452,7 @@ function Shell({ workspace, route }: { workspace: Workspace; route: ReturnType<t
           </div>
           {targetNotice}
           {checkoutPanel}
+          {lineage}
           <SessionList sessions={orderedRows} phase={sessions.phase} error={sessions.error} selected={selectedKey} unseen={unseenFinished} onSelect={select} onNew={newAgent} project={selection.all ? "All" : project} showProject={selection.all} onDeleted={onDeleted} />
           {boardLink}
           {serverlessLink}

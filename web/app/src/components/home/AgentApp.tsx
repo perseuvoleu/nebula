@@ -14,6 +14,7 @@ import { OpenCodeDialog, OpenCodeToast } from "@/components/board/CardActions";
 import { StatusDot } from "@/components/ui/status-dot";
 import { KeysHelp, ModeLine, TabBar } from "./AppFrame";
 import { CommandPalette } from "./CommandPalette";
+import { PopoutChat } from "./PopoutChat";
 import { FeaturesTab } from "./FeaturesTab";
 import { HomePage } from "./HomePage";
 import { TerminalTab } from "./TerminalTab";
@@ -37,7 +38,7 @@ const BOARD: Selection = { project: null, session: null, all: false, board: { pr
 const HINTS: Record<Tab, [string, string][]> = {
   home: [["i", "reply"], ["c", "code"], ["⏎", "open"], ["v", "artifacts"], ["a", "approve"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
   features: [["1", "home"], ["3", "term"], ["4", "code"], ["5", "rag"], ["6", "decisions"], ["7", "board"]],
-  term: [["1", "home"], ["2", "features"], ["4", "code"], ["⌘K", "palette"]],
+  term: [["1", "home"], ["2", "features"], ["4", "code"], ["⌘K", "chat"], ["⌘P", "palette"]],
   code: [["1", "home"], ["2", "features"], ["3", "term"], ["5", "rag"], ["6", "decisions"], ["b", "kanban"]],
   rag: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["6", "decisions"]],
   decisions: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["5", "rag"]],
@@ -107,6 +108,8 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
   const [confirm, setConfirm] = useState<ConfirmTarget | null>(null);
   const [help, setHelp] = useState(false);
   const [palette, setPalette] = useState(false);
+  const [popout, setPopout] = useState(false);
+  const [openV2, setOpenV2] = useState<{ id: string; n: number } | null>(null);
   const unread = useUnreadCount();
   const allHome = homeBoard(board, approved);
   const projects = homeProjects(board, approved, workspace.projects);
@@ -240,10 +243,19 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
         setUniversalTrigger((n) => n + 1);
         return;
       }
-      // ⌘K / ⌥K / Ctrl+K: toggle Command Palette (quick jump to projects, cards, actions)
-      if (code === "KeyK" && (e.metaKey || e.altKey || e.ctrlKey)) {
+      // ⌘K / Ctrl+K: the Popout Chat over the current page
+      if (code === "KeyK" && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault();
         e.stopPropagation();
+        setPalette(false);
+        setPopout((was) => !was);
+        return;
+      }
+      // ⌘P, or Ctrl+P outside the palette (where it moves the selection up): the Command Palette
+      if (code === "KeyP" && !e.altKey && (e.metaKey || (e.ctrlKey && !palette))) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPopout(false);
         setPalette((was) => !was);
         return;
       }
@@ -260,7 +272,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [tab, selection, card, show, picked, navigate, confirm]);
+  }, [tab, selection, card, show, picked, navigate, confirm, palette]);
 
   usePageKeys((key) => {
     if (TAB_KEYS[key]) { goTab(TAB_KEYS[key]); return true; }
@@ -324,9 +336,8 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
             {tab === "home" && (
               <HomePage home={home} projects={projects} totalCount={allHome.counts.all} projectScope={projectScope} onProjectScope={setScope}
                 card={card} missingCard={missingCard} show={show} workspace={workspace} decisions={decisions} phone={phone} stale={stale} loaded={!!board}
-                stage={stage} onStage={setStage} picked={picked} onPick={setPicked} universalTrigger={universalTrigger} closeTrigger={closeTrigger}
-                onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")}
-                onOpenWorktree={(t) => navigate({ project: t.project, session: null, all: false, worktree: t.path })} />
+                stage={stage} onStage={setStage} picked={picked} onPick={setPicked} universalTrigger={universalTrigger} closeTrigger={closeTrigger} openV2={openV2}
+                onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
             )}
             {tab === "features" && <FeaturesTab projectScope={projectScope} projects={workspace.projects} />}
             {tab === "term" && <TerminalTab />}
@@ -346,6 +357,8 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
       <ModeLine tab={tab} hints={HINTS[tab]} right={onKanban ? null : right} />
       <KeysHelp open={help} onOpenChange={setHelp} />
       <ConfirmDialog target={confirm} onClose={() => setConfirm(null)} />
+      <PopoutChat open={popout} onOpenChange={setPopout} projectScope={projectScope}
+        onOpenHome={(id) => { if (tab !== "home") goTab("home"); setOpenV2((was) => ({ id, n: (was?.n ?? 0) + 1 })); }} />
       <CommandPalette
         open={palette}
         onOpenChange={setPalette}

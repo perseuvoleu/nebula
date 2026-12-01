@@ -162,16 +162,14 @@ export class Fleet {
     const state: HostState = { name: h.name, label: h.label, local: h.local, online: h.online, reachable: false };
     if (!h.local && (!h.online || !h.ssh)) return { host: { ...state, error: "offline" }, agents: [], worktrees: [] };
     const run = (args: string[]) => h.local ? this.local(args, 8000) : this.remote(h.ssh!, args, 8000);
-    try {
-      const [agents, trees] = await Promise.all([run(["agent", "list", "--all"]), run(["worktree", "list", "--all"])]);
-      return {
-        host: { ...state, reachable: true },
-        agents: (JSON.parse(agents) as Record<string, unknown>[]).map((r) => agentRow(r, h.name, !h.local)),
-        worktrees: (JSON.parse(trees) as Record<string, unknown>[]).map((w) => ({ ...w, host: h.name }) as WorktreeRow),
-      };
-    } catch (e) {
-      return { host: { ...state, error: (e as Error).message.slice(0, 300) }, agents: [], worktrees: [] };
-    }
+    const parse = async (args: string[]) => JSON.parse(await run(args)) as Record<string, unknown>[];
+    const [agents, trees] = await Promise.allSettled([parse(["agent", "list", "--all"]), parse(["worktree", "list", "--all"])]);
+    if (agents.status === "rejected") return { host: { ...state, error: String(agents.reason?.message ?? agents.reason).slice(0, 300) }, agents: [], worktrees: [] };
+    return {
+      host: { ...state, reachable: true, ...(trees.status === "rejected" ? { error: `worktree list: ${String(trees.reason?.message ?? trees.reason).slice(0, 200)}` } : {}) },
+      agents: agents.value.map((r) => agentRow(r, h.name, !h.local)),
+      worktrees: trees.status === "fulfilled" ? trees.value.map((w) => ({ ...w, host: h.name }) as WorktreeRow) : [],
+    };
   }
 }
 
@@ -207,7 +205,7 @@ export function homeLinks(sessionNodes: Node[], getNode: (id: string) => Node | 
 }
 
 const agentNode = (a: AgentRow, home?: Node): LineageNode => ({
-  key: `agent:${a.host}:${a.id}`, type: "agent", id: a.id, host: a.host, project: a.project, label: a.name, status: a.status,
+  key: `agent:${a.host}:${a.id}`, type: "agent", id: a.id, host: a.host, project: a.project, label: a.name || home?.title || a.id, status: a.status,
   dot: a.dot, archived: a.archived, branch: a.worktree, kind: a.kind, children: [],
   ...(home ? { home: { node_id: home.id, card_id: home.card_id } } : {}),
 });
@@ -222,12 +220,14 @@ export function buildLineage(worktrees: WorktreeRow[], agents: AgentRow[], links
   const scope = (host: string, project: string) => `${host}\0${project}`;
   const trees = new Map<string, LineageNode>();
   const treeByBranch = new Map<string, LineageNode>();
+  const treeByPath = new Map<string, LineageNode>();
   for (const w of worktrees) {
     const n: LineageNode = { key: `wt:${w.host}:${w.id || w.path}`, type: "worktree", id: w.id, host: w.host, project: w.project,
       label: w.branch, status: w.is_main ? "main" : "wt", dot: "off", archived: false, branch: w.branch, from: w.created_from,
       is_main: w.is_main, path: w.path, children: [] };
     trees.set(n.key, n);
     treeByBranch.set(`${scope(w.host, w.project)}\0${w.branch}`, n);
+    if (w.path) treeByPath.set(`${w.host}\0${w.path}`, n);
   }
   const roots: LineageNode[] = [];
   const parentOfTree = new Map<LineageNode, LineageNode>();
@@ -248,7 +248,7 @@ export function buildLineage(worktrees: WorktreeRow[], agents: AgentRow[], links
     if (p && p !== n && p.host === n.host && p.project === n.project && !descends(p, n, (x) => parentOfAgent.get(x))) {
       p.children.push(n); parentOfAgent.set(n, p); continue;
     }
-    const tree = treeByBranch.get(`${scope(a.host, a.project)}\0${a.worktree}`);
+    const tree = (a.path ? treeByPath.get(`${a.host}\0${a.path}`) : undefined) ?? treeByBranch.get(`${scope(a.host, a.project)}\0${a.worktree}`);
     if (tree) tree.children.push(n); else orphans.push(n);
   }
 

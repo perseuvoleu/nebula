@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -10,6 +10,9 @@ import { Field, Input, Select, TextArea } from "./bits";
 import { EntityActions } from "./EntityActions";
 import { NodeViewer } from "./NodeViewer";
 import { TreeNavigator } from "./TreeNavigator";
+import { LineageTree } from "@/components/LineageTree";
+import { openLineageNode, WorkspaceContext } from "@/lib/lineage-live";
+import { codeProject } from "@/lib/lineage";
 
 export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAction, onRemoved, onNodesRemoved }: {
   detail: CardDetail;
@@ -23,6 +26,7 @@ export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAct
   onNodesRemoved?: (ids: string[]) => void;
 }) {
   const { card, nodes, actions } = detail;
+  const workspace = useContext(WorkspaceContext);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const node = nodes.find((n) => n.id === selected) ?? null;
@@ -55,6 +59,8 @@ export function CardTreePane({ detail, selected, onSelect, onCard, onNode, onAct
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
         <nav className="shrink-0 border-b border-border lg:w-80 lg:overflow-y-auto lg:border-r lg:border-b-0">
           <TreeNavigator nodes={nodes} selected={selected} onSelect={onSelect} />
+          <LineageTree source={{ kind: "card", cardId: card.id }} contextProject={card.project} title="Agenți & subagenți" hideWhenEmpty
+            className="border-t border-border" onOpen={(n) => (!codeProject(n, workspace) && n.home?.card_id === card.id ? onSelect(n.home.node_id) : openLineageNode(n, workspace))} />
         </nav>
         <div className="min-w-0 flex-1 lg:overflow-y-auto">
           {node ? (

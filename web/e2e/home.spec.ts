@@ -297,18 +297,6 @@ test("project scope via PROIECTE and topbar picker filters HOME, persists across
   await expect(rail).toContainText("Copy published files");
 });
 
-test("WT next to PROIECTE lists each project's worktrees and opens one in CODE with that checkout preselected", async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await login(page, "/");
-  await page.getByRole("tab", { name: "WT" }).click();
-  const list = page.getByRole("region", { name: "Worktree-uri" });
-  await expect(list).toContainText("alpha");
-  await expect(list).toContainText("beta");
-  await list.getByRole("button", { name: /feature\/homepage/ }).click();
-  await expect(page).toHaveURL(/\/p\/alpha\?wt=%2Fsrv%2Falpha-wt$/);
-  await expect(page.getByRole("combobox", { name: "Branch / worktree", exact: true })).toHaveValue("/srv/alpha-wt");
-});
-
 test("a card with no session starts one from HOME's chat: i focuses, Enter sends the first prompt on the card, and the session joins the chain", async ({ page }) => {
   changeBoard((board) => {
     const base = board.cards.find((c) => c.id === CARD12)!;

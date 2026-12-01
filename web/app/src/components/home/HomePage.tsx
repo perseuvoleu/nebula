@@ -15,6 +15,8 @@ import { cn } from "@/lib/utils";
 import { MAX_MESSAGE } from "@/components/Composer";
 import { SlashMenu, useSlashAutocomplete } from "@/components/SlashMenu";
 import { ConversationView } from "@/components/ConversationView";
+import { LineageTree } from "@/components/LineageTree";
+import { splitProject } from "@/lib/lineage";
 import { StatusDot } from "@/components/ui/status-dot";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -54,62 +56,7 @@ function CardRow({ card, selected, needs, onSelect }: { card: Card; selected: bo
   );
 }
 
-function useWorktrees(projects: string[], on: boolean) {
-  const [trees, setTrees] = useState<Worktree[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const key = projects.join(" ");
-  useEffect(() => {
-    if (!on) return;
-    const abort = new AbortController();
-    Promise.allSettled(key.split(" ").filter(Boolean).map((project) =>
-      api<{ worktrees: Worktree[] }>("worktrees", { project }, undefined, { signal: abort.signal }).then((d) => d.worktrees)))
-      .then((results) => {
-        if (abort.signal.aborted) return;
-        const lists = results.flatMap((r) => r.status === "fulfilled" ? [r.value] : []);
-        const failed = results.find((r) => r.status === "rejected");
-        setTrees(lists.flat());
-        setError(failed && !lists.length ? describeError(failed.reason) : null);
-      });
-    return () => abort.abort();
-  }, [key, on]);
-  return { trees, error };
-}
-
-function WorktreeList({ projects, onOpen }: { projects: string[]; onOpen: (tree: Worktree) => void }) {
-  const { trees, error } = useWorktrees(projects, true);
-  if (error) return <p role="alert" className="px-1.5 py-1 text-[10.5px] text-err">{error}</p>;
-  if (!trees) return <p aria-busy className="px-1.5 py-1 text-dim">Se încarcă…</p>;
-  return (
-    <section aria-label="Worktree-uri" className="md:min-h-0 md:flex-1 md:overflow-y-auto">
-      {projects.map((project) => {
-        const own = trees.filter((t) => t.project === project).sort((a, b) => Number(b.is_main) - Number(a.is_main) || a.branch.localeCompare(b.branch));
-        if (!own.length) return null;
-        return (
-          <Fragment key={project}>
-            {projects.length > 1 && <SecHead>{project}<span className="font-semibold text-muted-foreground tabular-nums">{own.length}</span></SecHead>}
-            <ul>
-              {own.map((t) => {
-                const alive = t.sessions.filter((s) => s.alive).length;
-                return (
-                  <li key={t.path}>
-                    <button type="button" onClick={() => onOpen(t)} title={t.path} className={rowCls(false)}>
-                      <StatusDot dot={alive ? "running" : "off"} label={null} className="size-1.5" />
-                      <span className="min-w-0 flex-1 truncate text-info">{t.branch}</span>
-                      {t.is_main && <span className="shrink-0 text-[9.5px] text-dim">principal</span>}
-                      <span className="shrink-0 text-[10px] text-dim tabular-nums" aria-label={`${t.sessions.length} sesiuni`}>{t.sessions.length}</span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </Fragment>
-        );
-      })}
-    </section>
-  );
-}
-
-function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal, onRemoveV2, enabled, onOpenWorktree }: {
+function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, selected, stage, onStage, onSelect, v2Cards, v2Selected, onSelectV2, onNewUniversal, onRemoveV2 }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -124,8 +71,6 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
   onSelectV2: (id: string) => void;
   onNewUniversal: () => void;
   onRemoveV2: (id: string) => void;
-  enabled: string[];
-  onOpenWorktree: (tree: Worktree) => void;
 }) {
   const v2Actions = (c: V2CardRow, what: string) => (
     <EntityActions what={what} className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 max-md:opacity-100"
@@ -220,7 +165,9 @@ function HomeLeft({ home, projects, totalCount, projectScope, onProjectScope, se
           </div>
         </>
       ) : leftTab === "wt" ? (
-        <WorktreeList projects={projectScope ? enabled.filter((p) => p === projectScope) : enabled} onOpen={onOpenWorktree} />
+        <LineageTree key={projectScope ?? "all"} source={{ kind: "fleet", ...(projectScope ? splitProject(projectScope) : {}) }}
+          contextProject={projectScope ? splitProject(projectScope).project : undefined} grouped={!projectScope}
+          title="Worktree-uri & agenți" empty="Niciun worktree." className="md:min-h-0 md:flex-1" />
       ) : (
         <section aria-label="Proiecte" className="md:min-h-0 md:flex-1 md:overflow-y-auto">
           <ul>
@@ -472,6 +419,10 @@ export function CardPane({ card, show, home, workspace, decisions, picked, onPic
           <kbd className="font-mono text-[9px] text-primary/70">⏎</kbd>
         </button>
       </div>
+      {session && (
+        <LineageTree key={`${session.host}/${session.id}`} source={{ kind: "agent", id: session.id, host: session.host }} contextProject={card.project}
+          title={`subagenți · ${session.name}`} hideWhenEmpty className="max-h-32 shrink-0 border-b" />
+      )}
       <div className={cn("min-h-0 overflow-y-auto", live ? "max-h-[40%] shrink-0" : "flex-1")}>
         {!live && (session || pendingMsgs.length > 0) && (
           <section aria-label="Chat" className="max-w-[820px] px-2.5 py-2">
@@ -767,7 +718,7 @@ function UniversalComposer({ onStarted, onBack }: { onStarted: (cardId: string, 
   );
 }
 
-export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, universalTrigger = 0, closeTrigger = 0, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions, onOpenWorktree }: {
+export function HomePage({ home, projects, totalCount, projectScope, onProjectScope, card, missingCard, show, workspace, decisions, phone, stale, loaded, stage, onStage, picked, onPick, universalTrigger = 0, closeTrigger = 0, openV2 = null, onSelect, onBack, onApprove, onOpenCode, onRefresh, onDecisions }: {
   home: HomeBoard;
   projects: HomeProject[];
   totalCount: number;
@@ -787,13 +738,14 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   onPick: (next: { card: string; idx: number } | null) => void;
   universalTrigger?: number;
   closeTrigger?: number;
+  /** A v2 card to open, from the Popout Chat's "Open in HOME"; `n` makes a repeat open count. */
+  openV2?: { id: string; n: number } | null;
   onSelect: (card: Card) => void;
   onBack: () => void;
   onApprove: (card: Card, wait: NeedsYou) => void;
   onOpenCode: (card: Card, sessions: CardSession[] | null, session?: CardSession | null) => void;
   onRefresh: () => void;
   onDecisions: () => void;
-  onOpenWorktree: (tree: Worktree) => void;
 }) {
   const [v2Cards, setV2Cards] = useState<V2CardRow[]>([]);
   const [v2Selected, setV2Selected] = useState<string | "new-universal" | null>(null);
@@ -802,6 +754,7 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
   const layout = useHomeLayout();
   useEffect(() => { if (universalTrigger > 0) setV2Selected("new-universal"); }, [universalTrigger]);
   useEffect(() => { if (closeTrigger > 0) { setV2Selected(null); setV2NodeId(null); } }, [closeTrigger]);
+  useEffect(() => { if (openV2) { setV2Selected(openV2.id); setV2NodeId(null); } }, [openV2]);
   const refreshV2 = useCallback(() => {
     listV2Cards().then((r) => setV2Cards(r.items)).catch(() => undefined);
   }, []);
@@ -889,8 +842,6 @@ export function HomePage({ home, projects, totalCount, projectScope, onProjectSc
       onSelectV2={(id) => { setV2Selected(id); setV2NodeId(null); }}
       onNewUniversal={() => setV2Selected("new-universal")}
       onRemoveV2={dropV2}
-      enabled={workspace.projects}
-      onOpenWorktree={onOpenWorktree}
     />
   );
   const dialog = <ConfirmDialog target={confirm} onClose={() => setConfirm(null)} />;

@@ -90,7 +90,7 @@ export function CommandPalette({ open, onOpenChange, projects, cards, onNewUnive
         className="top-[18%] translate-y-0 gap-0 overflow-hidden border-edge-hover bg-bg1 p-0 font-mono text-[11.5px] sm:max-w-lg">
         <DialogTitle className="sr-only">Command Palette</DialogTitle>
         <div className="flex items-center gap-2 border-b border-edge bg-bg0 px-3 py-2">
-          <span className="text-primary">⌘K</span>
+          <span className="text-primary">⌘P</span>
           <input
             ref={inputRef}
             type="text"

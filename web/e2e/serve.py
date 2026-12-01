@@ -226,7 +226,7 @@ def serve_bots():
            "NEBULA_WEB_PROJECTS": projects,
            "NH_PORT": str(PORT), "NH_DB_PATH": str(lane / "home.db"), "NH_BOTS_DIR": str(lane / "bots"), "NH_SCHEDULER": "0",
            "NH_API_TOKEN": TOKEN, "NH_STATIC_DIR": static, "NH_LEGACY_UPSTREAM": f"http://127.0.0.1:{upstream}",
-           "NEBULA_WEB_ORIGIN": origin, "NH_NEBULA_BIN": str(HERE / "fake_nebula.py"), "FAKE_NEBULA_STATE": str(STATE),
+           "NEBULA_WEB_ORIGIN": origin, "NH_NEBULA_BIN": str(HERE / "fake_nebula.py"), "FAKE_NEBULA_STATE": str(STATE), "NH_HOME_PROJECT": "alpha",
            "PYTHONPATH": str(WEB), "PYTHONDONTWRITEBYTECODE": "1"}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:

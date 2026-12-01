@@ -155,6 +155,12 @@ describe("lineage", () => {
     ]);
   });
 
+  test("an agent joins the checkout at its path when two checkouts of a project share a branch name", () => {
+    const trees = [tree({ branch: "main", id: "a", path: "/a" }), tree({ branch: "main", id: "b", path: "/b" })].map((w) => ({ ...w, host: "h" }) as WorktreeRow);
+    const out = buildLineage(trees, [{ ...agent({ id: "01X", path: "/a" }), host: "h", dot: "running" } as AgentRow], { parent: new Map(), home: new Map() });
+    expect(out.map((r) => `${r.path}:${r.children.length}`)).toEqual(["/a:1", "/b:0"]);
+  });
+
   test("a cycle in created_from never loops", () => {
     const trees = [tree({ branch: "a", created_from: "b" }), tree({ branch: "b", created_from: "a" })].map((w) => ({ ...w, host: "h" }) as WorktreeRow);
     const out = buildLineage(trees, [], { parent: new Map(), home: new Map() });
@@ -173,6 +179,16 @@ describe("lineage", () => {
     const { body } = await get(a, `/lineage/card/${k.id}`);
     expect(labels(body.items)).toEqual(["lead@leaseweb running", "  remote one@findl needs", "  worker@leaseweb running"]);
     expect(body.items[0].children[0]).toMatchObject({ project: "vela", home: { card_id: other.id } });
+  });
+
+  test("an agent's subtree comes from its home node, or from spawned_by when home.db never saw it", async () => {
+    const { store, app: a } = app();
+    expect(labels((await get(a, "/lineage/agent/01A")).body.items)).toEqual(["worker@leaseweb running"]);
+    const k = store.createCard({ project: "nebula", title: "lead card", stage: "doing" });
+    const lead = store.createNode(k.id, { kind: "session", title: "lead", status: "running", session_id: "01A" });
+    store.createNode(k.id, { kind: "session", parent_id: lead.id, title: "remote one", status: "running", session_id: "01R", session_host: "findl" });
+    expect(labels((await get(a, "/lineage/agent/lead?host=leaseweb")).body.items)).toEqual(["remote one@findl needs", "worker@leaseweb running"]);
+    expect((await get(a, "/lineage/agent/ghost")).body).toEqual({ agent: null, items: [] });
   });
 });
 
