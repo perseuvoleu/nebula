@@ -643,9 +643,12 @@ class Gateway:
             if not all(isinstance(value, str) and 0 < len(value) <= limit
                        for value, limit in ((title, 100), (text, 300), (tag, 64))):
                 raise Problem(400, "Expected title (1–100), body (1–300) and optional tag (1–64) strings")
+            url = body.get("url", "/")
+            if not isinstance(url, str) or not re.fullmatch(r"/(?![/\\])[^\x00-\x20\x7f\\]{0,511}", url):
+                raise Problem(400, "Expected url to be a path of this app")
             if not self.push:
                 raise Problem(503, "Push notifications are not configured")
-            return {"sent": self.push.deliver({"title": title, "body": text, "url": "/", "tag": tag})}
+            return {"sent": self.push.deliver({"title": title, "body": text, "url": url, "tag": tag})}
         if path == "/api/push/subscribe":
             if not self.push:
                 raise Problem(503, "Push notifications are not configured")
