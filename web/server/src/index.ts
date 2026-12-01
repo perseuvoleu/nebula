@@ -544,8 +544,14 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const s = hostSessions.find(c.req.query("id") ?? "");
     const project = c.req.query("project");
     if (!s || s.row.project !== project || !(await enabledProjects()).includes(project)) return proxyLegacy(c);
-    if (s.row.offline) return c.json({ model: null, effort: null, model_choices: [], effort_choices: [] });
-    return c.json(await hostSessions.show(s));
+    const noModel = (unavailable: string) => c.json({ model: null, effort: null, model_choices: [], effort_choices: [], unavailable });
+    if (s.row.offline) return noModel(`${s.host} is offline`);
+    try {
+      return c.json(await hostSessions.show(s));
+    } catch (err) {
+      if (err instanceof HostOffline || err instanceof RemoteError || err instanceof SyntaxError) return noModel(err.message);
+      throw err;
+    }
   });
   app.post("/api/sessions/model", async (c) => {
     const body = (await c.req.raw.clone().json().catch(() => ({}))) as { id?: unknown };

@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { openDb, Store } from "./db";
 import { createApp } from "./index";
-import { HostSessions } from "./hosts";
+import { HostSessions, RemoteError } from "./hosts";
 import type { HostInfo } from "./term";
 import type { Storage } from "./r2";
 
@@ -17,11 +17,13 @@ const findlRow = (over: Record<string, unknown> = {}) => ({ id: "01FINDL00000000
 let online: Record<string, boolean>;
 let calls: { host: string; args: string[] }[];
 let listing: Record<string, unknown>[];
+let showReply: (() => string) | undefined;
 let app: ReturnType<typeof createApp>;
 
 beforeEach(() => {
   online = { findl: true, "apples-macbook-pro": false };
   calls = [];
+  showReply = undefined;
   listing = [findlRow(), findlRow({ id: "01FINDL0000000000000000001", project: "logistica" }), findlRow({ id: "01FINDL0000000000000000002", archived: true })];
   const hosts = async (): Promise<HostInfo[]> => [
     { name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
@@ -32,6 +34,7 @@ beforeEach(() => {
     if (!online[host]) throw new Error("ssh: connect timed out");
     if (args[0] === "agent" && args[1] === "list") return JSON.stringify(listing);
     if (args[0] === "agent" && args[1] === "read") return "screen of fix login\n";
+    if (args[0] === "agent" && args[1] === "show" && showReply) return showReply();
     if (args[0] === "agent" && args[1] === "show") {
       const row = listing.find((r) => r.id === args.at(-1) || r.name === args.at(-1));
       return JSON.stringify({ model: "gpt-6-luna", effort: "high", model_choices: ["default", "gpt-6-luna"], effort_choices: ["default", "high"], ...row });
@@ -100,6 +103,20 @@ describe("sessions on other hosts", () => {
     expect(status).toBe(200);
     expect(json).toMatchObject({ model_choices: [], effort_choices: [] });
     expect(calls.length).toBe(before);
+  });
+
+  test.each([
+    ["the host's build refuses the id", () => { showReply = () => { throw new RemoteError("no agent named 01FINDL0000000000000000000"); }; }],
+    ["the host prints something other than JSON", () => { showReply = () => "warning: config moved\n{"; }],
+    ["the host answers for another agent", () => { showReply = () => JSON.stringify({ id: "01FINDL0000000000000000009", model: "gpt-6-luna", model_choices: ["gpt-6-luna"] }); }],
+    ["the host went offline after the last listing", () => { online.findl = false; }],
+  ])("when %s, the model answers with no choices and a reason, so the chip hides", async (_case, breakHost) => {
+    await get("/api/sessions?project=nebula");
+    breakHost();
+    const { status, json } = await get("/api/sessions/model?project=nebula&id=01FINDL0000000000000000000");
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ model: null, model_choices: [], effort_choices: [] });
+    expect(json.unavailable).toBeString();
   });
 
   test("changing a remote session's model is refused and restarts nothing", async () => {
