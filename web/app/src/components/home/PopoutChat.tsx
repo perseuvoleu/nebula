@@ -138,10 +138,10 @@ export function PopoutChat({ open, onOpenChange, projectScope, onOpenHome }: {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent showCloseButton={false} aria-describedby={undefined}
-        className="top-auto right-4 bottom-4 left-auto flex h-[min(640px,80vh)] w-[min(560px,calc(100vw-2rem))] translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden border-edge-hover bg-bg1 p-0 font-mono text-[11.5px] sm:max-w-none max-md:inset-x-2 max-md:bottom-2 max-md:w-auto">
+        className="top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex h-[min(680px,82vh)] w-[min(680px,calc(100vw-2rem))] flex-col gap-0 overflow-hidden border-edge-hover bg-bg1 p-0 font-mono text-[11.5px] sm:max-w-none max-md:w-[calc(100vw-1rem)]">
         <DialogTitle className="sr-only">Popout Chat</DialogTitle>
         <header className="flex shrink-0 items-center gap-2 border-b border-edge bg-bg0 px-3 py-1.5">
-          <span className="text-primary">⌘K</span>
+          <span className="text-primary">c</span>
           {status && <StatusDot dot={status.needs_count ? "needs" : status.running_count ? "running" : "done"} className="size-1.5" />}
           <label className="min-w-0 flex-1">
             <span className="sr-only">Context</span>

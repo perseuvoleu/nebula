@@ -14,11 +14,12 @@ export interface PaletteItem {
   run: () => void;
 }
 
-export function CommandPalette({ open, onOpenChange, projects, cards, onNewUniversal, onNewCardChat, onTab, onBoard, onProject, onCard }: {
+export function CommandPalette({ open, onOpenChange, projects, cards, onOpenPopout, onNewUniversal, onNewCardChat, onTab, onBoard, onProject, onCard }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projects: HomeProject[];
   cards: Card[];
+  onOpenPopout?: () => void;
   onNewUniversal: () => void;
   onNewCardChat: (() => void) | null;
   onTab: (tab: "home" | "features" | "term" | "code" | "rag" | "decisions") => void;
@@ -40,6 +41,7 @@ export function CommandPalette({ open, onOpenChange, projects, cards, onNewUnive
 
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [
+      ...(onOpenPopout ? [{ id: "act-popout", group: "Acțiuni" as const, label: "Chat popout (Universal / proiect)", meta: "c", run: onOpenPopout }] : []),
       { id: "act-universal", group: "Acțiuni", label: "+ Chat universal nou (Home Agent)", meta: "⌥N", run: onNewUniversal },
       ...(onNewCardChat ? [{ id: "act-card-chat", group: "Acțiuni" as const, label: "+ Chat nou pe cardul curent", meta: "⌥T / ⌘T", run: onNewCardChat }] : []),
       { id: "nav-home", group: "Navigare", label: "⌂ HOME", meta: "1", run: () => onTab("home") },
@@ -74,7 +76,7 @@ export function CommandPalette({ open, onOpenChange, projects, cards, onNewUnive
       const hay = `${it.group} ${it.label} ${it.meta ?? ""}`.toLowerCase();
       return words.every((w) => hay.includes(w));
     });
-  }, [projects, cards, query, onNewUniversal, onNewCardChat, onTab, onBoard, onProject, onCard]);
+  }, [projects, cards, query, onOpenPopout, onNewUniversal, onNewCardChat, onTab, onBoard, onProject, onCard]);
 
   const safeIdx = Math.min(idx, Math.max(0, items.length - 1));
 
@@ -90,7 +92,7 @@ export function CommandPalette({ open, onOpenChange, projects, cards, onNewUnive
         className="top-[18%] translate-y-0 gap-0 overflow-hidden border-edge-hover bg-bg1 p-0 font-mono text-[11.5px] sm:max-w-lg">
         <DialogTitle className="sr-only">Command Palette</DialogTitle>
         <div className="flex items-center gap-2 border-b border-edge bg-bg0 px-3 py-2">
-          <span className="text-primary">⌘P</span>
+          <span className="text-primary">⌘K</span>
           <input
             ref={inputRef}
             type="text"

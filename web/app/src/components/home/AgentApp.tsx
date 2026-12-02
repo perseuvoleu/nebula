@@ -36,9 +36,9 @@ const TAB_ROUTE: Record<Tab, Selection> = {
 const BOARD: Selection = { project: null, session: null, all: false, board: { project: null, card: null, decisions: false, table: false, peek: null } };
 
 const HINTS: Record<Tab, [string, string][]> = {
-  home: [["i", "reply"], ["c", "code"], ["⏎", "open"], ["v", "artifacts"], ["a", "approve"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
+  home: [["i", "reply"], ["c", "chat"], ["⌘K", "palette"], ["⏎", "open"], ["v", "artifacts"], ["a", "approve"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
   features: [["1", "home"], ["3", "term"], ["4", "code"], ["5", "rag"], ["6", "decisions"], ["7", "board"]],
-  term: [["1", "home"], ["2", "features"], ["4", "code"], ["⌘K", "chat"], ["⌘P", "palette"]],
+  term: [["1", "home"], ["2", "features"], ["4", "code"], ["c", "chat"], ["⌘K", "palette"]],
   code: [["1", "home"], ["2", "features"], ["3", "term"], ["5", "rag"], ["6", "decisions"], ["b", "kanban"]],
   rag: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["6", "decisions"]],
   decisions: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["5", "rag"]],
@@ -243,12 +243,12 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
         setUniversalTrigger((n) => n + 1);
         return;
       }
-      // ⌘K / Ctrl+K: the Popout Chat over the current page
+      // ⌘K / Ctrl+K: Command Palette with all shortcuts
       if (code === "KeyK" && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault();
         e.stopPropagation();
-        setPalette(false);
-        setPopout((was) => !was);
+        setPopout(false);
+        setPalette((was) => !was);
         return;
       }
       // ⌘P, or Ctrl+P outside the palette (where it moves the selection up): the Command Palette
@@ -279,7 +279,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
     if (key === "0") { setScope(null); return true; }
     if (key === "?") { setHelp(true); return true; }
     if (key === "b" || key === "7") { navigate(BOARD); return true; }
-    if (key === "c") { goTab(tab === "code" ? "home" : "code"); return true; }
+    if (key === "c") { setPalette(false); setPopout(true); return true; }
     if (tab !== "home") return false;
     if (key === "j" || key === "k" || key === "ArrowDown" || key === "ArrowUp") {
       const at = card ? order.findIndex((c) => c.id === card.id) : -1;
@@ -362,6 +362,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
       <CommandPalette
         open={palette}
         onOpenChange={setPalette}
+        onOpenPopout={() => setPopout(true)}
         projects={projects}
         cards={allHome.cards}
         onNewUniversal={() => { if (tab !== "home") goTab("home"); setUniversalTrigger((n) => n + 1); }}
