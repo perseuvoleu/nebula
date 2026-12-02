@@ -107,6 +107,7 @@ export async function api<T>(
     response = await fetch(url, {
       method: body === undefined ? "GET" : "POST",
       cache: "no-store",
+      redirect: "manual",
       headers: {
         Authorization: `Bearer ${requestToken}`,
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -120,6 +121,18 @@ export async function api<T>(
     // timed out or dropped mid-flight. A request made while offline never left the phone.
     const message = timeout.aborted ? "Serverul nu a răspuns la timp" : "Fără conexiune la server";
     throw new ApiError(message, 0, body !== undefined && navigator.onLine);
+  }
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    if (typeof window !== "undefined") {
+      try {
+        const last = Number(sessionStorage.getItem("nebula_cf_reauth_at") || "0");
+        if (Date.now() - last > 10_000) {
+          sessionStorage.setItem("nebula_cf_reauth_at", String(Date.now()));
+          window.location.reload();
+        }
+      } catch { /* ignore storage errors */ }
+    }
+    throw new ApiError("Sesiunea de autentificare a expirat. Reîncarcă pagina.", 401);
   }
   let data: { error?: string } & Record<string, unknown> = {};
   try {

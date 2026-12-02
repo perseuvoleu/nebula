@@ -93,12 +93,24 @@ export async function v1<T>(method: string, path: string, query: Query = {}, bod
   let response: Response;
   try {
     response = await fetch(url, {
-      method, cache: "no-store", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      method, cache: "no-store", redirect: "manual", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { ...authHeaders(), ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch {
     throw new V2Error(timeout.aborted ? "Serverul nu a răspuns la timp" : "Fără conexiune la server", 0);
+  }
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    if (typeof window !== "undefined") {
+      try {
+        const last = Number(sessionStorage.getItem("nebula_cf_reauth_at") || "0");
+        if (Date.now() - last > 10_000) {
+          sessionStorage.setItem("nebula_cf_reauth_at", String(Date.now()));
+          window.location.reload();
+        }
+      } catch { /* ignore storage errors */ }
+    }
+    throw new V2Error("Sesiunea de autentificare a expirat. Reîncarcă pagina.", 401);
   }
   const data = await response.json().catch(() => null) as (T & { error?: string }) | null;
   if (!response.ok) throw new V2Error(typeof data?.error === "string" ? data.error : `Cererea a eșuat (${response.status})`, response.status);
