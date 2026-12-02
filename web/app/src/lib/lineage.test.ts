@@ -29,3 +29,26 @@ test("a node opens in CODE only under a project key the gateway serves", () => {
   assert.deepEqual(splitProject("vela@findl"), { project: "vela", host: "findl" });
   assert.deepEqual(splitProject("nebula"), { project: "nebula" });
 });
+
+test("active filter drops empty worktrees while keeping ancestor branches of sessions; live keeps only running/needs", () => {
+  const roots = [
+    n("main", { type: "worktree", dot: "off", status: "idle" }, [
+      n("empty-wt", { type: "worktree", dot: "off", status: "idle" }),
+      n("done-wt", { type: "worktree", dot: "done", status: "idle" }, [
+        n("Done Agent", { dot: "done", status: "finished" }),
+      ]),
+      n("live-wt", { type: "worktree", dot: "running", status: "idle" }, [
+        n("Live Agent", { dot: "running", status: "running" }),
+      ]),
+    ]),
+  ];
+  assert.deepEqual(lineageRows(roots, false, "active").map((r) => r.prefix + r.node.label), [
+    "main", "├─ done-wt", "│  └─ Done Agent", "└─ live-wt", "   └─ Live Agent",
+  ]);
+  assert.deepEqual(lineageRows(roots, false, "live").map((r) => r.prefix + r.node.label), [
+    "main", "└─ live-wt", "   └─ Live Agent",
+  ]);
+  assert.deepEqual(lineageRows(roots, false, "all").map((r) => r.prefix + r.node.label), [
+    "main", "├─ empty-wt", "├─ done-wt", "│  └─ Done Agent", "└─ live-wt", "   └─ Live Agent",
+  ]);
+});

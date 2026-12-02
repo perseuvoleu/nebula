@@ -28,20 +28,42 @@ export interface LineageRow {
   depth: number;
 }
 
-/** Rows in display order with TUI connectors; archived agents (and whatever hangs only under them) drop unless shown. */
-export function lineageRows(roots: LineageNode[], showArchived = false): LineageRow[] {
+export type LineageFilter = "active" | "live" | "all";
+
+const isLiveAgent = (n: LineageNode) => n.type === "agent" && (n.dot === "running" || n.dot === "needs");
+const isActiveAgent = (n: LineageNode) => n.type === "agent" && n.dot !== "off";
+
+/** Prunes a lineage forest by archive flag and activity filter, keeping ancestors of any kept descendant. */
+export function filterLineage(roots: LineageNode[], filter: LineageFilter = "all", showArchived = false): LineageNode[] {
+  const keep = (ns: LineageNode[]): LineageNode[] => {
+    const out: LineageNode[] = [];
+    for (const n of ns) {
+      if (!showArchived && n.archived) continue;
+      const children = keep(n.children);
+      const selfMatches =
+        filter === "all" ? true :
+        filter === "live" ? isLiveAgent(n) :
+        isActiveAgent(n) || (showArchived && n.archived && n.type === "agent");
+      if (selfMatches || children.length > 0) out.push({ ...n, children });
+    }
+    return out;
+  };
+  return keep(roots);
+}
+
+/** Rows in display order with TUI connectors; archived agents and filtered-out empty branches drop. */
+export function lineageRows(roots: LineageNode[], showArchived = false, filter: LineageFilter = "all"): LineageRow[] {
   const rows: LineageRow[] = [];
-  const visible = (ns: LineageNode[]) => ns.filter((n) => showArchived || !n.archived);
+  const pruned = filterLineage(roots, filter, showArchived);
   const walk = (ns: LineageNode[], lead: string, depth: number) => {
-    const shown = visible(ns);
-    shown.forEach((node, i) => {
-      const last = i === shown.length - 1;
+    ns.forEach((node, i) => {
+      const last = i === ns.length - 1;
       const top = depth === 0;
       rows.push({ node, prefix: top ? "" : lead + (last ? "└─ " : "├─ "), inner: top ? "" : lead + (last ? "   " : "│  "), depth });
       walk(node.children, top ? "" : lead + (last ? "   " : "│  "), depth + 1);
     });
   };
-  walk(roots, "", 0);
+  walk(pruned, "", 0);
   return rows;
 }
 

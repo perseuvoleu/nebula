@@ -1,6 +1,6 @@
 import { useContext, useState } from "react";
 import { cn } from "@/lib/utils";
-import { type LineageNode, lineageRows } from "@/lib/lineage";
+import { type LineageFilter, type LineageNode, lineageRows } from "@/lib/lineage";
 import { type LineageSource, WorkspaceContext, openLineageNode, useLineage } from "@/lib/lineage-live";
 import { DOT_LABEL, statusLabel } from "@/lib/status";
 import { StatusDot } from "@/components/ui/status-dot";
@@ -9,7 +9,13 @@ import { StatusDot } from "@/components/ui/status-dot";
  * The Nebula TUI's tree: golden `│ ├─ └─` connectors, `(wt)` rows with their `from <base>` line, `@host` and `@project`
  * badges for whatever runs elsewhere, a status dot per row. Archived agents stay hidden until the toggle shows them.
  */
-export function LineageTree({ source, contextProject, onOpen, selected, title, empty = "Nimic de arătat încă.", className, hideWhenEmpty = false, grouped = false }: {
+const FILTERS: { id: LineageFilter; label: string; title: string }[] = [
+  { id: "active", label: "Active", title: "Doar worktree-uri/branch-uri cu sesiuni active sau recente" },
+  { id: "live", label: "Live", title: "Doar sesiuni care lucrează sau așteaptă răspuns acum" },
+  { id: "all", label: "All", title: "Toate worktree-urile și sesiunile" },
+];
+
+export function LineageTree({ source, contextProject, onOpen, selected, title, empty = "Nimic de arătat încă.", className, hideWhenEmpty = false, grouped = false, defaultFilter }: {
   source: LineageSource;
   /** Rows of another project get an `@project` badge; null (a universal chat) badges every row, undefined none. */
   contextProject?: string | null;
@@ -21,16 +27,19 @@ export function LineageTree({ source, contextProject, onOpen, selected, title, e
   hideWhenEmpty?: boolean;
   /** Heads each run of roots with its `project@host`, for a tree spanning several projects. */
   grouped?: boolean;
+  defaultFilter?: LineageFilter;
 }) {
   const workspace = useContext(WorkspaceContext);
   const [archived, setArchived] = useState(false);
+  const [filter, setFilter] = useState<LineageFilter>(defaultFilter ?? (hideWhenEmpty ? "all" : "active"));
   const { items, error } = useLineage(source, archived);
-  const rows = items ? lineageRows(items, archived) : [];
+  const allCount = items ? lineageRows(items, archived, "all").length : 0;
+  const rows = items ? lineageRows(items, archived, filter) : [];
   const open = onOpen ?? ((n: LineageNode) => openLineageNode(n, workspace));
   if (hideWhenEmpty && !archived && !rows.length) return null;
   return (
     <section aria-label={title ?? "Arbore"} className={cn("flex min-h-0 flex-col font-mono text-[11px] leading-[1.35]", className)}>
-      <div className="flex shrink-0 items-center gap-1.5 px-1.5 pt-1 pb-0.5 text-[9.5px] tracking-[0.06em] text-dim uppercase select-none">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-1.5 pt-1 pb-0.5 text-[9.5px] tracking-[0.06em] text-dim uppercase select-none">
         {title && <span className="font-semibold">{title}</span>}
         <span className="flex-1" />
         <label className="inline-flex cursor-pointer items-center gap-1 tracking-normal normal-case">
@@ -38,9 +47,32 @@ export function LineageTree({ source, contextProject, onOpen, selected, title, e
           arhivate
         </label>
       </div>
+      {!hideWhenEmpty && (
+        <div role="group" aria-label="Filtru arbore" className="flex shrink-0 items-center gap-1 px-1.5 pb-1 text-[10px] select-none">
+          {FILTERS.map((f) => (
+            <button key={f.id} type="button" title={f.title} aria-pressed={filter === f.id}
+              onClick={() => setFilter(f.id)}
+              className={cn("cursor-pointer rounded-xs border px-1.5 py-0.5 transition-colors",
+                filter === f.id
+                  ? "border-warn/60 bg-warn/15 text-foreground"
+                  : "border-edge bg-transparent text-dim hover:border-edge-hover hover:text-muted-foreground")}>
+              {f.label}
+            </button>
+          ))}
+        </div>
+      )}
       {error && <p role="alert" className="px-1.5 py-0.5 text-[10.5px] text-err">{error}</p>}
       {!items && !error && <p aria-busy className="px-1.5 py-0.5 text-dim">Se încarcă…</p>}
-      {items && !rows.length && <p className="px-1.5 py-0.5 text-dim">{empty}</p>}
+      {items && !rows.length && (
+        <div className="flex items-center gap-2 px-1.5 py-1 text-dim">
+          <span>{filter !== "all" && allCount > 0 ? "Nimic activ pe filtrul curent." : empty}</span>
+          {filter !== "all" && allCount > 0 && (
+            <button type="button" onClick={() => setFilter("all")} className="cursor-pointer text-primary underline hover:opacity-80">
+              All ({allCount})
+            </button>
+          )}
+        </div>
+      )}
       {rows.length > 0 && (
         <ul role="tree" className="min-h-0 overflow-y-auto pb-1">
           {rows.map(({ node, prefix, inner, depth }, i) => {
