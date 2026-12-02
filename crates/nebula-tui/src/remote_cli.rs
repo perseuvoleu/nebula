@@ -33,7 +33,9 @@ pub async fn run(host: String, op: RemoteOp) -> Result<()> {
         RemoteOp::Status => status(&host).await,
         RemoteOp::Sessions => {
             let snap = snapshot().await?;
-            print_sessions(&host, &snap, true).await
+            print_sessions(&host, &snap, true).await?;
+            print_host_sessions(&host, &snap);
+            Ok(())
         }
         RemoteOp::Watch => watch(&host).await,
         RemoteOp::Sync { force_env } => sync(&host, force_env).await,
@@ -143,7 +145,76 @@ async fn status(host: &str) -> Result<()> {
     }
     println!("skills: {}", skills_drift(host));
     print_sessions(host, &snap, false).await?;
+    print_host_sessions(host, &snap);
     Ok(())
+}
+
+/// The host daemon's own sessions — every project there, not only the ones
+/// mirrored here — so a host whose work lives in other projects does not
+/// read as idle.
+fn print_host_sessions(host: &str, snap: &Snapshot) {
+    let mirrored: std::collections::HashSet<String> = sessions_on(snap, host)
+        .iter()
+        .map(|(a, ..)| a.id.to_string())
+        .collect();
+    let out = match ssh(host, "nebula agent list --all", false) {
+        Ok(out) => out,
+        Err(e) => return println!("host daemon on {host}: unreachable — {e}"),
+    };
+    match host_own_sessions(&out, &mirrored) {
+        Ok(own) => {
+            for line in own {
+                println!("{line}");
+            }
+        }
+        Err(e) => println!("host daemon on {host}: unreadable agent list — {e}"),
+    }
+}
+
+/// Lines for the unarchived sessions in a host's `agent list --all` that
+/// are not mirrored here, after a header counting them and the archived.
+fn host_own_sessions(
+    json: &str,
+    mirrored: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(json.trim())?;
+    let field = |r: &serde_json::Value, k: &str| r[k].as_str().unwrap_or("").to_string();
+    let own: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| !mirrored.contains(r["id"].as_str().unwrap_or("")))
+        .collect();
+    let archived = own.iter().filter(|r| r["archived"] == true).count();
+    let mut live: Vec<&serde_json::Value> = own
+        .iter()
+        .copied()
+        .filter(|r| r["archived"] != true)
+        .collect();
+    live.sort_by_key(|r| (field(r, "project"), field(r, "worktree")));
+    let mut lines = vec![format!(
+        "host daemon's own sessions: {}{}",
+        live.len(),
+        if archived > 0 {
+            format!("  (+{archived} archived)")
+        } else {
+            String::new()
+        }
+    )];
+    for r in live {
+        let at = r["host"]
+            .as_str()
+            .map(|h| format!("@{h}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {:<12} {:<7} {:<28} {}{at}/{}{}",
+            field(r, "status"),
+            field(r, "kind"),
+            truncate(&field(r, "name"), 28),
+            field(r, "project"),
+            field(r, "worktree"),
+            if r["alive"] == false { "  (idle)" } else { "" }
+        ));
+    }
+    Ok(lines)
 }
 
 /// The host's nebula build and its daemon's. Only a binary whose version
@@ -569,6 +640,27 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_sessions_list_every_project_and_skip_mirrored_rows() {
+        let json = r#"[
+            {"id":"m1","name":"Mirrored","kind":"claude","status":"running","project":"nebula","worktree":"main","archived":false,"alive":true},
+            {"id":"v1","name":"CFR Verify A","kind":"claude","status":"running","project":"vela-hub-fork","worktree":"cfr-a","archived":false,"alive":true,"host":"laptop"},
+            {"id":"v2","name":"Done","kind":"codex","status":"finished","project":"uppo","worktree":"main","archived":false,"alive":false},
+            {"id":"old","name":"Old","kind":"claude","status":"finished","project":"uppo","worktree":"main","archived":true,"alive":false}
+        ]"#;
+        let mirrored = ["m1".to_string()].into_iter().collect();
+        let lines = super::host_own_sessions(json, &mirrored).unwrap();
+        assert_eq!(lines[0], "host daemon's own sessions: 2  (+1 archived)");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[1].contains("uppo/main") && lines[1].ends_with("(idle)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("running") && lines[2].contains("vela-hub-fork@laptop/cfr-a"),
+            "{lines:?}"
+        );
+    }
     use super::*;
 
     const FINDL_DIFFERS_3: &str = "warning: skills on findl differ from this machine (3 files); run scripts/sync-skills.sh findl";

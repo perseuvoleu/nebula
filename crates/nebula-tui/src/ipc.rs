@@ -2048,6 +2048,8 @@ pub async fn agent_list(
                 "code_mode_off": a.code_mode_off,
                 "spawned_by": a.spawned_by,
                 "session_id": a.session_id,
+                "alive": a.alive,
+                "host": project.host,
             }))
         })
         .collect();
