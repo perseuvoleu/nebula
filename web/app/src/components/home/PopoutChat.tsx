@@ -11,6 +11,16 @@ import { LineageTree } from "@/components/LineageTree";
 type Target = { kind: "new-universal" } | { kind: "new-project"; project: string } | { kind: "chat"; cardId: string };
 
 interface Live { cardId: string; session: string | null; host: string | undefined; title: string }
+interface HostItem { name: string; label: string; local: boolean; online: boolean }
+
+function useHosts(open: boolean) {
+  const [hosts, setHosts] = useState<HostItem[]>([]);
+  useEffect(() => {
+    if (!open) return;
+    v1<{ items: HostItem[] }>("GET", "hosts").then((r) => setHosts(r.items)).catch(() => undefined);
+  }, [open]);
+  return hosts;
+}
 
 const READ_MS = 2500;
 
@@ -81,7 +91,9 @@ export function PopoutChat({ open, onOpenChange, projectScope, onOpenHome }: {
   onOpenHome: (cardId: string) => void;
 }) {
   const { chats, refresh } = useUniversalChats(open);
+  const hosts = useHosts(open);
   const [target, setTarget] = useState<Target | null>(null);
+  const [host, setHost] = useState<string>("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,9 +132,10 @@ export function PopoutChat({ open, onOpenChange, projectScope, onOpenHome }: {
         if (!live?.session) throw new Error("Chatul nu are încă o sesiune pornită.");
         await v1("POST", `agents/${encodeURIComponent(live.session)}/send`, { host: live.host }, { text: prompt });
       } else {
+        const targetHost = host || (chosen.kind === "new-project" ? scope?.host : undefined);
         const res = chosen.kind === "new-project" && scope
-          ? await spawnAgent({ role: "orchestrator", project: scope.project, ...(scope.host ? { host: scope.host } : {}), prompt })
-          : await spawnAgent({ role: "home", project: null, prompt });
+          ? await spawnAgent({ role: "orchestrator", project: scope.project, ...(targetHost ? { host: targetHost } : {}), prompt })
+          : await spawnAgent({ role: "home", project: null, ...(targetHost ? { host: targetHost } : {}), prompt });
         refresh();
         setTarget({ kind: "chat", cardId: res.card.id });
       }
@@ -138,7 +151,7 @@ export function PopoutChat({ open, onOpenChange, projectScope, onOpenHome }: {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent showCloseButton={false} aria-describedby={undefined}
-        className="top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex h-[min(680px,82vh)] w-[min(680px,calc(100vw-2rem))] flex-col gap-0 overflow-hidden border-edge-hover bg-bg1 p-0 font-mono text-[11.5px] sm:max-w-none max-md:w-[calc(100vw-1rem)]">
+        className="flex h-[min(86dvh,860px)] w-[min(92vw,960px)] max-w-none sm:max-w-none flex-col gap-0 overflow-hidden border-edge-hover bg-bg1 p-0 font-mono text-[11.5px] max-md:h-[90dvh] max-md:w-[calc(100vw-1rem)]">
         <DialogTitle className="sr-only">Popout Chat</DialogTitle>
         <header className="flex shrink-0 items-center gap-2 border-b border-edge bg-bg0 px-3 py-1.5">
           <span className="text-primary">c</span>
@@ -156,6 +169,24 @@ export function PopoutChat({ open, onOpenChange, projectScope, onOpenHome }: {
               )}
             </select>
           </label>
+          {chosen.kind !== "chat" ? (
+            <label className="shrink-0">
+              <span className="sr-only">Mașină</span>
+              <select value={host} onChange={(e) => setHost(e.target.value)} aria-label="Mașină"
+                className="h-6 max-w-44 truncate rounded-xs border border-edge bg-bg1 px-1.5 text-[11px] text-remote outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <option value="">
+                  @{hosts.find((h) => h.local)?.name ?? "leaseweb"} (implicit)
+                </option>
+                {hosts.filter((h) => !h.local).map((h) => (
+                  <option key={h.name} value={h.name} disabled={!h.online}>
+                    @{h.name}{h.online ? "" : " (offline)"}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <span className="shrink-0 text-[10.5px] text-remote">@{live?.host ?? (hosts.find((h) => h.local)?.name ?? "leaseweb")}</span>
+          )}
           {cardId && (
             <button type="button" onClick={() => { onOpenChange(false); onOpenHome(cardId); }}
               className="inline-flex h-6 shrink-0 items-center gap-1 rounded-xs border border-primary/50 bg-primary/15 px-1.5 text-[10px] font-semibold text-primary outline-none hover:border-primary focus-visible:ring-2 focus-visible:ring-ring">
