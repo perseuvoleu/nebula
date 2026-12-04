@@ -15,6 +15,8 @@ export interface MultiviewFilter {
   needsMe?: boolean;
   /** False hides finished sessions that stand alone; a finished subtree stays as its summary node. */
   showFinished?: boolean;
+  /** Session ids both filters keep with their ancestors: the open chat and sessions started or answered on this page. */
+  keepIds?: ReadonlySet<string>;
 }
 
 export type SessionStatus = "needs" | "running" | "done" | "idle";
@@ -44,17 +46,19 @@ export function rollup(session: MultiviewSession): { running: number; done: numb
   }, { running: 0, done: 0, total: 0 });
 }
 
-function needsMe(sessions: MultiviewSession[]): MultiviewSession[] {
+function needsMe(sessions: MultiviewSession[], keep: ReadonlySet<string>): MultiviewSession[] {
   return sessions.flatMap(session => {
-    const children = needsMe(session.children);
+    const children = needsMe(session.children, keep);
     const status = sessionStatus(session.node);
-    return status === "needs" || status === "running" || children.length ? [{ ...session, children }] : [];
+    return status === "needs" || status === "running" || keep.has(session.node.id) || children.length ? [{ ...session, children }] : [];
   });
 }
 
 function focus(roots: MultiviewSession[], filter: MultiviewFilter): MultiviewSession[] {
-  if (filter.needsMe) return needsMe(roots);
-  if (filter.showFinished === false) return roots.filter(root => root.children.length || sessionStatus(root.node) !== "done");
+  const keep = filter.keepIds ?? new Set<string>();
+  if (filter.needsMe) return needsMe(roots, keep);
+  if (filter.showFinished === false)
+    return roots.filter(root => root.children.length || sessionStatus(root.node) !== "done" || keep.has(root.node.id));
   return roots;
 }
 

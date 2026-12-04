@@ -285,8 +285,8 @@ type Gesture =
       dx: number; dy: number; cx: number; cy: number; w: number | undefined; moved: boolean };
 
 /** Displays the selected projects in a grid of cells, one tree per cell, with focus filters and hand placement. */
-export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message, draft, onDraft, onOpenDraft, onDraftLanded, home }: {
-  projects: Map<string, MultiviewSession[]>; selected: string | undefined; home: string;
+export function MultiviewCanvas({ projects, selected, keepIds, onOpen, onDelete, message, draft, onDraft, onOpenDraft, onDraftLanded, home }: {
+  projects: Map<string, MultiviewSession[]>; selected: string | undefined; home: string; keepIds: ReadonlySet<string>;
   onOpen: TreeControls["onOpen"]; onDelete: TreeControls["onDelete"]; message: string | null;
   draft: Draft | null; onDraft: TreeControls["onDraft"]; onOpenDraft: () => void; onDraftLanded: (session: MultiviewSession) => void;
 }) {
@@ -349,7 +349,7 @@ export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message,
     if (g.kind === "move" && g.moved) setDropped(n => n + 1);
   };
 
-  const visible = visibleProjects(projects, { projects: projectFilter, hosts: hostFilter, needsMe, showFinished });
+  const visible = visibleProjects(projects, { projects: projectFilter, hosts: hostFilter, needsMe, showFinished, keepIds });
   if (draft && !visible.some(([name]) => name === draft.project) && projects.has(draft.project)) visible.push([draft.project, []]);
   const order = [...projects.keys()];
   const { cols, rows } = gridShape(visible.length);

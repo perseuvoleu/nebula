@@ -20,6 +20,10 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   const { items, error, refresh } = useLineage({ kind: "fleet", chat: true }, false);
   const [deleted, setDeleted] = useState(new Set<string>());
   const [spawned, setSpawned] = useState<Spawned[]>([]);
+  // Sessions started or answered on this page stay in the tree after their turn finishes, whatever the focus filters hide.
+  const [pinned, setPinned] = useState(new Set<string>());
+  const pin = (id: string) => setPinned(previous => previous.has(id) ? previous : new Set(previous).add(id));
+  const keepIds = useMemo(() => selection.session ? new Set(pinned).add(selection.session) : pinned, [pinned, selection.session]);
   const projects = useMemo(() => multiviewTree(mergeSpawned(items ?? [], spawned), deleted), [items, spawned, deleted]);
   const selected = findSelected(projects, selection);
   // A session found by id under another host or project moved there; the URL follows so a reload opens it too.
@@ -57,12 +61,13 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   const remove = async ({ node }: MultiviewSession) => {
     await v1("DELETE", `agents/${encodeURIComponent(node.id)}`, { host: node.host, project: node.project, exact: 1 });
     setDeleted(previous => new Set(previous).add(node.key));
+    setPinned(previous => { const next = new Set(previous); next.delete(node.id); return next; });
     if (node.key === selected?.node.key) close();
   };
   const context = selected ? [selected.worktree, selected.node.kind, selected.node.host].filter(Boolean).join(" · ") : "";
   const message = error ?? (!items ? "Loading sessions…" : !projects.size ? "No active sessions." : null);
   return <section className="mv" aria-label="Multiview">
-    <MultiviewCanvas projects={projects} selected={draft ? undefined : selected?.node.key} onOpen={open} onDelete={remove} message={message}
+    <MultiviewCanvas projects={projects} selected={draft ? undefined : selected?.node.key} keepIds={keepIds} onOpen={open} onDelete={remove} message={message}
       draft={draft} onDraft={startDraft} home={workspace.host} onOpenDraft={() => { if (selection.session) close(); }}
       onDraftLanded={session => { setDraft(null); open(session); }} />
     {(selection.session || draft) && <>
@@ -84,6 +89,7 @@ export function MultiviewPage({ selection, navigate, workspace }: {
         {draft && !selection.session ? <DraftChat key={draft.id} draft={draft} hosts={draftHosts} onDiscard={() => setDraft(null)}
           onChange={change => setDraft(current => current && current.id === draft.id && !current.sessionId ? { ...current, ...change } : current)}
           onStarted={(draftId, session, prompt) => {
+            pin(session.id);
             setSpawned(list => [...list.filter(s => s.node.id !== session.id), spawnedSession(draft, session, prompt)]);
             setDraft(current => landDraft(current, draftId, session.id));
             refresh();
@@ -97,9 +103,11 @@ export function MultiviewPage({ selection, navigate, workspace }: {
           <button className="mv-close" onClick={close} aria-label="Close conversation">×</button>
         </header>
         {selected && transport.kind === "gateway" && <p className="mv-sub">{context}</p>}
-        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} context={context} initialPrompt={fresh ? fresh.prompt : undefined} /> :
+        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} context={context} initialPrompt={fresh ? fresh.prompt : undefined}
+          onSent={() => pin(selected.node.id)} /> :
           controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
-            row={null} state={state} controller={controller} chrome={null} structuredOnly /> :
+            row={null} state={state} controller={controller} chrome={null} structuredOnly
+            onSent={() => { if (selected) pin(selected.node.id); }} /> :
           <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." : "Loading conversation…"}</p>}
         </>}
       </aside>

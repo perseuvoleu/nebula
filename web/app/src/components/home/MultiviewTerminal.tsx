@@ -11,7 +11,7 @@ const READ_MS = 2500;
 
 /** Shows readable chat for sessions served by the fleet screen and send endpoints. */
 /** `initialPrompt` is the first message of a session spawned here, shown until the screen shows a prompt of its own. */
-export function MultiviewTerminal({ node, context, initialPrompt }: { node: LineageNode; context: string; initialPrompt?: string }) {
+export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { node: LineageNode; context: string; initialPrompt?: string; onSent?: () => void }) {
   const [screen, setScreen] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -64,6 +64,7 @@ export function MultiviewTerminal({ node, context, initialPrompt }: { node: Line
     try {
       await v1("POST", `${path}/send`, scope, { text: message });
       setPending(items => items.map(item => item.id === id ? { ...item, state: "accepted" } : item));
+      onSent?.();
       setTick(n => n + 1);
     } catch (e) {
       setPending(items => items.filter(item => item.id !== id));

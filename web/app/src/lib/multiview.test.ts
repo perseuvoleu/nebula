@@ -83,6 +83,15 @@ test("finished standalone sessions hide unless asked for, and a finished subtree
   assert.deepEqual(shape(roots(items, { showFinished: true })), ["old", ["batch", ["a", "b"]], "live"]);
 });
 
+test("a session kept on this page stays visible after its turn finishes, with the ancestors that connect it", () => {
+  const items = [done("fresh"), done("old"), node("lead", { status: "idle", dot: "off", children: [done("answered")] })];
+  const keepIds = new Set(["fresh", "answered"]);
+  assert.deepEqual(shape(roots(items, { showFinished: false, keepIds })), ["fresh", ["lead", ["answered"]]]);
+  assert.deepEqual(shape(roots(items, { needsMe: true, keepIds })), ["fresh", ["lead", ["answered"]]]);
+  assert.deepEqual(shape(roots(items, { showFinished: false })), [["lead", ["answered"]]]);
+  assert.deepEqual(shape(roots(items, { needsMe: true })), []);
+});
+
 test("needs me keeps only waiting and running sessions with the ancestors that connect them", () => {
   const items = [
     node("lead", { status: "idle", dot: "off", children: [done("w1"), node("w2", { status: "idle", dot: "off", children: [node("w3", { status: "waiting", dot: "needs" })] })] }),
