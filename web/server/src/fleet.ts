@@ -1,3 +1,4 @@
+import { ANSI, CHROME, CHROME_CASED, FRAME, TOOL_CALL } from "../../shared/src/screen";
 import { existsSync } from "node:fs";
 import type { Actor, Node } from "@nebula/shared";
 import type { HostInfo } from "./term";
@@ -302,16 +303,10 @@ function agentRow(r: Record<string, unknown>, reporter: string, remote = false):
   return row;
 }
 
-const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
-const FRAME = /^[\s│┃|╭╮╰╯─━═┌┐└┘├┤-]*$/;
 const EDGES = /^[\s│┃╭╮╰╯─━┌┐└┘├┤]+|[\s│┃╭╮╰╯─━┌┐└┘├┤]+$/g;
 const BULLET = /^[●⏺•◆✻✶✳✢✽·*>❯›](?:\s+|$)/;
 /** The marks a user or assistant turn starts with, as opposed to spinners and other glyphs. */
 const TURN = /^[⏺•●❯›>]/;
-const TOOL_CALL = /^[A-Z][A-Za-z]*\(.*\)?$/;
-const CHROME = /^(tip:|⎿|⏵|\$|\[nebula\]|model:|directory:|warnings?:|weekly\b|>_)|for shortcuts|esc to interrupt|shift\+tab|accept edits|bypass permissions|auto-compact|context left|welcome to claude/i;
-/** Status words a TUI prints in capitals or at a line's start; case-sensitive so a sentence that uses them survives. */
-const CHROME_CASED = /^(?:-- )?(?:INSERT|NORMAL)(?: --)?$|^Context \S/;
 
 /**
  * The last `max` messages on an agent's screen: bullet-led paragraphs with their wrapped lines joined, without

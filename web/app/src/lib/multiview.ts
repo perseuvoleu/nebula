@@ -1,3 +1,4 @@
+import { ANSI, CHROME, CHROME_CASED, FRAME, TOOL_CALL } from "../../../shared/src/screen.ts";
 import { codeProject, type HomeLink, type LineageNode } from "./lineage.ts";
 
 export interface MultiviewSession {
@@ -193,7 +194,7 @@ export function chatTransport(node: Pick<LineageNode, "project" | "host">, works
   gateway?: { phase: string; capabilities: { send: boolean } | null } | null): ChatTransport {
   if (!workspace || (node.host !== workspace.host && node.host !== "local")) return { kind: "fleet" };
   const project = codeProject(node, workspace);
-  if (!project || gateway?.phase === "error" || gateway?.capabilities?.send === false) return { kind: "fleet" };
+  if (!project || gateway?.phase === "unsupported" || gateway?.phase === "error" || gateway?.capabilities?.send === false) return { kind: "fleet" };
   return { kind: "gateway", project };
 }
 
@@ -220,4 +221,56 @@ export function draftHost(roots: MultiviewSession[], hosts: ReadonlySet<string>,
 /** A spawn reply belongs to the draft that sent it; a newer or dismissed draft ignores it. */
 export function landDraft(current: Draft | null, draftId: string, sessionId: string): Draft | null {
   return current?.id === draftId ? { ...current, sessionId } : current;
+}
+
+type ScreenTurn = { role: "user" | "assistant"; text: string };
+
+/** Reads user prompts, assistant replies and Markdown continuations from a single retained provider screen. */
+export function screenTurns(screen: string, kind: string | undefined): ScreenTurn[] {
+  const turns: ScreenTurn[] = [];
+  let active: ScreenTurn | undefined;
+  let fence = "";
+  let awaitingReply = false;
+  for (const raw of screen.replace(ANSI, "").split("\n")) {
+    if (active && fence) {
+      const content = raw.replace(/^ {1,2}/, "").trimEnd();
+      active.text += "\n" + content;
+      const closing = content.trim();
+      if (closing.startsWith(fence) && [...closing].every(char => char === fence[0])) fence = "";
+      continue;
+    }
+    const line = raw.replace(/^\s*[│┃] ?(.*?)[│┃]\s*$/, "$1").trimEnd();
+    const text = line.trimStart();
+    const marker = text.match(/^([>›❯⏺●•✦])(?:\s+(.*)|$)/u);
+    const body = marker ? marker[2] ?? "" : text;
+    const footer = !marker && /^(?:gpt-\S+.*·|Context \d+%|\? for shortcuts)|·.*(?:context (?:left|\d+%)|for shortcuts)/i.test(text);
+    // Codex draws its editable suggestion with the same chevron as a submitted prompt.
+    if (kind === "codex" && footer && active?.role === "user") turns.pop();
+    if (kind === "antigravity" && (/^○ Thought\b|\(ctrl\+o to expand\)$/i.test(text) || (!text && active?.role === "user"))) {
+      awaitingReply = true;
+      active = undefined;
+      continue;
+    }
+    const providerChrome = kind === "codex" && /^(?:Explored$|Ran |└|─.*─$)/u.test(body)
+      || kind === "antigravity" && body === "Yes, I trust this folder";
+    if (footer || providerChrome || (text && FRAME.test(text)) || CHROME.test(body) || CHROME_CASED.test(body) ||
+      TOOL_CALL.test(body) || /^[┃✻✶✳✢✽]/u.test(body)) {
+      active = undefined;
+      awaitingReply = false;
+      continue;
+    }
+    if (marker) {
+      active = body ? { role: /[>›❯]/u.test(marker[1]) ? "user" : "assistant", text: body } : undefined;
+      if (active) turns.push(active);
+      awaitingReply = false;
+    } else if (awaitingReply && text) {
+      active = { role: "assistant", text };
+      turns.push(active);
+      awaitingReply = false;
+    } else if (active) {
+      active.text += "\n" + line.replace(/^ {1,2}/, "");
+    }
+    if (active) fence = body.match(/^(`{3,}|~{3,})/)?.[1] ?? "";
+  }
+  return turns.map(turn => ({ ...turn, text: turn.text.trimEnd() }));
 }

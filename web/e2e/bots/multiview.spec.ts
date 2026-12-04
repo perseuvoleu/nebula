@@ -122,16 +122,33 @@ test("Multiview fills its grid, filters by host and project, rotates real chat u
 
   await card(page, /Review pe laptop/).click();
   const pane = page.getByRole("complementary", { name: "Session conversation" });
-  await expect(pane.getByLabel("Session screen")).toContainText(CHAT[2]);
+  const userMessages = pane.getByRole("article", { name: "Your message" });
+  const answers = pane.getByRole("article", { name: "Agent reply" });
+  await expect(userMessages).toHaveText(CHAT[0]);
+  await expect(answers.last()).toHaveText(CHAT[2]);
+  const raw = pane.getByRole("button", { name: "Raw", exact: true });
+  await raw.click();
+  await expect(pane.getByLabel("Session screen")).toContainText("Bash(npm test)");
+  await raw.click();
   await expect(pane.getByRole("alert")).toHaveCount(0);
   const before = laptopSends().length;
   await pane.getByRole("textbox", { name: "Message" }).fill("Trimite și un rezumat");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/v1/agents/lap-1/send?*", async route => { await gate; await route.continue(); });
   await pane.getByRole("textbox", { name: "Message" }).press("Enter");
+  try {
+    await expect(userMessages.last()).toHaveText("Trimite și un rezumat");
+  } finally { release(); }
   await expect.poll(() => laptopSends().slice(before)).toEqual([{ name: "lap-1", text: "Trimite și un rezumat" }]);
   await expect(pane.getByRole("alert")).toHaveCount(0);
 
+  fs.writeFileSync(path.join(LAPTOP, "output.txt"), SCREEN + "\n> Trimite și un rezumat\n⏺ Rezumatul cerut.");
+  await expect(answers.last()).toHaveText("Rezumatul cerut.");
+  await expect(userMessages).toHaveText([CHAT[0], "Trimite și un rezumat"]);
+
   await card(page, /A doua sesiune Pi/).click();
-  await expect(pane).toContainText("A doua sesiune Pi lucrează la altceva");
+  await expect(pane.locator('[data-role="assistant"]').last()).toContainText("A doua sesiune Pi lucrează la altceva");
   await expect(pane).not.toContainText("Session is no longer in the fleet");
   const local = sends().length;
   const composer = pane.getByLabel("Mesaj către agent");

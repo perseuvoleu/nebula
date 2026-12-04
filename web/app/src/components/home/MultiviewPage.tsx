@@ -55,6 +55,7 @@ export function MultiviewPage({ selection, navigate, workspace }: {
     setDeleted(previous => new Set(previous).add(node.key));
     if (node.key === selected?.node.key) close();
   };
+  const context = selected ? [selected.worktree, selected.node.kind, selected.node.host].filter(Boolean).join(" · ") : "";
   const message = error ?? (!items ? "Loading sessions…" : !projects.size ? "No active sessions." : null);
   return <section className="mv" aria-label="Multiview">
     <MultiviewCanvas projects={projects} selected={draft ? undefined : selected?.node.key} onOpen={open} onDelete={remove} message={message}
@@ -87,10 +88,10 @@ export function MultiviewPage({ selection, navigate, workspace }: {
           {selected && <DeleteSession key={selected.node.key} className="mv-delete" text label={selected.node.label} onDelete={() => remove(selected)} />}
           <button className="mv-close" onClick={close} aria-label="Close conversation">×</button>
         </header>
-        {selected && <p className="mv-sub">{[selected.worktree, selected.node.kind, selected.node.host].filter(Boolean).join(" · ")}</p>}
-        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} /> :
+        {selected && transport.kind === "gateway" && <p className="mv-sub">{context}</p>}
+        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} context={context} /> :
           controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
-            row={null} state={state} controller={controller} chrome={null} /> :
+            row={null} state={state} controller={controller} chrome={null} structuredOnly /> :
           <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." : "Loading conversation…"}</p>}
         </>}
       </aside>

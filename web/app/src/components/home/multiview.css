@@ -166,3 +166,9 @@
 @media (prefers-reduced-motion: reduce) {
   .mv-edges [data-status="running"], .mv-card-wrap[data-status="running"] svg, .mv-ticker span { animation: none; }
 }
+.mv-turns { flex: 1; min-height: 0; overflow: auto; padding: 14px; color: var(--mv-text); font: 15px/1.55 system-ui, sans-serif; }
+.mv-turns article { width: fit-content; max-width: 100%; margin-bottom: 14px; overflow-wrap: anywhere; }
+.mv-turns [data-role="user"] {
+  margin-left: auto; max-width: 86%; padding: 8px 12px; white-space: pre-wrap;
+  border-radius: 12px 12px 3px 12px; background: var(--sel2); border: 1px solid var(--mv-edge);
+}

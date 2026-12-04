@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
 import {
-  chatTransport, draftHost, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
+  screenTurns, chatTransport, draftHost, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
   rollup, visibleProjects, type Draft, type MultiviewSession,
 } from "./multiview.ts";
 
@@ -132,6 +132,7 @@ test("a gateway-local session uses the conversation API until the gateway loses 
   assert.deepEqual(chatTransport(local, workspace, { phase: "loading", capabilities: null }), { kind: "gateway", project: "nebula" });
   assert.deepEqual(chatTransport(local, workspace, { phase: "error", capabilities: null }), { kind: "fleet" });
   assert.deepEqual(chatTransport(local, workspace, { phase: "unsupported", capabilities: { send: false } }), { kind: "fleet" });
+  assert.deepEqual(chatTransport(local, workspace, { phase: "unsupported", capabilities: { send: true } }), { kind: "fleet" });
   assert.deepEqual(chatTransport(node("l", { host: "leaseweb", project: "unknown" }), workspace), { kind: "fleet" });
   assert.deepEqual(chatTransport(local, null), { kind: "fleet" });
 });
@@ -172,4 +173,42 @@ test("a late spawn reply lands only on the draft that sent it", () => {
   assert.deepEqual(landDraft(first, "draft:1", "01S"), { ...first, sessionId: "01S" });
   assert.equal(landDraft(second, "draft:1", "01S"), second);
   assert.equal(landDraft(null, "draft:1", "01S"), null);
+});
+
+test("Claude turns retain Markdown and omit tool output and the empty composer", () => {
+  const screen = ["❯ Show the code", "⏺ Read(main.ts)", "  ⎿  Read 12 lines",
+    "\x1b[32m⏺ Use `run()`:\x1b[0m", "  ```ts", "  if (ok) {", "    run();", "  }", "  ```", "╭─────╮", "│ >   │", "╰─────╯",
+    "  ⏵⏵ accept edits on (shift+tab to cycle)", "Tip: Try /memory"].join("\n");
+  assert.deepEqual(screenTurns(screen, "claude"), [
+    { role: "user", text: "Show the code" },
+    { role: "assistant", text: "Use `run()`:\n```ts\nif (ok) {\n  run();\n}\n```" },
+  ]);
+});
+
+test("Codex keeps the conversation above its prompt suggestion and context meter", () => {
+  const screen = ["│ >_ OpenAI Codex │", "› Explain the change", "• Explored", "  └ Read router.ts", "─ Worked for 15s ─────────", "• It preserves `next`.",
+    "", "› Summarize recent commits", "", "  gpt-5-codex · 61% context left · ~/code", "-- INSERT --"].join("\n");
+  assert.deepEqual(screenTurns(screen, "codex"), [
+    { role: "user", text: "Explain the change" }, { role: "assistant", text: "It preserves `next`." },
+  ]);
+});
+
+test("Antigravity separates unmarked replies from thought, command and promotion rows", () => {
+  const screen = ["Antigravity CLI", "────────", "> Ready?", "", "○ Thought for 3.8s (Checking.)",
+    "● Ran (nebula status) (ctrl+o to expand)", "", "  Yes.", "", " ┃ Introducing Gemini 4 Neon",
+    " ┃ esc to dismiss", "────────", "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "────────", "? for shortcuts"].join("\n");
+  assert.deepEqual(screenTurns(screen, "antigravity"), [
+    { role: "user", text: "Ready?" }, { role: "assistant", text: "Yes." },
+  ]);
+});
+
+test("an Antigravity trust screen has no conversation yet", () => {
+  const screen = ["Do you trust the contents of this project?", "> Yes, I trust this folder", "  No, exit",
+    "  ↑/↓ Navigate · enter Confirm", "auto · Gemini 4 Neon · medium"].join("\n");
+  assert.deepEqual(screenTurns(screen, "antigravity"), []);
+});
+
+test("a fresh Codex suggestion above the shortcut hint stays out of chat", () => {
+  assert.deepEqual(screenTurns("› Ask Codex to do anything\n\n  ? for shortcuts", "codex"), []);
 });

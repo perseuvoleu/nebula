@@ -241,12 +241,14 @@ type Chrome = {
   onSelect: (row: SessionRow) => void;
 };
 
-export function ConversationView({ project, row, state, controller, chrome, onSwitchProvider, deliver }: {
+export function ConversationView({ project, row, state, controller, chrome, onSwitchProvider, deliver, structuredOnly = false }: {
   project: string;
   row: SessionRow | null;
   state: ConversationState;
   controller: ConversationController;
   chrome: Chrome | null;
+  /** Keep Multiview on structured messages while its caller handles screen-only sessions. */
+  structuredOnly?: boolean;
   onSwitchProvider?: (kind: string, model: string, effort: string) => Promise<void>;
   deliver?: (text: string) => Promise<unknown>;
 }) {
@@ -257,7 +259,7 @@ export function ConversationView({ project, row, state, controller, chrome, onSw
   const [terminal, setTerminal] = useState(false);
   const structured = state.phase === "ready";
   const failed = state.phase === "error" || state.phase === "archived";
-  const showTerminal = terminal || state.phase === "unsupported";
+  const showTerminal = !structuredOnly && (terminal || state.phase === "unsupported");
   const sending = state.attempts.some((a) => a.state === "sending");
 
   const onDraft = (value: string) => { setDraftState(value); setDraft(key, value); };
@@ -308,7 +310,7 @@ export function ConversationView({ project, row, state, controller, chrome, onSw
             <ExternalLinkIcon aria-hidden className="size-5" />
           </Button>
         )}
-        {state.capabilities?.structured && (
+        {!structuredOnly && state.capabilities?.structured && (
           <Button type="button" variant={terminal ? "secondary" : "ghost"} size="icon-lg" aria-pressed={terminal}
             aria-label={terminal ? "Arată conversația" : "Arată terminalul"} onClick={() => setTerminal((v) => !v)} className="size-11">
             <TerminalIcon aria-hidden className="size-5" />
@@ -361,7 +363,7 @@ export function ConversationView({ project, row, state, controller, chrome, onSw
             {state.attempts.map((attempt) => (
               <PendingAttempt key={attempt.id} attempt={attempt} onDismiss={() => controller.dismissAttempt(attempt.id)} onRetry={() => retry(attempt)} />
             ))}
-            {session?.status === "running" && <LivePreview project={project} session={sessionId} />}
+            {!structuredOnly && session?.status === "running" && <LivePreview project={project} session={sessionId} />}
           </ConversationContent>
           <JumpToLatest generation={state.generation} />
         </Conversation>
