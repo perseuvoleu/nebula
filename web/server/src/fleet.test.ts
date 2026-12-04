@@ -24,16 +24,26 @@ const tree = (over: Partial<WorktreeRow> & { branch: string }): Record<string, u
   id: `wt-${over.branch}`, path: `/p/${over.branch}`, project: "nebula", is_main: over.branch === "main", created_from: null, sessions: [], ...over,
 });
 
-let local: { agents: Record<string, unknown>[]; trees: Record<string, unknown>[] };
-let remote: { agents: Record<string, unknown>[]; trees: Record<string, unknown>[] };
+type Side = { agents: Record<string, unknown>[]; trees: Record<string, unknown>[]; treesFail?: boolean };
+let local: Side;
+let remote: Side;
 let calls: { host: string; args: string[] }[];
 let fleet: Fleet;
+/** Checkout paths this machine (leaseweb) lacks; a relay lists them all the same. */
+let missing: Set<string>;
+const makeFleet = (chatTtlMs?: number) => new Fleet(async () => HOSTS, async (args) => reply("leaseweb", args, local), async (host, args) => {
+  if (host === "laptop") throw new HostOffline("laptop");
+  return reply(host, args, remote);
+}, 0, { pathExists: (p) => !missing.has(p), chatTtlMs });
 
 const reply = (host: string, args: string[], side: typeof local) => {
   calls.push({ host, args });
   const [verb, sub] = args;
   if (verb === "agent" && sub === "list") return JSON.stringify(side.agents);
-  if (verb === "worktree" && sub === "list") return JSON.stringify(side.trees);
+  if (verb === "worktree" && sub === "list") {
+    if (side.treesFail) throw new NebulaError("worktree list failed", 1);
+    return JSON.stringify(side.trees);
+  }
   if (verb === "agent" && sub === "show") return JSON.stringify(side.agents.find((a) => a.id === args.at(-1)));
   const gone = side.agents.find((a) => a.id === args.at(-1) && a.gone);
   if (verb === "agent" && (sub === "read" || sub === "send") && gone) throw new NebulaError(`no agent named "${gone.id}" in ${gone.project}`, 1);
@@ -50,6 +60,7 @@ const reply = (host: string, args: string[], side: typeof local) => {
 
 beforeEach(() => {
   calls = [];
+  missing = new Set();
   local = {
     agents: [agent({ id: "01A", name: "lead" }), agent({ id: "01B", name: "worker", worktree: "feat-x", spawned_by: "01A" }),
       agent({ id: "01OLD", name: "old", archived: true, status: "finished" })],
@@ -59,10 +70,7 @@ beforeEach(() => {
     agents: [agent({ id: "01R", name: "remote one", project: "vela", status: "needs_feedback" }), agent({ id: "01A", name: "lead" })],
     trees: [tree({ branch: "main", project: "vela", id: "wt-vela" })],
   };
-  fleet = new Fleet(async () => HOSTS, async (args) => reply("leaseweb", args, local), async (host, args) => {
-    if (host === "laptop") throw new HostOffline("laptop");
-    return reply(host, args, remote);
-  }, 0);
+  fleet = makeFleet();
 });
 
 const app = (store = new Store(openDb(":memory:"))) => ({ store, app: createApp(store, storage, { fleet }) });
@@ -153,6 +161,44 @@ describe("agent control", () => {
     expect(rows.find((r) => r.id === "01A")!.host).toBe("leaseweb");
   });
 
+  test("a relay host's mirrored checkout gives way to the peer that holds it, though the relay lists the same path and id", async () => {
+    local.agents.push(agent({ id: "01M", name: "mac lead", path: "/Users/me/nebula" }));
+    local.trees.push(tree({ branch: "main", id: "wt-mac", path: "/Users/me/nebula" }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead", path: "/Users/me/nebula" }));
+    remote.trees.push(tree({ branch: "main", id: "wt-mac", path: "/Users/me/nebula" }));
+    missing.add("/Users/me/nebula");
+    const { app: a } = app();
+    expect((await get(a, "/agents")).body.items.filter((r: AgentRow) => r.id === "01M").map((r: AgentRow) => r.host)).toEqual(["findl"]);
+    expect((await get(a, "/worktrees")).body.items.filter((w: WorktreeRow) => w.id === "wt-mac").map((w: WorktreeRow) => w.host)).toEqual(["findl"]);
+    expect((await get(a, "/agents/01M/read")).body).toMatchObject({ host: "findl", output: "screen of 01M" });
+  });
+
+  test("a session whose path this machine lacks belongs to the peer that lists it, even when no checkout names the path", async () => {
+    local.agents.push(agent({ id: "01M", name: "mac lead", path: "/Users/me/elsewhere" }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead", path: "/Users/me/elsewhere" }));
+    missing.add("/Users/me/elsewhere");
+    const { app: a } = app();
+    expect((await get(a, "/agents")).body.items.filter((r: AgentRow) => r.id === "01M").map((r: AgentRow) => r.host)).toEqual(["findl"]);
+  });
+
+  test("this machine with an unknown checkout list never outranks a peer whose checkout holds the session's path", async () => {
+    local.treesFail = true;
+    local.agents.push(agent({ id: "01M", name: "mac lead", path: "/srv/shared" }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead", path: "/srv/shared" }));
+    remote.trees.push(tree({ branch: "main", id: "wt-shared", path: "/srv/shared" }));
+    const { app: a } = app();
+    expect((await get(a, "/agents")).body.items.filter((r: AgentRow) => r.id === "01M").map((r: AgentRow) => r.host)).toEqual(["findl"]);
+  });
+
+  test("a retry after a stale host runs on the refreshed owner's host and project", async () => {
+    local.agents.push(agent({ id: "01M", name: "mac lead", project: "nebula", gone: true }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead", project: "vela" }));
+    const { app: a } = app();
+    expect((await get(a, "/agents/01M/read?host=leaseweb&project=nebula")).body).toMatchObject({ host: "findl", project: "vela" });
+    expect(calls.filter((c) => c.args[1] === "read").map((c) => `${c.host} ${c.args.join(" ")}`)).toEqual([
+      "leaseweb agent read --project nebula -- 01M", "findl agent read --project vela -- 01M"]);
+  });
+
   test("a host that no longer knows the session hands read and send to the host that still lists it", async () => {
     local.agents.push(agent({ id: "01M", name: "mac lead", gone: true }));
     remote.agents.push(agent({ id: "01M", name: "mac lead" }));
@@ -167,6 +213,14 @@ describe("agent control", () => {
     const { app: a } = app();
     expect((await get(a, "/agents/01R/read?host=leaseweb&project=vela")).body).toMatchObject({ host: "findl", output: "screen of 01R" });
     expect((await get(a, "/agents/remote%20one/read?host=leaseweb")).status).toBe(404);
+  });
+
+  test("approve, archive and delete under a stale host are 404 and leave the session alone on its owner", async () => {
+    const { app: a } = app();
+    expect((await post(a, "/agents/01R/approve?host=leaseweb")).status).toBe(404);
+    expect((await post(a, "/agents/01R/archive?host=leaseweb")).status).toBe(404);
+    expect((await a.request("/api/v1/agents/01R?host=leaseweb&exact=1", { method: "DELETE" })).status).toBe(404);
+    expect(calls.filter((c) => ["key", "archive", "delete-id"].includes(c.args[1]!))).toEqual([]);
   });
 
   test("a card delete needs the exact id, never a name", async () => {
@@ -292,6 +346,27 @@ describe("chat preview", () => {
     expect(chatLines("────\n$ \n")).toEqual([]);
   });
 
+  test("a marked turn keeps a one-word reply", () => {
+    expect(chatLines(["❯ Merge?", "", "⏺ OK", "", "› Gata?", "", "• Da"].join("\n"), 4)).toEqual(["Merge?", "OK", "Gata?", "Da"]);
+  });
+
+  test("a Codex or Claude screen of only chrome has no chat", () => {
+    const screen = [
+      "╭──────────────────────────────────────╮",
+      "│ >_ OpenAI Codex (v0.46.0)            │",
+      "│ model:     gpt-5-codex high          │",
+      "│ directory: ~/Projects/nebula         │",
+      "╰──────────────────────────────────────╯",
+      "  Tip: Start a fresh idea with /new",
+      "  warnings: 2 MCP servers failed to start",
+      "  Context 61% left · ? for shortcuts",
+      "  Weekly limit: 40% used",
+      "-- INSERT --",
+      "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+    ].join("\n");
+    expect(chatLines(screen)).toEqual([]);
+  });
+
   test("lineage with chat=1 fills each orchestrator's chat from its screen without waiting for the read", async () => {
     const { app: a } = app();
     const lead = async () => ((await get(a, "/lineage?chat=1")).body.items as LineageNode[])[0]!.children[0]! as LineageNode & { chat?: string[] };
@@ -301,6 +376,33 @@ describe("chat preview", () => {
     expect(warm.chat).toEqual(["screen of 01A"]);
     expect((warm.children[0] as { chat?: string[] }).chat).toBeUndefined();
     expect(((await get(a, "/lineage")).body.items[0].children[0]).chat).toBeUndefined();
+  });
+
+  test("every one of 16 orchestrators gets its chat across consecutive polls", async () => {
+    const ids = Array.from({ length: 16 }, (_, i) => `01L${String(i).padStart(2, "0")}`);
+    local.agents = ids.map((id) => agent({ id }));
+    fleet = makeFleet(0);
+    const { app: a } = app();
+    const chatted = async () => {
+      const items: LineageNode[] = (await get(a, "/lineage?chat=1")).body.items;
+      return items.flatMap((n) => n.children).filter((n) => n.id.startsWith("01L") && n.chat?.length).map((n) => n.id);
+    };
+    for (let poll = 0; poll < 5; poll++) { await chatted(); await Bun.sleep(5); }
+    expect((await chatted()).sort()).toEqual(ids);
+  });
+
+  test("a failed preview read keeps the last good chat", async () => {
+    fleet = makeFleet(0);
+    const { app: a } = app();
+    const lead = async () => ((await get(a, "/lineage?chat=1")).body.items as LineageNode[])[0]!.children[0]!;
+    await lead();
+    await Bun.sleep(5);
+    expect((await lead()).chat).toEqual(["screen of 01A"]);
+    local.agents[0]!.gone = true;
+    await Bun.sleep(5);
+    await lead();
+    await Bun.sleep(5);
+    expect((await lead()).chat).toEqual(["screen of 01A"]);
   });
 });
 

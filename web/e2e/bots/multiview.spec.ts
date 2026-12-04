@@ -28,6 +28,12 @@ const SCREEN = [
 const laptopSends = () => fs.existsSync(path.join(LAPTOP, "sends.log"))
   ? fs.readFileSync(path.join(LAPTOP, "sends.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>) : [];
 
+/** Three more projects with one orchestrator each, so the five fill a 3×2 grid and leave its sixth slot empty. */
+function seedMoreProjects() {
+  writeAgents([...readAgents(), ...["gamma", "delta", "epsilon"].map((project) => ({ id: `${project}-1`, name: `Lead ${project}`, kind: "claude",
+    status: "running", project, worktree: "main", path: `/srv/${project}`, archived: false, session_id: null }))]);
+}
+
 test.beforeEach(() => {
   fs.writeFileSync(path.join(LAPTOP, "worktrees.json"), JSON.stringify([
     { id: "wt-lap", path: "/Users/e2e/alpha", branch: "main", is_main: true, project: "alpha", pinned: false, created_from: null }]));
@@ -55,6 +61,7 @@ const ticker = (page: Page, name: RegExp) => page.locator(".mv-node", { has: car
 
 test("Multiview fills its grid, filters by host and project, rotates real chat under orchestrators and opens local and remote chats", async ({ page }) => {
   mirrorLaptopSessionHere();
+  seedMoreProjects();
   const failed = serverErrors(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   await login(page, "/multiview");
@@ -63,13 +70,29 @@ test("Multiview fills its grid, filters by host and project, rotates real chat u
   const grid = page.locator(".mv-grid");
   await expect(card(page, /Review pe laptop/)).toBeVisible();
   await expect(card(page, /Beta migration/)).toBeVisible();
+  await expect(card(page, /Lead epsilon/)).toBeVisible();
+  await expect(grid.locator(".mv-cell")).toHaveCount(5);
   const paint = await grid.evaluate((el) => {
     const box = el.getBoundingClientRect();
     const cells = Array.from(el.querySelectorAll(".mv-cell")).map((c) => ({ bg: getComputedStyle(c).backgroundColor, area: c.getBoundingClientRect().width * c.getBoundingClientRect().height }));
-    return { grid: getComputedStyle(el).backgroundColor, cells: cells.map((c) => c.bg), covered: cells.reduce((s, c) => s + c.area, 0) / (box.width * box.height) };
+    const probe = document.createElement("i");
+    probe.style.color = "var(--mv-edge)";
+    el.append(probe);
+    const edge = getComputedStyle(probe).color;
+    probe.remove();
+    return { grid: getComputedStyle(el).backgroundColor, edge, cells: cells.map((c) => c.bg), covered: cells.reduce((s, c) => s + c.area, 0) / (box.width * box.height) };
+  });
+  // Polled because a running view transition answers hit tests with the document root.
+  const emptySlot = () => grid.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.left + box.width * 5 / 6, box.top + box.height * 3 / 4)!;
+    return { isGrid: hit === el, bg: getComputedStyle(hit).backgroundColor };
   });
   expect(new Set(paint.cells)).toEqual(new Set([paint.grid]));
-  expect(paint.covered).toBeGreaterThan(0.97);
+  expect(paint.covered).toBeGreaterThan(5 / 6 - 0.02);
+  expect(paint.covered).toBeLessThan(5 / 6 + 0.02);
+  await expect.poll(emptySlot).toEqual({ isGrid: true, bg: paint.grid });
+  expect(paint.grid).not.toBe(paint.edge);
 
   await expect(card(page, /Review pe laptop/).locator(".mv-host")).toHaveText("laptop");
   await expect(card(page, /A doua sesiune Pi/).locator(".mv-host")).not.toHaveText("laptop");

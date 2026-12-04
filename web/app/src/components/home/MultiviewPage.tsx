@@ -4,7 +4,7 @@ import type { Workspace } from "@/lib/board";
 import { useConversation } from "@/lib/conversation";
 import { useLineage } from "@/lib/lineage-live";
 import { v1 } from "@/lib/v2-api";
-import { chatTransport, fleetHosts, landDraft, multiviewTree, type ChatTransport, type Draft, type MultiviewSession } from "@/lib/multiview";
+import { chatTransport, findSelected, fleetHosts, landDraft, multiviewTree, type ChatTransport, type Draft, type MultiviewSession } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 import type { Selection } from "@/lib/route";
 import { DeleteSession, MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
@@ -12,23 +12,19 @@ import { MultiviewTerminal } from "./MultiviewTerminal";
 import { DraftChat } from "./MultiviewDraft";
 import "./multiview.css";
 
-function findSession(roots: Iterable<MultiviewSession>, selection: Selection): MultiviewSession | undefined {
-  for (const root of roots) {
-    const { node } = root;
-    if (node.id === selection.session && node.host === selection.host && node.project === selection.project) return root;
-    const match = findSession(root.children, selection);
-    if (match) return match;
-  }
-}
-
 /** Displays fleet lineage alongside the conversation selected in the Multiview URL. */
 export function MultiviewPage({ selection, navigate, workspace }: {
-  selection: Selection; navigate: (next: Selection) => void; workspace: Workspace;
+  selection: Selection; navigate: (next: Selection, replace?: boolean) => void; workspace: Workspace;
 }) {
   const { items, error } = useLineage({ kind: "fleet", chat: true }, false);
   const [deleted, setDeleted] = useState(new Set<string>());
   const projects = useMemo(() => multiviewTree(items ?? [], deleted), [items, deleted]);
-  const selected = selection.session ? findSession(Array.from(projects.values()).flat(), selection) : undefined;
+  const selected = findSelected(projects, selection);
+  // A session found by id under another host or project moved there; the URL follows so a reload opens it too.
+  useEffect(() => {
+    if (selected && (selected.node.host !== selection.host || selected.node.project !== selection.project))
+      navigate({ ...selection, host: selected.node.host, project: selected.node.project }, true);
+  }, [selected?.node.key, selection.host, selection.project]);
   const [gatewayLost, setGatewayLost] = useState(new Set<string>());
   const fleet: ChatTransport = { kind: "fleet" };
   const first = selected && !gatewayLost.has(selected.node.key) ? chatTransport(selected.node, workspace) : fleet;

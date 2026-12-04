@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
 import {
-  chatTransport, draftHost, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
+  chatTransport, draftHost, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
   rollup, visibleProjects, type Draft, type MultiviewSession,
 } from "./multiview.ts";
 
@@ -155,6 +155,15 @@ test("a project-label draft targets the filtered host, else the shown orchestrat
   assert.equal(draftHost([], new Set(["zeta"]), "leaseweb"), "zeta");
   assert.equal(draftHost(roots, new Set(), "leaseweb"), "findl");
   assert.equal(draftHost([], new Set(), "leaseweb"), "leaseweb");
+});
+
+test("an open session stays selected when a later poll moves it to its real host", () => {
+  const tree = multiviewTree([node("lead", { host: "findl", children: [node("w", { host: "findl" })] }), node("lead", { host: "laptop", project: "tools" })]);
+  const pick = (sel: { session: string; host: string; project: string }) => { const s = findSelected(tree, sel); return s && s.node.host + "/" + s.node.project; };
+  assert.equal(pick({ session: "lead", host: "laptop", project: "tools" }), "laptop/tools");
+  assert.equal(pick({ session: "lead", host: "leaseweb", project: "nebula" }), "findl/nebula");
+  assert.equal(pick({ session: "w", host: "leaseweb", project: "other" }), "findl/nebula");
+  assert.equal(pick({ session: "gone", host: "findl", project: "nebula" }), undefined);
 });
 
 test("a late spawn reply lands only on the draft that sent it", () => {

@@ -95,6 +95,20 @@ export function sessionById(projects: Map<string, MultiviewSession[]>, id: strin
   return find([...projects.values()].flat());
 }
 
+/**
+ * The session the Multiview URL opens: its exact id, host and project, else the same id once a later poll moved it to
+ * its real host, first within the URL's project and then across the fleet.
+ */
+export function findSelected(projects: Map<string, MultiviewSession[]>, selection: { session?: string | null; host?: string | null; project?: string | null }): MultiviewSession | undefined {
+  if (!selection.session) return undefined;
+  const all: MultiviewSession[] = [];
+  const walk = (sessions: MultiviewSession[]) => { for (const s of sessions) { all.push(s); walk(s.children); } };
+  walk([...projects.values()].flat());
+  const same = all.filter(s => s.node.id === selection.session);
+  return same.find(s => s.node.host === selection.host && s.node.project === selection.project)
+    ?? same.find(s => s.node.project === selection.project) ?? same[0];
+}
+
 /** Every host with a root session, sorted; a worker always shares its lead's host. */
 export function fleetHosts(projects: Map<string, MultiviewSession[]>): string[] {
   return [...new Set([...projects.values()].flat().map(root => root.node.host))].sort();

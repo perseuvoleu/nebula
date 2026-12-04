@@ -445,15 +445,16 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const items = buildLineage(worktrees, agents, links());
     if (["1", "true"].includes(c.req.query("chat") ?? "")) {
       const rows = new Map(agents.map((a) => [a.id, a]));
-      const fill = (nodes: LineageNode[], underAgent: boolean) => {
+      const leads: LineageNode[] = [];
+      const collect = (nodes: LineageNode[], underAgent: boolean) => {
         for (const n of nodes) {
-          const row = n.type === "agent" && !underAgent && !n.archived ? rows.get(n.id) : undefined;
-          const chat = row && fleet.chat(row);
-          if (chat) n.chat = chat;
-          fill(n.children, n.type === "agent");
+          if (n.type === "agent" && !underAgent && !n.archived && rows.has(n.id)) leads.push(n);
+          collect(n.children, n.type === "agent");
         }
       };
-      fill(items, false);
+      collect(items, false);
+      const chats = fleet.chatPreviews(leads.map((n) => rows.get(n.id)!));
+      for (const n of leads) { const chat = chats.get(n.id); if (chat) n.chat = chat; }
     }
     return c.json({ items, hosts });
   };
@@ -504,13 +505,13 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return c.json({ card_id: k.id, items });
   });
 
-  const agentRef = async (c: Context) => {
+  const agentRef = async (c: Context, opts: { fallbackById?: boolean } = {}) => {
     const f = fleetFilter(c);
     const ref = c.req.param("ref") ?? "";
     const a = await fleet.resolve(ref, { project: f.project, host: f.host });
     if (a) return a;
-    // A page polled before the session's host was known names a stale host; an exact id still finds the session.
-    const moved = f.host ? (await fleet.snapshot({ project: f.project, archived: true })).agents.find((x) => x.id === ref) : undefined;
+    // A page polled before the session's host was known names a stale host; for reading and replying, an exact id still finds the session.
+    const moved = opts.fallbackById && f.host ? (await fleet.snapshot({ project: f.project, archived: true })).agents.find((x) => x.id === ref) : undefined;
     if (!moved) throw notFound("agent");
     return moved;
   };
@@ -537,12 +538,12 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   api.get("/agents/:ref/read", async (c) => {
     const lines = c.req.query("lines");
     if (lines && !/^\d{1,5}$/.test(lines)) return c.json({ error: "lines must be a number" }, 400);
-    const { agent: a, output } = await fleet.read(await agentRef(c), lines ? Number(lines) : undefined);
+    const { agent: a, output } = await fleet.read(await agentRef(c, { fallbackById: true }), lines ? Number(lines) : undefined);
     return c.json({ id: a.id, host: a.host, project: a.project, output });
   });
   api.post("/agents/:ref/send", async (c) => {
     const input = await body(c, S.SessionSend);
-    const { agent: a, output } = await fleet.send(await agentRef(c), input.text);
+    const { agent: a, output } = await fleet.send(await agentRef(c, { fallbackById: true }), input.text);
     return c.json({ ok: true, id: a.id, host: a.host, output });
   });
   api.post("/agents/:ref/approve", async (c) => {

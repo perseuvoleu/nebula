@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { Actor, Node } from "@nebula/shared";
 import type { HostInfo } from "./term";
 import { HostOffline, type RemoteRun } from "./hosts";
@@ -49,17 +50,29 @@ const baseBranch = (from: string | null | undefined) => from?.replace(/^refs\/he
 
 export class AmbiguousAgent extends Error {}
 
-const CHAT_TTL_MS = 20_000;
 const CHAT_READS = 4;
+const CHAT_KEEP = 500;
 const unknownAgent = (e: unknown) => /no agent named/.test((e as Error)?.message ?? "");
+
+export interface FleetOptions {
+  /** Whether a checkout path exists on this machine; a relay host also lists the checkouts it mirrors. */
+  pathExists?: (path: string) => boolean;
+  chatTtlMs?: number;
+}
 
 /** Every host's daemon read through one interface: this machine runs `nebula` directly, the others over ssh. */
 export class Fleet {
   private cache = new Map<string, { at: number; value: Promise<HostListing> }>();
-  private chats = new Map<string, { at: number; lines?: string[] }>();
+  /** `at` is when the last read finished, 0 before the first. */
+  private chats = new Map<string, { at: number; lines?: string[]; reading?: boolean }>();
   private reading = 0;
+  private pathExists: (path: string) => boolean;
+  private chatTtlMs: number;
 
-  constructor(private hosts: () => Promise<HostInfo[]>, private local: LocalRun, private remote: RemoteRun, private ttlMs = 4000) {}
+  constructor(private hosts: () => Promise<HostInfo[]>, private local: LocalRun, private remote: RemoteRun, private ttlMs = 4000, opts: FleetOptions = {}) {
+    this.pathExists = opts.pathExists ?? existsSync;
+    this.chatTtlMs = opts.chatTtlMs ?? 20_000;
+  }
 
   async localName(): Promise<string> {
     return (await this.hosts()).find((h) => h.local)?.name ?? "local";
@@ -92,34 +105,37 @@ export class Fleet {
 
   /**
    * Every host is read even under a host filter, because a relay can list a session its owner is too far away to list.
-   * One row per id: the owner's own report beats a mirror, and this machine's report beats a peer's.
+   * One row per id: the owner's own report beats a mirror, and this machine's report beats a peer's. This machine's
+   * report of a checkout path it lacks is a mirror.
    */
   async snapshot(f: Filter = {}): Promise<Snapshot> {
     const all = await this.hosts();
     const wanted = f.host ? await this.hostName(f.host) : null;
     const listings = await Promise.all(all.map((h) => this.listing(h)));
     const known = (host: string) => all.find((h) => h.name === host || h.ssh === host)?.name;
+    const mirrored = (l: HostListing, path?: string) => l.host.local && !!path && !this.pathExists(path);
     const checkouts = new Map<string, string[]>();
-    for (const l of listings) for (const w of l.worktrees) if (w.path) checkouts.set(w.path, [...(checkouts.get(w.path) ?? []), l.host.name]);
+    for (const l of listings) for (const w of l.worktrees) if (w.path && !mirrored(l, w.path)) checkouts.set(w.path, [...(checkouts.get(w.path) ?? []), l.host.name]);
     const best = new Map<string, { row: AgentRow; rank: number }>();
     for (const l of listings) {
       for (const raw of l.agents) {
         const owner = raw.relay ? known(raw.host) : raw.host;
         const row = owner && owner !== raw.relay ? { ...raw, host: owner } : { ...raw, host: raw.relay ?? raw.host, relay: undefined };
         if (!row.relay) delete row.relay;
-        // An older CLI's mirror names no host; a reporter whose checkouts lack the session's path, while another host's hold it, is only relaying.
-        const holders = !row.relay && l.trees && raw.path ? checkouts.get(raw.path) : undefined;
+        // An older CLI's mirror names no host; a reporter whose checkouts lack (or cannot list) the session's path, while another host's hold it, is only relaying.
+        const holders = !row.relay && raw.path ? checkouts.get(raw.path) : undefined;
         if (holders?.length && !holders.includes(l.host.name)) Object.assign(row, { host: holders[0], relay: l.host.name });
-        const rank = (row.relay ? 2 : 0) + (l.host.local ? 0 : 1);
+        const rank = (row.relay || mirrored(l, raw.path) ? 2 : 0) + (l.host.local ? 0 : 1);
         const seen = best.get(row.id);
         if (!seen || rank < seen.rank) best.set(row.id, { row, rank });
       }
     }
     const local = listings.find((l) => l.host.local);
-    const localTrees = new Set(local?.worktrees.map((w) => w.id));
+    const peerTrees = new Set(listings.filter((l) => !l.host.local).flatMap((l) => l.worktrees.map((w) => w.id)));
+    const localTrees = new Set(local?.worktrees.filter((w) => !mirrored(local, w.path) || !peerTrees.has(w.id)).map((w) => w.id));
     const agents = [...best.values()].map((b) => b.row)
       .filter((a) => (f.archived || !a.archived) && (!f.project || a.project === f.project) && (!wanted || a.host === wanted));
-    const worktrees = listings.flatMap((l) => l.host.local ? l.worktrees : l.worktrees.filter((w) => !localTrees.has(w.id)))
+    const worktrees = listings.flatMap((l) => l.worktrees.filter((w) => l.host.local === localTrees.has(w.id)))
       .filter((w) => (!f.project || w.project === f.project) && (!wanted || w.host === wanted));
     return { hosts: listings.map((l) => l.host).filter((h) => !wanted || h.name === wanted), agents, worktrees };
   }
@@ -142,7 +158,11 @@ export class Fleet {
   }
 
   read(a: AgentRow, lines?: number): Promise<{ agent: AgentRow; output: string }> {
-    return this.owned(a, (at) => this.exec(at.host, ["agent", "read", "--project", at.project, ...(lines ? ["--lines", String(lines)] : []), "--", at.id], 20_000, false));
+    return this.owned(a, (at) => this.readOn(at, lines));
+  }
+
+  private readOn(a: AgentRow, lines?: number): Promise<string> {
+    return this.exec(a.host, ["agent", "read", "--project", a.project, ...(lines ? ["--lines", String(lines)] : []), "--", a.id], 20_000, false);
   }
 
   async send(a: AgentRow, text: string): Promise<{ agent: AgentRow; output: string }> {
@@ -152,19 +172,35 @@ export class Fleet {
   }
 
   /**
-   * The latest chat lines on a session's screen, from a cache: a missing or stale entry starts a background read and
-   * answers with what the cache held, so lineage never waits on a screen.
+   * The latest chat lines on each session's screen, from a cache, so lineage never waits on a screen. Stale entries
+   * start background reads, least recently read first, so every session gets its turn. A failed read keeps the last
+   * good lines and leaves the host listings cached.
    */
-  chat(a: AgentRow): string[] | undefined {
-    const hit = this.chats.get(a.id);
-    if ((!hit || Date.now() - hit.at > CHAT_TTL_MS) && this.reading < CHAT_READS) {
-      this.chats.set(a.id, { at: Date.now(), lines: hit?.lines });
-      this.reading++;
-      this.read(a, 80)
-        .then((r) => { this.chats.set(a.id, { at: Date.now(), lines: chatLines(r.output) }); }, () => {})
-        .finally(() => { this.reading--; });
-    }
-    return hit?.lines?.length ? hit.lines : undefined;
+  chatPreviews(rows: AgentRow[]): Map<string, string[]> {
+    const now = Date.now();
+    const last = (id: string) => this.chats.get(id)?.at ?? 0;
+    const stale = [...new Map(rows.map((a) => [a.id, a])).values()].filter((a) => {
+      const hit = this.chats.get(a.id);
+      return !hit || (!hit.reading && now - hit.at > this.chatTtlMs);
+    }).sort((x, y) => last(x.id) - last(y.id));
+    for (const a of stale.slice(0, Math.max(0, CHAT_READS - this.reading))) this.refreshChat(a);
+    return new Map(rows.flatMap((a) => {
+      const lines = this.chats.get(a.id)?.lines;
+      return lines?.length ? [[a.id, lines] as const] : [];
+    }));
+  }
+
+  private refreshChat(a: AgentRow) {
+    const keep = (at: number, reading: boolean, lines = this.chats.get(a.id)?.lines) => {
+      this.chats.delete(a.id);
+      this.chats.set(a.id, { at, lines, reading });
+      if (this.chats.size > CHAT_KEEP) this.chats.delete(this.chats.keys().next().value!);
+    };
+    keep(this.chats.get(a.id)?.at ?? 0, true);
+    this.reading++;
+    this.readOn(a, 80)
+      .then((out) => keep(Date.now(), false, chatLines(out)), () => keep(Date.now(), false))
+      .finally(() => { this.reading--; });
   }
 
   /** A host that no longer knows the session (a stale or hostless mirror) hands the call to another host that lists its id. */
@@ -175,12 +211,14 @@ export class Fleet {
       if (!unknownAgent(e)) throw e;
       this.forget();
       const all = await this.hosts();
+      const owner = (await this.snapshot({ archived: true })).agents.find((r) => r.id === a.id);
       const listings = await Promise.all(all.map((h) => this.listing(h)));
       const rows = listings.flatMap((l) => l.agents.filter((r) => r.id === a.id));
-      const hosts = [...new Set([...rows.filter((r) => !r.relay), ...rows.filter((r) => r.relay)].map((r) => r.host))]
-        .filter((h) => h !== a.host && all.some((x) => x.name === h && (x.local || x.online)));
-      for (const host of hosts) {
-        const moved: AgentRow = { ...a, host };
+      const tried = new Set([a.host]);
+      for (const row of [...(owner ? [owner] : []), ...rows.filter((r) => !r.relay), ...rows.filter((r) => r.relay)]) {
+        if (tried.has(row.host) || !all.some((x) => x.name === row.host && (x.local || x.online))) continue;
+        tried.add(row.host);
+        const moved: AgentRow = { ...row };
         delete moved.relay;
         try { return { agent: moved, output: await op(moved) }; } catch (again) { if (!unknownAgent(again)) throw again; }
       }
@@ -236,22 +274,20 @@ export class Fleet {
 
   private async fetchHost(h: HostInfo): Promise<HostListing> {
     const state: HostState = { name: h.name, label: h.label, local: h.local, online: h.online, reachable: false };
-    if (!h.local && (!h.online || !h.ssh)) return { host: { ...state, error: "offline" }, agents: [], worktrees: [], trees: false };
+    if (!h.local && (!h.online || !h.ssh)) return { host: { ...state, error: "offline" }, agents: [], worktrees: [] };
     const run = (args: string[]) => h.local ? this.local(args, 8000) : this.remote(h.ssh!, args, 8000);
     const parse = async (args: string[]) => JSON.parse(await run(args)) as Record<string, unknown>[];
     const [agents, trees] = await Promise.allSettled([parse(["agent", "list", "--all"]), parse(["worktree", "list", "--all"])]);
-    if (agents.status === "rejected") return { host: { ...state, error: String(agents.reason?.message ?? agents.reason).slice(0, 300) }, agents: [], worktrees: [], trees: false };
+    if (agents.status === "rejected") return { host: { ...state, error: String(agents.reason?.message ?? agents.reason).slice(0, 300) }, agents: [], worktrees: [] };
     return {
       host: { ...state, reachable: true, ...(trees.status === "rejected" ? { error: `worktree list: ${String(trees.reason?.message ?? trees.reason).slice(0, 200)}` } : {}) },
       agents: agents.value.map((r) => agentRow(r, h.name, !h.local)),
       worktrees: trees.status === "fulfilled" ? trees.value.map((w) => ({ ...w, host: h.name }) as WorktreeRow) : [],
-      trees: trees.status === "fulfilled",
     };
   }
 }
 
-/** `trees` is false when the host's checkouts are unknown, so they can say nothing about which sessions it owns. */
-interface HostListing { host: HostState; agents: AgentRow[]; worktrees: WorktreeRow[]; trees: boolean }
+interface HostListing { host: HostState; agents: AgentRow[]; worktrees: WorktreeRow[] }
 
 /**
  * A row that names another host as its own is a relay mirror: it keeps that owner and records the reporter as `relay`.
@@ -270,29 +306,35 @@ const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@
 const FRAME = /^[\s│┃|╭╮╰╯─━═┌┐└┘├┤-]*$/;
 const EDGES = /^[\s│┃╭╮╰╯─━┌┐└┘├┤]+|[\s│┃╭╮╰╯─━┌┐└┘├┤]+$/g;
 const BULLET = /^[●⏺•◆✻✶✳✢✽·*>❯›](?:\s+|$)/;
+/** The marks a user or assistant turn starts with, as opposed to spinners and other glyphs. */
+const TURN = /^[⏺•●❯›>]/;
 const TOOL_CALL = /^[A-Z][A-Za-z]*\(.*\)?$/;
-const CHROME = /^(tip:|⎿|⏵|\$|\? for shortcuts|\[nebula\])|esc to interrupt|shift\+tab|accept edits|bypass permissions|auto-compact|context left|welcome to claude/i;
+const CHROME = /^(tip:|⎿|⏵|\$|\[nebula\]|model:|directory:|warnings?:|weekly\b|>_)|for shortcuts|esc to interrupt|shift\+tab|accept edits|bypass permissions|auto-compact|context left|welcome to claude/i;
+/** Status words a TUI prints in capitals or at a line's start; case-sensitive so a sentence that uses them survives. */
+const CHROME_CASED = /^(?:-- )?(?:INSERT|NORMAL)(?: --)?$|^Context \S/;
 
 /**
  * The last `max` messages on an agent's screen: bullet-led paragraphs with their wrapped lines joined, without
- * terminal chrome (frames, the input prompt, spinners, status bars, tips) or tool calls and their output.
+ * terminal chrome (frames, the input prompt, spinners, status bars, tips) or tool calls and their output. A turn its
+ * bullet marks keeps even a one-word reply; an unmarked fragment needs a real word.
  */
 export function chatLines(screen: string, max = 3): string[] {
-  const blocks: string[][] = [];
+  const blocks: { marked: boolean; lines: string[] }[] = [];
   let open: string[] | null = null;
   let skipping = false;
   for (const raw of screen.replace(ANSI, "").split("\n")) {
     if (FRAME.test(raw)) { open = null; skipping = false; continue; }
     let text = raw.replace(EDGES, "");
-    const bullet = BULLET.test(text);
+    const bullet = BULLET.test(text), turn = TURN.test(text);
     if (bullet) { text = text.replace(BULLET, ""); open = null; skipping = false; }
-    if (CHROME.test(text) || TOOL_CALL.test(text)) { open = null; skipping = true; continue; }
+    if (CHROME.test(text) || CHROME_CASED.test(text) || TOOL_CALL.test(text)) { open = null; skipping = true; continue; }
     if (skipping || !text) continue;
-    if (!open) blocks.push(open = []);
+    if (!open) blocks.push({ marked: turn, lines: open = [] });
     open.push(text);
   }
-  return blocks.map((b) => b.join(" ").replace(/\s+/g, " ").trim())
-    .filter((t) => /\p{L}{3}/u.test(t))
+  return blocks.map((b) => ({ marked: b.marked, text: b.lines.join(" ").replace(/\s+/g, " ").trim() }))
+    .filter((b) => (b.marked ? /[\p{L}\p{N}]/u : /\p{L}{3}/u).test(b.text))
+    .map((b) => b.text)
     .slice(-max)
     .map((t) => (t.length > 200 ? t.slice(0, 199) + "…" : t));
 }
