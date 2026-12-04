@@ -3,7 +3,7 @@ import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
 import {
   screenTurns, chatTransport, draftHost, mergeSpawned, spawnedSession, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
-  projectStatus, rollup, visibleProjects, type Draft, type MultiviewSession,
+  projectStatus, rollup, visibleProjects, type Draft, type MultiviewSession, chatPhase, pollDelay, ScreenCache, BURST_MS,
 } from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
@@ -251,4 +251,46 @@ test("a just-spawned worker hangs under its lead, and the lineage node replaces 
   const listed: LineageNode = { ...lead, children: [{ ...lead, key: "agent:mac:01W", id: "01W", label: "Fix Login Redirect", children: [] }] };
   const merged = multiviewTree(mergeSpawned([listed], [spawned])).get("nebula")![0].children.map(s => [s.node.key, s.node.label]);
   assert.deepEqual(merged, [["agent:mac:01W", "Fix Login Redirect"]]);
+});
+
+const phaseOf = (over: Partial<Parameters<typeof chatPhase>[0]> = {}) => chatPhase({ status: "done", activity: null, sending: false, sentAt: 0,
+  now: 100_000, lastRole: "assistant", starting: false, failures: 0, offline: false, loaded: true, ...over }).kind;
+
+test("the chat shows a live loader from the moment a reply is sent until the agent answers", () => {
+  assert.equal(phaseOf({ sending: true }), "thinking");
+  assert.equal(phaseOf({ sentAt: 95_000, lastRole: "user" }), "thinking");
+  assert.equal(phaseOf({ sentAt: 95_000, lastRole: "assistant" }), "done");
+  assert.equal(phaseOf({ sentAt: 100_000 - BURST_MS - 1, lastRole: "user" }), "done");
+  assert.equal(phaseOf({ status: "running" }), "thinking");
+  assert.deepEqual(chatPhase({ status: "running", activity: "Reading files…", sending: false, sentAt: 0, now: 0, lastRole: "assistant",
+    starting: false, failures: 0, offline: false, loaded: true }), { kind: "running", activity: "Reading files…" });
+});
+
+test("the chat phase puts a lost host and failing reads before the agent's own state", () => {
+  assert.equal(phaseOf({ status: "needs" }), "needs");
+  assert.equal(phaseOf({ status: "needs", sending: true }), "thinking");
+  assert.equal(phaseOf({ status: "running", failures: 1 }), "reconnecting");
+  assert.equal(phaseOf({ status: "running", failures: 3 }), "error");
+  assert.equal(phaseOf({ failures: 3, offline: true }), "offline");
+  assert.equal(phaseOf({ starting: true, status: "running", loaded: false }), "starting");
+  assert.equal(phaseOf({ loaded: false, status: "running" }), "updating");
+  assert.equal(phaseOf({ status: "idle" }), "idle");
+});
+
+test("the chat polls fast right after a send, slower while running, slowest when idle, and not at all when hidden", () => {
+  const at = { now: 1000, burstUntil: 0, hidden: false };
+  assert.ok(pollDelay({ ...at, burstUntil: 5000, status: "done" })! <= 650);
+  assert.equal(pollDelay({ ...at, status: "running" }), 1500);
+  assert.equal(pollDelay({ ...at, status: "done" }), 3500);
+  assert.equal(pollDelay({ ...at, hidden: true, burstUntil: 5000, status: "running" }), null);
+});
+
+test("the screen cache keeps the 30 sessions opened or hovered most recently", () => {
+  const cache = new ScreenCache(30);
+  for (let i = 0; i < 31; i++) cache.set("s" + i, "screen " + i);
+  assert.equal(cache.get("s0"), undefined);
+  cache.get("s1");
+  cache.set("s31", "screen 31");
+  assert.equal(cache.get("s1")?.screen, "screen 1");
+  assert.equal(cache.get("s2"), undefined);
 });

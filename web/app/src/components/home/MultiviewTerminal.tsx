@@ -1,27 +1,72 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Markdown } from "@/components/Markdown";
 import { attemptId } from "@/lib/api";
-import type { Attempt } from "@/lib/conversation";
 import { echoWatch } from "@/lib/echo";
-import { screenTurns } from "@/lib/multiview";
+import { livePreview } from "@/lib/live-preview";
+import { ago, BURST_MS, chatPhase, pollDelay, screenTurns, ScreenCache, sessionStatus, type ChatPhase } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
-import { describeV2Error, v1 } from "@/lib/v2-api";
+import { describeV2Error, v1, V2Error } from "@/lib/v2-api";
 
-const READ_MS = 2500;
+const screens = new ScreenCache(30);
+const SENT_CAPTION_MS = 2000;
+const PREFETCH_DELAY_MS = 120;
+const PREFETCH_FRESH_MS = 5000;
+
+type Pending = { id: string; text: string; state: "sending" | "accepted" | "failed"; acceptedAt?: number };
+
+const chatPath = (node: LineageNode) => `agents/${encodeURIComponent(node.id)}`;
+const scopeOf = (node: LineageNode) => ({ host: node.host, project: node.project });
+
+async function readScreen(node: LineageNode, signal?: AbortSignal): Promise<string> {
+  const r = await v1<{ output: string }>("GET", `${chatPath(node)}/read`, { ...scopeOf(node), lines: 120, exact: 1 }, undefined, signal);
+  const screen = r.output.replace(/\s+$/, "");
+  screens.set(node.key, screen);
+  return screen;
+}
+
+/** Warms the screen cache shortly after the pointer rests on a card; the returned function cancels it. */
+export function prefetchChat(node: LineageNode): () => void {
+  const abort = new AbortController();
+  const timer = setTimeout(() => {
+    const hit = screens.get(node.key);
+    if (!hit || Date.now() - hit.at > PREFETCH_FRESH_MS) readScreen(node, abort.signal).catch(() => {});
+  }, PREFETCH_DELAY_MS);
+  return () => { clearTimeout(timer); abort.abort(); };
+}
+
+function phaseLabel(phase: ChatPhase, node: LineageNode, error: string | null, doneAgo: string | null): string {
+  switch (phase.kind) {
+    case "offline": return `@${node.host} is offline · showing last known state`;
+    case "error": return error ?? "Cannot read the session";
+    case "reconnecting": return "Reconnecting…";
+    case "updating": return "Updating…";
+    case "starting": return `Starting session on @${node.host}…`;
+    case "thinking": return "Thinking…";
+    case "running": return "Running · " + phase.activity;
+    case "needs": return "Needs your input";
+    case "done": return doneAgo ? "Done · " + doneAgo : "Done";
+    case "idle": return "Idle";
+  }
+}
 
 /** Shows readable chat for sessions served by the fleet screen and send endpoints. */
 /** `initialPrompt` is the first message of a session spawned here, shown until the screen shows a prompt of its own. */
 export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { node: LineageNode; context: string; initialPrompt?: string; onSent?: () => void }) {
-  const [screen, setScreen] = useState<string | null>(null);
+  const [screen, setScreen] = useState<string | null>(() => screens.get(node.key)?.screen ?? null);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [failures, setFailures] = useState(0);
+  const [offline, setOffline] = useState(false);
   const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [tick, setTick] = useState(0);
   const [raw, setRaw] = useState(false);
-  const [pending, setPending] = useState<Pick<Attempt, "id" | "text" | "state">[]>([]);
-  const [sendError, setSendError] = useState<string | null>(null);
+  const [pending, setPending] = useState<Pending[]>([]);
+  const [sentAt, setSentAt] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const [unseen, setUnseen] = useState(false);
+  const [doneAt, setDoneAt] = useState<number | null>(null);
   const [echoed] = useState(echoWatch);
   const turns = useMemo(() => screenTurns(screen ?? "", node.kind), [screen, node.kind]);
+  const activity = useMemo(() => (screen ? livePreview(screen).activity : null), [screen]);
   useEffect(() => {
     const users = turns.filter(turn => turn.role === "user").map(turn => turn.text).join("\n");
     const delivered = echoed(pending, users);
@@ -30,76 +75,175 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
   const opening = initialPrompt && !turns.some(turn => turn.role === "user") ? initialPrompt : null;
   const starting = !!initialPrompt && !turns.some(turn => turn.role === "assistant");
   const screenRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLTextAreaElement>(null);
   const pinned = useRef(true);
-  const path = `agents/${encodeURIComponent(node.id)}`;
-  const scope = { host: node.host, project: node.project };
+  const burstUntil = useRef(0);
+  const poke = useRef<() => void>(() => {});
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const status = sessionStatus(node);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const path = chatPath(node);
+
   useEffect(() => {
     const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const read = async () => {
-      try {
-        const r = await v1<{ output: string }>("GET", `${path}/read`, { host: node.host, project: node.project, lines: 120 }, undefined, abort.signal);
-        if (!abort.signal.aborted) { setScreen(r.output.replace(/\s+$/, "")); setError(null); }
-      } catch (e) {
-        if (!abort.signal.aborted) setError(describeV2Error(e));
-      }
-      if (!abort.signal.aborted) timer = setTimeout(read, READ_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let last = screens.get(node.key)?.screen ?? null;
+    const schedule = () => {
+      clearTimeout(timer);
+      const delay = pollDelay({ hidden: document.hidden, now: Date.now(), burstUntil: burstUntil.current, status: statusRef.current });
+      if (delay !== null) timer = setTimeout(read, delay);
     };
+    const read = async () => {
+      clearTimeout(timer);
+      try {
+        const next = await readScreen(node, abort.signal);
+        if (abort.signal.aborted) return;
+        if (next !== last) {
+          if (last !== null) burstUntil.current = Date.now() + BURST_MS;
+          if (last !== null && !pinned.current) setUnseen(true);
+          last = next;
+          setScreen(next);
+        }
+        setLoaded(true); setError(null); setFailures(0); setOffline(false);
+      } catch (e) {
+        if (abort.signal.aborted) return;
+        setError(describeV2Error(e));
+        setFailures(n => n + 1);
+        setOffline(e instanceof V2Error && e.status === 503);
+      }
+      schedule();
+    };
+    const visible = () => { if (!document.hidden) void read(); };
+    poke.current = () => void read();
+    document.addEventListener("visibilitychange", visible);
     void read();
-    return () => { abort.abort(); clearTimeout(timer); };
-  }, [path, node.host, node.project, tick]);
+    return () => { abort.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visible); poke.current = () => {}; };
+  }, [path, node.host, node.project]);
+
+  const ticking = pending.some(item => item.state === "accepted") || sentAt > 0 || status === "done";
+  useEffect(() => {
+    if (!ticking) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [ticking]);
+
+  const phase = chatPhase({ status, activity, sending: pending.some(item => item.state === "sending" || (item.state === "accepted" && now - (item.acceptedAt ?? 0) < BURST_MS)), sentAt, now,
+    lastRole: turns.at(-1)?.role, starting, failures, offline, loaded });
+  const previous = useRef(phase.kind);
+  useEffect(() => {
+    if (phase.kind === "done" && (previous.current === "thinking" || previous.current === "running")) setDoneAt(Date.now());
+    previous.current = phase.kind;
+  }, [phase.kind]);
+
   useEffect(() => {
     const el = screenRef.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
   }, [screen, pending, raw]);
-  const send = async () => {
+
+  const deliver = (id: string, message: string) => {
+    queue.current = queue.current.then(async () => {
+      try {
+        await v1("POST", `${path}/send`, scopeOf(node), { text: message });
+        const at = Date.now();
+        setPending(items => items.map(item => item.id === id ? { ...item, state: "accepted", acceptedAt: at } : item));
+        setSentAt(at);
+        burstUntil.current = at + BURST_MS;
+        poke.current();
+        onSent?.();
+      } catch {
+        setPending(items => items.map(item => item.id === id ? { ...item, state: "failed" } : item));
+      }
+    });
+  };
+  const send = () => {
     const message = text.trim();
-    if (!message || busy) return;
+    if (!message || offline) return;
     const id = attemptId();
-    setBusy(true);
-    setSendError(null);
     setText("");
     pinned.current = true;
+    setUnseen(false);
+    setSentAt(Date.now());
     setPending(items => [...items, { id, text: message, state: "sending" }]);
+    deliver(id, message);
+  };
+  const retry = (item: Pending) => {
+    setPending(items => items.map(p => p.id === item.id ? { ...p, state: "sending" } : p));
+    setSentAt(Date.now());
+    deliver(item.id, item.text);
+  };
+  const editFailed = (item: Pending) => {
+    setPending(items => items.filter(p => p.id !== item.id));
+    setText(current => current ? current + "\n" + item.text : item.text);
+    textRef.current?.focus();
+  };
+  const approve = async () => {
     try {
-      await v1("POST", `${path}/send`, scope, { text: message });
-      setPending(items => items.map(item => item.id === id ? { ...item, state: "accepted" } : item));
+      await v1("POST", `${path}/approve`, scopeOf(node));
+      burstUntil.current = Date.now() + BURST_MS;
+      poke.current();
       onSent?.();
-      setTick(n => n + 1);
     } catch (e) {
-      setPending(items => items.filter(item => item.id !== id));
-      setText(message);
-      setSendError(describeV2Error(e));
-    } finally {
-      setBusy(false);
+      setError(describeV2Error(e));
     }
   };
+  const jump = () => {
+    const el = screenRef.current;
+    pinned.current = true;
+    setUnseen(false);
+    el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+
+  const rendered = useMemo(() => [...(opening ? [{ role: "user" as const, text: opening }] : []), ...turns].map((turn, i) => (
+    <article key={i} data-role={turn.role} aria-label={turn.role === "user" ? "Your message" : "Agent reply"}>
+      {turn.role === "assistant" ? <Markdown text={turn.text} /> : turn.text}
+    </article>
+  )), [opening, turns]);
+  const preview = screen === null && node.chat?.length ? node.chat : null;
+  const live = phase.kind === "thinking" || phase.kind === "running" || phase.kind === "starting";
   return <>
     <div className="mv-sub flex items-center justify-between gap-2">
       <span>{context}</span>
       <button type="button" aria-pressed={raw} onClick={() => setRaw(value => !value)}
         className="cursor-pointer rounded px-2 py-1 hover:bg-muted aria-pressed:bg-muted">Raw</button>
     </div>
-    <div ref={screenRef} className={raw ? "mv-screen" : "mv-turns"} aria-live="polite"
-      onScroll={e => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
-      {raw ? <pre aria-label="Session screen" className="whitespace-pre-wrap">{screen}</pre> : <>
-        {turns.length === 0 && pending.length === 0 && !opening && !error && <p className="mv-message" role="status">
-          {screen === null ? "Loading conversation…" : "No messages yet — send a prompt below."}
-        </p>}
-        {[...(opening ? [{ role: "user" as const, text: opening }] : []), ...turns, ...pending.map(item => ({ role: "user" as const, text: item.text }))].map((turn, i) => (
-          <article key={i} data-role={turn.role} aria-label={turn.role === "user" ? "Your message" : "Agent reply"}>
-            {turn.role === "assistant" ? <Markdown text={turn.text} /> : turn.text}
-          </article>
-        ))}
-        {starting && <p className="mv-starting" role="status">Connecting &amp; starting session…</p>}
-      </>}
+    <div className="mv-pane">
+      <div ref={screenRef} className={raw ? "mv-screen" : "mv-turns"} data-offline={offline} aria-live="polite"
+        onScroll={e => {
+          const el = e.currentTarget;
+          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          if (pinned.current) setUnseen(false);
+        }}>
+        {raw ? <pre aria-label="Session screen" className="whitespace-pre-wrap">{screen}</pre> : <>
+          {screen === null && !preview && !opening && pending.length === 0 && <div className="mv-skeleton" aria-label="Loading conversation" aria-busy="true">
+            <span data-role="user" /><span /><span />
+          </div>}
+          {preview && <div className="mv-preview" aria-label="Last known messages">{preview.map((line, i) => <p key={i}>{line}</p>)}</div>}
+          {screen !== null && turns.length === 0 && pending.length === 0 && !opening && <p className="mv-message">No messages yet — send a prompt below.</p>}
+          {rendered}
+          {pending.map(item => <div key={item.id} className="mv-pending" data-state={item.state}>
+            <article data-role="user" aria-label="Your message">{item.text}</article>
+            <p className="mv-caption">
+              {item.state === "sending" ? "Sending…"
+                : item.state === "failed" ? <>Not sent · <button type="button" onClick={() => retry(item)}>Retry</button> · <button type="button" onClick={() => editFailed(item)}>Edit</button></>
+                  : now - (item.acceptedAt ?? 0) < SENT_CAPTION_MS ? "Sent ✓" : null}
+            </p>
+          </div>)}
+        </>}
+      </div>
+      {unseen && <button type="button" className="mv-new-output" onClick={jump}>↓ New output</button>}
     </div>
-    {(sendError || error) && <p className="mv-error" role="alert">{sendError || error}</p>}
-    <form className="mv-composer" onSubmit={e => { e.preventDefault(); void send(); }}>
-      <textarea readOnly={busy} value={text} rows={2} aria-label="Message" placeholder={`Reply to ${node.label}… (Enter sends)`}
+    <div className="mv-phase" data-phase={phase.kind} data-live={live} role="status">
+      <span className="mv-dot" aria-hidden />
+      <span className="mv-phase-text">{phaseLabel(phase, node, error, doneAt ? ago(now - doneAt) : null)}</span>
+      {phase.kind === "needs" && <button type="button" onClick={() => void approve()}>Approve</button>}
+    </div>
+    <form className="mv-composer" data-needs={phase.kind === "needs"} onSubmit={e => { e.preventDefault(); send(); }}>
+      <textarea ref={textRef} disabled={offline} value={text} rows={2} aria-label="Message"
+        placeholder={offline ? `@${node.host} is offline · showing last known state` : `Reply to ${node.label}… (Enter sends)`}
         onChange={e => setText(e.target.value)}
-        onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }} />
-      <button type="submit" disabled={busy || !text.trim()}>{busy ? "…" : "Send"}</button>
+        onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }} />
+      <button type="submit" disabled={offline || !text.trim()}>Send</button>
     </form>
   </>;
 }

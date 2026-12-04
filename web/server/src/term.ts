@@ -9,7 +9,18 @@ export interface HostInfo {
   local: boolean;
 }
 
-export async function listHosts(): Promise<HostInfo[]> {
+const HOSTS_TTL_MS = 2500;
+let hostsCache: { at: number; value: Promise<HostInfo[]> } | null = null;
+
+/** Cached briefly, since one request can ask several times and `tailscale status` costs 15–95 ms. */
+export function listHosts(): Promise<HostInfo[]> {
+  if (hostsCache && Date.now() - hostsCache.at < HOSTS_TTL_MS) return hostsCache.value;
+  const value = readHosts();
+  hostsCache = { at: Date.now(), value };
+  return value;
+}
+
+async function readHosts(): Promise<HostInfo[]> {
   const localName = hostname().replace(/\.local$/, "") || "leaseweb";
   const hosts: HostInfo[] = [{ name: localName, label: `${localName} (local)`, ssh: null, online: true, local: true }];
   try {

@@ -162,13 +162,25 @@ export class Fleet {
     return this.owned(a, (at) => this.readOn(at, lines));
   }
 
-  private readOn(a: AgentRow, lines?: number): Promise<string> {
+  /** Reads an exact id on the named host without listing any host first; null when that host no longer knows the id. */
+  async readExact(id: string, host: string, project: string, lines?: number): Promise<{ id: string; host: string; project: string; output: string } | null> {
+    const name = await this.hostName(host);
+    if (!(await this.hosts()).some((h) => h.name === name)) return null;
+    try {
+      return { id, host: name, project, output: await this.readOn({ id, host: name, project } as AgentRow, lines) };
+    } catch (e) {
+      if (unknownAgent(e)) return null;
+      throw e;
+    }
+  }
+
+  private readOn(a: Pick<AgentRow, "id" | "host" | "project">, lines?: number): Promise<string> {
     return this.exec(a.host, ["agent", "read", "--project", a.project, ...(lines ? ["--lines", String(lines)] : []), "--", a.id], 20_000, false);
   }
 
   async send(a: AgentRow, text: string): Promise<{ agent: AgentRow; output: string }> {
     const paste = text.includes("\n") || Buffer.byteLength(text) > 1000 ? ["--paste"] : [];
-    const sent = await this.owned(a, (at) => this.exec(at.host, ["agent", "send", "--project", at.project, ...paste, "--", at.id, text], 30_000));
+    const sent = await this.owned(a, (at) => this.exec(at.host, ["agent", "send", "--project", at.project, ...paste, "--", at.id, text], 30_000, false));
     return { ...sent, output: sent.output.trim() };
   }
 

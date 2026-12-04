@@ -209,6 +209,28 @@ describe("agent control", () => {
     expect(calls.filter((c) => c.args[1] === "send").map((c) => c.host)).toEqual(["leaseweb", "findl"]);
   });
 
+  test("a poll naming the exact id, host and project reads that host without listing any host", async () => {
+    const { app: a } = app();
+    expect((await get(a, "/agents/01R/read?host=findl&project=vela&exact=1&lines=120")).body).toMatchObject({ id: "01R", host: "findl", output: "screen of 01R" });
+    expect(calls.map((c) => `${c.host} ${c.args.join(" ")}`)).toEqual(["findl agent read --project vela --lines 120 -- 01R"]);
+  });
+
+  test("an exact poll whose host no longer knows the id falls back to the session's real host", async () => {
+    local.agents.push(agent({ id: "01M", name: "mac lead", gone: true }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead" }));
+    const { app: a } = app();
+    expect((await get(a, "/agents/01M/read?host=leaseweb&project=nebula&exact=1")).body).toMatchObject({ host: "findl", output: "screen of 01M" });
+  });
+
+  test("a send keeps the host's cached listing, so the next poll lists no host again", async () => {
+    fleet = new Fleet(async () => HOSTS, async (args) => reply("leaseweb", args, local), async (host, args) => reply(host, args, remote), 60_000);
+    const { app: a } = app();
+    await get(a, "/agents/01R/read");
+    await post(a, "/agents/01R/send", { text: "go on" });
+    await get(a, "/agents/01R/read");
+    expect(calls.filter((c) => c.host === "findl" && c.args.join(" ") === "agent list --all")).toHaveLength(1);
+  });
+
   test("a stale host in the request still finds the session by id on its real host", async () => {
     const { app: a } = app();
     expect((await get(a, "/agents/01R/read?host=leaseweb&project=vela")).body).toMatchObject({ host: "findl", output: "screen of 01R" });

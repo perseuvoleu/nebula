@@ -1,4 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { HostInfo } from "./term";
 
 export type RemoteRun = (host: string, args: string[], timeoutMs: number, env?: Record<string, string>) => Promise<string>;
@@ -10,11 +12,26 @@ export class RemoteError extends Error {}
 
 const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
 
+/** Under ~/.ssh because a socket path must stay under 104 bytes, which macOS's tmpdir alone nearly fills. */
+export const SSH_CONTROL_DIR = join(homedir(), ".ssh", "nebula-ctl");
+let controlDirReady = false;
+
+/** One multiplexed connection per host, kept 10 minutes, so a call after the first skips the ssh handshake (about 450 ms to findl). */
+export function sshArgs(host: string, cmd: string, controlDir = SSH_CONTROL_DIR): string[] {
+  return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto", "-o", `ControlPath=${controlDir}/%C`,
+    "-o", "ControlPersist=10m", "--", host, cmd];
+}
+
 /** ssh exits 255 when it cannot reach the host, so that case reads as offline rather than as a nebula failure. */
 export const sshNebula: RemoteRun = async (host, args, timeoutMs, env = {}) => {
   const vars = Object.entries(env).map(([k, v]) => `${k}=${quote(v)} `).join("");
   const cmd = `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; ${vars}nebula ${args.map(quote).join(" ")}`;
-  const proc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, cmd], { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
+  if (!controlDirReady) {
+    mkdirSync(SSH_CONTROL_DIR, { recursive: true, mode: 0o700 });
+    chmodSync(SSH_CONTROL_DIR, 0o700);
+    controlDirReady = true;
+  }
+  const proc = Bun.spawn(sshArgs(host, cmd), { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code === 255) throw new HostOffline(`${host} is unreachable over ssh (asleep or off the tailnet); nothing was done there`);
   if (code !== 0) throw new RemoteError((err || out).trim() || `nebula on ${host} exited ${code}`);

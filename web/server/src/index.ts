@@ -538,6 +538,11 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   api.get("/agents/:ref/read", async (c) => {
     const lines = c.req.query("lines");
     if (lines && !/^\d{1,5}$/.test(lines)) return c.json({ error: "lines must be a number" }, 400);
+    const f = fleetFilter(c);
+    // A poll that names the exact id, host and project skips the fleet listing; a moved session falls back to it.
+    const direct = ["1", "true"].includes(c.req.query("exact") ?? "") && f.host && f.project
+      ? await fleet.readExact(c.req.param("ref"), f.host, f.project, lines ? Number(lines) : undefined) : null;
+    if (direct) return c.json(direct);
     const { agent: a, output } = await fleet.read(await agentRef(c, { fallbackById: true }), lines ? Number(lines) : undefined);
     return c.json({ id: a.id, host: a.host, project: a.project, output });
   });

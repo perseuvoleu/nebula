@@ -318,3 +318,66 @@ export function screenTurns(screen: string, kind: string | undefined): ScreenTur
   }
   return turns.map(turn => ({ ...turn, text: turn.text.trimEnd() }));
 }
+
+/** How long after a send, or after the screen last changed, the chat keeps polling fast. */
+export const BURST_MS = 10_000;
+
+/** The next chat read's delay, or null while the page is hidden. */
+export function pollDelay(s: { hidden: boolean; now: number; burstUntil: number; status: SessionStatus }): number | null {
+  if (s.hidden) return null;
+  if (s.now < s.burstUntil) return 600;
+  return s.status === "running" ? 1500 : 3500;
+}
+
+export type ChatPhase =
+  | { kind: "offline" } | { kind: "error" } | { kind: "reconnecting" } | { kind: "updating" } | { kind: "starting" }
+  | { kind: "thinking" } | { kind: "running"; activity: string } | { kind: "needs" } | { kind: "done" } | { kind: "idle" };
+
+/** Read failures in a row before the chat reports an error rather than a reconnect. */
+export const READ_FAILURES = 3;
+
+/**
+ * The one status line above the composer. A lost host or failing reads come first, then a load still in flight, then the
+ * agent: a reply counts as awaited while a send is in flight, or for BURST_MS after it until an assistant turn follows it.
+ */
+export function chatPhase(s: {
+  status: SessionStatus; activity: string | null; sending: boolean; sentAt: number; now: number; lastRole: "user" | "assistant" | undefined;
+  starting: boolean; failures: number; offline: boolean; loaded: boolean;
+}): ChatPhase {
+  if (s.offline) return { kind: "offline" };
+  if (s.failures >= READ_FAILURES) return { kind: "error" };
+  if (s.failures > 0) return { kind: "reconnecting" };
+  if (s.starting) return { kind: "starting" };
+  if (!s.loaded) return { kind: "updating" };
+  if (s.activity) return { kind: "running", activity: s.activity };
+  const awaiting = s.sending || (s.sentAt > 0 && s.now - s.sentAt < BURST_MS && s.lastRole !== "assistant");
+  if (awaiting || s.status === "running") return { kind: "thinking" };
+  if (s.status === "needs") return { kind: "needs" };
+  return { kind: s.status === "done" ? "done" : "idle" };
+}
+
+/** The last screens read per session, most recently used last, so reopening a chat paints before its first read. */
+export class ScreenCache {
+  private entries = new Map<string, { screen: string; at: number }>();
+  private max: number;
+  constructor(max = 30) { this.max = max; }
+  get(key: string): { screen: string; at: number } | undefined {
+    const hit = this.entries.get(key);
+    if (hit) { this.entries.delete(key); this.entries.set(key, hit); }
+    return hit;
+  }
+  set(key: string, screen: string, at = Date.now()) {
+    this.entries.delete(key);
+    this.entries.set(key, { screen, at });
+    if (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value!);
+  }
+}
+
+/** "just now", "12s ago", "3m ago", "2h ago". */
+export function ago(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 5) return "just now";
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  return Math.floor(s / 3600) + "h ago";
+}

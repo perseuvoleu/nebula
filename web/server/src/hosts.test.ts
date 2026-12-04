@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, Store } from "./db";
 import { createApp } from "./index";
-import { HostSessions, RemoteError } from "./hosts";
+import { HostSessions, RemoteError, sshArgs } from "./hosts";
 import type { HostInfo } from "./term";
 import type { Storage } from "./r2";
 
@@ -206,5 +206,13 @@ describe("sessions on other hosts", () => {
     expect(res.status).toBe(503);
     expect(((await res.json()) as any).error).toContain("apples-macbook-pro");
     expect(calls).toEqual([]);
+  });
+});
+
+describe("ssh", () => {
+  test("every remote call shares one multiplexed connection per host, kept 10 minutes", () => {
+    const args = sshArgs("findl", "nebula agent list", "/c");
+    expect(args).toEqual(expect.arrayContaining(["ControlMaster=auto", "ControlPath=/c/%C", "ControlPersist=10m"]));
+    expect(args.slice(-2)).toEqual(["findl", "nebula agent list"]);
   });
 });

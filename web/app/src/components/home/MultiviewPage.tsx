@@ -104,7 +104,7 @@ export function MultiviewPage({ selection, navigate, workspace }: {
         </header>
         {selected && transport.kind === "gateway" && <p className="mv-sub">{context}</p>}
         {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} context={context} initialPrompt={fresh ? fresh.prompt : undefined}
-          onSent={() => pin(selected.node.id)} /> :
+          onSent={() => { pin(selected.node.id); refresh(); }} /> :
           controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
             row={null} state={state} controller={controller} chrome={null} structuredOnly
             onSent={() => { if (selected) pin(selected.node.id); }} /> :

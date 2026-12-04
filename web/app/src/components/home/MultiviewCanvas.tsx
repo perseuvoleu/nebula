@@ -7,6 +7,10 @@ import {
 } from "@/lib/multiview";
 import { describeV2Error } from "@/lib/v2-api";
 import type { HomeLink, LineageNode } from "@/lib/lineage";
+import { prefetchChat } from "./MultiviewTerminal";
+
+/** Cancels the prefetch of the card the pointer last rested on. */
+let hoverCancel: (() => void) | null = null;
 
 const statuses = {
   running: { label: "Running", Icon: LoaderCircle },
@@ -152,7 +156,8 @@ function Branch({ session, controls }: { session: MultiviewSession; controls: Tr
   return <div className="mv-node" data-drag-id={node.key} style={placed(controls.place(node.key))}>
     <div className="mv-card-wrap" data-status={status}>
       <button className="mv-card" data-root={root} data-drag-handle="" aria-pressed={controls.selected === node.key}
-        title={node.label + " · " + label} onClick={() => controls.onOpen(session)}>
+        title={node.label + " · " + label} onClick={() => controls.onOpen(session)}
+        onPointerEnter={() => { hoverCancel?.(); hoverCancel = prefetchChat(node); }} onPointerLeave={() => { hoverCancel?.(); hoverCancel = null; }}>
         <Icon size={13} aria-label={label} /><span className="mv-name">{node.label}</span>
         <span className="mv-host" title={node.host}>{hostTag(node.host)}</span>
       </button>
