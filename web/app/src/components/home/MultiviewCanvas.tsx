@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { Circle, CircleAlert, CircleCheck, LoaderCircle } from "lucide-react";
-import type { MultiviewSession } from "@/lib/multiview";
+import { visibleProjects, type MultiviewSession } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 
 const statuses = {
@@ -51,12 +51,12 @@ function Branch({ session, controls }: { session: MultiviewSession; controls: Tr
   </div>;
 }
 
-function measureEdges(content: HTMLElement, scale: number) {
+function measureEdges(content: HTMLElement) {
   const base = content.getBoundingClientRect();
   const box = (el: Element) => {
     const rect = el.getBoundingClientRect();
-    return { left: (rect.left - base.left) / scale, right: (rect.right - base.left) / scale,
-      top: (rect.top - base.top) / scale, bottom: (rect.bottom - base.top) / scale };
+    return { left: rect.left - base.left, right: rect.right - base.left,
+      top: rect.top - base.top, bottom: rect.bottom - base.top };
   };
   const edges = [];
   for (const kids of Array.from(content.querySelectorAll<HTMLElement>(".mv-kids"))) {
@@ -83,33 +83,42 @@ function measureEdges(content: HTMLElement, scale: number) {
   return edges.sort((a, b) => priority(a.status) - priority(b.status));
 }
 
-/** Fits the fleet panorama and measures edges in the tree's unscaled coordinate system. */
+const projectStorageKey = "nebula.multiview.projects";
+
+function readProjects(): Set<string> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(projectStorageKey) ?? "[]");
+    if (Array.isArray(saved) && saved.every(name => typeof name === "string")) return new Set(saved);
+  } catch { /* Storage may be unavailable. */ }
+  return new Set();
+}
+
+/** Displays the selected project trees and their connectors on a pannable canvas. */
 export function MultiviewCanvas({ projects, selected, onOpen, message }: {
   projects: Map<string, MultiviewSession[]>; selected: string | undefined;
   onOpen: TreeControls["onOpen"]; message: string | null;
 }) {
-  const canvas = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null);
-  const stage = useRef<HTMLDivElement>(null), pills = useRef<HTMLDivElement>(null);
-  const [filter, setFilter] = useState<string | null>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  const [filter, setFilter] = useState(readProjects);
   const [folded, setFolded] = useState(new Set<string>());
   const [edges, setEdges] = useState<ReturnType<typeof measureEdges>>([]);
-  const active = filter && projects.has(filter) ? filter : null;
+  function toggleProject(name: string | null) {
+    const next = new Set(filter);
+    if (name === null) next.clear();
+    else if (!next.delete(name)) next.add(name);
+    setFilter(next);
+    try { localStorage.setItem(projectStorageKey, JSON.stringify([...next])); } catch { /* Keep this visit's selection. */ }
+  }
   useLayoutEffect(() => {
-    const area = canvas.current, tree = content.current, frame = stage.current, bar = pills.current;
-    if (!area || !tree || !frame || !bar) return;
-    const layout = () => {
-      const w = tree.offsetWidth, h = tree.offsetHeight;
-      const scale = Math.max(.62, Math.min(1, (area.clientWidth - 8) / w, (area.clientHeight - bar.offsetHeight - 4) / h));
-      tree.style.transform = `scale(${scale})`;
-      frame.style.width = w * scale + "px";
-      frame.style.height = h * scale + "px";
-      setEdges(measureEdges(tree, scale));
-    };
+    const tree = content.current;
+    if (!tree) return;
+    const layout = () => setEdges(measureEdges(tree));
     layout();
     const observer = new ResizeObserver(layout);
-    for (const el of [area, tree, bar]) observer.observe(el);
+    observer.observe(tree);
     return () => observer.disconnect();
-  }, [projects, active, folded]);
+  }, [projects, filter, folded]);
   const controls = { selected, folded, onOpen, onFold(key: string) {
     setFolded(previous => {
       const next = new Set(previous);
@@ -118,19 +127,34 @@ export function MultiviewCanvas({ projects, selected, onOpen, message }: {
       return next;
     });
   } };
-  return <div className="mv-canvas" ref={canvas}>
-    <div className="mv-pills" ref={pills}>
-      {[null, ...projects.keys()].map(name => <button key={JSON.stringify(name)} aria-pressed={active === name}
-        onClick={() => setFilter(name)}>{name ?? "All"}</button>)}
+  return <div className="mv-canvas">
+    <div className="mv-pills">
+      {[null, ...projects.keys()].map(name => <button key={JSON.stringify(name)} aria-pressed={name === null ? !filter.size : filter.has(name)}
+        onClick={() => toggleProject(name)}>{name ?? "All"}</button>)}
     </div>
-    {message && <p className="mv-message" role="status">{message}</p>}
-    <div className="mv-stage" ref={stage}><div className="mv-content" ref={content}>
-      <svg className="mv-edges" aria-hidden="true">{edges.map((edge, i) => <path key={i} data-status={edge.status} d={edge.path} />)}</svg>
-      {Array.from(projects, ([name, roots]) => (!active || active === name) && <div className="mv-project" key={name}>
-        <div className="mv-root">{name}</div><div className="mv-kids">
-          {roots.map(session => <Branch key={session.node.key} session={session} controls={controls} />)}
-        </div></div>)}
-    </div></div>
+    <div className="mv-viewport"
+      onPointerDown={e => {
+        if (e.pointerType !== "mouse" || e.button !== 0 || !(e.target instanceof Element) || e.target.closest("button")) return;
+        const viewport = e.currentTarget;
+        e.preventDefault();
+        drag.current = { x: e.clientX, y: e.clientY, left: viewport.scrollLeft, top: viewport.scrollTop };
+        viewport.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={e => {
+        const start = drag.current;
+        if (!start || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+        e.currentTarget.scrollTo(start.left + start.x - e.clientX, start.top + start.y - e.clientY);
+      }}
+      onLostPointerCapture={() => { drag.current = null; }}>
+      {message && <p className="mv-message" role="status">{message}</p>}
+      <div className="mv-content" ref={content}>
+        <svg className="mv-edges" aria-hidden="true">{edges.map((edge, i) => <path key={i} data-status={edge.status} d={edge.path} />)}</svg>
+        {visibleProjects(projects, filter).map(([name, roots]) => <div className="mv-project" key={name}>
+          <div className="mv-root">{name}</div><div className="mv-kids">
+            {roots.map(session => <Branch key={session.node.key} session={session} controls={controls} />)}
+          </div></div>)}
+      </div>
+    </div>
   </div>;
 }
 

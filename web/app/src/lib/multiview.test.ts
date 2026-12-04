@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { LineageNode } from "./lineage.ts";
-import { multiviewTree } from "./multiview.ts";
+import { multiviewTree, visibleProjects } from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
   return { key: label, id: label, label, type: "agent", host: "local", project: "nebula",
@@ -26,4 +26,10 @@ test("a spawned worker keeps its own branch when the lead runs on a different ch
   const lead = node("lead", { children: [worker] });
   const tree = multiviewTree([node("main", { type: "worktree", children: [lead] })]);
   assert.equal(tree.get("nebula")?.[0].children[0].worktree, "review");
+});
+
+test("selected projects share the canvas and an empty selection shows the whole fleet", () => {
+  const tree = multiviewTree(["nebula", "tools", "web"].map(project => node(project, { project })));
+  assert.deepEqual(visibleProjects(tree, new Set(["nebula", "web"])).map(([name]) => name), ["nebula", "web"]);
+  assert.deepEqual(visibleProjects(tree, new Set()).map(([name]) => name), ["nebula", "tools", "web"]);
 });

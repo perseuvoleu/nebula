@@ -29,3 +29,8 @@ export function multiviewTree(items: LineageNode[]): Map<string, MultiviewSessio
   for (const item of items) visit(item, null, null);
   return projects;
 }
+
+/** Lists the project trees included by the project pills, in fleet order. */
+export function visibleProjects(projects: Map<string, MultiviewSession[]>, selected: ReadonlySet<string>) {
+  return Array.from(projects).filter(([name]) => !selected.size || selected.has(name));
+}
