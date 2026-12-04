@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from "bun";
 import { hostname } from "node:os";
+import { TERMINAL_NAME, TMUX_PATH } from "./terminals";
 
 export interface HostInfo {
   name: string;
@@ -121,6 +122,8 @@ export interface TermWsData {
   cols: number;
   rows: number;
   cwd?: string;
+  /** A Multiview terminal's tmux session to attach instead of a fresh shell; closing the socket only detaches. */
+  tmux?: string;
   proc?: ReturnType<typeof Bun.spawn>;
 }
 
@@ -136,16 +139,23 @@ export const termWebsocket = {
       ws.close(1008, "invalid host");
       return;
     }
+    const { tmux } = ws.data;
+    if (tmux && !TERMINAL_NAME.test(tmux)) {
+      ws.close(1008, "invalid terminal");
+      return;
+    }
+    const attach = tmux && `${TMUX_PATH}; exec tmux attach-session -t =${tmux}`;
     const shell = process.env.SHELL || "/bin/bash";
     const targetCmd = isLocal
-      ? [shell, "-l"]
-      : ["ssh", "-tt", "-o", "ConnectTimeout=6", host];
+      ? (attach ? ["sh", "-c", attach] : [shell, "-l"])
+      : ["ssh", "-tt", "-o", "ConnectTimeout=6", host, ...(attach ? [attach] : [])];
+    const { TMUX: _nested, ...env } = process.env;
     const proc = Bun.spawn(["python3", "-u", "-c", PTY_BRIDGE_PY, String(cols), String(rows), ...targetCmd], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
       cwd: isLocal ? (ws.data.cwd || process.env.HOME || "/") : process.env.HOME,
-      env: { ...process.env, TERM: "xterm-256color" },
+      env: { ...env, TERM: "xterm-256color" },
     });
     ws.data.proc = proc;
 

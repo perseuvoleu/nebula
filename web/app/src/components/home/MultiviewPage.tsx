@@ -4,13 +4,14 @@ import type { Workspace } from "@/lib/board";
 import { useConversation } from "@/lib/conversation";
 import { useLineage } from "@/lib/lineage-live";
 import { v1 } from "@/lib/v2-api";
-import { chatTransport, findSelected, fleetHosts, landDraft, mergeSpawned, multiviewTree, spawnedSession, type ChatTransport, type Draft, type MultiviewSession,
-  type Spawned } from "@/lib/multiview";
+import { chatTransport, findSelected, fleetHosts, landDraft, mergeSpawned, multiviewTree, spawnedSession, termKey, type ChatTransport, type Draft, type MultiviewSession,
+  type Spawned, type TermSession } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 import type { Selection } from "@/lib/route";
 import { DeleteSession, MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
 import { MultiviewTerminal } from "./MultiviewTerminal";
 import { DraftChat } from "./MultiviewDraft";
+import { MultiviewShell } from "./MultiviewShell";
 import "./multiview.css";
 
 /** Displays fleet lineage alongside the conversation selected in the Multiview URL. */
@@ -46,13 +47,21 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   const resize = (width: number) => setWidth(Math.min(720, Math.max(300, width)));
   const [draft, setDraft] = useState<Draft | null>(null);
   const close = () => navigate({ view: "multiview", project: null, session: null, all: false });
+  const { terminals, shell, setShell, createTerminal, deleteTerminal } = useTerminals();
+  const openShell = (term: TermSession) => {
+    setShell(term);
+    setDraft(current => current?.sessionId ? current : null);
+    if (selection.session) close();
+  };
   const open = ({ node }: MultiviewSession) => {
+    setShell(null);
     setDraft(current => current?.sessionId ? current : null);
     navigate({ view: "multiview", project: node.project, session: node.id, host: node.host, all: false });
   };
   const draftHosts = [...new Set([workspace.host, ...fleetHosts(projects)])].filter(host => host && host !== "local");
   const startDraft = (project: string, parent: LineageNode | null, host?: string) => {
     if (draft?.sessionId) return;
+    setShell(null);
     const lead = projects.get(project)?.[0]?.node;
     setDraft({ id: "draft:" + crypto.randomUUID(), project, parent, host: parent?.host ?? host ?? workspace.host,
       kind: parent?.kind ?? lead?.kind ?? "claude" });
@@ -69,8 +78,10 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   return <section className="mv" aria-label="Multiview">
     <MultiviewCanvas projects={projects} selected={draft ? undefined : selected?.node.key} keepIds={keepIds} onOpen={open} onDelete={remove} message={message}
       draft={draft} onDraft={startDraft} home={workspace.host} onOpenDraft={() => { if (selection.session) close(); }}
-      onDraftLanded={session => { setDraft(null); open(session); }} />
-    {(selection.session || draft) && <>
+      onDraftLanded={session => { setDraft(null); open(session); }}
+      terminals={terminals} selectedTerm={shell ? termKey(shell) : undefined} onOpenTerm={openShell}
+      onTerminal={async (project, host) => openShell(await createTerminal(project, host))} onDeleteTerm={deleteTerminal} />
+    {(selection.session || draft || shell) && <>
       <div role="separator" aria-label="Conversation width" aria-orientation="vertical" aria-valuenow={width}
         aria-valuemin={300} aria-valuemax={720} tabIndex={0} className="mv-divider"
         onKeyDown={e => {
@@ -85,8 +96,9 @@ export function MultiviewPage({ selection, navigate, workspace }: {
             if (right !== undefined) resize(right - e.clientX);
           }
         }} />
-      <aside className="mv-chat" style={{ width }} aria-label="Session conversation">
-        {draft && !selection.session ? <DraftChat key={draft.id} draft={draft} hosts={draftHosts} onDiscard={() => setDraft(null)}
+      <aside className="mv-chat" style={{ width }} aria-label={shell ? "Terminal" : "Session conversation"}>
+        {shell ? <MultiviewShell key={termKey(shell)} term={shell} onClose={() => setShell(null)} onDelete={() => deleteTerminal(shell)} /> :
+          draft && !selection.session ? <DraftChat key={draft.id} draft={draft} hosts={draftHosts} onDiscard={() => setDraft(null)}
           onChange={change => setDraft(current => current && current.id === draft.id && !current.sessionId ? { ...current, ...change } : current)}
           onStarted={(draftId, session, prompt) => {
             pin(session.id);
@@ -113,4 +125,38 @@ export function MultiviewPage({ selection, navigate, workspace }: {
       </aside>
     </>}
   </section>;
+}
+
+const TERMINALS_POLL_MS = 5000;
+
+/** The fleet's live Multiview terminals, polled while the tab is visible, and the one open in the right pane. */
+function useTerminals() {
+  const [terminals, setTerminals] = useState<TermSession[]>([]);
+  const [shell, setShell] = useState<TermSession | null>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const abort = new AbortController();
+    const poll = async () => {
+      clearTimeout(timer);
+      if (!document.hidden) {
+        try { setTerminals((await v1<{ items: TermSession[] }>("GET", "terminals", {}, undefined, abort.signal)).items); } catch { /* Keep the last list. */ }
+      }
+      if (!abort.signal.aborted) timer = setTimeout(poll, TERMINALS_POLL_MS);
+    };
+    void poll();
+    const visible = () => { if (!document.hidden) void poll(); };
+    document.addEventListener("visibilitychange", visible);
+    return () => { abort.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visible); };
+  }, []);
+  const createTerminal = async (project: string, host: string) => {
+    const term = await v1<TermSession>("POST", "terminals", {}, { project, host });
+    setTerminals(list => [...list.filter(t => termKey(t) !== termKey(term)), term]);
+    return term;
+  };
+  const deleteTerminal = async (term: TermSession) => {
+    await v1("DELETE", `terminals/${encodeURIComponent(term.id)}`, { host: term.host });
+    setTerminals(list => list.filter(t => termKey(t) !== termKey(term)));
+    setShell(open => open && termKey(open) === termKey(term) ? null : open);
+  };
+  return { terminals, shell, setShell, createTerminal, deleteTerminal };
 }

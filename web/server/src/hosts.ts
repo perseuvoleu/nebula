@@ -10,7 +10,7 @@ export interface RemoteSession { host: string; row: RemoteRow }
 export class HostOffline extends Error {}
 export class RemoteError extends Error {}
 
-const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
+export const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
 
 /** Under ~/.ssh because a socket path must stay under 104 bytes, which macOS's tmpdir alone nearly fills. */
 export const SSH_CONTROL_DIR = join(homedir(), ".ssh", "nebula-ctl");
@@ -22,15 +22,18 @@ export function sshArgs(host: string, cmd: string, controlDir = SSH_CONTROL_DIR)
     "-o", "ControlPersist=10m", "--", host, cmd];
 }
 
+export function ensureControlDir() {
+  if (controlDirReady) return;
+  mkdirSync(SSH_CONTROL_DIR, { recursive: true, mode: 0o700 });
+  chmodSync(SSH_CONTROL_DIR, 0o700);
+  controlDirReady = true;
+}
+
 /** ssh exits 255 when it cannot reach the host, so that case reads as offline rather than as a nebula failure. */
 export const sshNebula: RemoteRun = async (host, args, timeoutMs, env = {}) => {
   const vars = Object.entries(env).map(([k, v]) => `${k}=${quote(v)} `).join("");
   const cmd = `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; ${vars}nebula ${args.map(quote).join(" ")}`;
-  if (!controlDirReady) {
-    mkdirSync(SSH_CONTROL_DIR, { recursive: true, mode: 0o700 });
-    chmodSync(SSH_CONTROL_DIR, 0o700);
-    controlDirReady = true;
-  }
+  ensureControlDir();
   const proc = Bun.spawn(sshArgs(host, cmd), { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code === 255) throw new HostOffline(`${host} is unreachable over ssh (asleep or off the tailnet); nothing was done there`);

@@ -89,6 +89,11 @@ export function multiviewTree(items: LineageNode[], hidden: ReadonlySet<string> 
   return projects;
 }
 
+/** A persistent Multiview shell: a tmux session on `host` in the project's checkout, kept alive when its pane closes. */
+export interface TermSession { id: string; tmux: string; name: string; project: string; host: string; cwd: string; created: number }
+
+export const termKey = (term: Pick<TermSession, "host" | "id">) => term.host + ":" + term.id;
+
 /** A session being written in the chat pane; nothing runs until its first message spawns it as `sessionId`. */
 export interface Draft {
   id: string;

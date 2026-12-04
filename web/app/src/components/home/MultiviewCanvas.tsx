@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { Circle, CircleAlert, CircleCheck, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import {
   draftHost, fleetHosts, gridShape, hostTag, linkChips, linkLeaves, orchestratorInfo, placeAt, projectStatus, readLayout, resetLayout, rollup, sessionById,
-  sessionStatus, visibleProjects, type Draft, type Layout, type MultiviewSession, type Pos,
+  sessionStatus, termKey, visibleProjects, type Draft, type Layout, type MultiviewSession, type Pos, type TermSession,
 } from "@/lib/multiview";
 import { describeV2Error } from "@/lib/v2-api";
 import type { HomeLink, LineageNode } from "@/lib/lineage";
@@ -50,6 +50,12 @@ interface TreeControls {
   onDelete: (session: MultiviewSession) => Promise<void>;
   onDraft: (project: string, parent: LineageNode | null, host?: string) => void;
   onOpenDraft: () => void;
+  /** This project's terminals on the hosts the pills show. */
+  terminals: TermSession[];
+  selectedTerm: string | undefined;
+  onTerminal: (project: string, host: string) => Promise<void>;
+  onOpenTerm: (term: TermSession) => void;
+  onDeleteTerm: (term: TermSession) => Promise<void>;
 }
 
 /** One muted line under an orchestrator that cycles through its live info, holding still under the pointer. */
@@ -138,6 +144,34 @@ function DraftNode({ draft, controls }: { draft: Draft; controls: TreeControls }
       </button>
     </div>
   </div>;
+}
+
+function TermNode({ term, controls }: { term: TermSession; controls: TreeControls }) {
+  const id = "term:" + termKey(term);
+  return <div className="mv-node" data-drag-id={id} style={placed(controls.place(id))}>
+    <div className="mv-card-wrap" data-status="term">
+      <button className="mv-card" data-drag-handle="" aria-pressed={controls.selectedTerm === termKey(term)}
+        title={term.name + " · " + term.cwd} onClick={() => controls.onOpenTerm(term)}>
+        <span className="mv-term-icon" aria-hidden>&gt;_</span><span className="mv-name">{term.name}</span>
+        <span className="mv-host" title={term.host}>{hostTag(term.host)}</span>
+      </button>
+      <span className="mv-card-tools">
+        <DeleteSession className="mv-card-delete" label={term.name} onDelete={() => controls.onDeleteTerm(term)} />
+      </span>
+    </div>
+  </div>;
+}
+
+/** Starts a persistent terminal in the project; a failure stays on the button with its reason. */
+function NewTerminal({ project, host, onTerminal }: { project: string; host: string; onTerminal: TreeControls["onTerminal"] }) {
+  const [phase, setPhase] = useState<"idle" | "busy" | "failed">("idle");
+  const [error, setError] = useState<string>();
+  return <button type="button" className="mv-new-term" data-phase={phase} disabled={phase === "busy"}
+    aria-label={"New terminal in " + project + " on " + host} title={phase === "failed" ? error : "New terminal on @" + hostTag(host)}
+    onClick={async () => {
+      setPhase("busy");
+      try { await onTerminal(project, host); setPhase("idle"); } catch (err) { setError(describeV2Error(err)); setPhase("failed"); }
+    }}>&gt;_</button>;
 }
 
 function Branch({ session, controls }: { session: MultiviewSession; controls: TreeControls }) {
@@ -272,11 +306,13 @@ function ProjectCell({ name, index, roots, controls, onReset }: {
           <div className="mv-root-row">
             <button className="mv-root" data-drag-handle="" data-status={projectStatus(roots)} title={"New orchestrator in " + name}
               onClick={() => controls.onDraft(name, null, draftHost(roots, controls.hosts, controls.home))}>{name}</button>
+            <NewTerminal project={name} host={draftHost(roots, controls.hosts, controls.home)} onTerminal={controls.onTerminal} />
             {onReset && <button className="mv-reset" onClick={onReset} title={"Reset " + name + " layout"} aria-label={"Reset " + name + " layout"}>↺</button>}
           </div>
           <div className="mv-roots">
             {roots.map(session => <Branch key={session.node.key} session={session} controls={controls} />)}
             {projectDraft && <DraftNode draft={projectDraft} controls={controls} />}
+            {controls.terminals.map(term => <TermNode key={termKey(term)} term={term} controls={controls} />)}
           </div>
         </div>
       </div>
@@ -290,10 +326,13 @@ type Gesture =
       dx: number; dy: number; cx: number; cy: number; w: number | undefined; moved: boolean };
 
 /** Displays the selected projects in a grid of cells, one tree per cell, with focus filters and hand placement. */
-export function MultiviewCanvas({ projects, selected, keepIds, onOpen, onDelete, message, draft, onDraft, onOpenDraft, onDraftLanded, home }: {
+export function MultiviewCanvas({ projects, selected, keepIds, onOpen, onDelete, message, draft, onDraft, onOpenDraft, onDraftLanded, home,
+  terminals, selectedTerm, onTerminal, onOpenTerm, onDeleteTerm }: {
   projects: Map<string, MultiviewSession[]>; selected: string | undefined; home: string; keepIds: ReadonlySet<string>;
   onOpen: TreeControls["onOpen"]; onDelete: TreeControls["onDelete"]; message: string | null;
   draft: Draft | null; onDraft: TreeControls["onDraft"]; onOpenDraft: () => void; onDraftLanded: (session: MultiviewSession) => void;
+  terminals: TermSession[]; selectedTerm: string | undefined; onTerminal: TreeControls["onTerminal"];
+  onOpenTerm: TreeControls["onOpenTerm"]; onDeleteTerm: TreeControls["onDeleteTerm"];
 }) {
   const [projectFilter, toggleProject] = useStoredSet("nebula.multiview.projects");
   const [hostFilter, toggleHost] = useStoredSet("nebula.multiview.hosts");
@@ -356,6 +395,8 @@ export function MultiviewCanvas({ projects, selected, keepIds, onOpen, onDelete,
 
   const visible = visibleProjects(projects, { projects: projectFilter, hosts: hostFilter, needsMe, showFinished, keepIds });
   if (draft && !visible.some(([name]) => name === draft.project) && projects.has(draft.project)) visible.push([draft.project, []]);
+  const shownTerms = terminals.filter(term => (!projectFilter.size || projectFilter.has(term.project)) && (!hostFilter.size || hostFilter.has(term.host)));
+  for (const term of shownTerms) if (!visible.some(([name]) => name === term.project)) visible.push([term.project, []]);
   const order = [...projects.keys()];
   const { cols, rows } = gridShape(visible.length);
   const notice = message ?? (visible.length ? null : "No sessions match these filters.");
@@ -363,6 +404,7 @@ export function MultiviewCanvas({ projects, selected, keepIds, onOpen, onDelete,
     project, selected, draftOpen: !!draft, hosts: hostFilter, home, expanded, needsMe, draft, chip,
     place: id => layout[project]?.[id], onChip: (key, kind) => setChip(kind ? { key, kind } : null),
     onFold: key => toggleExpanded(key), onOpen, onDelete, onDraft, onOpenDraft,
+    terminals: shownTerms.filter(term => term.project === project), selectedTerm, onTerminal, onOpenTerm, onDeleteTerm,
   });
 
   return <div className="mv-canvas">

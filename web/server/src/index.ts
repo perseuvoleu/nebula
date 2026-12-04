@@ -21,6 +21,7 @@ import { Notifier, pushSender, vapidKeys } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
 import { ScreenHub, type ScreenFrame } from "./screen-hub";
+import { BadTerminal, TERMINAL_NAME, Terminals } from "./terminals";
 
 async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
   const raw = await c.req.json().catch(() => ({}));
@@ -33,7 +34,7 @@ const notFound = (what: string) => new HTTPException(404, { res: Response.json({
 
 const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]>; fleet?: Fleet } = {}) {
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]>; fleet?: Fleet; terminals?: Terminals } = {}) {
   const app = new Hono();
   const notifier = opts.notifier ?? new Notifier(store, pushSender(store));
   const allowlist = opts.allowlist ?? legacyAllowlist();
@@ -41,6 +42,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
   const fleet = opts.fleet ?? new Fleet(listHosts, nebulaLocal(() => process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula"), sshNebula);
+  const terminals = opts.terminals ?? new Terminals(listHosts);
   const screenHub = new ScreenHub({ code: (e) => e instanceof HostOffline ? 503 : e instanceof AmbiguousAgent ? 409 : e instanceof HTTPException ? e.status : 502 });
   const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
   const automation = (id: string) => store.getAutomation(id) ?? (() => { throw notFound("automation"); })();
@@ -58,6 +60,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     if (err instanceof HTTPException) return err.getResponse();
     if (err instanceof nebula.NebulaError) return c.json({ error: err.message, exit_code: err.exitCode }, 502);
     if (err instanceof HostOffline) return c.json({ error: err.message }, 503);
+    if (err instanceof BadTerminal) return c.json({ error: err.message }, 400);
     if (err instanceof AmbiguousAgent) return c.json({ error: err.message }, 409);
     if (err instanceof RemoteError || err instanceof LocalListError) return c.json({ error: err.message }, 502);
     console.error(err);
@@ -472,6 +475,20 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return c.json({ worktree: await fleet.newWorktree({ ...input, host }) }, 201);
   });
   api.get("/lineage", lineage);
+  api.get("/terminals", async (c) => c.json({ items: await terminals.list() }));
+  api.post("/terminals", async (c) => {
+    const input = await body(c, S.TerminalCreate);
+    const host = await fleet.hostName(input.host);
+    const { worktrees } = await fleet.snapshot({ project: input.project });
+    const trees = worktrees.filter((w) => w.project === input.project && w.host === host && w.path);
+    const cwd = (trees.find((w) => w.is_main) ?? trees[0])?.path;
+    if (!cwd) throw notFound(`a checkout of ${input.project} on ${host}`);
+    return c.json(await terminals.create({ project: input.project, host, cwd, name: input.name }), 201);
+  });
+  api.delete("/terminals/:id", async (c) => {
+    await terminals.kill(await fleet.hostName(c.req.query("host")), c.req.param("id"));
+    return c.json({ ok: true });
+  });
   api.get("/lineage/node/:id", async (c) => {
     const n = node(c.req.param("id"));
     const { agents } = await fleet.snapshot({ archived: true });
@@ -882,7 +899,9 @@ if (import.meta.main) {
         const host = url.searchParams.get("host") || "leaseweb";
         const cols = Math.max(20, Math.min(400, Number(url.searchParams.get("cols")) || 120));
         const rows = Math.max(5, Math.min(200, Number(url.searchParams.get("rows")) || 36));
-        if (server.upgrade(req, { data: { host, cols, rows } })) return undefined;
+        const tmux = url.searchParams.get("tmux") || undefined;
+        if (tmux && !TERMINAL_NAME.test(tmux)) return new Response("invalid terminal", { status: 400 });
+        if (server.upgrade(req, { data: { host, cols, rows, tmux } })) return undefined;
         return new Response("upgrade failed", { status: 400 });
       }
       return app.fetch(req);
