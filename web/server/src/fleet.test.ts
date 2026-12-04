@@ -384,6 +384,11 @@ describe("chat preview", () => {
     expect(chatLines(["❯ Merge?", "", "⏺ OK", "", "› Gata?", "", "• Da"].join("\n"), 4)).toEqual(["Merge?", "OK", "Gata?", "Da"]);
   });
 
+  test("Codex table borders, its empty composer hint and its model status bar are not messages", () => {
+    const screen = ["┬────────────┬──────┼────┴", "  Ask Codex to do anything", "GPT-6.2-Astra high · ~/Projects/asiguraris"].join("\n");
+    expect(chatLines(screen)).toEqual([]);
+  });
+
   test("a Codex or Claude screen of only chrome has no chat", () => {
     const screen = [
       "╭──────────────────────────────────────╮",

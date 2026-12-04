@@ -236,6 +236,11 @@ test("a fresh Codex suggestion above the shortcut hint stays out of chat", () =>
   assert.deepEqual(screenTurns("› Ask Codex to do anything\n\n  ? for shortcuts", "codex"), []);
 });
 
+test("Codex table borders, its empty composer hint and its model status bar stay out of chat", () => {
+  const screen = ["› Hi", "• Hello.", "┬────────────┬──────┼────┴", "  Ask Codex to do anything", "GPT-6.2-Astra high · ~/Projects/asiguraris"].join("\n");
+  assert.deepEqual(screenTurns(screen, "codex"), [{ role: "user", text: "Hi" }, { role: "assistant", text: "Hello." }]);
+});
+
 test("a project header takes the most urgent status anywhere in its tree", () => {
   const project = (...items: LineageNode[]) => multiviewTree(items).get("nebula")!;
   assert.equal(projectStatus(project(node("lead", { status: "done", dot: "done", children: [node("worker", { status: "waiting", dot: "needs" })] }))), "needs");
