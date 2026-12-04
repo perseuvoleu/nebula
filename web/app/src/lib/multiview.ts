@@ -16,7 +16,7 @@ export function multiviewTree(items: LineageNode[]): Map<string, MultiviewSessio
       for (const child of node.children) visit(child, parent, node.branch ?? node.label);
       return;
     }
-    const session: MultiviewSession = { node, worktree, children: [],
+    const session: MultiviewSession = { node, worktree: node.branch || worktree, children: [],
       breadcrumb: [...(parent?.breadcrumb ?? [node.project]), node.label] };
     if (parent) parent.children.push(session);
     else {
@@ -24,7 +24,7 @@ export function multiviewTree(items: LineageNode[]): Map<string, MultiviewSessio
       if (roots) roots.push(session);
       else projects.set(node.project, [session]);
     }
-    for (const child of node.children) visit(child, session, worktree);
+    for (const child of node.children) visit(child, session, session.worktree);
   }
   for (const item of items) visit(item, null, null);
   return projects;

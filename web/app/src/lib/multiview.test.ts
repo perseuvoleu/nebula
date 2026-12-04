@@ -20,3 +20,10 @@ test("worktrees connect sessions directly to their parent while retaining their 
     { node: worker, worktree: "feature", breadcrumb: ["nebula", "lead", "worker"], children: [] },
   ]);
 });
+
+test("a spawned worker keeps its own branch when the lead runs on a different checkout", () => {
+  const worker = node("worker", { branch: "review" });
+  const lead = node("lead", { children: [worker] });
+  const tree = multiviewTree([node("main", { type: "worktree", children: [lead] })]);
+  assert.equal(tree.get("nebula")?.[0].children[0].worktree, "review");
+});
