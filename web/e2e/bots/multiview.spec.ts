@@ -1,0 +1,120 @@
+import fs from "node:fs";
+import path from "node:path";
+import { expect, type Page } from "@playwright/test";
+import { login, readAgents, sends, test, writeAgents } from "../helpers";
+
+const LAPTOP = path.resolve(__dirname, "../../../.scratch/bots-e2e/peers/laptop/state");
+const CHAT = ["Repară redirect-ul de după login", "Am găsit cauza: redirect-ul pierdea parametrul next.", "Am reparat routerul și toate cele 42 de teste trec."];
+const SCREEN = [
+  "╭──────────────────────────────╮",
+  "│ ✻ Welcome to Claude Code!    │",
+  "╰──────────────────────────────╯",
+  `> ${CHAT[0]}`,
+  "",
+  `⏺ ${CHAT[1]}`,
+  "",
+  "⏺ Bash(npm test)",
+  "  ⎿  42 passed",
+  "",
+  `⏺ ${CHAT[2]}`,
+  "",
+  "╭──────────────────────────────╮",
+  "│ >                            │",
+  "╰──────────────────────────────╯",
+  "  ⏵⏵ accept edits on (shift+tab to cycle)",
+  "  Tip: Use /memory to edit your memory",
+].join("\n");
+
+const laptopSends = () => fs.existsSync(path.join(LAPTOP, "sends.log"))
+  ? fs.readFileSync(path.join(LAPTOP, "sends.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>) : [];
+
+test.beforeEach(() => {
+  fs.writeFileSync(path.join(LAPTOP, "worktrees.json"), JSON.stringify([
+    { id: "wt-lap", path: "/Users/e2e/alpha", branch: "main", is_main: true, project: "alpha", pinned: false, created_from: null }]));
+  fs.writeFileSync(path.join(LAPTOP, "output.txt"), SCREEN);
+});
+
+test.afterAll(() => {
+  for (const name of ["worktrees.json", "output.txt"]) fs.rmSync(path.join(LAPTOP, name), { force: true });
+});
+
+/** This host runs an older nebula that relays the laptop's session without naming the laptop, and cannot read it. */
+function mirrorLaptopSessionHere() {
+  writeAgents([...readAgents(), { id: "lap-1", name: "Review pe laptop", kind: "claude", status: "finished", project: "alpha",
+    worktree: "main", path: "/Users/e2e/alpha", archived: false, session_id: null, read_error: 'no agent named "lap-1" in alpha' }]);
+}
+
+function serverErrors(page: Page) {
+  const failed: string[] = [];
+  page.on("response", (r) => { if (r.url().includes("/api/") && r.status() >= 500) failed.push(`${r.status()} ${r.url()}`); });
+  return failed;
+}
+
+const card = (page: Page, name: RegExp) => page.locator(".mv-card", { hasText: name });
+const ticker = (page: Page, name: RegExp) => page.locator(".mv-node", { has: card(page, name) }).locator("> .mv-ticker");
+
+test("Multiview fills its grid, filters by host and project, rotates real chat under orchestrators and opens local and remote chats", async ({ page }) => {
+  mirrorLaptopSessionHere();
+  const failed = serverErrors(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await login(page, "/multiview");
+  await page.getByRole("button", { name: "Show finished" }).click();
+
+  const grid = page.locator(".mv-grid");
+  await expect(card(page, /Review pe laptop/)).toBeVisible();
+  await expect(card(page, /Beta migration/)).toBeVisible();
+  const paint = await grid.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const cells = Array.from(el.querySelectorAll(".mv-cell")).map((c) => ({ bg: getComputedStyle(c).backgroundColor, area: c.getBoundingClientRect().width * c.getBoundingClientRect().height }));
+    return { grid: getComputedStyle(el).backgroundColor, cells: cells.map((c) => c.bg), covered: cells.reduce((s, c) => s + c.area, 0) / (box.width * box.height) };
+  });
+  expect(new Set(paint.cells)).toEqual(new Set([paint.grid]));
+  expect(paint.covered).toBeGreaterThan(0.97);
+
+  await expect(card(page, /Review pe laptop/).locator(".mv-host")).toHaveText("laptop");
+  await expect(card(page, /A doua sesiune Pi/).locator(".mv-host")).not.toHaveText("laptop");
+  const pills = page.locator(".mv-pills");
+  await pills.getByRole("button", { name: "@laptop" }).click();
+  await expect(card(page, /Review pe laptop/)).toBeVisible();
+  await expect(card(page, /A doua sesiune Pi/)).toHaveCount(0);
+  await pills.getByRole("button", { name: "All hosts" }).click();
+  await pills.getByRole("button", { name: "beta", exact: true }).click();
+  await expect(card(page, /Beta migration/)).toBeVisible();
+  await expect(card(page, /A doua sesiune Pi/)).toHaveCount(0);
+  await pills.getByRole("button", { name: "alpha", exact: true }).click();
+  await expect(card(page, /A doua sesiune Pi/)).toBeVisible();
+  await expect(card(page, /Beta migration/)).toBeVisible();
+  await pills.getByRole("button", { name: "All", exact: true }).click();
+
+  const laptopTicker = ticker(page, /Review pe laptop/);
+  await expect(laptopTicker).toHaveAttribute("title", CHAT.join("\n"), { timeout: 25_000 });
+  const first = await laptopTicker.textContent();
+  expect(CHAT).toContain(first);
+  await expect(laptopTicker).not.toHaveText(first!, { timeout: 6_000 });
+  await laptopTicker.hover();
+  const held = await laptopTicker.textContent();
+  await page.waitForTimeout(4_500);
+  await expect(laptopTicker).toHaveText(held!);
+  await page.mouse.move(0, 0);
+
+  await card(page, /Review pe laptop/).click();
+  const pane = page.getByRole("complementary", { name: "Session conversation" });
+  await expect(pane.getByLabel("Session screen")).toContainText(CHAT[2]);
+  await expect(pane.getByRole("alert")).toHaveCount(0);
+  const before = laptopSends().length;
+  await pane.getByRole("textbox", { name: "Message" }).fill("Trimite și un rezumat");
+  await pane.getByRole("textbox", { name: "Message" }).press("Enter");
+  await expect.poll(() => laptopSends().slice(before)).toEqual([{ name: "lap-1", text: "Trimite și un rezumat" }]);
+  await expect(pane.getByRole("alert")).toHaveCount(0);
+
+  await card(page, /A doua sesiune Pi/).click();
+  await expect(pane).toContainText("A doua sesiune Pi lucrează la altceva");
+  await expect(pane).not.toContainText("Session is no longer in the fleet");
+  const local = sends().length;
+  const composer = pane.getByLabel("Mesaj către agent");
+  await composer.fill("Continuă cu testele");
+  await composer.press("Enter");
+  await expect.poll(() => sends().slice(local).filter((s) => "text" in s).map((s) => s.text)).toEqual(["Continuă cu testele"]);
+
+  expect(failed).toEqual([]);
+});
