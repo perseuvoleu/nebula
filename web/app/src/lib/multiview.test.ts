@@ -3,7 +3,7 @@ import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
 import {
   screenTurns, chatTransport, draftHost, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
-  rollup, visibleProjects, type Draft, type MultiviewSession,
+  projectStatus, rollup, visibleProjects, type Draft, type MultiviewSession,
 } from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
@@ -211,4 +211,13 @@ test("an Antigravity trust screen has no conversation yet", () => {
 
 test("a fresh Codex suggestion above the shortcut hint stays out of chat", () => {
   assert.deepEqual(screenTurns("› Ask Codex to do anything\n\n  ? for shortcuts", "codex"), []);
+});
+
+test("a project header takes the most urgent status anywhere in its tree", () => {
+  const project = (...items: LineageNode[]) => multiviewTree(items).get("nebula")!;
+  assert.equal(projectStatus(project(node("lead", { status: "done", dot: "done", children: [node("worker", { status: "waiting", dot: "needs" })] }))), "needs");
+  assert.equal(projectStatus(project(node("a", { status: "done", dot: "done" }), node("b"))), "running");
+  assert.equal(projectStatus(project(node("a", { status: "done", dot: "done" }), node("b", { status: "idle", dot: "off" }))), "done");
+  assert.equal(projectStatus(project(node("a", { status: "idle", dot: "queued" }))), "idle");
+  assert.equal(projectStatus([]), "idle");
 });

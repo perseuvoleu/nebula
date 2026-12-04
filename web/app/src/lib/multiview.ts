@@ -25,6 +25,16 @@ export function sessionStatus(node: LineageNode): SessionStatus {
   return node.dot === "queued" || node.dot === "off" ? "idle" : node.dot;
 }
 
+const URGENCY: SessionStatus[] = ["needs", "running", "done", "idle"];
+
+/** The most urgent status anywhere in a project's trees, for its header. */
+export function projectStatus(roots: MultiviewSession[]): SessionStatus {
+  const seen = new Set<SessionStatus>();
+  const walk = (sessions: MultiviewSession[]) => { for (const s of sessions) { seen.add(sessionStatus(s.node)); walk(s.children); } };
+  walk(roots);
+  return URGENCY.find(status => seen.has(status)) ?? "idle";
+}
+
 /** Running and finished counts over every worker below a session. */
 export function rollup(session: MultiviewSession): { running: number; done: number; total: number } {
   return session.children.reduce((sum, child) => {

@@ -93,6 +93,11 @@ test("Multiview fills its grid, filters by host and project, rotates real chat u
   expect(paint.covered).toBeLessThan(5 / 6 + 0.02);
   await expect.poll(emptySlot).toEqual({ isGrid: true, bg: paint.grid });
   expect(paint.grid).not.toBe(paint.edge);
+  const header = page.locator(".mv-root", { hasText: /^gamma$/ });
+  await expect(header).toHaveAttribute("data-status", "running");
+  expect(await header.evaluate((el) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, ink: s.color, size: s.fontSize, weight: s.fontWeight }; }))
+    .toEqual({ bg: "rgb(217, 155, 38)", ink: "rgb(11, 14, 20)", size: "14px", weight: "700" });
+  await grid.screenshot({ path: test.info().outputPath("project-headers.png") });
 
   await expect(card(page, /Review pe laptop/).locator(".mv-host")).toHaveText("laptop");
   await expect(card(page, /A doua sesiune Pi/).locator(".mv-host")).not.toHaveText("laptop");

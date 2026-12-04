@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import { flushSync } from "react-dom";
 import { Circle, CircleAlert, CircleCheck, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import {
-  draftHost, fleetHosts, gridShape, hostTag, linkChips, linkLeaves, orchestratorInfo, placeAt, readLayout, resetLayout, rollup, sessionById,
+  draftHost, fleetHosts, gridShape, hostTag, linkChips, linkLeaves, orchestratorInfo, placeAt, projectStatus, readLayout, resetLayout, rollup, sessionById,
   sessionStatus, visibleProjects, type Draft, type Layout, type MultiviewSession, type Pos,
 } from "@/lib/multiview";
 import { describeV2Error } from "@/lib/v2-api";
@@ -265,7 +265,7 @@ function ProjectCell({ name, index, roots, controls, onReset }: {
           <path key={i} data-status={edge.status} data-link={edge.link || undefined} d={edge.path} />)}</svg>
         <div className="mv-project" data-drag-id={"@" + name} style={placed(controls.place("@" + name))}>
           <div className="mv-root-row">
-            <button className="mv-root" data-drag-handle="" title={"New orchestrator in " + name}
+            <button className="mv-root" data-drag-handle="" data-status={projectStatus(roots)} title={"New orchestrator in " + name}
               onClick={() => controls.onDraft(name, null, draftHost(roots, controls.hosts, controls.home))}>{name}</button>
             {onReset && <button className="mv-reset" onClick={onReset} title={"Reset " + name + " layout"} aria-label={"Reset " + name + " layout"}>↺</button>}
           </div>
