@@ -368,6 +368,18 @@ describe("chat preview", () => {
     expect(chatLines("────\n$ \n")).toEqual([]);
   });
 
+  test("Claude's ghost suggestion inside the bottom composer box is not a message", () => {
+    const screen = ["❯ Add the dependency", "", "⏺ Should I install it?", "", "──────────", "❯ install it", "──────────",
+      "  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle)"].join("\n");
+    expect(chatLines(screen)).toEqual(["Add the dependency", "Should I install it?"]);
+  });
+
+  test("Claude's banner, effort spinner and turn duration are not messages", () => {
+    const screen = [" ▐▛███▜▌   Claude Code v2.1.333", "▝▜█████▛▘  Opus 4.5 · Claude Max", "  ▘▘ ▝▝    ~/Projects/nebula", "",
+      "❯ Go", "", "⏺ Done.", "", "Churning… ◐ medium · /effort", "Cogitated for 5s · done 1:43 PM", "✻ Baked for 9m 23s · done 4:19 PM"].join("\n");
+    expect(chatLines(screen, 5)).toEqual(["Go", "Done."]);
+  });
+
   test("a marked turn keeps a one-word reply", () => {
     expect(chatLines(["❯ Merge?", "", "⏺ OK", "", "› Gata?", "", "• Da"].join("\n"), 4)).toEqual(["Merge?", "OK", "Gata?", "Da"]);
   });

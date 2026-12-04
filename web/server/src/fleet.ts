@@ -1,4 +1,4 @@
-import { ANSI, CHROME, CHROME_CASED, FRAME, TOOL_CALL } from "../../shared/src/screen";
+import { ANSI, CHROME, CHROME_CASED, FRAME, TOOL_CALL, aboveComposer } from "../../shared/src/screen";
 import { existsSync } from "node:fs";
 import type { Actor, Node } from "@nebula/shared";
 import type { HostInfo } from "./term";
@@ -329,7 +329,7 @@ export function chatLines(screen: string, max = 3): string[] {
   const blocks: { marked: boolean; lines: string[] }[] = [];
   let open: string[] | null = null;
   let skipping = false;
-  for (const raw of screen.replace(ANSI, "").split("\n")) {
+  for (const raw of aboveComposer(screen.replace(ANSI, "").split("\n"))) {
     if (FRAME.test(raw)) { open = null; skipping = false; continue; }
     let text = raw.replace(EDGES, "");
     const bullet = BULLET.test(text), turn = TURN.test(text);

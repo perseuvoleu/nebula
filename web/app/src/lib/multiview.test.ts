@@ -218,6 +218,20 @@ test("an Antigravity trust screen has no conversation yet", () => {
   assert.deepEqual(screenTurns(screen, "antigravity"), []);
 });
 
+test("Claude's ghost suggestion inside the bottom composer box is not a sent message", () => {
+  const screen = ["❯ Add the dependency", "", "⏺ Should I install it?", "", "──────────", "❯ install it", "──────────",
+    "  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle)"].join("\n");
+  assert.deepEqual(screenTurns(screen, "claude"), [
+    { role: "user", text: "Add the dependency" }, { role: "assistant", text: "Should I install it?" },
+  ]);
+});
+
+test("Claude's banner, effort spinner and turn duration stay out of chat", () => {
+  const screen = [" ▐▛███▜▌   Claude Code v2.1.333", "▝▜█████▛▘  Opus 4.5 · Claude Max", "  ▘▘ ▝▝    ~/Projects/nebula", "",
+    "❯ Go", "", "⏺ Done.", "", "Churning… ◐ medium · /effort", "Cogitated for 5s · done 1:43 PM", "✻ Baked for 9m 23s · done 4:19 PM"].join("\n");
+  assert.deepEqual(screenTurns(screen, "claude"), [{ role: "user", text: "Go" }, { role: "assistant", text: "Done." }]);
+});
+
 test("a fresh Codex suggestion above the shortcut hint stays out of chat", () => {
   assert.deepEqual(screenTurns("› Ask Codex to do anything\n\n  ? for shortcuts", "codex"), []);
 });

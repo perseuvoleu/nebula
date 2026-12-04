@@ -1,4 +1,4 @@
-import { ANSI, CHROME, CHROME_CASED, FRAME, TOOL_CALL } from "../../../shared/src/screen.ts";
+import { ANSI, CHROME, CHROME_CASED, FRAME, TOOL_CALL, aboveComposer } from "../../../shared/src/screen.ts";
 import { codeProject, type HomeLink, type LineageNode } from "./lineage.ts";
 
 export interface MultiviewSession {
@@ -275,7 +275,7 @@ export function screenTurns(screen: string, kind: string | undefined): ScreenTur
   let active: ScreenTurn | undefined;
   let fence = "";
   let awaitingReply = false;
-  for (const raw of screen.replace(ANSI, "").split("\n")) {
+  for (const raw of aboveComposer(screen.replace(ANSI, "").split("\n"))) {
     if (active && fence) {
       const content = raw.replace(/^ {1,2}/, "").trimEnd();
       active.text += "\n" + content;
