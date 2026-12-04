@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { LineageNode } from "./lineage.ts";
-import { fleetHosts, hostTag, multiviewTree, visibleProjects } from "./multiview.ts";
+import type { HomeLink, LineageNode } from "./lineage.ts";
+import { fleetHosts, gridShape, hostTag, linkChips, multiviewTree, placeAt, readLayout, resetLayout, rollup, visibleProjects, type MultiviewSession } from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
   return { key: label, id: label, label, type: "agent", host: "local", project: "nebula",
@@ -60,4 +60,57 @@ test("a deleted session disappears at once and its workers move up to its parent
   const tree = multiviewTree([lead, node("gone", { children: [node("orphan")] })], new Set(["sub", "gone"]));
   assert.deepEqual(tree.get("nebula")?.map(root => root.node.id), ["lead", "orphan"]);
   assert.deepEqual(tree.get("nebula")?.[0].children.map(child => child.node.id), ["worker"]);
+});
+
+const done = (label: string, fields: Partial<LineageNode> = {}) => node(label, { status: "finished", dot: "done", ...fields });
+const roots = (items: LineageNode[], filter: Partial<Parameters<typeof visibleProjects>[1]> = {}) =>
+  visibleProjects(multiviewTree(items), { projects: new Set(), hosts: new Set(), ...filter }).flatMap(([, rs]) => rs);
+const shape = (sessions: MultiviewSession[]): unknown[] => sessions.map(s => s.children.length ? [s.node.id, shape(s.children)] : s.node.id);
+
+test("a lead's pill counts running and finished workers across its whole subtree", () => {
+  const lead = node("lead", { children: [node("w1"), done("w2"), node("w3", { status: "waiting", dot: "needs", children: [done("w4")] })] });
+  assert.deepEqual(rollup(multiviewTree([lead]).get("nebula")![0]), { running: 1, done: 2, total: 4 });
+  assert.deepEqual(rollup(multiviewTree([node("solo")]).get("nebula")![0]), { running: 0, done: 0, total: 0 });
+});
+
+test("finished standalone sessions hide unless asked for, and a finished subtree stays as one summary node", () => {
+  const items = [done("old"), done("batch", { children: [done("a"), done("b")] }), node("live")];
+  assert.deepEqual(shape(roots(items, { showFinished: false })), [["batch", ["a", "b"]], "live"]);
+  assert.deepEqual(rollup(roots(items, { showFinished: false })[0]), { running: 0, done: 2, total: 2 });
+  assert.deepEqual(shape(roots(items, { showFinished: true })), ["old", ["batch", ["a", "b"]], "live"]);
+});
+
+test("needs me keeps only waiting and running sessions with the ancestors that connect them", () => {
+  const items = [
+    node("lead", { status: "idle", dot: "off", children: [done("w1"), node("w2", { status: "idle", dot: "off", children: [node("w3", { status: "waiting", dot: "needs" })] })] }),
+    node("quiet", { status: "idle", dot: "off" }),
+    node("busy", { children: [node("calm", { status: "idle", dot: "off" })] }),
+    node("elsewhere", { project: "tools", status: "idle", dot: "off" }),
+  ];
+  assert.deepEqual(shape(roots(items, { needsMe: true })), [["lead", [["w2", ["w3"]]]], "busy"]);
+  assert.deepEqual(visibleProjects(multiviewTree(items), { projects: new Set(), hosts: new Set(), needsMe: true }).map(([name]) => name), ["nebula"]);
+});
+
+test("Home link chips count each kind once, finished tickets apart, and skip empty kinds", () => {
+  const link = (kind: HomeLink["kind"], status = "todo"): HomeLink => ({ id: kind + status, card_id: "c", kind, title: kind, summary: "", status, artifact_url: null });
+  assert.deepEqual(linkChips([link("ticket", "done"), link("recap", "review"), link("ticket"), link("decision", "done"), link("ticket", "done")]), [
+    { kind: "recap", count: 1, done: 0 }, { kind: "ticket", count: 3, done: 2 }, { kind: "decision", count: 1, done: 1 },
+  ]);
+  assert.deepEqual(linkChips(undefined), []);
+});
+
+test("saved positions survive new elements, and a reset clears one project or all", () => {
+  let layout = readLayout(JSON.stringify({ nebula: { a: { x: 10, y: 20 }, bad: { x: "1" } }, junk: 3 }));
+  assert.deepEqual(layout, { nebula: { a: { x: 10, y: 20 } } });
+  layout = placeAt(placeAt(layout, "tools", "@tools", { x: 5, y: 6 }), "nebula", "b", { x: 1, y: 2 });
+  assert.deepEqual(layout.nebula, { a: { x: 10, y: 20 }, b: { x: 1, y: 2 } });
+  assert.equal(layout.nebula.fresh, undefined);
+  assert.deepEqual(resetLayout(layout, "nebula"), { tools: { "@tools": { x: 5, y: 6 } } });
+  assert.deepEqual(resetLayout(layout), {});
+  assert.deepEqual(readLayout("not json"), {});
+});
+
+test("the canvas splits into one equal cell per shown project", () => {
+  const cells = (n: number) => { const { cols, rows } = gridShape(n); return `${cols}x${rows}`; };
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 7, 9, 10].map(cells), ["1x1", "1x1", "2x1", "3x1", "2x2", "3x2", "3x3", "3x3", "4x3"]);
 });

@@ -16,7 +16,19 @@ export interface LineageNode {
   path?: string;
   kind?: string;
   home?: { node_id: string; card_id: string };
+  /** Home nodes this session wrote: recaps, tickets, decisions, plans and published artifacts. */
+  links?: HomeLink[];
   children: LineageNode[];
+}
+
+export interface HomeLink {
+  id: string;
+  card_id: string;
+  kind: "recap" | "ticket" | "decision" | "plan" | "artifact";
+  title: string;
+  summary: string;
+  status: string;
+  artifact_url: string | null;
 }
 
 export interface LineageRow {

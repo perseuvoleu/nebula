@@ -150,7 +150,7 @@ export const listSkills = (q?: string) => v1<{ items: SkillItem[] }>("GET", "ski
 export const syncSkills = () => v1<{ ok: boolean; count: number }>("POST", "skills/sync");
 export const listHosts = () => v1<{ items: HostItem[] }>("GET", "hosts");
 
-export interface SpawnRequest { card_id?: string; parent_node_id?: string; project?: string | null; role: string; kind?: string; model?: string; effort?: string; host?: string; worktree?: boolean | string; prompt: string; title?: string }
+export interface SpawnRequest { card_id?: string; parent_node_id?: string; project?: string | null; role: string; kind?: string; model?: string; effort?: string; host?: string; worktree?: boolean | string; prompt: string; title?: string; parent_session_id?: string }
 export const spawnAgent = (body: SpawnRequest) => v1<{ card: Card; node: Node; session: unknown }>("POST", "spawn", {}, {
   ...body,
   worktree: body.worktree === true ? "new" : typeof body.worktree === "string" ? body.worktree : undefined,

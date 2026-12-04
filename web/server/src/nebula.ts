@@ -32,6 +32,8 @@ export interface SpawnArgs {
   project?: string | null; role: string; prompt?: string; kind?: string; model?: string; effort?: string;
   /** A remote host's name; undefined for this machine (`local` and its own name are normalized away by the caller). */
   host?: string; worktree?: string; newWorktree?: string; from?: string; title?: string; cardId: string; nodeId: string;
+  /** The session spawning this one; `agent new` records it as spawned_by from NEBULA_AGENT_ID. */
+  parentSessionId?: string;
 }
 
 export const UNIVERSAL_HOME_COMMANDS = [
@@ -57,7 +59,7 @@ async function runOn(host: string | undefined, project: string, args: string[], 
 export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown>> {
   const isHome = a.role === "home" || !a.project;
   const targetProject = a.project || process.env.NH_HOME_PROJECT || "nebula";
-  const env = { NEBULA_CARD_ID: a.cardId, NEBULA_NODE_ID: a.nodeId };
+  const env: Record<string, string> = { NEBULA_CARD_ID: a.cardId, NEBULA_NODE_ID: a.nodeId, ...(a.parentSessionId ? { NEBULA_AGENT_ID: a.parentSessionId } : {}) };
   const header = `[nebula-home] NEBULA_CARD_ID=${a.cardId} NEBULA_NODE_ID=${a.nodeId} NH_API_URL=${process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`}${isHome ? ` MODE=universal-home (all projects and hosts; ${UNIVERSAL_HOME_COMMANDS})` : ""}`;
   let worktree = a.worktree || "primary";
   let created: Record<string, unknown> | undefined;

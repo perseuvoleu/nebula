@@ -181,6 +181,23 @@ describe("lineage", () => {
     expect(body.items[0].children[0]).toMatchObject({ project: "vela", home: { card_id: other.id } });
   });
 
+  test("each session carries the Home nodes it wrote, and other kinds only once published", async () => {
+    const { store, app: a } = app();
+    const byLead = { kind: "agent" as const, name: "01A" };
+    const k = store.createCard({ project: "nebula", title: "lead card", stage: "doing", created_by: byLead });
+    store.createNode(k.id, { kind: "recap", title: "Recap", status: "review", created_by: byLead, artifact_url: "/a/recap" });
+    store.createNode(k.id, { kind: "ticket", title: "T1", status: "done", created_by: { kind: "agent", name: "01B" } });
+    store.createNode(k.id, { kind: "ticket", title: "T2", status: "todo" });
+    store.createNode(k.id, { kind: "note", title: "scratch", created_by: byLead });
+    store.createNode(k.id, { kind: "diagram", title: "Flow", created_by: byLead, artifact_url: "/a/flow" });
+    store.createNode(k.id, { kind: "session", title: "lead", status: "running", session_id: "01A" });
+    const items: LineageNode[] = (await get(a, "/lineage")).body.items;
+    const lead = items[0]!.children[0]!;
+    expect(lead.links?.map((l) => [l.kind, l.title, l.status])).toEqual([["recap", "Recap", "review"], ["ticket", "T2", "todo"], ["artifact", "Flow", "todo"]]);
+    expect(lead.children[0]!.links?.map((l) => l.title)).toEqual(["T1"]);
+    expect(items.find((n) => n.host === "findl")!.children[0]!.links).toBeUndefined();
+  });
+
   test("an agent's subtree comes from its home node, or from spawned_by when home.db never saw it", async () => {
     const { store, app: a } = app();
     expect(labels((await get(a, "/lineage/agent/01A")).body.items)).toEqual(["worker@leaseweb running"]);
@@ -196,9 +213,9 @@ describe("spawn", () => {
   const dir = mkdtempSync(join(tmpdir(), "fleet-spawn-"));
   const log = join(dir, "args.log");
   const bin = join(dir, "nebula");
-  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\037' "$@" >> ${log}\nprintf '\\036' >> ${log}\nif [ "$2" = new ] && [ "$1" = worktree ]; then echo '{"branch":"feat-y"}'; else echo '{"id":"01NEW"}'; fi\n`, { mode: 0o755 });
+  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$NEBULA_AGENT_ID" >> ${log}.parent\nprintf '%s\\037' "$@" >> ${log}\nprintf '\\036' >> ${log}\nif [ "$2" = new ] && [ "$1" = worktree ]; then echo '{"branch":"feat-y"}'; else echo '{"id":"01NEW"}'; fi\n`, { mode: 0o755 });
   const spawned = () => readFileSync(log, "utf8").split("\x1e").filter(Boolean).map((l) => l.split("\x1f").filter(Boolean));
-  beforeEach(() => { writeFileSync(log, ""); process.env.NH_NEBULA_BIN = bin; });
+  beforeEach(() => { writeFileSync(log, ""); writeFileSync(`${log}.parent`, ""); process.env.NH_NEBULA_BIN = bin; });
   afterAll(() => { delete process.env.NH_NEBULA_BIN; rmSync(dir, { recursive: true, force: true }); });
 
   test("the parent session id finds the parent node and its card; a blank prompt spawns a blank session", async () => {
@@ -208,6 +225,7 @@ describe("spawn", () => {
     const { body } = await post(a, "/spawn", { project: "nebula", role: "worker", parent_session_id: "01A", host: "leaseweb" });
     expect(body.node).toMatchObject({ card_id: k.id, parent_id: lead.id, title: "worker · nebula", session_id: "01NEW", session_host: "local" });
     expect(spawned()).toEqual([["agent", "new", "--project", "nebula", "--worktree", "primary", "--role", "worker"]]);
+    expect(readFileSync(`${log}.parent`, "utf8")).toBe("01A\n");
   });
 
   test("this host's own name never becomes a name@host project; --new-worktree creates it from the base first", async () => {

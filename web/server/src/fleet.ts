@@ -1,4 +1,4 @@
-import type { Node } from "@nebula/shared";
+import type { Actor, Node } from "@nebula/shared";
 import type { HostInfo } from "./term";
 import { HostOffline, type RemoteRun } from "./hosts";
 import { NebulaError } from "./nebula";
@@ -23,8 +23,14 @@ export interface Filter { project?: string; host?: string; archived?: boolean }
 export interface LineageNode {
   key: string; type: "worktree" | "agent"; id: string; host: string; project: string; label: string;
   status: string; dot: Dot; archived: boolean; branch?: string; from?: string | null; is_main?: boolean; path?: string;
-  kind?: string; home?: { node_id: string; card_id: string }; children: LineageNode[];
+  kind?: string; home?: { node_id: string; card_id: string }; links?: HomeLink[]; children: LineageNode[];
 }
+
+export interface HomeLink {
+  id: string; card_id: string; kind: "recap" | "ticket" | "decision" | "plan" | "artifact"; title: string; summary: string;
+  status: string; artifact_url: string | null;
+}
+export interface Links { parent: Map<string, string>; home: Map<string, Node>; outputs?: Map<string, HomeLink[]> }
 
 export const statusDot = (status: string): Dot =>
   status === "needs_feedback" || status === "needs" ? "needs"
@@ -204,10 +210,30 @@ export function homeLinks(sessionNodes: Node[], getNode: (id: string) => Node | 
   return { parent, home };
 }
 
-const agentNode = (a: AgentRow, home?: Node): LineageNode => ({
+const LINKED = new Set(["recap", "ticket", "decision", "plan"]);
+
+/**
+ * The Home nodes each session wrote, keyed by agent id: `nh` stamps created_by.name with the writing agent's id, a node
+ * may name its session, and a node the user added to an agent's card belongs to that agent. Other kinds count only
+ * when they were published as an artifact.
+ */
+export function sessionOutputs(rows: { node: Node; card_by: Actor }[]): Map<string, HomeLink[]> {
+  const out = new Map<string, HomeLink[]>();
+  for (const { node: n, card_by } of rows) {
+    const kind = LINKED.has(n.kind) ? n.kind as HomeLink["kind"] : n.artifact_url ? "artifact" : null;
+    const owner = n.created_by.kind === "agent" ? n.created_by.name : n.session_id ?? (card_by.kind === "agent" ? card_by.name : null);
+    if (!kind || !owner) continue;
+    const link: HomeLink = { id: n.id, card_id: n.card_id, kind, title: n.title, summary: n.summary.slice(0, 240), status: n.status, artifact_url: n.artifact_url };
+    out.set(owner, [...(out.get(owner) ?? []), link]);
+  }
+  return out;
+}
+
+const agentNode = (a: AgentRow, home?: Node, links?: HomeLink[]): LineageNode => ({
   key: `agent:${a.host}:${a.id}`, type: "agent", id: a.id, host: a.host, project: a.project, label: a.name || home?.title || a.id, status: a.status,
   dot: a.dot, archived: a.archived, branch: a.worktree, kind: a.kind, children: [],
   ...(home ? { home: { node_id: home.id, card_id: home.card_id } } : {}),
+  ...(links?.length ? { links } : {}),
 });
 
 const byAge = (a: LineageNode, b: LineageNode) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -216,7 +242,7 @@ const byAge = (a: LineageNode, b: LineageNode) => (a.id < b.id ? -1 : a.id > b.i
  * Worktrees nest under the worktree whose branch they were created from; agents nest under the agent that spawned them
  * when it lives in the same project and host, else under their own worktree. A worktree's dot is its busiest descendant.
  */
-export function buildLineage(worktrees: WorktreeRow[], agents: AgentRow[], links: { parent: Map<string, string>; home: Map<string, Node> }): LineageNode[] {
+export function buildLineage(worktrees: WorktreeRow[], agents: AgentRow[], links: Links): LineageNode[] {
   const scope = (host: string, project: string) => `${host}\0${project}`;
   const trees = new Map<string, LineageNode>();
   const treeByBranch = new Map<string, LineageNode>();
@@ -238,7 +264,7 @@ export function buildLineage(worktrees: WorktreeRow[], agents: AgentRow[], links
     if (up && !descends(up, n, (x) => parentOfTree.get(x))) { up.children.push(n); parentOfTree.set(n, up); } else roots.push(n);
   }
 
-  const nodes = new Map(agents.map((a) => [a.id, agentNode(a, links.home.get(a.id))]));
+  const nodes = new Map(agents.map((a) => [a.id, agentNode(a, links.home.get(a.id), links.outputs?.get(a.id))]));
   const parentOfAgent = new Map<LineageNode, LineageNode>();
   const orphans: LineageNode[] = [];
   for (const a of agents) {

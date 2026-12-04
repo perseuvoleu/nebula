@@ -1,4 +1,4 @@
-import type { LineageNode } from "./lineage.ts";
+import type { HomeLink, LineageNode } from "./lineage.ts";
 
 export interface MultiviewSession {
   node: LineageNode;
@@ -10,6 +10,41 @@ export interface MultiviewSession {
 export interface MultiviewFilter {
   projects: ReadonlySet<string>;
   hosts: ReadonlySet<string>;
+  /** Only sessions waiting for input or running, with the ancestors that connect them. */
+  needsMe?: boolean;
+  /** False hides finished sessions that stand alone; a finished subtree stays as its summary node. */
+  showFinished?: boolean;
+}
+
+export type SessionStatus = "needs" | "running" | "done" | "idle";
+
+/** Visual status shared by the tree, its connectors and the conversation header. */
+export function sessionStatus(node: LineageNode): SessionStatus {
+  if (node.status === "waiting" || node.dot === "needs") return "needs";
+  return node.dot === "queued" || node.dot === "off" ? "idle" : node.dot;
+}
+
+/** Running and finished counts over every worker below a session. */
+export function rollup(session: MultiviewSession): { running: number; done: number; total: number } {
+  return session.children.reduce((sum, child) => {
+    const below = rollup(child), status = sessionStatus(child.node);
+    return { running: sum.running + below.running + Number(status === "running"),
+      done: sum.done + below.done + Number(status === "done"), total: sum.total + below.total + 1 };
+  }, { running: 0, done: 0, total: 0 });
+}
+
+function needsMe(sessions: MultiviewSession[]): MultiviewSession[] {
+  return sessions.flatMap(session => {
+    const children = needsMe(session.children);
+    const status = sessionStatus(session.node);
+    return status === "needs" || status === "running" || children.length ? [{ ...session, children }] : [];
+  });
+}
+
+function focus(roots: MultiviewSession[], filter: MultiviewFilter): MultiviewSession[] {
+  if (filter.needsMe) return needsMe(roots);
+  if (filter.showFinished === false) return roots.filter(root => root.children.length || sessionStatus(root.node) !== "done");
+  return roots;
 }
 
 /**
@@ -39,6 +74,27 @@ export function multiviewTree(items: LineageNode[], hidden: ReadonlySet<string> 
   return projects;
 }
 
+/** A session being written in the chat pane; nothing runs until its first message spawns it as `sessionId`. */
+export interface Draft {
+  id: string;
+  project: string;
+  host: string;
+  parent: LineageNode | null;
+  kind: string;
+  sessionId?: string;
+}
+
+export function sessionById(projects: Map<string, MultiviewSession[]>, id: string): MultiviewSession | undefined {
+  const find = (sessions: MultiviewSession[]): MultiviewSession | undefined => {
+    for (const session of sessions) {
+      if (session.node.id === id) return session;
+      const below = find(session.children);
+      if (below) return below;
+    }
+  };
+  return find([...projects.values()].flat());
+}
+
 /** Every host with a root session, sorted; a worker always shares its lead's host. */
 export function fleetHosts(projects: Map<string, MultiviewSession[]>): string[] {
   return [...new Set([...projects.values()].flat().map(root => root.node.host))].sort();
@@ -53,7 +109,60 @@ export function hostTag(host: string): string {
 export function visibleProjects(projects: Map<string, MultiviewSession[]>, filter: MultiviewFilter) {
   return Array.from(projects).flatMap(([name, roots]): [string, MultiviewSession[]][] => {
     if (filter.projects.size && !filter.projects.has(name)) return [];
-    const shown = filter.hosts.size ? roots.filter(root => filter.hosts.has(root.node.host)) : roots;
+    const shown = focus(filter.hosts.size ? roots.filter(root => filter.hosts.has(root.node.host)) : roots, filter);
     return shown.length ? [[name, shown]] : [];
   });
+}
+
+const LINK_KINDS: HomeLink["kind"][] = ["recap", "ticket", "decision", "plan", "artifact"];
+
+/** One chip per Home node kind a session wrote, in a fixed order; kinds it never wrote get none. */
+export function linkChips(links: HomeLink[] | undefined): { kind: HomeLink["kind"]; count: number; done: number }[] {
+  return LINK_KINDS.flatMap(kind => {
+    const of = (links ?? []).filter(link => link.kind === kind);
+    return of.length ? [{ kind, count: of.length, done: of.filter(link => link.status === "done").length }] : [];
+  });
+}
+
+/** Recaps and tickets also hang under their session as dotted leaves when it is expanded. */
+export const linkLeaves = (links: HomeLink[] | undefined) => (links ?? []).filter(link => link.kind === "recap" || link.kind === "ticket");
+
+/** Equal cells for the shown projects: side by side up to three, then a near-square grid. */
+export function gridShape(count: number): { cols: number; rows: number } {
+  if (count <= 3) return { cols: Math.max(1, count), rows: 1 };
+  const cols = Math.ceil(Math.sqrt(count));
+  return { cols, rows: Math.ceil(count / cols) };
+}
+
+export interface Pos { x: number; y: number; w?: number }
+/** Hand-placed positions per project, keyed by stable element id; each is relative to its parent element or its project's cell. */
+export type Layout = Record<string, Record<string, Pos>>;
+
+const isPos = (value: unknown): value is Pos => {
+  const p = value as Pos | null;
+  return typeof p === "object" && p !== null && Number.isFinite(p.x) && Number.isFinite(p.y) && (p.w === undefined || Number.isFinite(p.w));
+};
+
+/** Reads a stored layout, dropping anything malformed. */
+export function readLayout(raw: string | null): Layout {
+  let saved: unknown;
+  try { saved = JSON.parse(raw ?? "{}"); } catch { return {}; }
+  const layout: Layout = {};
+  if (typeof saved !== "object" || saved === null) return layout;
+  for (const [project, places] of Object.entries(saved)) {
+    if (typeof places !== "object" || places === null) continue;
+    const kept = Object.entries(places).filter(([, pos]) => isPos(pos));
+    if (kept.length) layout[project] = Object.fromEntries(kept) as Record<string, Pos>;
+  }
+  return layout;
+}
+
+export const placeAt = (layout: Layout, project: string, id: string, pos: Pos): Layout =>
+  ({ ...layout, [project]: { ...layout[project], [id]: pos } });
+
+/** Forgets one project's hand placement, or every project's. */
+export function resetLayout(layout: Layout, project?: string): Layout {
+  if (project === undefined) return {};
+  const { [project]: _, ...rest } = layout;
+  return rest;
 }

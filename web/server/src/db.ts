@@ -299,6 +299,13 @@ export class Store {
     return (this.db.query("SELECT * FROM nodes WHERE kind = 'session' AND session_id IS NOT NULL").all() as Row[]).map(toNode);
   }
 
+  /** Every non-session node on a live card, with the actor that created its card, for attributing work to sessions. */
+  authoredNodes(): { node: Node; card_by: Actor }[] {
+    return (this.db.query(`SELECT n.*, c.created_by_json AS card_by_json FROM nodes n JOIN cards c ON c.id = n.card_id
+      WHERE c.archived_at IS NULL AND n.kind != 'session' ORDER BY n.card_id, n.seq`).all() as Row[])
+      .map((r) => ({ node: toNode(r), card_by: parse(r.card_by_json, USER) }));
+  }
+
   nodeBySession(sessionId: string): Node | null {
     const row = this.db.query("SELECT * FROM nodes WHERE kind = 'session' AND session_id = ? ORDER BY created_at DESC LIMIT 1").get(sessionId) as Row | null;
     return row ? toNode(row) : null;

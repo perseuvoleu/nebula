@@ -14,7 +14,7 @@ import * as nebula from "./nebula";
 import { scanLocalSkills } from "./skills";
 import { listHosts, termWebsocket, type TermWsData } from "./term";
 import { HostOffline, HostSessions, LocalListError, RemoteError, sshNebula, type RemoteSession } from "./hosts";
-import { AmbiguousAgent, buildLineage, Fleet, homeLinks, nebulaLocal, nodeLineage, statusDot, type AgentRow, type LineageNode } from "./fleet";
+import { AmbiguousAgent, buildLineage, Fleet, homeLinks, nebulaLocal, nodeLineage, sessionOutputs, statusDot, type AgentRow, type LineageNode } from "./fleet";
 import { Bots, nebulaRuntime } from "./bots";
 import { legacyAllowlist, legacyProjects, type Allowlist } from "./allowlist";
 import { Notifier, pushSender, vapidKeys } from "./notify";
@@ -438,7 +438,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   });
 
   api.get("/sessions", async (c) => c.json({ items: await nebula.listSessions(c.req.query("project") || undefined) }));
-  const links = () => homeLinks(store.sessionNodes(), (id) => store.getNode(id));
+  const links = () => ({ ...homeLinks(store.sessionNodes(), (id) => store.getNode(id)), outputs: sessionOutputs(store.authoredNodes()) });
   const lineage = async (c: Context) => {
     const f = fleetFilter(c);
     const { hosts, agents, worktrees } = await fleet.snapshot(f);
@@ -561,7 +561,8 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
         worktree: input.new_worktree ?? input.worktree, new_worktree: input.new_worktree, from: input.from } });
     if (prompt) store.createAction(n, { actor: "user", type: "comment", payload: { text: prompt } });
     try {
-      const session = await nebula.spawnSession({ ...input, prompt, host: remote, newWorktree: input.new_worktree, title: input.title, cardId: k.id, nodeId: n.id });
+      const session = await nebula.spawnSession({ ...input, prompt, host: remote, newWorktree: input.new_worktree, title: input.title, cardId: k.id, nodeId: n.id,
+        parentSessionId: input.parent_session_id });
       const sessionId = (session.id ?? session.name) as string | undefined;
       const updated = store.patchNode(n.id, { session_id: sessionId, session_host: remote ?? "local",
         data_json: { ...n.data_json, session } });
