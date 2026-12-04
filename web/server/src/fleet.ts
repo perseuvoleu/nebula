@@ -2,6 +2,7 @@ import type { Actor, Node } from "@nebula/shared";
 import type { HostInfo } from "./term";
 import { HostOffline, type RemoteRun } from "./hosts";
 import { NebulaError } from "./nebula";
+import type { AuthoredNode } from "./db";
 
 export type Dot = "needs" | "running" | "done" | "queued" | "off";
 export type LocalRun = (args: string[], timeoutMs: number) => Promise<string>;
@@ -9,6 +10,8 @@ export type LocalRun = (args: string[], timeoutMs: number) => Promise<string>;
 export interface AgentRow {
   id: string; name: string; kind: string; status: string; project: string; worktree: string; path?: string;
   archived: boolean; spawned_by?: string | null; status_changed_at?: number; host: string; dot: Dot;
+  /** The host whose daemon listed this row when it mirrors a session another host owns. */
+  relay?: string;
   [k: string]: unknown;
 }
 export interface WorktreeRow {
@@ -78,18 +81,33 @@ export class Fleet {
     if (host) this.cache.delete(host); else this.cache.clear();
   }
 
+  /**
+   * Every host is read even under a host filter, because a relay can list a session its owner is too far away to list.
+   * One row per id: the owner's own report beats a mirror, and this machine's report beats a peer's.
+   */
   async snapshot(f: Filter = {}): Promise<Snapshot> {
     const all = await this.hosts();
     const wanted = f.host ? await this.hostName(f.host) : null;
-    const listings = await Promise.all(all.filter((h) => !wanted || h.name === wanted).map((h) => this.listing(h)));
+    const listings = await Promise.all(all.map((h) => this.listing(h)));
+    const known = (host: string) => all.find((h) => h.name === host || h.ssh === host)?.name;
+    const best = new Map<string, { row: AgentRow; rank: number }>();
+    for (const l of listings) {
+      for (const raw of l.agents) {
+        const owner = raw.relay ? known(raw.host) : raw.host;
+        const row = owner && owner !== raw.relay ? { ...raw, host: owner } : { ...raw, host: raw.relay ?? raw.host, relay: undefined };
+        if (!row.relay) delete row.relay;
+        const rank = (row.relay ? 2 : 0) + (l.host.local ? 0 : 1);
+        const seen = best.get(row.id);
+        if (!seen || rank < seen.rank) best.set(row.id, { row, rank });
+      }
+    }
     const local = listings.find((l) => l.host.local);
-    const localAgents = new Set(local?.agents.map((a) => a.id));
     const localTrees = new Set(local?.worktrees.map((w) => w.id));
-    const agents = listings.flatMap((l) => l.host.local ? l.agents : l.agents.filter((a) => !localAgents.has(a.id)))
-      .filter((a) => (f.archived || !a.archived) && (!f.project || a.project === f.project));
+    const agents = [...best.values()].map((b) => b.row)
+      .filter((a) => (f.archived || !a.archived) && (!f.project || a.project === f.project) && (!wanted || a.host === wanted));
     const worktrees = listings.flatMap((l) => l.host.local ? l.worktrees : l.worktrees.filter((w) => !localTrees.has(w.id)))
-      .filter((w) => !f.project || w.project === f.project);
-    return { hosts: listings.map((l) => l.host), agents, worktrees };
+      .filter((w) => (!f.project || w.project === f.project) && (!wanted || w.host === wanted));
+    return { hosts: listings.map((l) => l.host).filter((h) => !wanted || h.name === wanted), agents, worktrees };
   }
 
   /** An id matches exactly; a name must be unique within the project/host filter. */
@@ -181,11 +199,16 @@ export class Fleet {
 
 interface HostListing { host: HostState; agents: AgentRow[]; worktrees: WorktreeRow[] }
 
-/** A remote row's native CLI session id stays on its host, as HostSessions does. */
-function agentRow(r: Record<string, unknown>, host: string, remote = false): AgentRow {
+/**
+ * A row that names another host as its own is a relay mirror: it keeps that owner and records the reporter as `relay`.
+ * A native CLI session id stays on the host that owns it, as HostSessions does.
+ */
+function agentRow(r: Record<string, unknown>, reporter: string, remote = false): AgentRow {
   const { session_id, ...rest } = r;
-  const row = { ...(remote ? rest : r), archived: r.archived === true, host, dot: statusDot(String(r.status ?? "")) } as AgentRow;
-  if (!remote && session_id !== undefined) row.session_id = session_id;
+  const owner = typeof r.host === "string" && r.host && r.host !== "local" && r.host !== reporter ? r.host : null;
+  const row = { ...rest, archived: r.archived === true, host: owner ?? reporter, dot: statusDot(String(r.status ?? "")) } as AgentRow;
+  if (owner) row.relay = reporter;
+  if (!remote && !owner && session_id !== undefined) row.session_id = session_id;
   return row;
 }
 
@@ -217,7 +240,7 @@ const LINKED = new Set(["recap", "ticket", "decision", "plan"]);
  * may name its session, and a node the user added to an agent's card belongs to that agent. Other kinds count only
  * when they were published as an artifact.
  */
-export function sessionOutputs(rows: { node: Node; card_by: Actor }[]): Map<string, HomeLink[]> {
+export function sessionOutputs(rows: { node: AuthoredNode; card_by: Actor }[]): Map<string, HomeLink[]> {
   const out = new Map<string, HomeLink[]>();
   for (const { node: n, card_by } of rows) {
     const kind = LINKED.has(n.kind) ? n.kind as HomeLink["kind"] : n.artifact_url ? "artifact" : null;

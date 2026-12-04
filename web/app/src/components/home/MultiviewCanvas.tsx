@@ -2,8 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import { flushSync } from "react-dom";
 import { Circle, CircleAlert, CircleCheck, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import {
-  fleetHosts, gridShape, hostTag, linkChips, linkLeaves, placeAt, readLayout, resetLayout, rollup, sessionById, sessionStatus,
-  visibleProjects, type Draft, type Layout, type MultiviewSession, type Pos,
+  draftHost, fleetHosts, gridShape, hostTag, linkChips, linkLeaves, orchestratorInfo, placeAt, readLayout, resetLayout, rollup, sessionById,
+  sessionStatus, visibleProjects, type Draft, type Layout, type MultiviewSession, type Pos,
 } from "@/lib/multiview";
 import { describeV2Error } from "@/lib/v2-api";
 import type { HomeLink, LineageNode } from "@/lib/lineage";
@@ -25,12 +25,16 @@ const chipLooks: Record<HomeLink["kind"], { icon: string; one: string; many: str
 
 /** Pointer travel below this many pixels is a click, so a card still opens its chat. */
 const DRAG_PX = 5;
+const TICK_MS = 4000;
 const LAYOUT_KEY = "nebula.multiview.layout";
 
 interface TreeControls {
   project: string;
   selected: string | undefined;
   draftOpen: boolean;
+  /** The host pills' selection and the gateway's host, which decide where a project label's new orchestrator runs. */
+  hosts: ReadonlySet<string>;
+  home: string;
   expanded: ReadonlySet<string>;
   needsMe: boolean;
   draft: Draft | null;
@@ -40,8 +44,25 @@ interface TreeControls {
   onFold: (key: string) => void;
   onOpen: (session: MultiviewSession) => void;
   onDelete: (session: MultiviewSession) => Promise<void>;
-  onDraft: (project: string, parent: LineageNode | null) => void;
+  onDraft: (project: string, parent: LineageNode | null, host?: string) => void;
   onOpenDraft: () => void;
+}
+
+/** One muted line under an orchestrator that cycles through its live info, holding still under the pointer. */
+function InfoTicker({ items }: { items: string[] }) {
+  const [index, setIndex] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const rotates = items.length > 1;
+  useEffect(() => {
+    if (!rotates || paused) return;
+    const timer = setInterval(() => setIndex(i => i + 1), TICK_MS);
+    return () => clearInterval(timer);
+  }, [rotates, paused]);
+  if (!items.length) return null;
+  const line = items[index % items.length];
+  return <p className="mv-ticker" title={items.join("\n")} onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}>
+    <span key={line}>{line}</span>
+  </p>;
 }
 
 /** Deletes on the second click, so a stray click only arms it; it disarms itself after a few seconds. */
@@ -151,6 +172,7 @@ function Branch({ session, controls }: { session: MultiviewSession; controls: Tr
       </button>)}
       {chip && <LinkList links={node.links ?? []} kind={chip} />}
     </div>
+    {root && <InfoTicker items={orchestratorInfo(session)} />}
     {(showKids || showLeaves || draftHere) && <div className="mv-kids">
       {showKids && children.map(child => <Branch key={child.node.key} session={child} controls={controls} />)}
       {draftHere && <DraftNode draft={controls.draft!} controls={controls} />}
@@ -244,7 +266,7 @@ function ProjectCell({ name, index, roots, controls, onReset }: {
         <div className="mv-project" data-drag-id={"@" + name} style={placed(controls.place("@" + name))}>
           <div className="mv-root-row">
             <button className="mv-root" data-drag-handle="" title={"New orchestrator in " + name}
-              onClick={() => controls.onDraft(name, null)}>{name}</button>
+              onClick={() => controls.onDraft(name, null, draftHost(roots, controls.hosts, controls.home))}>{name}</button>
             {onReset && <button className="mv-reset" onClick={onReset} title={"Reset " + name + " layout"} aria-label={"Reset " + name + " layout"}>↺</button>}
           </div>
           <div className="mv-roots">
@@ -258,13 +280,13 @@ function ProjectCell({ name, index, roots, controls, onReset }: {
 }
 
 type Gesture =
-  | { kind: "pan"; scroller: HTMLElement; x: number; y: number; left: number; top: number }
-  | { kind: "move"; item: HTMLElement; project: string; id: string; x: number; y: number; ox: number; oy: number; left: number; top: number;
+  | { kind: "pan"; pointerId: number; scroller: HTMLElement; x: number; y: number; left: number; top: number }
+  | { kind: "move"; pointerId: number; item: HTMLElement; project: string; id: string; x: number; y: number; ox: number; oy: number; left: number; top: number;
       dx: number; dy: number; cx: number; cy: number; w: number | undefined; moved: boolean };
 
 /** Displays the selected projects in a grid of cells, one tree per cell, with focus filters and hand placement. */
-export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message, draft, onDraft, onOpenDraft, onDraftLanded }: {
-  projects: Map<string, MultiviewSession[]>; selected: string | undefined;
+export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message, draft, onDraft, onOpenDraft, onDraftLanded, home }: {
+  projects: Map<string, MultiviewSession[]>; selected: string | undefined; home: string;
   onOpen: TreeControls["onOpen"]; onDelete: TreeControls["onDelete"]; message: string | null;
   draft: Draft | null; onDraft: TreeControls["onDraft"]; onOpenDraft: () => void; onDraftLanded: (session: MultiviewSession) => void;
 }) {
@@ -318,13 +340,22 @@ export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message,
     return () => { window.removeEventListener("keydown", close); window.removeEventListener("pointerdown", close); };
   }, [chip]);
 
+  /** A cancelled or lost pointer ends its own gesture only, keeping a drag's last position and never swallowing the next click. */
+  const abandon = (pointerId: number) => {
+    const g = gesture.current;
+    if (!g || g.pointerId !== pointerId) return;
+    gesture.current = null;
+    swallowClick.current = false;
+    if (g.kind === "move" && g.moved) setDropped(n => n + 1);
+  };
+
   const visible = visibleProjects(projects, { projects: projectFilter, hosts: hostFilter, needsMe, showFinished });
   if (draft && !visible.some(([name]) => name === draft.project) && projects.has(draft.project)) visible.push([draft.project, []]);
   const order = [...projects.keys()];
   const { cols, rows } = gridShape(visible.length);
   const notice = message ?? (visible.length ? null : "No sessions match these filters.");
   const controlsFor = (project: string): TreeControls => ({
-    project, selected, draftOpen: !!draft, expanded, needsMe, draft, chip,
+    project, selected, draftOpen: !!draft, hosts: hostFilter, home, expanded, needsMe, draft, chip,
     place: id => layout[project]?.[id], onChip: (key, kind) => setChip(kind ? { key, kind } : null),
     onFold: key => toggleExpanded(key), onOpen, onDelete, onDraft, onOpenDraft,
   });
@@ -346,6 +377,7 @@ export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message,
     <div className="mv-grid" style={{ gridTemplateColumns: "repeat(" + cols + ", minmax(0, 1fr))", gridTemplateRows: "repeat(" + rows + ", minmax(0, 1fr))" }}
       onPointerDown={e => {
         if (e.pointerType !== "mouse" || e.button !== 0 || !(e.target instanceof Element)) return;
+        swallowClick.current = false;
         const handle = e.target.closest("[data-drag-handle]");
         const item = handle?.closest<HTMLElement>("[data-drag-id]");
         const cell = e.target.closest(".mv-cell");
@@ -354,19 +386,19 @@ export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message,
           if (!project) return;
           e.preventDefault();
           const rect = item.getBoundingClientRect();
-          gesture.current = { kind: "move", item, project, id: item.dataset.dragId!, x: e.clientX, y: e.clientY, ox: item.offsetLeft, oy: item.offsetTop,
+          gesture.current = { kind: "move", pointerId: e.pointerId, item, project, id: item.dataset.dragId!, x: e.clientX, y: e.clientY, ox: item.offsetLeft, oy: item.offsetTop,
             left: rect.left, top: rect.top, dx: 0, dy: 0, cx: 0, cy: 0, w: item.matches(".mv-project") ? undefined : item.offsetWidth, moved: false };
           return;
         }
         const scroller = e.target.closest<HTMLElement>(".mv-cell-scroll");
         if (!scroller || e.target.closest("button, a, .mv-popover")) return;
         e.preventDefault();
-        gesture.current = { kind: "pan", scroller, x: e.clientX, y: e.clientY, left: scroller.scrollLeft, top: scroller.scrollTop };
+        gesture.current = { kind: "pan", pointerId: e.pointerId, scroller, x: e.clientX, y: e.clientY, left: scroller.scrollLeft, top: scroller.scrollTop };
         e.currentTarget.setPointerCapture(e.pointerId);
       }}
       onPointerMove={e => {
         const g = gesture.current;
-        if (!g) return;
+        if (!g || g.pointerId !== e.pointerId) return;
         const dx = e.clientX - g.x, dy = e.clientY - g.y;
         if (g.kind === "pan") {
           if (e.currentTarget.hasPointerCapture(e.pointerId)) g.scroller.scrollTo(g.left - dx, g.top - dy);
@@ -377,14 +409,16 @@ export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message,
         g.dx = dx; g.dy = dy;
         setLayout(current => placeAt(current, g.project, g.id, { x: g.ox + g.cx + dx, y: g.oy + g.cy + dy, ...(g.w ? { w: g.w } : {}) }));
       }}
-      onPointerUp={() => {
+      onPointerUp={e => {
         const g = gesture.current;
+        if (!g || g.pointerId !== e.pointerId) return;
         gesture.current = null;
         if (g?.kind !== "move" || !g.moved) return;
         swallowClick.current = true;
         setDropped(n => n + 1);
       }}
-      onLostPointerCapture={() => { if (gesture.current?.kind === "pan") gesture.current = null; }}
+      onPointerCancel={e => abandon(e.pointerId)}
+      onLostPointerCapture={e => abandon(e.pointerId)}
       onClickCapture={e => { if (swallowClick.current) { swallowClick.current = false; e.preventDefault(); e.stopPropagation(); } }}>
       {visible.map(([name, roots]) => <ProjectCell key={name} name={name} index={order.indexOf(name)} roots={roots} controls={controlsFor(name)}
         onReset={layout[name] ? () => saveLayout(resetLayout(layout, name)) : undefined} />)}

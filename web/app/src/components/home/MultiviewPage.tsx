@@ -1,11 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ConversationView } from "@/components/ConversationView";
 import type { Workspace } from "@/lib/board";
 import { useConversation } from "@/lib/conversation";
-import { codeProject } from "@/lib/lineage";
 import { useLineage } from "@/lib/lineage-live";
 import { v1 } from "@/lib/v2-api";
-import { multiviewTree, type Draft, type MultiviewSession } from "@/lib/multiview";
+import { chatTransport, fleetHosts, landDraft, multiviewTree, type ChatTransport, type Draft, type MultiviewSession } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 import type { Selection } from "@/lib/route";
 import { DeleteSession, MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
@@ -30,8 +29,15 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   const [deleted, setDeleted] = useState(new Set<string>());
   const projects = useMemo(() => multiviewTree(items ?? [], deleted), [items, deleted]);
   const selected = selection.session ? findSession(Array.from(projects.values()).flat(), selection) : undefined;
-  const project = selected ? codeProject(selected.node, workspace) : null;
-  const { state, controller } = useConversation(project, selected?.node.id ?? null);
+  const [gatewayLost, setGatewayLost] = useState(new Set<string>());
+  const fleet: ChatTransport = { kind: "fleet" };
+  const first = selected && !gatewayLost.has(selected.node.key) ? chatTransport(selected.node, workspace) : fleet;
+  const { state, controller } = useConversation(first.kind === "gateway" ? first.project : null, selected?.node.id ?? null);
+  const transport = selected && first.kind === "gateway" ? chatTransport(selected.node, workspace, state) : first;
+  // Once the gateway loses a session, the fleet keeps it, so the pane never flips back and forth while the gateway retries.
+  useEffect(() => {
+    if (selected && first.kind === "gateway" && transport.kind === "fleet") setGatewayLost(lost => new Set(lost).add(selected.node.key));
+  }, [selected?.node.key, first.kind, transport.kind]);
   const [width, setWidth] = useState(340);
   const resize = (width: number) => setWidth(Math.min(720, Math.max(300, width)));
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -40,21 +46,23 @@ export function MultiviewPage({ selection, navigate, workspace }: {
     setDraft(current => current?.sessionId ? current : null);
     navigate({ view: "multiview", project: node.project, session: node.id, host: node.host, all: false });
   };
-  const startDraft = (project: string, parent: LineageNode | null) => {
+  const draftHosts = [...new Set([workspace.host, ...fleetHosts(projects)])].filter(host => host && host !== "local");
+  const startDraft = (project: string, parent: LineageNode | null, host?: string) => {
     if (draft?.sessionId) return;
-    const first = projects.get(project)?.[0]?.node;
-    setDraft({ id: "draft:" + Date.now(), project, parent, host: parent?.host ?? first?.host ?? "local", kind: parent?.kind ?? first?.kind ?? "claude" });
+    const lead = projects.get(project)?.[0]?.node;
+    setDraft({ id: "draft:" + crypto.randomUUID(), project, parent, host: parent?.host ?? host ?? workspace.host,
+      kind: parent?.kind ?? lead?.kind ?? "claude" });
     if (selection.session) close();
   };
   const remove = async ({ node }: MultiviewSession) => {
-    await v1("DELETE", `agents/${encodeURIComponent(node.id)}`, { host: node.host, project: node.project });
+    await v1("DELETE", `agents/${encodeURIComponent(node.id)}`, { host: node.host, project: node.project, exact: 1 });
     setDeleted(previous => new Set(previous).add(node.key));
     if (node.key === selected?.node.key) close();
   };
   const message = error ?? (!items ? "Loading sessions…" : !projects.size ? "No active sessions." : null);
   return <section className="mv" aria-label="Multiview">
     <MultiviewCanvas projects={projects} selected={draft ? undefined : selected?.node.key} onOpen={open} onDelete={remove} message={message}
-      draft={draft} onDraft={startDraft} onOpenDraft={() => { if (selection.session) close(); }}
+      draft={draft} onDraft={startDraft} home={workspace.host} onOpenDraft={() => { if (selection.session) close(); }}
       onDraftLanded={session => { setDraft(null); open(session); }} />
     {(selection.session || draft) && <>
       <div role="separator" aria-label="Conversation width" aria-orientation="vertical" aria-valuenow={width}
@@ -72,8 +80,9 @@ export function MultiviewPage({ selection, navigate, workspace }: {
           }
         }} />
       <aside className="mv-chat" style={{ width }} aria-label="Session conversation">
-        {draft && !selection.session ? <DraftChat key={draft.id} draft={draft} onDiscard={() => setDraft(null)}
-          onKind={kind => setDraft({ ...draft, kind })} onStarted={sessionId => setDraft({ ...draft, sessionId })} /> : <>
+        {draft && !selection.session ? <DraftChat key={draft.id} draft={draft} hosts={draftHosts} onDiscard={() => setDraft(null)}
+          onChange={change => setDraft(current => current && current.id === draft.id && !current.sessionId ? { ...current, ...change } : current)}
+          onStarted={(draftId, sessionId) => setDraft(current => landDraft(current, draftId, sessionId))} /> : <>
         <header className="mv-header">
           <span className="mv-crumb" title={selected?.breadcrumb.join(" ▸ ")}>
             {selected ? selected.breadcrumb.slice(0, -1).join(" ▸ ") : selection.project} ▸ <b>{selected?.node.label ?? selection.session}</b>
@@ -83,9 +92,9 @@ export function MultiviewPage({ selection, navigate, workspace }: {
           <button className="mv-close" onClick={close} aria-label="Close conversation">×</button>
         </header>
         {selected && <p className="mv-sub">{[selected.worktree, selected.node.kind, selected.node.host].filter(Boolean).join(" · ")}</p>}
-        {controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
-          row={null} state={state} controller={controller} chrome={null} /> :
-          selected && !project ? <MultiviewTerminal key={selected.node.key} node={selected.node} /> :
+        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} /> :
+          controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
+            row={null} state={state} controller={controller} chrome={null} /> :
           <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." : "Loading conversation…"}</p>}
         </>}
       </aside>

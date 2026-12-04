@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
-import { fleetHosts, gridShape, hostTag, linkChips, multiviewTree, placeAt, readLayout, resetLayout, rollup, visibleProjects, type MultiviewSession } from "./multiview.ts";
+import {
+  chatTransport, draftHost, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
+  rollup, visibleProjects, type Draft, type MultiviewSession,
+} from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
   return { key: label, id: label, label, type: "agent", host: "local", project: "nebula",
@@ -113,4 +116,53 @@ test("saved positions survive new elements, and a reset clears one project or al
 test("the canvas splits into one equal cell per shown project", () => {
   const cells = (n: number) => { const { cols, rows } = gridShape(n); return `${cols}x${rows}`; };
   assert.deepEqual([0, 1, 2, 3, 4, 5, 7, 9, 10].map(cells), ["1x1", "1x1", "2x1", "3x1", "2x2", "3x2", "3x3", "3x3", "4x3"]);
+});
+
+const workspace = { host: "leaseweb", projects: ["nebula", "vela@findl"] };
+
+test("a session on another host reads and replies through the fleet agents API even when the gateway knows its project", () => {
+  assert.deepEqual(chatTransport(node("r", { host: "findl", project: "vela" }), workspace), { kind: "fleet" });
+  assert.deepEqual(chatTransport(node("r", { host: "gaitanarus-macbook-pro" }), workspace), { kind: "fleet" });
+});
+
+test("a gateway-local session uses the conversation API until the gateway loses it or refuses replies", () => {
+  const local = node("l", { host: "leaseweb" });
+  assert.deepEqual(chatTransport(local, workspace), { kind: "gateway", project: "nebula" });
+  assert.deepEqual(chatTransport(node("l", { host: "local" }), workspace), { kind: "gateway", project: "nebula" });
+  assert.deepEqual(chatTransport(local, workspace, { phase: "loading", capabilities: null }), { kind: "gateway", project: "nebula" });
+  assert.deepEqual(chatTransport(local, workspace, { phase: "error", capabilities: null }), { kind: "fleet" });
+  assert.deepEqual(chatTransport(local, workspace, { phase: "unsupported", capabilities: { send: false } }), { kind: "fleet" });
+  assert.deepEqual(chatTransport(node("l", { host: "leaseweb", project: "unknown" }), workspace), { kind: "fleet" });
+  assert.deepEqual(chatTransport(local, null), { kind: "fleet" });
+});
+
+test("an orchestrator's info row names who waits, who runs, its latest Home node, its checkout and its tally", () => {
+  const link = (id: string, kind: HomeLink["kind"], title: string): HomeLink => ({ id, card_id: "c", kind, title, summary: "", status: "todo", artifact_url: null });
+  const lead = node("lead", { kind: "claude", branch: "feat", links: [link("01B", "plan", "Ship it")], children: [
+    node("asks", { status: "waiting", dot: "needs" }), node("busy"), done("w1", { links: [link("01C", "recap", "Wrapped")] }), done("w2"),
+  ] });
+  assert.deepEqual(orchestratorInfo(multiviewTree([lead]).get("nebula")![0]), [
+    "Needs input: asks", "Running: busy", "Recap: Wrapped", "feat · claude", "1 running · 2/4 done",
+  ]);
+  const finished = node("solo", { kind: "codex", status: "finished", dot: "done", children: [done("a"), done("b")] });
+  assert.deepEqual(orchestratorInfo(multiviewTree([finished]).get("nebula")![0]), ["codex", "All 2 done"]);
+  const many = node("lead", { children: [node("x"), node("y"), node("z")] });
+  assert.equal(orchestratorInfo(multiviewTree([many]).get("nebula")![0])[0], "Running: x +2");
+});
+
+test("a project-label draft targets the filtered host, else the shown orchestrators' host, else the gateway", () => {
+  const roots = multiviewTree([node("a", { host: "findl" }), node("b", { host: "laptop" })]).get("nebula")!;
+  assert.equal(draftHost(roots, new Set(["laptop"]), "leaseweb"), "laptop");
+  assert.equal(draftHost(roots, new Set(["zeta", "findl"]), "leaseweb"), "findl");
+  assert.equal(draftHost([], new Set(["zeta"]), "leaseweb"), "zeta");
+  assert.equal(draftHost(roots, new Set(), "leaseweb"), "findl");
+  assert.equal(draftHost([], new Set(), "leaseweb"), "leaseweb");
+});
+
+test("a late spawn reply lands only on the draft that sent it", () => {
+  const first: Draft = { id: "draft:1", project: "nebula", host: "local", parent: null, kind: "claude" };
+  const second: Draft = { ...first, id: "draft:2" };
+  assert.deepEqual(landDraft(first, "draft:1", "01S"), { ...first, sessionId: "01S" });
+  assert.equal(landDraft(second, "draft:1", "01S"), second);
+  assert.equal(landDraft(null, "draft:1", "01S"), null);
 });

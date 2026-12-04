@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Draft } from "@/lib/multiview";
 import { describeV2Error, spawnAgent } from "@/lib/v2-api";
 
 const KINDS = ["claude", "codex", "antigravity"];
 
 /** An empty chat for a session that does not exist yet: the first message spawns it where the header says. */
-export function DraftChat({ draft, onKind, onStarted, onDiscard }: {
-  draft: Draft; onKind: (kind: string) => void; onStarted: (sessionId: string) => void; onDiscard: () => void;
+export function DraftChat({ draft, hosts, onChange, onStarted, onDiscard }: {
+  draft: Draft; hosts: string[]; onChange: (change: Pick<Partial<Draft>, "kind" | "host">) => void;
+  onStarted: (draftId: string, sessionId: string) => void; onDiscard: () => void;
 }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -16,6 +17,7 @@ export function DraftChat({ draft, onKind, onStarted, onDiscard }: {
   const send = async () => {
     const prompt = text.trim();
     if (!prompt || starting) return;
+    const draftId = draft.id;
     setBusy(true);
     setError(null);
     try {
@@ -23,23 +25,35 @@ export function DraftChat({ draft, onKind, onStarted, onDiscard }: {
         ...(draft.parent ? { parent_session_id: draft.parent.id } : {}) });
       const id = (session as { id?: unknown } | null)?.id;
       if (typeof id !== "string") throw new Error("The spawn returned no session id.");
-      onStarted(id);
+      onStarted(draftId, id);
     } catch (e) {
       setError(describeV2Error(e));
       setBusy(false);
     }
   };
+  // The textarea is disabled while the spawn runs, so Esc is heard on the window to dismiss a draft whose reply is late.
+  useEffect(() => {
+    if (!starting) return;
+    const dismiss = (e: KeyboardEvent) => { if (e.key === "Escape") onDiscard(); };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [starting, onDiscard]);
+  const hostChoices = [...new Set([draft.host, ...hosts])];
   return <>
     <header className="mv-header">
       <span className="mv-crumb">{[draft.project, draft.parent?.label].filter(Boolean).join(" ▸ ")} ▸ <b>new {role}</b></span>
-      <button className="mv-close" onClick={onDiscard} disabled={starting} aria-label="Discard draft">×</button>
+      {!draft.parent && hostChoices.length > 1 && <select className="mv-draft-host" value={draft.host} disabled={starting} aria-label="Host"
+        onChange={e => onChange({ host: e.target.value })}>
+        {hostChoices.map(host => <option key={host} value={host}>@{host}</option>)}
+      </select>}
+      <button className="mv-close" onClick={onDiscard} aria-label="Discard draft">×</button>
     </header>
     <p className="mv-message" role="status">{starting ? "Starting the session…" : "Nothing runs until you send the first message."}</p>
     <dl className="mv-draft-where">
       <dt>project</dt><dd>{draft.project}</dd>
       <dt>host</dt><dd>{draft.host}</dd>
       <dt>parent</dt><dd>{draft.parent?.label ?? "none (orchestrator)"}</dd>
-      <dt>kind</dt><dd><select value={draft.kind} disabled={starting} aria-label="Kind" onChange={e => onKind(e.target.value)}>
+      <dt>kind</dt><dd><select value={draft.kind} disabled={starting} aria-label="Kind" onChange={e => onChange({ kind: e.target.value })}>
         {[...new Set([draft.kind, ...KINDS])].map(kind => <option key={kind} value={kind}>{kind}</option>)}
       </select></dd>
     </dl>

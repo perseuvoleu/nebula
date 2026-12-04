@@ -160,6 +160,9 @@ const sets = (p: Record<string, unknown>, keys: readonly string[]) => {
   return { cols, args };
 };
 
+/** The columns a session's Home link needs from a node. */
+export type AuthoredNode = Pick<Node, "id" | "card_id" | "kind" | "title" | "summary" | "status" | "artifact_url" | "session_id" | "created_by">;
+
 export class Store {
   constructor(readonly db: Database) {}
 
@@ -299,11 +302,21 @@ export class Store {
     return (this.db.query("SELECT * FROM nodes WHERE kind = 'session' AND session_id IS NOT NULL").all() as Row[]).map(toNode);
   }
 
-  /** Every non-session node on a live card, with the actor that created its card, for attributing work to sessions. */
-  authoredNodes(): { node: Node; card_by: Actor }[] {
-    return (this.db.query(`SELECT n.*, c.created_by_json AS card_by_json FROM nodes n JOIN cards c ON c.id = n.card_id
-      WHERE c.archived_at IS NULL AND n.kind != 'session' ORDER BY n.card_id, n.seq`).all() as Row[])
-      .map((r) => ({ node: toNode(r), card_by: parse(r.card_by_json, USER) }));
+  /**
+   * Every node on a live card that can show as a session's Home link, with the actor that created its card, for
+   * attributing work to sessions. Only the link columns are read: this runs on every lineage poll.
+   */
+  authoredNodes(): { node: AuthoredNode; card_by: Actor }[] {
+    return (this.db.query(`SELECT n.id, n.card_id, n.kind, n.title, substr(n.summary, 1, 240) AS summary, n.status, n.artifact_url,
+      n.session_id, n.created_by_json, c.created_by_json AS card_by_json FROM nodes n JOIN cards c ON c.id = n.card_id
+      WHERE c.archived_at IS NULL AND (n.kind IN ('recap', 'ticket', 'decision', 'plan') OR n.artifact_url IS NOT NULL)
+      ORDER BY n.card_id, n.seq`).all() as Row[])
+      .map((r) => ({
+        node: { id: r.id as string, card_id: r.card_id as string, kind: r.kind as Node["kind"], title: r.title as string,
+          summary: (r.summary as string) ?? "", status: r.status as Node["status"], artifact_url: (r.artifact_url as string) ?? null,
+          session_id: (r.session_id as string) ?? null, created_by: parse(r.created_by_json, USER) },
+        card_by: parse(r.card_by_json, USER),
+      }));
   }
 
   nodeBySession(sessionId: string): Node | null {

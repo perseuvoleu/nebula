@@ -539,6 +539,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   });
   api.delete("/agents/:ref", async (c) => {
     const a = await agentRef(c);
+    if (["1", "true"].includes(c.req.query("exact") ?? "") && a.id !== c.req.param("ref")) throw notFound("agent");
     return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.remove(a) });
   });
 

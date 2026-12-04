@@ -1,4 +1,4 @@
-import type { HomeLink, LineageNode } from "./lineage.ts";
+import { codeProject, type HomeLink, type LineageNode } from "./lineage.ts";
 
 export interface MultiviewSession {
   node: LineageNode;
@@ -165,4 +165,53 @@ export function resetLayout(layout: Layout, project?: string): Layout {
   if (project === undefined) return {};
   const { [project]: _, ...rest } = layout;
   return rest;
+}
+
+/** Where a selected session's chat comes from: the gateway's conversation API, or the fleet agents API's read and send. */
+export type ChatTransport = { kind: "gateway"; project: string } | { kind: "fleet" };
+
+/**
+ * Only sessions on the gateway's own host have a conversation there; every other host goes through the fleet, which
+ * routes to the owning daemon. A local session also falls back to the fleet once the gateway fails to load it or
+ * refuses replies.
+ */
+export function chatTransport(node: Pick<LineageNode, "project" | "host">, workspace: { projects: string[]; host: string } | null,
+  gateway?: { phase: string; capabilities: { send: boolean } | null } | null): ChatTransport {
+  if (!workspace || (node.host !== workspace.host && node.host !== "local")) return { kind: "fleet" };
+  const project = codeProject(node, workspace);
+  if (!project || gateway?.phase === "error" || gateway?.capabilities?.send === false) return { kind: "fleet" };
+  return { kind: "gateway", project };
+}
+
+const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+
+/** The short lines that rotate under an orchestrator: who waits, who runs, its latest Home node, its checkout, its tally. */
+export function orchestratorInfo(root: MultiviewSession): string[] {
+  const below: MultiviewSession[] = [];
+  const walk = (s: MultiviewSession) => { for (const child of s.children) { below.push(child); walk(child); } };
+  walk(root);
+  const named = (prefix: string, sessions: MultiviewSession[]) =>
+    sessions.length ? [prefix + sessions[0].node.label + (sessions.length > 1 ? " +" + (sessions.length - 1) : "")] : [];
+  const latest = [root, ...below].flatMap(s => s.node.links ?? []).reduce<HomeLink | null>((a, b) => !a || b.id > a.id ? b : a, null);
+  const where = [root.worktree, root.node.kind].filter(Boolean).join(" · ");
+  const { running, done, total } = rollup(root);
+  const tally = !total ? [] : running ? [running + " running · " + done + "/" + total + " done"] : done === total ? ["All " + total + " done"] : [done + "/" + total + " done"];
+  return [
+    ...named("Needs input: ", below.filter(s => sessionStatus(s.node) === "needs")),
+    ...named("Running: ", below.filter(s => sessionStatus(s.node) === "running")),
+    ...(latest ? [capital(latest.kind) + ": " + latest.title] : []),
+    ...(where ? [where] : []),
+    ...tally,
+  ];
+}
+
+/** A new orchestrator starts on the host the filter shows, else where the shown orchestrators run, else on the gateway. */
+export function draftHost(roots: MultiviewSession[], hosts: ReadonlySet<string>, fallback: string): string {
+  if (hosts.size) return roots.find(root => hosts.has(root.node.host))?.node.host ?? [...hosts].sort()[0];
+  return roots[0]?.node.host ?? fallback;
+}
+
+/** A spawn reply belongs to the draft that sent it; a newer or dismissed draft ignores it. */
+export function landDraft(current: Draft | null, draftId: string, sessionId: string): Draft | null {
+  return current?.id === draftId ? { ...current, sessionId } : current;
 }

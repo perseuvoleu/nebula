@@ -124,6 +124,27 @@ describe("agent control", () => {
     ]);
   });
 
+  test("a relay mirror keeps its owner's host and gives way to the owner's own row", async () => {
+    local.agents.push(agent({ id: "01R", name: "remote one", project: "vela", status: "running", host: "findl" }),
+      agent({ id: "01L", name: "laptop one", host: "laptop" }), agent({ id: "01Q", name: "stray", host: "nowhere" }));
+    const { app: a } = app();
+    const rows: AgentRow[] = (await get(a, "/agents")).body.items;
+    expect(rows.map((r) => `${r.id}@${r.host}:${r.dot}`).sort()).toEqual(["01A@leaseweb:running", "01B@leaseweb:running", "01L@laptop:running", "01Q@leaseweb:running", "01R@findl:needs"]);
+    expect(rows.find((r) => r.id === "01L")).toMatchObject({ relay: "leaseweb" });
+    expect(rows.find((r) => r.id === "01L")!.session_id).toBeUndefined();
+    expect((await get(a, "/agents?host=findl")).body.items.map((r: AgentRow) => r.id).sort()).toEqual(["01R"]);
+    expect((await get(a, "/agents/01R/read?host=findl&project=vela")).body).toMatchObject({ host: "findl", output: "screen of 01R" });
+    expect((await a.request("/api/v1/agents/01L?host=laptop", { method: "DELETE" })).status).toBe(503);
+    expect(calls.filter((c) => c.args[1] === "read" || c.args[1] === "delete-id").map((c) => c.host)).toEqual(["findl"]);
+  });
+
+  test("a card delete needs the exact id, never a name", async () => {
+    const { app: a } = app();
+    expect((await a.request("/api/v1/agents/remote%20one?exact=1", { method: "DELETE" })).status).toBe(404);
+    expect((await a.request("/api/v1/agents/01R?exact=1&host=findl", { method: "DELETE" })).status).toBe(200);
+    expect(calls.filter((c) => c.args[1] === "delete-id").map((c) => `${c.host} ${c.args.at(-1)}`)).toEqual(["findl 01R"]);
+  });
+
   test("an unknown agent is 404 and an ambiguous name is 409", async () => {
     local.agents.push(agent({ id: "01C", name: "worker", project: "other" }));
     const { app: a } = app();

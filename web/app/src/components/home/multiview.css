@@ -38,8 +38,11 @@
 .mv-pills button[aria-pressed="true"] { color: var(--mv-text); border-color: var(--mv-edge); background: var(--mv-surface); }
 .mv-pills .mv-needs-pill[aria-pressed="true"] { color: #ef7b7b; border-color: #ef7b7b88; }
 .mv-pills button:disabled { opacity: .4; cursor: default; }
-.mv-grid { flex: 1; min-height: 0; display: grid; gap: 1px; background: var(--mv-edge); border-top: 1px solid var(--mv-edge); }
-.mv-cell { position: relative; min-width: 0; min-height: 0; background: var(--mv-bg); }
+.mv-grid { flex: 1; min-height: 0; display: grid; gap: 0; background: var(--mv-bg); border-top: 1px solid var(--mv-edge); }
+.mv-cell {
+  position: relative; min-width: 0; min-height: 0; background: var(--mv-bg);
+  box-shadow: inset -1px 0 0 var(--mv-edge), inset 0 -1px 0 var(--mv-edge);
+}
 .mv-cell-scroll { position: absolute; inset: 0; overflow: auto; cursor: grab; }
 .mv-cell-scroll:active { cursor: grabbing; }
 .mv-cell-content {
@@ -93,6 +96,13 @@
 .mv-card-wrap[data-status="draft"] .mv-card, .mv-leaf .mv-card { border-style: dashed; background: transparent; }
 .mv-card-wrap[data-status="draft"] .mv-card { color: var(--mv-accent); }
 .mv-leaf .mv-card { font-size: 10.5px; padding: 3px 7px; color: var(--mv-muted); }
+.mv-ticker {
+  width: var(--mv-card-w); margin: 3px 0 0; padding: 0 9px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font: 10px/14px ui-monospace, monospace; color: var(--mv-muted); cursor: default;
+}
+.mv-ticker span { display: inline; animation: mv-tick .35s ease-out; }
+@keyframes mv-tick { from { opacity: 0; } }
+.mv-draft-host { background: var(--mv-bg); color: var(--mv-text); border: 1px solid var(--mv-edge); border-radius: 4px; font: 11px ui-monospace, monospace; }
 .mv-link-status { flex: none; font: 9.5px ui-monospace, monospace; color: var(--mv-muted); }
 .mv-link-status[data-done="true"] { color: #7fd1a0; }
 .mv-card-tools {
@@ -154,5 +164,5 @@
 .mv-message { margin: 1rem; text-align: center; color: var(--mv-muted); font-size: 13px; }
 ::view-transition-group(*) { animation-duration: .28s; animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
 @media (prefers-reduced-motion: reduce) {
-  .mv-edges [data-status="running"], .mv-card-wrap[data-status="running"] svg { animation: none; }
+  .mv-edges [data-status="running"], .mv-card-wrap[data-status="running"] svg, .mv-ticker span { animation: none; }
 }
