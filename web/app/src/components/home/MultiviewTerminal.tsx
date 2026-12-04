@@ -3,13 +3,12 @@ import { Markdown } from "@/components/Markdown";
 import { attemptId } from "@/lib/api";
 import { echoWatch } from "@/lib/echo";
 import { livePreview } from "@/lib/live-preview";
-import { ago, BURST_MS, chatPhase, pollDelay, screenTurns, ScreenCache, sessionStatus, type ChatPhase } from "@/lib/multiview";
+import { ago, BURST_MS, chatPhase, keepSent, mergeTurns, pollDelay, screenTurns, ScreenCache, sessionStatus, type ChatPhase, type ChatTurn } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 import { describeV2Error, v1, V2Error } from "@/lib/v2-api";
 import { readEventStream, RETRY_MS } from "@/lib/v2-sse";
 
 const screens = new ScreenCache(30);
-const SENT_CAPTION_MS = 2000;
 const PREFETCH_DELAY_MS = 120;
 const PREFETCH_FRESH_MS = 5000;
 
@@ -18,10 +17,19 @@ type Pending = { id: string; text: string; state: "sending" | "accepted" | "fail
 const chatPath = (node: LineageNode) => `agents/${encodeURIComponent(node.id)}`;
 const scopeOf = (node: LineageNode) => ({ host: node.host, project: node.project });
 
+const LINES = 300;
+
+/** Caches a screen with the transcript it extends, so turns that scroll off or vanish in a redraw stay. */
+function record(node: LineageNode, screen: string): ChatTurn[] {
+  const turns = mergeTurns(screens.get(node.key)?.turns ?? [], screenTurns(screen, node.kind));
+  screens.set(node.key, screen, turns);
+  return turns;
+}
+
 async function readScreen(node: LineageNode, signal?: AbortSignal): Promise<string> {
-  const r = await v1<{ output: string }>("GET", `${chatPath(node)}/read`, { ...scopeOf(node), lines: 120, exact: 1 }, undefined, signal);
+  const r = await v1<{ output: string }>("GET", `${chatPath(node)}/read`, { ...scopeOf(node), lines: LINES, exact: 1 }, undefined, signal);
   const screen = r.output.replace(/\s+$/, "");
-  screens.set(node.key, screen);
+  record(node, screen);
   return screen;
 }
 
@@ -66,17 +74,22 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
   const [unseen, setUnseen] = useState(false);
   const [doneAt, setDoneAt] = useState<number | null>(null);
   const [echoed] = useState(echoWatch);
-  const turns = useMemo(() => screenTurns(screen ?? "", node.kind), [screen, node.kind]);
+  const [turns, setTurns] = useState<ChatTurn[]>(() => screens.get(node.key)?.turns ?? []);
   const activity = useMemo(() => (screen ? livePreview(screen).activity : null), [screen]);
   useEffect(() => {
     const users = turns.filter(turn => turn.role === "user").map(turn => turn.text).join("\n");
-    const delivered = echoed(pending, users);
-    if (delivered.length) setPending(items => items.filter(item => !delivered.includes(item.id)));
-  }, [pending, turns, echoed]);
+    const firstParagraphs = pending.map(item => ({ ...item, text: item.text.split(/\n\s*\n/)[0]! }));
+    const delivered = echoed(firstParagraphs, users);
+    if (!delivered.length) return;
+    const kept = pending.filter(item => delivered.includes(item.id)).reduce((all, item) => keepSent(all, item.text), turns);
+    const cached = screens.get(node.key);
+    if (cached) screens.set(node.key, cached.screen, kept);
+    if (kept !== turns) setTurns(kept);
+    setPending(items => items.filter(item => !delivered.includes(item.id)));
+  }, [pending, turns, echoed, node.key]);
   const opening = initialPrompt && !turns.some(turn => turn.role === "user") ? initialPrompt : null;
   const starting = !!initialPrompt && !turns.some(turn => turn.role === "assistant");
   const screenRef = useRef<HTMLDivElement>(null);
-  const textRef = useRef<HTMLTextAreaElement>(null);
   const pinned = useRef(true);
   const burstUntil = useRef(0);
   const poke = useRef<() => void>(() => {});
@@ -101,6 +114,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
         if (last !== null && !pinned.current) setUnseen(true);
         last = next;
         setScreen(next);
+        setTurns(screens.get(node.key)?.turns ?? []);
       }
       setLoaded(true); setError(null); setFailures(0); setOffline(false);
     };
@@ -128,7 +142,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
       }
       schedule();
     };
-    const query = new URLSearchParams({ host: node.host, project: node.project, lines: "120" });
+    const query = new URLSearchParams({ host: node.host, project: node.project, lines: String(LINES) });
     const connect = async () => {
       clearTimeout(retry);
       if (stream || document.hidden || abort.signal.aborted) return;
@@ -140,7 +154,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
         }, event => {
           if (event.type === "screen") {
             const next = String((event.data as { output?: unknown }).output ?? "").replace(/\s+$/, "");
-            screens.set(node.key, next);
+            record(node, next);
             apply(next);
           } else if (event.type === "error") {
             const data = event.data as { error?: string; code?: number };
@@ -193,7 +207,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
   useEffect(() => {
     const el = screenRef.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
-  }, [screen, pending, raw]);
+  }, [turns, pending, raw]);
 
   const deliver = (id: string, message: string) => {
     queue.current = queue.current.then(async () => {
@@ -226,11 +240,6 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
     setSentAt(Date.now());
     deliver(item.id, item.text);
   };
-  const editFailed = (item: Pending) => {
-    setPending(items => items.filter(p => p.id !== item.id));
-    setText(current => current ? current + "\n" + item.text : item.text);
-    textRef.current?.focus();
-  };
   const approve = async () => {
     try {
       await v1("POST", `${path}/approve`, scopeOf(node));
@@ -249,7 +258,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
   };
 
   const rendered = useMemo(() => [...(opening ? [{ role: "user" as const, text: opening }] : []), ...turns].map((turn, i) => (
-    <article key={i} data-role={turn.role} aria-label={turn.role === "user" ? "Your message" : "Agent reply"}>
+    <article key={`turn-${i}-${turn.role}`} data-role={turn.role} aria-label={turn.role === "user" ? "Your message" : "Agent reply"}>
       {turn.role === "assistant" ? <Markdown text={turn.text} /> : turn.text}
     </article>
   )), [opening, turns]);
@@ -277,11 +286,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
           {rendered}
           {pending.map(item => <div key={item.id} className="mv-pending" data-state={item.state}>
             <article data-role="user" aria-label="Your message">{item.text}</article>
-            <p className="mv-caption">
-              {item.state === "sending" ? "Sending…"
-                : item.state === "failed" ? <>Not sent · <button type="button" onClick={() => retry(item)}>Retry</button> · <button type="button" onClick={() => editFailed(item)}>Edit</button></>
-                  : now - (item.acceptedAt ?? 0) < SENT_CAPTION_MS ? "Sent ✓" : null}
-            </p>
+            {item.state === "failed" && <button type="button" className="mv-retry" onClick={() => retry(item)}>Retry</button>}
           </div>)}
         </>}
       </div>
@@ -293,7 +298,7 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
       {phase.kind === "needs" && <button type="button" onClick={() => void approve()}>Approve</button>}
     </div>
     <form className="mv-composer" data-needs={phase.kind === "needs"} onSubmit={e => { e.preventDefault(); send(); }}>
-      <textarea ref={textRef} disabled={offline} value={text} rows={2} aria-label="Message"
+      <textarea disabled={offline} value={text} rows={2} aria-label="Message"
         placeholder={offline ? `@${node.host} is offline · showing last known state` : `Reply to ${node.label}… (Enter sends)`}
         onChange={e => setText(e.target.value)}
         onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }} />

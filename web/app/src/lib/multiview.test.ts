@@ -3,7 +3,7 @@ import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
 import {
   screenTurns, chatTransport, draftHost, mergeSpawned, spawnedSession, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
-  projectStatus, rollup, visibleProjects, type Draft, type MultiviewSession, chatPhase, pollDelay, ScreenCache, BURST_MS,
+  projectStatus, rollup, visibleProjects, type Draft, type MultiviewSession, chatPhase, pollDelay, ScreenCache, BURST_MS, mergeTurns, keepSent, type ChatTurn,
 } from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
@@ -239,6 +239,39 @@ test("a fresh Codex suggestion above the shortcut hint stays out of chat", () =>
 test("Codex table borders, its empty composer hint and its model status bar stay out of chat", () => {
   const screen = ["› Hi", "• Hello.", "┬────────────┬──────┼────┴", "  Ask Codex to do anything", "GPT-6.2-Astra high · ~/Projects/asiguraris"].join("\n");
   assert.deepEqual(screenTurns(screen, "codex"), [{ role: "user", text: "Hi" }, { role: "assistant", text: "Hello." }]);
+});
+
+test("status, spinner and tool lines after a sent prompt never join the user's message", () => {
+  const claude = ["❯ fix the login", "  and the redirect", "", "  Searching 4 files", "Read 3 files", "· Working… (3s)", "⠋ Running npm test",
+    "✽ Churning… (5s · esc to interrupt)", "Edited src/a.ts (+2 -1)", "⏺ Fixed both."].join("\n");
+  assert.deepEqual(screenTurns(claude, "claude"), [
+    { role: "user", text: "fix the login\nand the redirect" }, { role: "assistant", text: "Fixed both." },
+  ]);
+  const codex = ["› run the tests", "Ran pnpm test", "Thinking", "Made 2 edits", "• All green."].join("\n");
+  assert.deepEqual(screenTurns(codex, "codex"), [{ role: "user", text: "run the tests" }, { role: "assistant", text: "All green." }]);
+});
+
+const u = (text: string): ChatTurn => ({ role: "user", text });
+const a = (text: string): ChatTurn => ({ role: "assistant", text });
+
+test("the transcript keeps turns that scrolled off the screen and survives an empty redraw", () => {
+  const seen = [u("first"), a("one"), u("second"), a("two")];
+  assert.deepEqual(mergeTurns(seen, [u("second"), a("two and more"), u("third")]),
+    [u("first"), a("one"), u("second"), a("two and more"), u("third")]);
+  assert.deepEqual(mergeTurns(seen, []), seen);
+  assert.deepEqual(mergeTurns(seen, [u("first"), a("one")]), seen);
+  assert.deepEqual(mergeTurns([u("ok"), a("x")], [u("ok"), a("x"), u("ok"), a("y")]), [u("ok"), a("x"), u("ok"), a("y")]);
+});
+
+test("a recorded user message is never replaced by a version with status lines appended", () => {
+  assert.deepEqual(mergeTurns([u("deploy it")], [u("deploy it\nThinking…"), a("Deployed.")]), [u("deploy it"), a("Deployed.")]);
+});
+
+test("a message sent from the chat stays in the transcript after the screen stops showing its prompt", () => {
+  const sent = keepSent([u("hi"), a("hello")], "ship  it");
+  assert.deepEqual(keepSent(sent, "ship it"), sent);
+  assert.deepEqual(mergeTurns(sent, [a("Shipped.")]), [u("hi"), a("hello"), u("ship  it"), a("Shipped.")]);
+  assert.deepEqual(keepSent([u("plan:"), a("ok")], "plan:\n\nstep two"), [u("plan:\n\nstep two"), a("ok")]);
 });
 
 test("a project header takes the most urgent status anywhere in its tree", () => {

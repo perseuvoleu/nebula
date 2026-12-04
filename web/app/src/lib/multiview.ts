@@ -272,7 +272,11 @@ export function landDraft(current: Draft | null, draftId: string, sessionId: str
   return current?.id === draftId ? { ...current, sessionId } : current;
 }
 
-type ScreenTurn = { role: "user" | "assistant"; text: string };
+export type ChatTurn = { role: "user" | "assistant"; text: string };
+type ScreenTurn = ChatTurn;
+
+/** Lines that follow a sent prompt but are the agent's status or tool output, never part of the prompt. */
+const USER_STOP = /^(?:Ran|Read|Edited|Searching|Searched|Thinking|Working|Explored|Reading|Running|Made|Wrote|Updated|Listed)\b|^[✻✽✶✳✢·\u2800-\u28FF]/u;
 
 /** Reads user prompts, assistant replies and Markdown continuations from a single retained provider screen. */
 export function screenTurns(screen: string, kind: string | undefined): ScreenTurn[] {
@@ -280,6 +284,7 @@ export function screenTurns(screen: string, kind: string | undefined): ScreenTur
   let active: ScreenTurn | undefined;
   let fence = "";
   let awaitingReply = false;
+  let userGap = false;
   for (const raw of aboveComposer(screen.replace(ANSI, "").split("\n"))) {
     if (active && fence) {
       const content = raw.replace(/^ {1,2}/, "").trimEnd();
@@ -294,7 +299,8 @@ export function screenTurns(screen: string, kind: string | undefined): ScreenTur
     const body = marker ? marker[2] ?? "" : text;
     const footer = !marker && /^(?:gpt-\S+.*·|Context \d+%|\? for shortcuts)|·.*(?:context (?:left|\d+%)|for shortcuts)/i.test(text);
     // Codex draws its editable suggestion with the same chevron as a submitted prompt.
-    if (kind === "codex" && footer && active?.role === "user") turns.pop();
+    if (kind === "codex" && footer && (active?.role === "user" || userGap)) turns.pop();
+    if (text) userGap = false;
     if (kind === "antigravity" && (/^○ Thought\b|\(ctrl\+o to expand\)$/i.test(text) || (!text && active?.role === "user"))) {
       awaitingReply = true;
       active = undefined;
@@ -306,6 +312,11 @@ export function screenTurns(screen: string, kind: string | undefined): ScreenTur
       TOOL_CALL.test(body) || /^[┃✻✶✳✢✽]/u.test(body)) {
       active = undefined;
       awaitingReply = false;
+      continue;
+    }
+    if (active?.role === "user" && !marker && (!text || USER_STOP.test(text))) {
+      userGap = !text;
+      active = undefined;
       continue;
     }
     if (marker) {
@@ -322,6 +333,45 @@ export function screenTurns(screen: string, kind: string | undefined): ScreenTur
     if (active) fence = body.match(/^(`{3,}|~{3,})/)?.[1] ?? "";
   }
   return turns.map(turn => ({ ...turn, text: turn.text.trimEnd() }));
+}
+
+const norm = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/** Same turn on two reads: equal text, or one a growing or reflowed prefix of the other. */
+function sameTurn(seen: ChatTurn, next: ChatTurn): boolean {
+  if (seen.role !== next.role) return false;
+  const a = norm(seen.text), b = norm(next.text);
+  return a === b || (!!a && !!b && (a.startsWith(b) || b.startsWith(a)));
+}
+
+/**
+ * Folds a new screen's turns into the transcript recorded so far. The screen is a window that scrolls and redraws, so
+ * turns above it stay, an empty read changes nothing, and a user message keeps its first clean text.
+ */
+export function mergeTurns(existing: ChatTurn[], incoming: ChatTurn[]): ChatTurn[] {
+  if (!incoming.length) return existing;
+  for (let at = 0; at < existing.length; at++) {
+    const overlap = Math.min(existing.length - at, incoming.length);
+    let fits = true;
+    for (let j = 0; j < overlap && fits; j++) fits = sameTurn(existing[at + j]!, incoming[j]!);
+    if (!fits) continue;
+    const kept = incoming.slice(0, overlap).map((turn, j) => turn.role === "user" ? existing[at + j]! : turn);
+    return [...existing.slice(0, at), ...kept, ...existing.slice(at + overlap), ...incoming.slice(overlap)];
+  }
+  return [...existing, ...incoming];
+}
+
+/**
+ * Records a message sent from the chat. The screen cuts a prompt at its first blank line, so the last user turn that
+ * starts it takes the full sent text; a message the transcript lacks is appended.
+ */
+export function keepSent(turns: ChatTurn[], text: string): ChatTurn[] {
+  const key = norm(text);
+  if (turns.some(turn => turn.role === "user" && norm(turn.text) === key)) return turns;
+  const last = turns.findLastIndex(turn => turn.role === "user");
+  const shown = last < 0 ? "" : norm(turns[last]!.text);
+  if (shown && key.startsWith(shown)) return turns.map((turn, i) => i === last ? { role: "user", text } : turn);
+  return [...turns, { role: "user", text }];
 }
 
 /** How long after a send, or after the screen last changed, the chat keeps polling fast. */
@@ -361,19 +411,19 @@ export function chatPhase(s: {
   return { kind: s.status === "done" ? "done" : "idle" };
 }
 
-/** The last screens read per session, most recently used last, so reopening a chat paints before its first read. */
+/** The last screens and merged transcripts per session, most recently used last, so reopening a chat paints before its first read. */
 export class ScreenCache {
-  private entries = new Map<string, { screen: string; at: number }>();
+  private entries = new Map<string, { screen: string; turns: ChatTurn[]; at: number }>();
   private max: number;
   constructor(max = 30) { this.max = max; }
-  get(key: string): { screen: string; at: number } | undefined {
+  get(key: string): { screen: string; turns: ChatTurn[]; at: number } | undefined {
     const hit = this.entries.get(key);
     if (hit) { this.entries.delete(key); this.entries.set(key, hit); }
     return hit;
   }
-  set(key: string, screen: string, at = Date.now()) {
+  set(key: string, screen: string, turns: ChatTurn[] = [], at = Date.now()) {
     this.entries.delete(key);
-    this.entries.set(key, { screen, at });
+    this.entries.set(key, { screen, turns, at });
     if (this.entries.size > this.max) this.entries.delete(this.entries.keys().next().value!);
   }
 }
