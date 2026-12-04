@@ -16,6 +16,7 @@ import { KeysHelp, ModeLine, TabBar } from "./AppFrame";
 import { CommandPalette } from "./CommandPalette";
 import { PopoutChat } from "./PopoutChat";
 import { FeaturesTab } from "./FeaturesTab";
+import { MultiviewPage } from "./MultiviewPage";
 import { HomePage } from "./HomePage";
 import { TerminalTab } from "./TerminalTab";
 import { SearchMemoryView } from "@/components/v2/SearchMemoryView";
@@ -28,6 +29,7 @@ const TAB_ROUTE: Record<Tab, Selection> = {
   features: { project: null, session: null, all: false, view: "features" },
   term: { project: null, session: null, all: false, view: "term" },
   code: { project: null, session: null, all: false },
+  multiview: { view: "multiview", project: null, session: null, all: false },
   rag: { project: null, session: null, all: false, view: "rag" },
   decisions: { project: null, session: null, all: false, view: "decisions" },
   bots: { project: null, session: null, all: false, view: "bots", bot: null },
@@ -40,6 +42,7 @@ const HINTS: Record<Tab, [string, string][]> = {
   features: [["1", "home"], ["3", "term"], ["4", "code"], ["5", "rag"], ["6", "decisions"], ["7", "board"]],
   term: [["1", "home"], ["2", "features"], ["4", "code"], ["c", "chat"], ["⌘K", "palette"]],
   code: [["1", "home"], ["2", "features"], ["3", "term"], ["5", "rag"], ["6", "decisions"], ["b", "kanban"]],
+  multiview: [["1", "home"], ["4", "code"]],
   rag: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["6", "decisions"]],
   decisions: [["1", "home"], ["2", "features"], ["3", "term"], ["4", "code"], ["5", "rag"]],
   bots: [["1", "home"], ["4", "code"], ["9", "notificări"], ["⌥W", "arhivează botul"]],
@@ -339,6 +342,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code, boardVie
                 stage={stage} onStage={setStage} picked={picked} onPick={setPicked} universalTrigger={universalTrigger} closeTrigger={closeTrigger} openV2={openV2}
                 onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} />
             )}
+            {tab === "multiview" && <MultiviewPage selection={selection} navigate={navigate} workspace={workspace} />}
             {tab === "features" && <FeaturesTab projectScope={projectScope} projects={workspace.projects} />}
             {tab === "term" && <TerminalTab />}
             {tab === "code" && code}

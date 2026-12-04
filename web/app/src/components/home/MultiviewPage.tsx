@@ -1,0 +1,68 @@
+import { useMemo, useState } from "react";
+import { ConversationView } from "@/components/ConversationView";
+import type { Workspace } from "@/lib/board";
+import { useConversation } from "@/lib/conversation";
+import { codeProject } from "@/lib/lineage";
+import { useLineage } from "@/lib/lineage-live";
+import { multiviewTree, type MultiviewSession } from "@/lib/multiview";
+import type { Selection } from "@/lib/route";
+import { MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
+import "./multiview.css";
+
+function findSession(roots: Iterable<MultiviewSession>, selection: Selection): MultiviewSession | undefined {
+  for (const root of roots) {
+    const { node } = root;
+    if (node.id === selection.session && node.host === selection.host && node.project === selection.project) return root;
+    const match = findSession(root.children, selection);
+    if (match) return match;
+  }
+}
+
+/** Displays fleet lineage alongside the conversation selected in the Multiview URL. */
+export function MultiviewPage({ selection, navigate, workspace }: {
+  selection: Selection; navigate: (next: Selection) => void; workspace: Workspace;
+}) {
+  const { items, error } = useLineage({ kind: "fleet" }, false);
+  const projects = useMemo(() => multiviewTree(items ?? []), [items]);
+  const selected = selection.session ? findSession(Array.from(projects.values()).flat(), selection) : undefined;
+  const project = selected ? codeProject(selected.node, workspace) : null;
+  const { state, controller } = useConversation(project, selected?.node.id ?? null);
+  const [width, setWidth] = useState(340);
+  const resize = (width: number) => setWidth(Math.min(720, Math.max(300, width)));
+  const open = ({ node }: MultiviewSession) => navigate({ view: "multiview", project: node.project, session: node.id, host: node.host, all: false });
+  const close = () => navigate({ view: "multiview", project: null, session: null, all: false });
+  const message = error ?? (!items ? "Loading sessions…" : !projects.size ? "No active sessions." : null);
+  return <section className="mv" aria-label="Multiview">
+    <MultiviewCanvas projects={projects} selected={selected?.node.key} onOpen={open} message={message} />
+    {selection.session && <>
+      <div role="separator" aria-label="Conversation width" aria-orientation="vertical" aria-valuenow={width}
+        aria-valuemin={300} aria-valuemax={720} tabIndex={0} className="mv-divider"
+        onKeyDown={e => {
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+          e.preventDefault();
+          resize(width + (e.key === "ArrowLeft" ? 20 : -20));
+        }}
+        onPointerDown={e => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); }}
+        onPointerMove={e => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            const right = e.currentTarget.parentElement?.getBoundingClientRect().right;
+            if (right !== undefined) resize(right - e.clientX);
+          }
+        }} />
+      <aside className="mv-chat" style={{ width }} aria-label="Session conversation">
+        <header className="mv-header">
+          <span className="mv-crumb" title={selected?.breadcrumb.join(" ▸ ")}>
+            {selected ? selected.breadcrumb.slice(0, -1).join(" ▸ ") : selection.project} ▸ <b>{selected?.node.label ?? selection.session}</b>
+          </span>
+          {selected && <MultiviewStatus node={selected.node} />}
+          <button className="mv-close" onClick={close} aria-label="Close conversation">×</button>
+        </header>
+        {selected && <p className="mv-sub">{[selected.worktree, selected.node.kind, selected.node.host].filter(Boolean).join(" · ")}</p>}
+        {controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
+          row={null} state={state} controller={controller} chrome={null} /> :
+          <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." :
+            !project ? "This project is unavailable on the gateway." : "Loading conversation…"}</p>}
+      </aside>
+    </>}
+  </section>;
+}

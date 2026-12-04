@@ -12,6 +12,7 @@ const TABS: { tab: Tab; label: string; key: string; href: string }[] = [
   { tab: "features", label: "◆ FEATURES", key: "2", href: "/features" },
   { tab: "term", label: ">_ TERM", key: "3", href: "/term" },
   { tab: "code", label: "CODE", key: "4", href: "/code" },
+  { tab: "multiview", label: "MULTIVIEW", key: "m", href: "/multiview" },
   { tab: "rag", label: "RAG", key: "5", href: "/rag" },
   { tab: "decisions", label: "DECISIONS", key: "6", href: "/decisions" },
   { tab: "bots", label: "◉ BOTS", key: "8", href: "/bots" },
@@ -23,6 +24,7 @@ const CHIP: Record<Tab, { label: string; className: string }> = {
   features: { label: "FEATURES", className: "bg-warn" },
   term: { label: "TERM", className: "bg-info" },
   code: { label: "CODE", className: "bg-ok" },
+  multiview: { label: "MULTIVIEW", className: "bg-info" },
   rag: { label: "RAG", className: "bg-info" },
   decisions: { label: "DECISIONS", className: "bg-special" },
   bots: { label: "BOTS", className: "bg-primary" },
@@ -264,7 +266,7 @@ export function ModeLine({ tab, hints, right }: { tab: Tab; hints: [string, stri
 }
 
 const KEYS: [string, [string, string][]][] = [
-  ["Global", [["1 / 2 / 3 / 4 / 5 / 6", "HOME / FEATURES / TERM / CODE / RAG / DECISIONS"], ["8 / 9", "BOTS / NOTIFICĂRI"], ["c", "HOME ↔ CODE"], ["0", "toate proiectele (reset filtru)"], ["b", "kanban (/board)"], ["⌘K", "Popout Chat peste orice pagină"], ["⌘P", "Command Palette"], ["?", "tastele acestea"]]],
+  ["Global", [["1 / 2 / 3 / 4 / 5 / 6", "HOME / FEATURES / TERM / CODE / RAG / DECISIONS"], ["8 / 9 / m", "BOTS / NOTIFICĂRI / MULTIVIEW"], ["c", "HOME ↔ CODE"], ["0", "toate proiectele (reset filtru)"], ["b", "kanban (/board)"], ["⌘K", "Popout Chat peste orice pagină"], ["⌘P", "Command Palette"], ["?", "tastele acestea"]]],
   ["HOME", [["j / k  ↑ / ↓", "cardul următor / anterior"], ["i", "răspunde direct sesiunii"], ["Enter", "deschide sesiunea cardului în CODE"], ["a", "aprobă sesiunea care așteaptă"], ["v", "primul artefact al cardului"]]],
 ];
 
