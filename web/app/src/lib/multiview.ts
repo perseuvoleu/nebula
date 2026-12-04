@@ -228,6 +228,36 @@ export function draftHost(roots: MultiviewSession[], hosts: ReadonlySet<string>,
   return roots[0]?.node.host ?? fallback;
 }
 
+/** A session this page spawned, shown as a running card until the lineage poll lists it under the same key. */
+export interface Spawned { node: LineageNode; parentKey: string | null; prompt: string }
+
+export function spawnedSession(draft: Draft, session: { id: string; name?: unknown; host?: unknown }, prompt: string): Spawned {
+  const host = typeof session.host === "string" && session.host ? session.host : draft.host;
+  const label = typeof session.name === "string" && session.name ? session.name : prompt.split("\n")[0]!.slice(0, 80);
+  return { prompt, parentKey: draft.parent?.key ?? null, node: { key: `agent:${host}:${session.id}`, type: "agent", id: session.id, host,
+    project: draft.project, label, status: "running", dot: "running", archived: false, kind: draft.kind, children: [] } };
+}
+
+/** Adds each spawned session the lineage does not list yet: under its lead when the lead is listed, else as a root. */
+export function mergeSpawned(items: LineageNode[], spawned: Spawned[]): LineageNode[] {
+  const listed = new Set<string>();
+  const walk = (nodes: LineageNode[]) => { for (const n of nodes) { listed.add(n.id); walk(n.children); } };
+  walk(items);
+  const missing = spawned.filter(s => !listed.has(s.node.id));
+  if (!missing.length) return items;
+  const roots: LineageNode[] = [];
+  const graft = (nodes: LineageNode[]): LineageNode[] => nodes.map(n => {
+    const kids = missing.filter(s => s.parentKey === n.key).map(s => s.node);
+    return { ...n, children: [...graft(n.children), ...kids] };
+  });
+  const grafted = graft(items);
+  const placed = new Set<string>();
+  const seen = (nodes: LineageNode[]) => { for (const n of nodes) { placed.add(n.key); seen(n.children); } };
+  seen(grafted);
+  for (const s of missing) if (!placed.has(s.node.key)) roots.push(s.node);
+  return [...grafted, ...roots];
+}
+
 /** A spawn reply belongs to the draft that sent it; a newer or dismissed draft ignores it. */
 export function landDraft(current: Draft | null, draftId: string, sessionId: string): Draft | null {
   return current?.id === draftId ? { ...current, sessionId } : current;

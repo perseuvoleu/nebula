@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { HomeLink, LineageNode } from "./lineage.ts";
 import {
-  screenTurns, chatTransport, draftHost, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
+  screenTurns, chatTransport, draftHost, mergeSpawned, spawnedSession, findSelected, fleetHosts, gridShape, hostTag, landDraft, linkChips, multiviewTree, orchestratorInfo, placeAt, readLayout, resetLayout,
   projectStatus, rollup, visibleProjects, type Draft, type MultiviewSession,
 } from "./multiview.ts";
 
@@ -220,4 +220,26 @@ test("a project header takes the most urgent status anywhere in its tree", () =>
   assert.equal(projectStatus(project(node("a", { status: "done", dot: "done" }), node("b", { status: "idle", dot: "off" }))), "done");
   assert.equal(projectStatus(project(node("a", { status: "idle", dot: "queued" }))), "idle");
   assert.equal(projectStatus([]), "idle");
+});
+
+const lead: LineageNode = { key: "agent:mac:01L", type: "agent", id: "01L", host: "mac", project: "nebula", label: "Lead", status: "running",
+  dot: "running", archived: false, kind: "claude", children: [] };
+
+test("a just-spawned orchestrator is a running session in its project before the lineage poll lists it", () => {
+  const draft: Draft = { id: "draft:1", project: "nebula", host: "mac", parent: null, kind: "codex" };
+  const spawned = spawnedSession(draft, { id: "01NEW", host: "mac" }, "ce faci\nmai departe");
+  const tree = multiviewTree(mergeSpawned([lead], [spawned]));
+  const roots = tree.get("nebula")!.map(s => s.node);
+  assert.deepEqual(roots.map(n => [n.id, n.label, n.status, n.kind]), [["01L", "Lead", "running", "claude"], ["01NEW", "ce faci", "running", "codex"]]);
+  assert.equal(spawned.prompt, "ce faci\nmai departe");
+});
+
+test("a just-spawned worker hangs under its lead, and the lineage node replaces it under the same key once listed", () => {
+  const draft: Draft = { id: "draft:2", project: "nebula", host: "mac", parent: lead, kind: "claude" };
+  const spawned = spawnedSession(draft, { id: "01W", name: "agent-7" }, "fix it");
+  const optimistic = multiviewTree(mergeSpawned([lead], [spawned])).get("nebula")![0].children.map(s => s.node);
+  assert.deepEqual(optimistic.map(n => [n.key, n.label]), [["agent:mac:01W", "agent-7"]]);
+  const listed: LineageNode = { ...lead, children: [{ ...lead, key: "agent:mac:01W", id: "01W", label: "Fix Login Redirect", children: [] }] };
+  const merged = multiviewTree(mergeSpawned([listed], [spawned])).get("nebula")![0].children.map(s => [s.node.key, s.node.label]);
+  assert.deepEqual(merged, [["agent:mac:01W", "Fix Login Redirect"]]);
 });

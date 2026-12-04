@@ -435,4 +435,13 @@ describe("spawn", () => {
     expect(agentNew).toContain("codex");
     expect(agentNew!.find((x) => x.startsWith("[nebula-home]"))).toContain(`NEBULA_NODE_ID=${body.node.id}`);
   });
+
+  test("a spawn with only a prompt keeps the default name, so the agent titles itself, and replies with the host it runs on", async () => {
+    const { app: a } = app();
+    const { body } = await post(a, "/spawn", { project: "nebula", role: "orchestrator", host: "local", prompt: "ce faci" });
+    expect(body.session).toEqual({ id: "01NEW", host: "leaseweb", project: "nebula" });
+    expect(spawned()[0]).not.toContain("--name");
+    await post(a, "/spawn", { project: "nebula", role: "orchestrator", prompt: "ce faci", title: "Chosen" });
+    expect(spawned()[1]!.slice(-2)).toEqual(["--name", "Chosen"]);
+  });
 });

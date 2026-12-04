@@ -4,7 +4,8 @@ import type { Workspace } from "@/lib/board";
 import { useConversation } from "@/lib/conversation";
 import { useLineage } from "@/lib/lineage-live";
 import { v1 } from "@/lib/v2-api";
-import { chatTransport, findSelected, fleetHosts, landDraft, multiviewTree, type ChatTransport, type Draft, type MultiviewSession } from "@/lib/multiview";
+import { chatTransport, findSelected, fleetHosts, landDraft, mergeSpawned, multiviewTree, spawnedSession, type ChatTransport, type Draft, type MultiviewSession,
+  type Spawned } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 import type { Selection } from "@/lib/route";
 import { DeleteSession, MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
@@ -16,9 +17,10 @@ import "./multiview.css";
 export function MultiviewPage({ selection, navigate, workspace }: {
   selection: Selection; navigate: (next: Selection, replace?: boolean) => void; workspace: Workspace;
 }) {
-  const { items, error } = useLineage({ kind: "fleet", chat: true }, false);
+  const { items, error, refresh } = useLineage({ kind: "fleet", chat: true }, false);
   const [deleted, setDeleted] = useState(new Set<string>());
-  const projects = useMemo(() => multiviewTree(items ?? [], deleted), [items, deleted]);
+  const [spawned, setSpawned] = useState<Spawned[]>([]);
+  const projects = useMemo(() => multiviewTree(mergeSpawned(items ?? [], spawned), deleted), [items, spawned, deleted]);
   const selected = findSelected(projects, selection);
   // A session found by id under another host or project moved there; the URL follows so a reload opens it too.
   useEffect(() => {
@@ -27,7 +29,9 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   }, [selected?.node.key, selection.host, selection.project]);
   const [gatewayLost, setGatewayLost] = useState(new Set<string>());
   const fleet: ChatTransport = { kind: "fleet" };
-  const first = selected && !gatewayLost.has(selected.node.key) ? chatTransport(selected.node, workspace) : fleet;
+  const fresh = selected && spawned.find(s => s.node.id === selected.node.id);
+  // A session spawned here stays on the fleet chat, which shows the first message before the agent has a transcript.
+  const first = selected && !fresh && !gatewayLost.has(selected.node.key) ? chatTransport(selected.node, workspace) : fleet;
   const { state, controller } = useConversation(first.kind === "gateway" ? first.project : null, selected?.node.id ?? null);
   const transport = selected && first.kind === "gateway" ? chatTransport(selected.node, workspace, state) : first;
   // Once the gateway loses a session, the fleet keeps it, so the pane never flips back and forth while the gateway retries.
@@ -79,7 +83,11 @@ export function MultiviewPage({ selection, navigate, workspace }: {
       <aside className="mv-chat" style={{ width }} aria-label="Session conversation">
         {draft && !selection.session ? <DraftChat key={draft.id} draft={draft} hosts={draftHosts} onDiscard={() => setDraft(null)}
           onChange={change => setDraft(current => current && current.id === draft.id && !current.sessionId ? { ...current, ...change } : current)}
-          onStarted={(draftId, sessionId) => setDraft(current => landDraft(current, draftId, sessionId))} /> : <>
+          onStarted={(draftId, session, prompt) => {
+            setSpawned(list => [...list.filter(s => s.node.id !== session.id), spawnedSession(draft, session, prompt)]);
+            setDraft(current => landDraft(current, draftId, session.id));
+            refresh();
+          }} /> : <>
         <header className="mv-header">
           <span className="mv-crumb" title={selected?.breadcrumb.join(" ▸ ")}>
             {selected ? selected.breadcrumb.slice(0, -1).join(" ▸ ") : selection.project} ▸ <b>{selected?.node.label ?? selection.session}</b>
@@ -89,7 +97,7 @@ export function MultiviewPage({ selection, navigate, workspace }: {
           <button className="mv-close" onClick={close} aria-label="Close conversation">×</button>
         </header>
         {selected && transport.kind === "gateway" && <p className="mv-sub">{context}</p>}
-        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} context={context} /> :
+        {selected && transport.kind === "fleet" ? <MultiviewTerminal key={selected.node.key} node={selected.node} context={context} initialPrompt={fresh ? fresh.prompt : undefined} /> :
           controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
             row={null} state={state} controller={controller} chrome={null} structuredOnly /> :
           <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." : "Loading conversation…"}</p>}

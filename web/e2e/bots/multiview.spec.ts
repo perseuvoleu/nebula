@@ -163,3 +163,27 @@ test("Multiview fills its grid, filters by host and project, rotates real chat u
 
   expect(failed).toEqual([]);
 });
+
+test("A new chat shows its first message at once and opens the spawned session's chat as soon as the spawn replies", async ({ page }) => {
+  const failed = serverErrors(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await login(page, "/multiview");
+  await page.locator(".mv-root", { hasText: /^alpha$/ }).click();
+  const pane = page.getByRole("complementary", { name: "Session conversation" });
+  const first = pane.getByRole("textbox", { name: "First message" });
+  await first.fill("ce faci");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/v1/spawn*", async route => { await gate; await route.continue(); });
+  await first.press("Enter");
+  try {
+    await expect(pane.getByRole("article", { name: "Your message" })).toHaveText("ce faci");
+    await expect(first).toHaveValue("");
+    await expect(pane.getByRole("status")).toHaveText(/starting session/i);
+  } finally { release(); }
+  await expect(pane.getByRole("textbox", { name: "Message" })).toBeVisible();
+  await expect(pane.getByRole("article", { name: "Your message" }).first()).toHaveText(/ce faci/);
+  await expect(page.locator(".mv-card[aria-pressed=true]")).toHaveCount(1);
+  await expect(page).toHaveURL(/session=/);
+  expect(failed).toEqual([]);
+});

@@ -1,4 +1,4 @@
-import { createContext, useEffect, useState } from "react";
+import { createContext, useCallback, useEffect, useRef, useState } from "react";
 import type { Workspace } from "@/lib/board";
 import { type LineageNode, codeProject } from "@/lib/lineage";
 import { type Selection, selectionPath } from "@/lib/route";
@@ -26,6 +26,7 @@ export function useLineage(source: LineageSource | null, archived: boolean) {
   const [items, setItems] = useState<LineageNode[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const key = source ? JSON.stringify(source) : null;
+  const reload = useRef<() => void>(() => {});
   useEffect(() => {
     if (!key) return;
     const [path, query] = sourcePath(JSON.parse(key) as LineageSource);
@@ -40,11 +41,14 @@ export function useLineage(source: LineageSource | null, archived: boolean) {
       }
       if (!abort.signal.aborted) timer = setTimeout(load, POLL_MS);
     };
+    reload.current = () => { clearTimeout(timer); void load(); };
     setItems(null);
     void load();
-    return () => { abort.abort(); clearTimeout(timer); };
+    return () => { abort.abort(); clearTimeout(timer); reload.current = () => {}; };
   }, [key, archived]);
-  return { items, error };
+  /** Polls now instead of at the next tick, e.g. right after a spawn. */
+  const refresh = useCallback(() => reload.current(), []);
+  return { items, error, refresh };
 }
 
 /** Moves the app to another route the way useSelection's own navigate does, from anywhere in the tree. */

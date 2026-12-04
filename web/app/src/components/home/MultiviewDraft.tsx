@@ -7,9 +7,10 @@ const KINDS = ["claude", "codex", "antigravity"];
 /** An empty chat for a session that does not exist yet: the first message spawns it where the header says. */
 export function DraftChat({ draft, hosts, onChange, onStarted, onDiscard }: {
   draft: Draft; hosts: string[]; onChange: (change: Pick<Partial<Draft>, "kind" | "host">) => void;
-  onStarted: (draftId: string, sessionId: string) => void; onDiscard: () => void;
+  onStarted: (draftId: string, session: { id: string; name?: unknown; host?: unknown }, prompt: string) => void; onDiscard: () => void;
 }) {
   const [text, setText] = useState("");
+  const [sent, setSent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const role = draft.parent ? "worker" : "orchestrator";
@@ -20,14 +21,18 @@ export function DraftChat({ draft, hosts, onChange, onStarted, onDiscard }: {
     const draftId = draft.id;
     setBusy(true);
     setError(null);
+    setSent(prompt);
+    setText("");
     try {
       const { session } = await spawnAgent({ project: draft.project, host: draft.host, role, kind: draft.kind, prompt,
         ...(draft.parent ? { parent_session_id: draft.parent.id } : {}) });
-      const id = (session as { id?: unknown } | null)?.id;
-      if (typeof id !== "string") throw new Error("The spawn returned no session id.");
-      onStarted(draftId, id);
+      const reply = session as { id?: unknown; name?: unknown; host?: unknown } | null;
+      if (typeof reply?.id !== "string") throw new Error("The spawn returned no session id.");
+      onStarted(draftId, { ...reply, id: reply.id }, prompt);
     } catch (e) {
       setError(describeV2Error(e));
+      setText(prompt);
+      setSent(null);
       setBusy(false);
     }
   };
@@ -48,7 +53,11 @@ export function DraftChat({ draft, hosts, onChange, onStarted, onDiscard }: {
       </select>}
       <button className="mv-close" onClick={onDiscard} aria-label="Discard draft">×</button>
     </header>
-    <p className="mv-message" role="status">{starting ? "Starting the session…" : "Nothing runs until you send the first message."}</p>
+    {sent ? <div className="mv-turns" aria-live="polite">
+      <article data-role="user" aria-label="Your message">{sent}</article>
+      <p className="mv-starting" role="status">Connecting &amp; starting session…</p>
+    </div> : <>
+    <p className="mv-message" role="status">Nothing runs until you send the first message.</p>
     <dl className="mv-draft-where">
       <dt>project</dt><dd>{draft.project}</dd>
       <dt>host</dt><dd>{draft.host}</dd>
@@ -57,6 +66,7 @@ export function DraftChat({ draft, hosts, onChange, onStarted, onDiscard }: {
         {[...new Set([draft.kind, ...KINDS])].map(kind => <option key={kind} value={kind}>{kind}</option>)}
       </select></dd>
     </dl>
+    </>}
     {error && <p className="mv-error" role="alert">{error}</p>}
     <form className="mv-composer" onSubmit={e => { e.preventDefault(); void send(); }}>
       <textarea value={text} rows={3} autoFocus aria-label="First message" disabled={starting}

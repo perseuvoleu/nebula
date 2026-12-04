@@ -586,7 +586,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       const updated = store.patchNode(n.id, { session_id: sessionId, session_host: remote ?? "local",
         data_json: { ...n.data_json, session } });
       fleet.forget();
-      return c.json({ card: store.getCard(k.id), node: updated, session });
+      return c.json({ card: store.getCard(k.id), node: updated, session: { project: input.project ?? null, ...session, host: target } });
     } catch (err) {
       const failed = store.patchNode(n.id, { status: "failed", summary: String((err as Error).message).slice(0, 300) });
       return c.json({ card: k, node: failed, session: null, error: (err as Error).message }, err instanceof HostOffline ? 503 : 502);

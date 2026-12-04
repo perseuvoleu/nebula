@@ -10,7 +10,8 @@ import { describeV2Error, v1 } from "@/lib/v2-api";
 const READ_MS = 2500;
 
 /** Shows readable chat for sessions served by the fleet screen and send endpoints. */
-export function MultiviewTerminal({ node, context }: { node: LineageNode; context: string }) {
+/** `initialPrompt` is the first message of a session spawned here, shown until the screen shows a prompt of its own. */
+export function MultiviewTerminal({ node, context, initialPrompt }: { node: LineageNode; context: string; initialPrompt?: string }) {
   const [screen, setScreen] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -26,6 +27,8 @@ export function MultiviewTerminal({ node, context }: { node: LineageNode; contex
     const delivered = echoed(pending, users);
     if (delivered.length) setPending(items => items.filter(item => !delivered.includes(item.id)));
   }, [pending, turns, echoed]);
+  const opening = initialPrompt && !turns.some(turn => turn.role === "user") ? initialPrompt : null;
+  const starting = !!initialPrompt && !turns.some(turn => turn.role === "assistant");
   const screenRef = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const path = `agents/${encodeURIComponent(node.id)}`;
@@ -79,14 +82,15 @@ export function MultiviewTerminal({ node, context }: { node: LineageNode; contex
     <div ref={screenRef} className={raw ? "mv-screen" : "mv-turns"} aria-live="polite"
       onScroll={e => { const el = e.currentTarget; pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
       {raw ? <pre aria-label="Session screen" className="whitespace-pre-wrap">{screen}</pre> : <>
-        {turns.length === 0 && pending.length === 0 && !error && <p className="mv-message" role="status">
+        {turns.length === 0 && pending.length === 0 && !opening && !error && <p className="mv-message" role="status">
           {screen === null ? "Loading conversation…" : "No messages yet — send a prompt below."}
         </p>}
-        {[...turns, ...pending.map(item => ({ role: "user" as const, text: item.text }))].map((turn, i) => (
+        {[...(opening ? [{ role: "user" as const, text: opening }] : []), ...turns, ...pending.map(item => ({ role: "user" as const, text: item.text }))].map((turn, i) => (
           <article key={i} data-role={turn.role} aria-label={turn.role === "user" ? "Your message" : "Agent reply"}>
             {turn.role === "assistant" ? <Markdown text={turn.text} /> : turn.text}
           </article>
         ))}
+        {starting && <p className="mv-starting" role="status">Connecting &amp; starting session…</p>}
       </>}
     </div>
     {(sendError || error) && <p className="mv-error" role="alert">{sendError || error}</p>}
