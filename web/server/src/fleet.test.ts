@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, Store } from "./db";
 import { createApp } from "./index";
-import { buildLineage, Fleet, homeLinks, type AgentRow, type LineageNode, type WorktreeRow } from "./fleet";
+import { buildLineage, chatLines, Fleet, homeLinks, type AgentRow, type LineageNode, type WorktreeRow } from "./fleet";
 import { HostOffline } from "./hosts";
+import { NebulaError } from "./nebula";
 import type { HostInfo } from "./term";
 import type { Storage } from "./r2";
 
@@ -34,6 +35,9 @@ const reply = (host: string, args: string[], side: typeof local) => {
   if (verb === "agent" && sub === "list") return JSON.stringify(side.agents);
   if (verb === "worktree" && sub === "list") return JSON.stringify(side.trees);
   if (verb === "agent" && sub === "show") return JSON.stringify(side.agents.find((a) => a.id === args.at(-1)));
+  const gone = side.agents.find((a) => a.id === args.at(-1) && a.gone);
+  if (verb === "agent" && (sub === "read" || sub === "send") && gone) throw new NebulaError(`no agent named "${gone.id}" in ${gone.project}`, 1);
+  if (verb === "agent" && sub === "send" && side.agents.some((a) => a.id === args.at(-2) && a.gone)) throw new NebulaError(`no agent named "${args.at(-2)}"`, 1);
   if (verb === "agent" && sub === "read") return `screen of ${args.at(-1)}`;
   if (verb === "agent" && sub === "wait") return JSON.stringify(side.agents.filter((a) => args.includes(a.id as string)).map((a) => ({ ...a, status: "finished" })));
   if (verb === "worktree" && sub === "new") {
@@ -138,6 +142,33 @@ describe("agent control", () => {
     expect(calls.filter((c) => c.args[1] === "read" || c.args[1] === "delete-id").map((c) => c.host)).toEqual(["findl"]);
   });
 
+  test("an older CLI's hostless mirror gives way to the host whose checkout holds the session's path", async () => {
+    local.agents.push(agent({ id: "01M", name: "mac lead", path: "/Users/me/nebula" }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead", path: "/Users/me/nebula" }));
+    remote.trees.push(tree({ branch: "main", id: "wt-mac", path: "/Users/me/nebula" }));
+    const { app: a } = app();
+    const rows: AgentRow[] = (await get(a, "/agents")).body.items;
+    expect(rows.filter((r) => r.id === "01M").map((r) => r.host)).toEqual(["findl"]);
+    expect((await get(a, "/agents/01M/read")).body).toMatchObject({ host: "findl", output: "screen of 01M" });
+    expect(rows.find((r) => r.id === "01A")!.host).toBe("leaseweb");
+  });
+
+  test("a host that no longer knows the session hands read and send to the host that still lists it", async () => {
+    local.agents.push(agent({ id: "01M", name: "mac lead", gone: true }));
+    remote.agents.push(agent({ id: "01M", name: "mac lead" }));
+    const { app: a } = app();
+    expect((await get(a, "/agents/01M/read?host=leaseweb")).body).toMatchObject({ host: "findl", output: "screen of 01M" });
+    const sent = await post(a, "/agents/01M/send?host=leaseweb", { text: "hi" });
+    expect(sent).toMatchObject({ status: 200, body: { host: "findl" } });
+    expect(calls.filter((c) => c.args[1] === "send").map((c) => c.host)).toEqual(["leaseweb", "findl"]);
+  });
+
+  test("a stale host in the request still finds the session by id on its real host", async () => {
+    const { app: a } = app();
+    expect((await get(a, "/agents/01R/read?host=leaseweb&project=vela")).body).toMatchObject({ host: "findl", output: "screen of 01R" });
+    expect((await get(a, "/agents/remote%20one/read?host=leaseweb")).status).toBe(404);
+  });
+
   test("a card delete needs the exact id, never a name", async () => {
     const { app: a } = app();
     expect((await a.request("/api/v1/agents/remote%20one?exact=1", { method: "DELETE" })).status).toBe(404);
@@ -227,6 +258,49 @@ describe("lineage", () => {
     store.createNode(k.id, { kind: "session", parent_id: lead.id, title: "remote one", status: "running", session_id: "01R", session_host: "findl" });
     expect(labels((await get(a, "/lineage/agent/lead?host=leaseweb")).body.items)).toEqual(["remote one@findl needs", "worker@leaseweb running"]);
     expect((await get(a, "/lineage/agent/ghost")).body).toEqual({ agent: null, items: [] });
+  });
+});
+
+describe("chat preview", () => {
+  test("keeps the last real messages of a Claude screen and drops tool calls, borders, prompts and status bars", () => {
+    const screen = [
+      "\x1b[1m╭───────────────────────────╮\x1b[0m",
+      "│ ✻ Welcome to Claude Code! │",
+      "╰───────────────────────────╯",
+      "> Fix the login redirect and run the tests",
+      "",
+      "⏺ I'll look at the router first.",
+      "",
+      "⏺ Read(src/router.ts)",
+      "  ⎿  Read 120 lines",
+      "",
+      "⏺ The redirect drops the next param. I fixed it in",
+      "  src/router.ts and all 42 tests pass.",
+      "",
+      "✻ Cogitating… (12s · ↑ 1.2k tokens · esc to interrupt)",
+      "╭───────────────────────────╮",
+      "│ >                         │",
+      "╰───────────────────────────╯",
+      "  ⏵⏵ accept edits on (shift+tab to cycle)",
+      "  Tip: Use /memory to edit your memory",
+    ].join("\n");
+    expect(chatLines(screen)).toEqual([
+      "Fix the login redirect and run the tests",
+      "I'll look at the router first.",
+      "The redirect drops the next param. I fixed it in src/router.ts and all 42 tests pass.",
+    ]);
+    expect(chatLines("────\n$ \n")).toEqual([]);
+  });
+
+  test("lineage with chat=1 fills each orchestrator's chat from its screen without waiting for the read", async () => {
+    const { app: a } = app();
+    const lead = async () => ((await get(a, "/lineage?chat=1")).body.items as LineageNode[])[0]!.children[0]! as LineageNode & { chat?: string[] };
+    expect((await lead()).chat).toBeUndefined();
+    await Bun.sleep(20);
+    const warm = await lead();
+    expect(warm.chat).toEqual(["screen of 01A"]);
+    expect((warm.children[0] as { chat?: string[] }).chat).toBeUndefined();
+    expect(((await get(a, "/lineage")).body.items[0].children[0]).chat).toBeUndefined();
   });
 });
 
