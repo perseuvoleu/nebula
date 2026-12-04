@@ -25,7 +25,7 @@ function findSession(roots: Iterable<MultiviewSession>, selection: Selection): M
 export function MultiviewPage({ selection, navigate, workspace }: {
   selection: Selection; navigate: (next: Selection) => void; workspace: Workspace;
 }) {
-  const { items, error } = useLineage({ kind: "fleet" }, false);
+  const { items, error } = useLineage({ kind: "fleet", chat: true }, false);
   const [deleted, setDeleted] = useState(new Set<string>());
   const projects = useMemo(() => multiviewTree(items ?? [], deleted), [items, deleted]);
   const selected = selection.session ? findSession(Array.from(projects.values()).flat(), selection) : undefined;

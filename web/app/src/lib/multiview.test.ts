@@ -136,18 +136,16 @@ test("a gateway-local session uses the conversation API until the gateway loses 
   assert.deepEqual(chatTransport(local, null), { kind: "fleet" });
 });
 
-test("an orchestrator's info row names who waits, who runs, its latest Home node, its checkout and its tally", () => {
-  const link = (id: string, kind: HomeLink["kind"], title: string): HomeLink => ({ id, card_id: "c", kind, title, summary: "", status: "todo", artifact_url: null });
-  const lead = node("lead", { kind: "claude", branch: "feat", links: [link("01B", "plan", "Ship it")], children: [
-    node("asks", { status: "waiting", dot: "needs" }), node("busy"), done("w1", { links: [link("01C", "recap", "Wrapped")] }), done("w2"),
-  ] });
-  assert.deepEqual(orchestratorInfo(multiviewTree([lead]).get("nebula")![0]), [
-    "Needs input: asks", "Running: busy", "Recap: Wrapped", "feat · claude", "1 running · 2/4 done",
-  ]);
+test("an orchestrator's info row rotates its latest chat messages, else names who waits and who runs", () => {
+  const workers = () => [node("asks", { status: "waiting", dot: "needs" }), node("busy"), done("w1"), done("w2")];
+  const chatty = node("lead", { kind: "claude", branch: "feat", chat: ["Fixed the redirect.", "All 42 tests pass."], children: workers() });
+  assert.deepEqual(orchestratorInfo(multiviewTree([chatty]).get("nebula")![0]), ["Fixed the redirect.", "All 42 tests pass."]);
+  const quiet = node("lead", { kind: "claude", branch: "feat", children: workers() });
+  assert.deepEqual(orchestratorInfo(multiviewTree([quiet]).get("nebula")![0]), ["Needs input: asks", "Running: busy"]);
   const finished = node("solo", { kind: "codex", status: "finished", dot: "done", children: [done("a"), done("b")] });
-  assert.deepEqual(orchestratorInfo(multiviewTree([finished]).get("nebula")![0]), ["codex", "All 2 done"]);
+  assert.deepEqual(orchestratorInfo(multiviewTree([finished]).get("nebula")![0]), []);
   const many = node("lead", { children: [node("x"), node("y"), node("z")] });
-  assert.equal(orchestratorInfo(multiviewTree([many]).get("nebula")![0])[0], "Running: x +2");
+  assert.deepEqual(orchestratorInfo(multiviewTree([many]).get("nebula")![0]), ["Running: x +2"]);
 });
 
 test("a project-label draft targets the filtered host, else the shown orchestrators' host, else the gateway", () => {

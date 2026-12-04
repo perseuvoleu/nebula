@@ -183,25 +183,17 @@ export function chatTransport(node: Pick<LineageNode, "project" | "host">, works
   return { kind: "gateway", project };
 }
 
-const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
-
-/** The short lines that rotate under an orchestrator: who waits, who runs, its latest Home node, its checkout, its tally. */
+/** The short lines that rotate under an orchestrator: its latest chat messages, else which workers wait and which run. */
 export function orchestratorInfo(root: MultiviewSession): string[] {
+  if (root.node.chat?.length) return root.node.chat;
   const below: MultiviewSession[] = [];
   const walk = (s: MultiviewSession) => { for (const child of s.children) { below.push(child); walk(child); } };
   walk(root);
   const named = (prefix: string, sessions: MultiviewSession[]) =>
     sessions.length ? [prefix + sessions[0].node.label + (sessions.length > 1 ? " +" + (sessions.length - 1) : "")] : [];
-  const latest = [root, ...below].flatMap(s => s.node.links ?? []).reduce<HomeLink | null>((a, b) => !a || b.id > a.id ? b : a, null);
-  const where = [root.worktree, root.node.kind].filter(Boolean).join(" · ");
-  const { running, done, total } = rollup(root);
-  const tally = !total ? [] : running ? [running + " running · " + done + "/" + total + " done"] : done === total ? ["All " + total + " done"] : [done + "/" + total + " done"];
   return [
     ...named("Needs input: ", below.filter(s => sessionStatus(s.node) === "needs")),
     ...named("Running: ", below.filter(s => sessionStatus(s.node) === "running")),
-    ...(latest ? [capital(latest.kind) + ": " + latest.title] : []),
-    ...(where ? [where] : []),
-    ...tally,
   ];
 }
 

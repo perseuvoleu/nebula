@@ -8,7 +8,7 @@ import { describeV2Error, v1 } from "@/lib/v2-api";
 export const WorkspaceContext = createContext<Workspace | null>(null);
 
 export type LineageSource =
-  | { kind: "fleet"; project?: string; host?: string }
+  | { kind: "fleet"; project?: string; host?: string; chat?: boolean }
   | { kind: "card"; cardId: string }
   | { kind: "node"; nodeId: string }
   | { kind: "agent"; id: string; host?: string };
@@ -19,7 +19,7 @@ function sourcePath(source: LineageSource): [string, Record<string, string | und
   if (source.kind === "card") return [`lineage/card/${encodeURIComponent(source.cardId)}`, {}];
   if (source.kind === "node") return [`lineage/node/${encodeURIComponent(source.nodeId)}`, {}];
   if (source.kind === "agent") return [`lineage/agent/${encodeURIComponent(source.id)}`, { host: source.host }];
-  return ["lineage", { project: source.project, host: source.host }];
+  return ["lineage", { project: source.project, host: source.host, chat: source.chat ? "1" : undefined }];
 }
 
 export function useLineage(source: LineageSource | null, archived: boolean) {

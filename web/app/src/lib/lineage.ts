@@ -18,6 +18,8 @@ export interface LineageNode {
   home?: { node_id: string; card_id: string };
   /** Home nodes this session wrote: recaps, tickets, decisions, plans and published artifacts. */
   links?: HomeLink[];
+  /** The latest messages on an orchestrator's screen, when the fleet lineage was asked for them. */
+  chat?: string[];
   children: LineageNode[];
 }
 
