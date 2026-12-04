@@ -20,6 +20,7 @@ import { legacyAllowlist, legacyProjects, type Allowlist } from "./allowlist";
 import { Notifier, pushSender, vapidKeys } from "./notify";
 import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
+import { ScreenHub, type ScreenFrame } from "./screen-hub";
 
 async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
   const raw = await c.req.json().catch(() => ({}));
@@ -40,6 +41,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   const bots = opts.bots ?? new Bots(store, nebulaRuntime, notifier, apiUrl(), allowlist);
   const hostSessions = opts.hostSessions ?? new HostSessions(listHosts);
   const fleet = opts.fleet ?? new Fleet(listHosts, nebulaLocal(() => process.env.NEBULA_WEB_BINARY || process.env.NH_NEBULA_BIN || "nebula"), sshNebula);
+  const screenHub = new ScreenHub({ code: (e) => e instanceof HostOffline ? 503 : e instanceof AmbiguousAgent ? 409 : e instanceof HTTPException ? e.status : 502 });
   const bot = (ref: string) => store.getBot(ref) ?? (() => { throw notFound("bot"); })();
   const automation = (id: string) => store.getAutomation(id) ?? (() => { throw notFound("automation"); })();
   const badSchedule = (schedule: string) => {
@@ -546,14 +548,44 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const { agent: a, output } = await fleet.read(await agentRef(c, { fallbackById: true }), lines ? Number(lines) : undefined);
     return c.json({ id: a.id, host: a.host, project: a.project, output });
   });
+  api.get("/agents/:ref/stream", (c) => {
+    const lines = c.req.query("lines") ?? "120";
+    if (!/^\d{1,5}$/.test(lines)) return c.json({ error: "lines must be a number" }, 400);
+    const f = fleetFilter(c);
+    const id = c.req.param("ref");
+    const read = async () => {
+      const direct = f.host && f.project ? await fleet.readExact(id, f.host, f.project, Number(lines)) : null;
+      if (direct) return direct;
+      const found = await fleet.resolve(id, { project: f.project, host: f.host })
+        ?? (f.host ? (await fleet.snapshot({ project: f.project, archived: true })).agents.find((x) => x.id === id) : undefined);
+      if (!found) throw notFound("agent");
+      const { agent: a, output } = await fleet.read(found, Number(lines));
+      return { output, host: a.host };
+    };
+    return streamSSE(c, async (stream) => {
+      let writes = Promise.resolve();
+      const send = (frame: ScreenFrame | { event: "ping"; data: { t: number } }) => {
+        writes = writes.then(() => stream.writeSSE({ event: frame.event, data: JSON.stringify(frame.data) })).catch(() => {});
+      };
+      const closed = new Promise<void>((done) => stream.onAbort(done));
+      const leave = screenHub.subscribe({ id, host: f.host ?? "", project: f.project ?? "", lines: Number(lines) }, read, send);
+      const ping = setInterval(() => send({ event: "ping", data: { t: Date.now() } }), 15_000);
+      await closed;
+      clearInterval(ping);
+      leave();
+    });
+  });
   api.post("/agents/:ref/send", async (c) => {
     const input = await body(c, S.SessionSend);
     const { agent: a, output } = await fleet.send(await agentRef(c, { fallbackById: true }), input.text);
+    screenHub.poke(a.id);
     return c.json({ ok: true, id: a.id, host: a.host, output });
   });
   api.post("/agents/:ref/approve", async (c) => {
     const a = await agentRef(c);
-    return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.approve(a) });
+    const output = await fleet.approve(a);
+    screenHub.poke(a.id);
+    return c.json({ ok: true, id: a.id, host: a.host, output });
   });
   api.post("/agents/:ref/archive", async (c) => {
     const raw = await c.req.json().catch(() => ({})) as { unarchive?: unknown };

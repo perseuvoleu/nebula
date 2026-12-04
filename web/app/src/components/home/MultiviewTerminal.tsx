@@ -6,6 +6,7 @@ import { livePreview } from "@/lib/live-preview";
 import { ago, BURST_MS, chatPhase, pollDelay, screenTurns, ScreenCache, sessionStatus, type ChatPhase } from "@/lib/multiview";
 import type { LineageNode } from "@/lib/lineage";
 import { describeV2Error, v1, V2Error } from "@/lib/v2-api";
+import { readEventStream, RETRY_MS } from "@/lib/v2-sse";
 
 const screens = new ScreenCache(30);
 const SENT_CAPTION_MS = 2000;
@@ -85,40 +86,93 @@ export function MultiviewTerminal({ node, context, initialPrompt, onSent }: { no
   statusRef.current = status;
   const path = chatPath(node);
 
+  // The screen streams over SSE while the tab is visible; the adaptive /read poll runs only while the stream is down.
   useEffect(() => {
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let stream: AbortController | null = null;
+    let live = false;
+    let attempt = 0;
     let last = screens.get(node.key)?.screen ?? null;
+    const apply = (next: string) => {
+      if (next !== last) {
+        if (last !== null) burstUntil.current = Date.now() + BURST_MS;
+        if (last !== null && !pinned.current) setUnseen(true);
+        last = next;
+        setScreen(next);
+      }
+      setLoaded(true); setError(null); setFailures(0); setOffline(false);
+    };
+    const fail = (message: string, status: number) => {
+      setError(message);
+      setFailures(n => n + 1);
+      setOffline(status === 503);
+    };
     const schedule = () => {
       clearTimeout(timer);
+      if (live) return;
       const delay = pollDelay({ hidden: document.hidden, now: Date.now(), burstUntil: burstUntil.current, status: statusRef.current });
       if (delay !== null) timer = setTimeout(read, delay);
     };
     const read = async () => {
       clearTimeout(timer);
+      if (live) return;
       try {
         const next = await readScreen(node, abort.signal);
-        if (abort.signal.aborted) return;
-        if (next !== last) {
-          if (last !== null) burstUntil.current = Date.now() + BURST_MS;
-          if (last !== null && !pinned.current) setUnseen(true);
-          last = next;
-          setScreen(next);
-        }
-        setLoaded(true); setError(null); setFailures(0); setOffline(false);
+        if (abort.signal.aborted || live) return;
+        apply(next);
       } catch (e) {
-        if (abort.signal.aborted) return;
-        setError(describeV2Error(e));
-        setFailures(n => n + 1);
-        setOffline(e instanceof V2Error && e.status === 503);
+        if (abort.signal.aborted || live) return;
+        fail(describeV2Error(e), e instanceof V2Error ? e.status : 0);
       }
       schedule();
     };
-    const visible = () => { if (!document.hidden) void read(); };
-    poke.current = () => void read();
+    const query = new URLSearchParams({ host: node.host, project: node.project, lines: "120" });
+    const connect = async () => {
+      clearTimeout(retry);
+      if (stream || document.hidden || abort.signal.aborted) return;
+      const mine = stream = new AbortController();
+      try {
+        await readEventStream(`/api/v1/${path}/stream?${query}`, {
+          signal: AbortSignal.any([abort.signal, mine.signal]),
+          onOpen: () => { live = true; attempt = 0; clearTimeout(timer); },
+        }, event => {
+          if (event.type === "screen") {
+            const next = String((event.data as { output?: unknown }).output ?? "").replace(/\s+$/, "");
+            screens.set(node.key, next);
+            apply(next);
+          } else if (event.type === "error") {
+            const data = event.data as { error?: string; code?: number };
+            fail(data.error ?? "Cannot read the session", data.code ?? 502);
+          }
+        });
+      } catch { /* Falls back to polling below. */ }
+      if (stream === mine) stream = null;
+      live = false;
+      if (abort.signal.aborted || mine.signal.aborted || document.hidden) return;
+      void read();
+      retry = setTimeout(connect, RETRY_MS[Math.min(attempt++, RETRY_MS.length - 1)]);
+    };
+    const visible = () => {
+      if (document.hidden) {
+        stream?.abort();
+        stream = null;
+        live = false;
+        clearTimeout(timer);
+        clearTimeout(retry);
+        return;
+      }
+      attempt = 0;
+      void connect();
+    };
+    poke.current = () => { if (!live) void read(); };
     document.addEventListener("visibilitychange", visible);
-    void read();
-    return () => { abort.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", visible); poke.current = () => {}; };
+    void connect();
+    return () => {
+      abort.abort(); clearTimeout(timer); clearTimeout(retry);
+      document.removeEventListener("visibilitychange", visible); poke.current = () => {};
+    };
   }, [path, node.host, node.project]);
 
   const ticking = pending.some(item => item.state === "accepted") || sentAt > 0 || status === "done";

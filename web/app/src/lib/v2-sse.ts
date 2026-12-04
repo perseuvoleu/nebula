@@ -6,7 +6,7 @@ export type V2EventType = "card.upsert" | "card.deleted" | "node.upsert" | "node
 export interface V2Event { id: string | null; type: V2EventType | string; data: unknown }
 export type Connection = "connecting" | "live" | "down";
 
-const RETRY_MS = [1000, 2000, 5000, 10000];
+export const RETRY_MS = [1000, 2000, 5000, 10000];
 
 /** Parses complete SSE frames out of buffer; returns the events and the unparsed rest. */
 export function parseFrames(buffer: string): { events: V2Event[]; rest: string } {
@@ -34,6 +34,25 @@ export function parseFrames(buffer: string): { events: V2Event[]; rest: string }
   return { events, rest };
 }
 
+/** Reads an authenticated SSE stream until it ends or `signal` aborts; throws when it cannot open. */
+export async function readEventStream(url: string, opts: { signal: AbortSignal; headers?: Record<string, string>; onOpen?: () => void }, onEvent: (event: V2Event) => void): Promise<void> {
+  const response = await fetch(url, {
+    headers: { Accept: "text/event-stream", ...authHeaders(), ...opts.headers },
+    cache: "no-store", signal: opts.signal,
+  });
+  if (!response.ok || !response.body) throw new Error(`stream ${response.status}`);
+  opts.onOpen?.();
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    const parsed = parseFrames(buffer + value);
+    buffer = parsed.rest;
+    for (const event of parsed.events) onEvent(event);
+  }
+}
+
 /** Subscribes to live events with automatic reconnect, resuming from the last seen id. */
 export function useV2Events(onEvent: (event: V2Event) => void, enabled = true): Connection {
   const handler = useRef(onEvent);
@@ -48,25 +67,13 @@ export function useV2Events(onEvent: (event: V2Event) => void, enabled = true): 
     const connect = async () => {
       setConnection("connecting");
       try {
-        const response = await fetch(`/api/v1/events${since ? `?since=${encodeURIComponent(since)}` : ""}`, {
-          headers: { Accept: "text/event-stream", ...authHeaders(), ...(since ? { "Last-Event-ID": since } : {}) },
-          cache: "no-store", signal: abort.signal,
+        await readEventStream(`/api/v1/events${since ? `?since=${encodeURIComponent(since)}` : ""}`, {
+          signal: abort.signal, headers: since ? { "Last-Event-ID": since } : {},
+          onOpen: () => { setConnection("live"); attempt = 0; },
+        }, (event) => {
+          if (event.id) since = event.id;
+          handler.current(event);
         });
-        if (!response.ok || !response.body) throw new Error(`events ${response.status}`);
-        setConnection("live");
-        attempt = 0;
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-        let buffer = "";
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          const parsed = parseFrames(buffer + value);
-          buffer = parsed.rest;
-          for (const event of parsed.events) {
-            if (event.id) since = event.id;
-            handler.current(event);
-          }
-        }
       } catch { /* Reconnect below. */ }
       if (abort.signal.aborted) return;
       setConnection("down");
