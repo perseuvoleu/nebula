@@ -1,6 +1,7 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { Circle, CircleAlert, CircleCheck, LoaderCircle } from "lucide-react";
-import { visibleProjects, type MultiviewSession } from "@/lib/multiview";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Circle, CircleAlert, CircleCheck, LoaderCircle, Trash2 } from "lucide-react";
+import { fleetHosts, hostTag, visibleProjects, type MultiviewSession } from "@/lib/multiview";
+import { describeV2Error } from "@/lib/v2-api";
 import type { LineageNode } from "@/lib/lineage";
 
 const statuses = {
@@ -21,10 +22,34 @@ interface TreeControls {
   folded: Set<string>;
   onFold: (key: string) => void;
   onOpen: (session: MultiviewSession) => void;
+  onDelete: (session: MultiviewSession) => Promise<void>;
 }
 
 function descendantCount(session: MultiviewSession): number {
   return session.children.reduce((sum, child) => sum + 1 + descendantCount(child), 0);
+}
+
+/** Deletes on the second click, so a stray click only arms it; it disarms itself after a few seconds. */
+export function DeleteSession({ label, onDelete, className, text }: {
+  label: string; onDelete: () => Promise<void>; className: string; text?: boolean;
+}) {
+  const [phase, setPhase] = useState<"idle" | "armed" | "busy" | "failed">("idle");
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    if (phase !== "armed" && phase !== "failed") return;
+    const timer = setTimeout(() => setPhase("idle"), 3000);
+    return () => clearTimeout(timer);
+  }, [phase]);
+  return <button type="button" className={className} data-phase={phase} disabled={phase === "busy"}
+    aria-label={(phase === "armed" ? "Confirm delete " : "Delete ") + label} title={phase === "failed" ? error : "Delete session"}
+    onClick={async e => {
+      e.stopPropagation();
+      if (phase !== "armed") return setPhase("armed");
+      setPhase("busy");
+      try { await onDelete(); setPhase("idle"); } catch (err) { setError(describeV2Error(err)); setPhase("failed"); }
+    }}>
+    {phase === "armed" ? "Confirm?" : phase === "busy" ? "…" : phase === "failed" ? "Failed" : <><Trash2 size={12} aria-hidden />{text && "Delete"}</>}
+  </button>;
 }
 
 function Branch({ session, controls }: { session: MultiviewSession; controls: TreeControls }) {
@@ -39,77 +64,72 @@ function Branch({ session, controls }: { session: MultiviewSession; controls: Tr
         title={node.label + " · " + label} onClick={() => controls.onOpen(session)}>
         <Icon size={13} aria-label={label} /><span className="mv-name">{node.label}</span>
         {root && children.length > 0 && <span className="mv-fraction">{children.filter(c => multiviewStatus(c.node) === "done").length}/{children.length}</span>}
+        <span className="mv-host" title={node.host}>{hostTag(node.host)}</span>
       </button>
+      <DeleteSession className="mv-card-delete" label={node.label} onDelete={() => controls.onDelete(session)} />
       {children.length > 0 && <button className="mv-fold" aria-expanded={expanded}
         aria-label={(expanded ? "Collapse " : "Expand ") + node.label} onClick={() => controls.onFold(node.key)}>
         {expanded ? "−" : "+" + descendantCount(session)}
       </button>}
     </div>
-    {expanded && children.length > 0 && <div className="mv-kids" data-grid={children.length > 2}>
+    {expanded && children.length > 0 && <div className="mv-kids">
       {children.map(child => <Branch key={child.node.key} session={child} controls={controls} />)}
     </div>}
   </div>;
 }
 
+/** Left-rail connectors: one vertical rail under each parent, with a rounded elbow into every child card. */
 function measureEdges(content: HTMLElement) {
   const base = content.getBoundingClientRect();
   const box = (el: Element) => {
     const rect = el.getBoundingClientRect();
-    return { left: rect.left - base.left, right: rect.right - base.left,
-      top: rect.top - base.top, bottom: rect.bottom - base.top };
+    return { left: rect.left - base.left, top: rect.top - base.top, bottom: rect.bottom - base.top };
   };
   const edges = [];
-  for (const kids of Array.from(content.querySelectorAll<HTMLElement>(".mv-kids"))) {
+  for (const kids of Array.from(content.querySelectorAll<HTMLElement>(".mv-node > .mv-kids"))) {
     if (!kids.previousElementSibling) continue;
     const parent = box(kids.previousElementSibling);
-    const x = (parent.left + parent.right) / 2, y = parent.bottom;
-    const cards = Array.from(kids.querySelectorAll<HTMLElement>(":scope > .mv-node > .mv-card-wrap"));
-    const spine = kids.dataset.grid === "true" ? (box(cards[0]).right + box(cards[1]).left) / 2 : null;
-    for (const [index, card] of cards.entries()) {
-      const b = box(card);
-      let path;
-      if (spine === null) {
-        const end = (b.left + b.right) / 2, mid = (y + b.top) / 2;
-        path = `M${x},${y} C${x},${mid} ${end},${mid} ${end},${b.top}`;
-      } else {
-        const left = index % 2 === 0, mid = (b.top + b.bottom) / 2;
-        path = `M${x},${y} C${x},${y + 10} ${spine},${y + 6} ${spine},${y + 16} V${mid - 7} Q${spine},${mid} ${spine + (left ? -7 : 7)},${mid} H${left ? b.right : b.left}`;
-      }
-      edges.push({ path, status: card.dataset.status });
+    const x = parent.left + 9;
+    for (const card of Array.from(kids.querySelectorAll<HTMLElement>(":scope > .mv-node > .mv-card-wrap"))) {
+      const b = box(card), y = (b.top + b.bottom) / 2;
+      edges.push({ path: `M${x},${parent.bottom} L${x},${y - 5} Q${x},${y} ${x + 5},${y} L${b.left},${y}`, status: card.dataset.status });
     }
   }
-  // Shared grid spines paint active and waiting paths over quiet siblings.
+  // Rails overlap, so active and waiting paths paint over quiet siblings.
   const priority = (status: string | undefined) => status === "needs" ? 2 : status === "running" ? 1 : 0;
   return edges.sort((a, b) => priority(a.status) - priority(b.status));
 }
 
-const projectStorageKey = "nebula.multiview.projects";
-
-function readProjects(): Set<string> {
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(projectStorageKey) ?? "[]");
-    if (Array.isArray(saved) && saved.every(name => typeof name === "string")) return new Set(saved);
-  } catch { /* Storage may be unavailable. */ }
-  return new Set();
+/** A pill selection remembered across visits; an empty set means everything. */
+function useStoredSet(storageKey: string) {
+  const [selected, setSelected] = useState(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+      if (Array.isArray(saved) && saved.every(name => typeof name === "string")) return new Set(saved);
+    } catch { /* Storage may be unavailable. */ }
+    return new Set<string>();
+  });
+  function toggle(name: string | null) {
+    const next = new Set(selected);
+    if (name === null) next.clear();
+    else if (!next.delete(name)) next.add(name);
+    setSelected(next);
+    try { localStorage.setItem(storageKey, JSON.stringify([...next])); } catch { /* Keep this visit's selection. */ }
+  }
+  return [selected, toggle] as const;
 }
 
 /** Displays the selected project trees and their connectors on a pannable canvas. */
-export function MultiviewCanvas({ projects, selected, onOpen, message }: {
+export function MultiviewCanvas({ projects, selected, onOpen, onDelete, message }: {
   projects: Map<string, MultiviewSession[]>; selected: string | undefined;
-  onOpen: TreeControls["onOpen"]; message: string | null;
+  onOpen: TreeControls["onOpen"]; onDelete: TreeControls["onDelete"]; message: string | null;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-  const [filter, setFilter] = useState(readProjects);
+  const [projectFilter, toggleProject] = useStoredSet("nebula.multiview.projects");
+  const [hostFilter, toggleHost] = useStoredSet("nebula.multiview.hosts");
   const [folded, setFolded] = useState(new Set<string>());
   const [edges, setEdges] = useState<ReturnType<typeof measureEdges>>([]);
-  function toggleProject(name: string | null) {
-    const next = new Set(filter);
-    if (name === null) next.clear();
-    else if (!next.delete(name)) next.add(name);
-    setFilter(next);
-    try { localStorage.setItem(projectStorageKey, JSON.stringify([...next])); } catch { /* Keep this visit's selection. */ }
-  }
   useLayoutEffect(() => {
     const tree = content.current;
     if (!tree) return;
@@ -118,8 +138,10 @@ export function MultiviewCanvas({ projects, selected, onOpen, message }: {
     const observer = new ResizeObserver(layout);
     observer.observe(tree);
     return () => observer.disconnect();
-  }, [projects, filter, folded]);
-  const controls = { selected, folded, onOpen, onFold(key: string) {
+  }, [projects, projectFilter, hostFilter, folded]);
+  const visible = visibleProjects(projects, { projects: projectFilter, hosts: hostFilter });
+  const notice = message ?? (visible.length ? null : "No sessions match these filters.");
+  const controls = { selected, folded, onOpen, onDelete, onFold(key: string) {
     setFolded(previous => {
       const next = new Set(previous);
       if (next.has(key)) next.delete(key);
@@ -129,8 +151,11 @@ export function MultiviewCanvas({ projects, selected, onOpen, message }: {
   } };
   return <div className="mv-canvas">
     <div className="mv-pills">
-      {[null, ...projects.keys()].map(name => <button key={JSON.stringify(name)} aria-pressed={name === null ? !filter.size : filter.has(name)}
+      {[null, ...projects.keys()].map(name => <button key={JSON.stringify(name)} aria-pressed={name === null ? !projectFilter.size : projectFilter.has(name)}
         onClick={() => toggleProject(name)}>{name ?? "All"}</button>)}
+      <span className="mv-pills-gap" aria-hidden="true" />
+      {[null, ...fleetHosts(projects)].map(host => <button key={JSON.stringify(host)} className="mv-host-pill" title={host ?? undefined}
+        aria-pressed={host === null ? !hostFilter.size : hostFilter.has(host)} onClick={() => toggleHost(host)}>{host === null ? "All hosts" : "@" + hostTag(host)}</button>)}
     </div>
     <div className="mv-viewport"
       onPointerDown={e => {
@@ -146,11 +171,11 @@ export function MultiviewCanvas({ projects, selected, onOpen, message }: {
         e.currentTarget.scrollTo(start.left + start.x - e.clientX, start.top + start.y - e.clientY);
       }}
       onLostPointerCapture={() => { drag.current = null; }}>
-      {message && <p className="mv-message" role="status">{message}</p>}
+      {notice && <p className="mv-message" role="status">{notice}</p>}
       <div className="mv-content" ref={content}>
         <svg className="mv-edges" aria-hidden="true">{edges.map((edge, i) => <path key={i} data-status={edge.status} d={edge.path} />)}</svg>
-        {visibleProjects(projects, filter).map(([name, roots]) => <div className="mv-project" key={name}>
-          <div className="mv-root">{name}</div><div className="mv-kids">
+        {visible.map(([name, roots]) => <div className="mv-project" key={name}>
+          <div className="mv-root">{name}</div><div className="mv-roots">
             {roots.map(session => <Branch key={session.node.key} session={session} controls={controls} />)}
           </div></div>)}
       </div>

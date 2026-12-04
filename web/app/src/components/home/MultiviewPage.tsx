@@ -4,9 +4,11 @@ import type { Workspace } from "@/lib/board";
 import { useConversation } from "@/lib/conversation";
 import { codeProject } from "@/lib/lineage";
 import { useLineage } from "@/lib/lineage-live";
+import { v1 } from "@/lib/v2-api";
 import { multiviewTree, type MultiviewSession } from "@/lib/multiview";
 import type { Selection } from "@/lib/route";
-import { MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
+import { DeleteSession, MultiviewCanvas, MultiviewStatus } from "./MultiviewCanvas";
+import { MultiviewTerminal } from "./MultiviewTerminal";
 import "./multiview.css";
 
 function findSession(roots: Iterable<MultiviewSession>, selection: Selection): MultiviewSession | undefined {
@@ -23,7 +25,8 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   selection: Selection; navigate: (next: Selection) => void; workspace: Workspace;
 }) {
   const { items, error } = useLineage({ kind: "fleet" }, false);
-  const projects = useMemo(() => multiviewTree(items ?? []), [items]);
+  const [deleted, setDeleted] = useState(new Set<string>());
+  const projects = useMemo(() => multiviewTree(items ?? [], deleted), [items, deleted]);
   const selected = selection.session ? findSession(Array.from(projects.values()).flat(), selection) : undefined;
   const project = selected ? codeProject(selected.node, workspace) : null;
   const { state, controller } = useConversation(project, selected?.node.id ?? null);
@@ -31,9 +34,14 @@ export function MultiviewPage({ selection, navigate, workspace }: {
   const resize = (width: number) => setWidth(Math.min(720, Math.max(300, width)));
   const open = ({ node }: MultiviewSession) => navigate({ view: "multiview", project: node.project, session: node.id, host: node.host, all: false });
   const close = () => navigate({ view: "multiview", project: null, session: null, all: false });
+  const remove = async ({ node }: MultiviewSession) => {
+    await v1("DELETE", `agents/${encodeURIComponent(node.id)}`, { host: node.host, project: node.project });
+    setDeleted(previous => new Set(previous).add(node.key));
+    if (node.key === selected?.node.key) close();
+  };
   const message = error ?? (!items ? "Loading sessions…" : !projects.size ? "No active sessions." : null);
   return <section className="mv" aria-label="Multiview">
-    <MultiviewCanvas projects={projects} selected={selected?.node.key} onOpen={open} message={message} />
+    <MultiviewCanvas projects={projects} selected={selected?.node.key} onOpen={open} onDelete={remove} message={message} />
     {selection.session && <>
       <div role="separator" aria-label="Conversation width" aria-orientation="vertical" aria-valuenow={width}
         aria-valuemin={300} aria-valuemax={720} tabIndex={0} className="mv-divider"
@@ -55,13 +63,14 @@ export function MultiviewPage({ selection, navigate, workspace }: {
             {selected ? selected.breadcrumb.slice(0, -1).join(" ▸ ") : selection.project} ▸ <b>{selected?.node.label ?? selection.session}</b>
           </span>
           {selected && <MultiviewStatus node={selected.node} />}
+          {selected && <DeleteSession key={selected.node.key} className="mv-delete" text label={selected.node.label} onDelete={() => remove(selected)} />}
           <button className="mv-close" onClick={close} aria-label="Close conversation">×</button>
         </header>
         {selected && <p className="mv-sub">{[selected.worktree, selected.node.kind, selected.node.host].filter(Boolean).join(" · ")}</p>}
         {controller && state ? <ConversationView key={selected?.node.key} project={controller.project}
           row={null} state={state} controller={controller} chrome={null} /> :
-          <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." :
-            !project ? "This project is unavailable on the gateway." : "Loading conversation…"}</p>}
+          selected && !project ? <MultiviewTerminal key={selected.node.key} node={selected.node} /> :
+          <p className="mv-message" role="status">{!items ? error ?? "Loading sessions…" : !selected ? "Session is no longer in the fleet." : "Loading conversation…"}</p>}
       </aside>
     </>}
   </section>;

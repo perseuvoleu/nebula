@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { LineageNode } from "./lineage.ts";
-import { multiviewTree, visibleProjects } from "./multiview.ts";
+import { fleetHosts, hostTag, multiviewTree, visibleProjects } from "./multiview.ts";
 
 function node(label: string, fields: Partial<LineageNode> = {}): LineageNode {
   return { key: label, id: label, label, type: "agent", host: "local", project: "nebula",
@@ -30,6 +30,34 @@ test("a spawned worker keeps its own branch when the lead runs on a different ch
 
 test("selected projects share the canvas and an empty selection shows the whole fleet", () => {
   const tree = multiviewTree(["nebula", "tools", "web"].map(project => node(project, { project })));
-  assert.deepEqual(visibleProjects(tree, new Set(["nebula", "web"])).map(([name]) => name), ["nebula", "web"]);
-  assert.deepEqual(visibleProjects(tree, new Set()).map(([name]) => name), ["nebula", "tools", "web"]);
+  const none = new Set<string>();
+  assert.deepEqual(visibleProjects(tree, { projects: new Set(["nebula", "web"]), hosts: none }).map(([name]) => name), ["nebula", "web"]);
+  assert.deepEqual(visibleProjects(tree, { projects: none, hosts: none }).map(([name]) => name), ["nebula", "tools", "web"]);
+});
+
+test("the host filter combines with the project filter and keeps sessions from the server and the laptops", () => {
+  const tree = multiviewTree([
+    node("serve", { host: "leaseweb" }), node("laptop", { host: "gaitanarus-macbook-pro" }),
+    node("other", { host: "apples-macbook-pro" }), node("bills", { project: "facturi", host: "gaitanarus-macbook-pro" }),
+  ]);
+  assert.deepEqual(fleetHosts(tree), ["apples-macbook-pro", "gaitanarus-macbook-pro", "leaseweb"]);
+  const shown = (projects: string[], hosts: string[]) => visibleProjects(tree, { projects: new Set(projects), hosts: new Set(hosts) })
+    .map(([name, roots]) => [name, roots.map(root => root.node.id)]);
+  assert.deepEqual(shown([], ["leaseweb", "gaitanarus-macbook-pro"]), [["nebula", ["serve", "laptop"]], ["facturi", ["bills"]]]);
+  assert.deepEqual(shown(["nebula"], ["gaitanarus-macbook-pro"]), [["nebula", ["laptop"]]]);
+  assert.deepEqual(shown(["facturi"], ["apples-macbook-pro"]), []);
+});
+
+test("a host tag drops the laptop model suffix", () => {
+  assert.equal(hostTag("gaitanarus-macbook-pro"), "gaitanarus");
+  assert.equal(hostTag("apples-MacBook-Air.local"), "apples");
+  assert.equal(hostTag("leaseweb"), "leaseweb");
+});
+
+test("a deleted session disappears at once and its workers move up to its parent", () => {
+  const worker = node("worker");
+  const lead = node("lead", { children: [node("sub", { children: [worker] })] });
+  const tree = multiviewTree([lead, node("gone", { children: [node("orphan")] })], new Set(["sub", "gone"]));
+  assert.deepEqual(tree.get("nebula")?.map(root => root.node.id), ["lead", "orphan"]);
+  assert.deepEqual(tree.get("nebula")?.[0].children.map(child => child.node.id), ["worker"]);
 });
