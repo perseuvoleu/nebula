@@ -705,10 +705,7 @@ async fn ready_revision(
             if agent.status == AgentStatus::Finished && agent.status_changed_at > started as i64 {
                 return Some(agent.status_changed_at);
             }
-            if screens
-                .changed()
-                .is_some_and(|screen| crate::registry::composer(screen).is_some())
-            {
+            if screens.changed().is_some_and(crate::registry::at_prompt) {
                 return Some(agent.status_changed_at);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

@@ -8978,7 +8978,7 @@ while True:
     if byte == b"\r":
         with log.open("a") as out:
             out.write(line.decode() + "\n")
-        os.write(1, b" [draft]")
+        os.write(1, b" [draft]\r\n? for shortcuts")
     else:
         line.extend(byte)
         os.write(1, byte)

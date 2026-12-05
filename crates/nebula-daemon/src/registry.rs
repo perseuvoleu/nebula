@@ -58,57 +58,45 @@ fn settles(status: AgentStatus) -> bool {
 }
 
 fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
-    let input = input_area(screen).unwrap_or_else(|| {
-        let (row, _) = screen.cursor_position();
-        let mut first = row;
-        while first > 0 && screen.row_wrapped(first - 1) {
-            first -= 1;
+    let rows: Vec<_> = screen.rows(0, screen.size().1).collect();
+    let compact = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let needle = compact(line);
+    if let Some(first) = rows.iter().rposition(|row| has_prompt(row)) {
+        let mut end = first + 1;
+        while end < rows.len()
+            && (screen.row_wrapped((end - 1) as u16)
+                || (rows[end].starts_with(' ') && !rows[end].trim().is_empty()))
+        {
+            end += 1;
         }
-        screen.contents_between(first, 0, row, screen.size().1)
-    });
-    squashed(&input).contains(&squashed(line))
-}
-
-fn prompt_text(row: &str) -> Option<&str> {
-    row.trim_start()
-        .strip_prefix(['❯', '›', '>'])
-        .filter(|rest| rest.is_empty() || rest.starts_with(' '))
-}
-
-/// The composer text from its prompt row through the cursor row, following
-/// soft wraps and indented continuation rows.
-fn input_area(screen: &vt100::Screen) -> Option<String> {
-    let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
-    let cursor = usize::from(screen.cursor_position().0);
-    let mut first = cursor;
-    loop {
-        let row = rows.get(first)?;
-        if let Some(text) = prompt_text(row) {
-            let rest = rows.get(first + 1..=cursor).unwrap_or_default();
-            return Some(
-                std::iter::once(text)
-                    .chain(rest.iter().map(String::as_str))
-                    .collect(),
-            );
+        if compact(&rows[first..end].concat()).contains(&needle) {
+            return true;
         }
-        let continues = screen.row_wrapped(u16::try_from(first).ok()?.checked_sub(1)?)
-            || (row.starts_with(' ') && !row.trim().is_empty());
-        if !continues || cursor - first >= 10 {
-            return None;
-        }
+    }
+    let (row, _) = screen.cursor_position();
+    let mut first = row;
+    while first > 0 && screen.row_wrapped(first - 1) {
         first -= 1;
     }
+    compact(&screen.contents_between(first, 0, row, screen.size().1)).contains(&needle)
 }
 
-fn squashed(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
+fn has_prompt(row: &str) -> bool {
+    row.trim_start()
+        .strip_prefix(['❯', '›', '>'])
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
-/// The text after the prompt glyph when the cursor row is a composer.
-pub(crate) fn composer(screen: &vt100::Screen) -> Option<String> {
-    let (row, _) = screen.cursor_position();
-    let text = screen.rows(0, screen.size().1).nth(usize::from(row))?;
-    prompt_text(&text).map(|rest| rest.trim().to_owned())
+/// A restarted agent has displayed a prompt on its cursor row.
+pub(crate) fn at_prompt(screen: &vt100::Screen) -> bool {
+    screen
+        .rows(0, screen.size().1)
+        .nth(usize::from(screen.cursor_position().0))
+        .is_some_and(|row| has_prompt(&row))
 }
 
 fn line_character(c: &char) -> bool {
