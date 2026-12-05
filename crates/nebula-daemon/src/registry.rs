@@ -184,6 +184,7 @@ pub struct CardLink {
 }
 
 pub struct Daemon {
+    /// Cached checkpoint observations and immediate-pass scheduling for this daemon.
     pub heartbeat: crate::heartbeat::Heartbeat,
     /// Runtime handoff reservations and accepted prompt notifications.
     pub(crate) collect_owners: Mutex<HashSet<AgentId>>,

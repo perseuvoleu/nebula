@@ -1,5 +1,5 @@
-use crate::ipc::{connect_or_spawn, IncompatibleProtocol};
-use anyhow::{bail, Result};
+use crate::ipc::{handshake, try_connect, IncompatibleProtocol};
+use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::heartbeat::{CheckpointState, HeartbeatReport, Queue};
 use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
@@ -19,7 +19,10 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
 }
 
 async fn read_report() -> Result<HeartbeatReport> {
-    let mut conn = match connect_or_spawn().await {
+    let stream = try_connect(&nebula_core::paths::socket_path())
+        .await
+        .context("connect to local daemon for heartbeat status")?;
+    let mut conn = match handshake(stream).await {
         Err(e)
             if e.downcast_ref::<IncompatibleProtocol>()
                 .is_some_and(|p| p.0 < PROTOCOL_VERSION) =>
@@ -55,7 +58,6 @@ fn print_report(report: &HeartbeatReport) {
     for row in &report.checkpoints {
         match row.queue {
             Some(Queue::Open) => {
-                let state = serde_json::to_value(row.state).expect("unit enum");
                 let idle = row
                     .idle_since_ms
                     .map(|ms| format!("{}s", now.saturating_sub(ms) / 1000))
@@ -70,7 +72,7 @@ fn print_report(report: &HeartbeatReport) {
                     row.project,
                     row.effort,
                     row.session.as_deref().unwrap_or("-"),
-                    state.as_str().unwrap(),
+                    row.state,
                     idle,
                     action
                 );
