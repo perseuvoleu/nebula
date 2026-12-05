@@ -57,6 +57,17 @@ fn settles(status: AgentStatus) -> bool {
     )
 }
 
+fn input_contains(pty: &PtySession, line: &str) -> bool {
+    let screen = pty.screen();
+    let (row, _) = screen.cursor_position();
+    let mut first = row;
+    while first > 0 && screen.row_wrapped(first - 1) {
+        first -= 1;
+    }
+    let input = screen.contents_between(first, 0, row, screen.size().1);
+    input.trim_end().ends_with(line.trim_end())
+}
+
 fn line_character(c: &char) -> bool {
     !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
 }
@@ -150,7 +161,7 @@ pub(crate) enum FeedbackPolicy {
 pub(crate) enum Undelivered {
     #[error("text not written: {0:#}")]
     Text(anyhow::Error),
-    #[error("text written but Enter withheld: {0:#}")]
+    #[error("text written but submission unconfirmed: {0:#}")]
     Enter(anyhow::Error),
 }
 
@@ -862,13 +873,53 @@ impl Daemon {
             )));
         }
         let _submission = pty.submission.lock().await;
+        let before = self
+            .store
+            .get_agent(id)
+            .map_err(Undelivered::Text)?
+            .context("missing session")
+            .map_err(Undelivered::Text)?;
         self.write_guarded(id, pty, line.as_bytes(), feedback)
             .await
             .map_err(Undelivered::Text)?;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        self.write_guarded(id, pty, b"\r", feedback)
-            .await
-            .map_err(Undelivered::Enter)
+        let mut seen_in_input = false;
+        for _ in 0..2 {
+            seen_in_input |= input_contains(pty, line);
+            self.write_guarded(id, pty, b"\r", feedback)
+                .await
+                .map_err(Undelivered::Enter)?;
+            let confirmed = async {
+                loop {
+                    let current = self.store.get_agent(id)?.context("missing session")?;
+                    anyhow::ensure!(
+                        !pty.was_killed()
+                            && self
+                                .session(&pty.sref)
+                                .is_some_and(|p| Arc::ptr_eq(&p, pty)),
+                        "session PTY changed"
+                    );
+                    if current.status == AgentStatus::Running
+                        && (current.status != before.status
+                            || current.status_changed_at != before.status_changed_at)
+                    {
+                        return Ok(());
+                    }
+                    let pending = input_contains(pty, line);
+                    if seen_in_input && !pending {
+                        return Ok(());
+                    }
+                    seen_in_input |= pending;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), confirmed).await {
+                return result.map_err(Undelivered::Enter);
+            }
+        }
+        Err(Undelivered::Enter(anyhow::anyhow!(
+            "no running transition or cleared input after two Enters"
+        )))
     }
 
     async fn write_guarded(

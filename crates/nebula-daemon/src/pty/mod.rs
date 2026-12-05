@@ -266,6 +266,13 @@ impl PtySession {
         self.ring.lock().unwrap().snapshot_from(from_seq)
     }
 
+    pub(crate) fn screen(&self) -> vt100::Screen {
+        let (cols, rows) = self.size();
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        parser.process(&self.snapshot(None).1);
+        parser.screen().clone()
+    }
+
     /// Last applied PTY size (cols, rows) — the grid ReadSession renders at.
     pub fn size(&self) -> (u16, u16) {
         *self.last_size.lock().unwrap()

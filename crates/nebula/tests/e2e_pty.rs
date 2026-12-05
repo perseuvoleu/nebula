@@ -3731,6 +3731,17 @@ async fn create_agent_get_id(
     name: &str,
     req_id: u64,
 ) -> nebula_core::AgentId {
+    create_heartbeat_agent(c, worktree, name, req_id, AgentKind::Claude, None).await
+}
+
+async fn create_heartbeat_agent(
+    c: &mut UnixStream,
+    worktree: &nebula_core::WorktreeId,
+    name: &str,
+    req_id: u64,
+    kind: AgentKind,
+    spawned_by: Option<nebula_core::AgentId>,
+) -> nebula_core::AgentId {
     write_frame(
         c,
         &ClientRequest::CreateAgent {
@@ -3738,13 +3749,13 @@ async fn create_agent_get_id(
             req_id,
             worktree: worktree.clone(),
             name: name.into(),
-            kind: AgentKind::Claude,
+            kind,
             model: None,
             effort: None,
             auto_title: false,
             prompt: None,
             writer: WriterClaim::Off,
-            spawned_by: None,
+            spawned_by,
             code_mode_off: false,
             card: None,
             role: None,
@@ -8715,7 +8726,7 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
     seed(&linked, "closed", "Queue: done");
     seed(env.tmp.path(), "outside", "Queue: done");
     let fixture = env.tmp.path().join("working");
-    std::fs::write(&fixture, "say • Working (12s)\nwait\n").unwrap();
+    std::fs::write(&fixture, "say • Working (12s)\nsay ›\nwait\n").unwrap();
     let replay = format!(
         "{}/tests/replay/agent {}",
         env!("CARGO_MANIFEST_DIR"),
@@ -8845,7 +8856,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     open_queue(&repo, "quiet", "idle-lead");
     open_queue(&repo, "crashed", "dead-lead");
     let fixture = env.tmp.path().join("lead");
-    std::fs::write(&fixture, "say ready\nwait\nsay • Working (1s)\nwait\n").unwrap();
+    std::fs::write(&fixture, "say ❯\nwait\nsay • Working (1s)\nwait\n").unwrap();
     let first_run = env.tmp.path().join("first-run-done");
     let agent = env.tmp.path().join("agent.sh");
     std::fs::write(
@@ -8935,6 +8946,68 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
         ("restart".into(), "sent".into()),
         "{report}"
     );
+}
+
+#[tokio::test]
+async fn heartbeat_confirms_a_restarted_codex_submission_after_a_swallowed_enter() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "recovery", "codex-lead");
+    let script = env.tmp.path().join("composer.py");
+    std::fs::write(
+        &script,
+        r#"import os, pathlib, select, sys, tty
+log = pathlib.Path(os.environ["REPLAY_INPUT_LOG"])
+if not log.exists():
+    log.touch()
+    sys.exit(0)
+tty.setraw(0)
+os.write(1, b"Loading workspace...")
+if select.select([0], [], [], 1.5)[0]:
+    log.write_text("input arrived during startup")
+os.write(1, "\r\n› ".encode())
+line = bytearray()
+enters = 0
+while True:
+    byte = os.read(0, 1)
+    if byte == b"\r":
+        enters += 1
+        if enters == 2:
+            with log.open("a") as out:
+                out.write(line.decode() + "\n")
+            os.write(1, "\r\n• Working (3s)\r\n".encode())
+    else:
+        line.extend(byte)
+        os.write(1, byte)
+"#,
+    )
+    .unwrap();
+    let log = env.tmp.path().join("submitted");
+    let replay = format!("python3 {}", script.display());
+    let _daemon = env.spawn_daemon_with(
+        &replay,
+        &[
+            ("NEBULA_HEARTBEAT_MS", "200"),
+            ("REPLAY_INPUT_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    create_heartbeat_agent(&mut conn, &wt.id, "codex-lead", 2, AgentKind::Codex, None).await;
+    let report = poll_until(Duration::from_secs(22), async || {
+        let report = heartbeat_report(&env);
+        (report["checkpoints"][0]["last_action"]["kind"] == "restart").then_some(report)
+    })
+    .await
+    .expect("restart did not complete");
+    assert_eq!(report["checkpoints"][0]["last_action"]["outcome"], "sent");
+    let submitted = std::fs::read_to_string(log).unwrap();
+    assert!(
+        submitted.starts_with("[heartbeat]") && submitted.ends_with('\n'),
+        "{submitted:?}"
+    );
+    assert_eq!(submitted.matches("[heartbeat]").count(), 1);
 }
 
 #[tokio::test]

@@ -382,6 +382,7 @@ async fn restart_then_continue(
     path: &str,
     bound: Duration,
 ) -> ActionOutcome {
+    let started = millis();
     let pty = match daemon.revive_agent(id) {
         Ok(pty) => pty,
         Err(e) => {
@@ -390,9 +391,9 @@ async fn restart_then_continue(
             }
         }
     };
-    if !settled(&pty, bound).await {
+    if !settled(daemon, id, &pty, started, bound).await {
         return ActionOutcome::Partial {
-            reason: "restarted; session exited before the prompt".into(),
+            reason: "restarted; session did not reach a ready prompt".into(),
         };
     }
     match send(daemon, id, &continue_prompt(path)).await {
@@ -405,29 +406,43 @@ async fn restart_then_continue(
     }
 }
 
-/// Waits until the new session has drawn output and gone quiet, at most `bound`.
-/// False when the process was stopped meanwhile.
-async fn settled(pty: &crate::pty::PtySession, bound: Duration) -> bool {
-    const QUIET: Duration = Duration::from_millis(1000);
-    let end = tokio::time::Instant::now() + bound;
-    let written = || {
-        let (base, bytes) = pty.snapshot(None);
-        base + bytes.len() as u64
-    };
-    let mut last = (written(), tokio::time::Instant::now());
-    while tokio::time::Instant::now() < end {
-        if pty.was_killed() {
-            return false;
+async fn settled(
+    daemon: &Daemon,
+    id: &AgentId,
+    pty: &crate::pty::PtySession,
+    started: u64,
+    bound: Duration,
+) -> bool {
+    tokio::time::timeout(bound, async {
+        loop {
+            if pty.was_killed() {
+                return false;
+            }
+            if daemon
+                .store
+                .get_agent(id)
+                .ok()
+                .flatten()
+                .is_some_and(|agent| {
+                    agent.status == AgentStatus::Finished
+                        && agent.status_changed_at > started as i64
+                })
+            {
+                return true;
+            }
+            let screen = pty.screen();
+            if screen.rows(0, screen.size().1).any(|row| {
+                row.trim_start()
+                    .strip_prefix(['❯', '›', '>'])
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            }) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let now = written();
-        if now != last.0 {
-            last = (now, tokio::time::Instant::now());
-        } else if now > 0 && last.1.elapsed() >= QUIET {
-            break;
-        }
-    }
-    !pty.was_killed()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
