@@ -9002,6 +9002,14 @@ while True:
     .await
     .expect("restart did not complete");
     assert_eq!(report["checkpoints"][0]["last_action"]["outcome"], "sent");
+    let action_at = report["checkpoints"][0]["last_action"]["at_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(report["duration_ms"].as_u64().unwrap() >= 5_000, "{report}");
+    assert!(
+        report["last_pass_ms"].as_u64().unwrap() >= action_at + 5_000,
+        "{report}"
+    );
     let submitted = std::fs::read_to_string(log).unwrap();
     assert!(
         submitted.starts_with("[heartbeat]") && submitted.ends_with('\n'),

@@ -54,6 +54,7 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
         let mut reason = TriggerReason::Boot;
         let mut ledger = crate::heartbeat_actions::Ledger::default();
         loop {
+            let started = Instant::now();
             let d = daemon.clone();
             let pass = tokio::task::spawn_blocking(move || {
                 let report = observe(&d, reason);
@@ -73,6 +74,8 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
                         _ = daemon.shutdown.cancelled() => break,
                         _ = act => {}
                     }
+                    report.last_pass_ms = Some(millis(SystemTime::now()));
+                    report.duration_ms = started.elapsed().as_millis() as u64;
                     *daemon.heartbeat.latest.write().unwrap() = report;
                 }
                 Err(e) => tracing::error!("heartbeat pass failed: {e}"),
@@ -119,7 +122,6 @@ fn idle_since(prior: Option<u64>, status_changed_at: i64, now: u64) -> u64 {
 }
 
 fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
-    let started = Instant::now();
     let now = millis(SystemTime::now());
     let mut report = daemon.heartbeat.report();
     let previous = std::mem::take(&mut report.checkpoints);
@@ -157,8 +159,6 @@ fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
         Err(e) => report.errors.push(bounded(format!("read registry: {e}"))),
     }
     cap_errors(&mut report.errors);
-    report.last_pass_ms = Some(millis(SystemTime::now()));
-    report.duration_ms = started.elapsed().as_millis() as u64;
     report.pass_count += 1;
     report.last_trigger = Some(reason);
     report
