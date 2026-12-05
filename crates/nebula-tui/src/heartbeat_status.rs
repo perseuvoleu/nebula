@@ -23,6 +23,49 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The footer's read: any failure, an older daemon included, is no report.
+pub(crate) async fn footer_report() -> Option<HeartbeatReport> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), read_report())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The footer's counts, taken once per report so a repaint does no scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FooterHeartbeat {
+    pub live_open: usize,
+    pub need_you: usize,
+    pub malformed: usize,
+    pub last_pass_ms: Option<u64>,
+}
+
+impl FooterHeartbeat {
+    pub fn from_report(report: &HeartbeatReport) -> Option<Self> {
+        let open: Vec<_> = report
+            .checkpoints
+            .iter()
+            .filter(|c| c.queue == Some(Queue::Open) && c.state.is_live())
+            .collect();
+        if open.is_empty() {
+            return None;
+        }
+        Some(Self {
+            live_open: open.len(),
+            need_you: open
+                .iter()
+                .filter(|c| c.state == CheckpointState::NeedsFeedback)
+                .count(),
+            malformed: report
+                .checkpoints
+                .iter()
+                .filter(|c| matches!(c.state, CheckpointState::Malformed { .. }))
+                .count(),
+            last_pass_ms: report.last_pass_ms,
+        })
+    }
+}
+
 async fn read_report() -> Result<HeartbeatReport> {
     let stream = try_connect(&nebula_core::paths::socket_path())
         .await

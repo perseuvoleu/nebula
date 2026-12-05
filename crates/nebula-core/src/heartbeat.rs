@@ -163,6 +163,22 @@ pub enum CheckpointState {
     WaitingOnChildren,
 }
 
+impl CheckpointState {
+    /// Whether a session still works the queue; stale, abandoned, malformed,
+    /// blocked and done rows are left behind.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self,
+            Self::Busy
+                | Self::Idle
+                | Self::Dead
+                | Self::ApiError
+                | Self::NeedsFeedback
+                | Self::WaitingOnChildren
+        )
+    }
+}
+
 impl std::fmt::Display for CheckpointState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
