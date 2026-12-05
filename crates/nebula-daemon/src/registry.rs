@@ -898,7 +898,13 @@ impl Daemon {
                 "line contains a control character"
             )));
         }
-        let _submission = pty.submission.lock().await;
+        let mut submission = Some(match feedback {
+            FeedbackPolicy::Skip => pty
+                .submission
+                .try_lock()
+                .map_err(|_| Undelivered::Superseded)?,
+            FeedbackPolicy::Wait => pty.submission.lock().await,
+        });
         let before = self
             .store
             .get_agent(id)
@@ -906,7 +912,14 @@ impl Daemon {
             .context("missing session")
             .map_err(Undelivered::Text)?;
         if !self
-            .write_guarded(id, pty, line.as_bytes(), feedback, eligible)
+            .write_guarded(
+                id,
+                pty,
+                line.as_bytes(),
+                feedback,
+                &mut submission,
+                eligible,
+            )
             .await
             .map_err(Undelivered::Text)?
         {
@@ -924,7 +937,7 @@ impl Daemon {
                 seen_in_input |= pending;
             }
             if !self
-                .write_guarded(id, pty, b"\r", feedback, || Ok(true))
+                .write_guarded(id, pty, b"\r", feedback, &mut submission, || Ok(true))
                 .await
                 .map_err(Undelivered::Enter)?
             {
@@ -970,43 +983,44 @@ impl Daemon {
         )))
     }
 
-    async fn write_guarded(
+    /// A Wait sender gives up `submission` while the session needs feedback.
+    async fn write_guarded<'p>(
         &self,
         session: &AgentId,
-        pty: &Arc<PtySession>,
+        pty: &'p Arc<PtySession>,
         data: &[u8],
         feedback: FeedbackPolicy,
+        submission: &mut Option<tokio::sync::MutexGuard<'p, ()>>,
         eligible: impl Fn() -> Result<bool>,
     ) -> Result<bool> {
         loop {
-            if feedback == FeedbackPolicy::Wait
-                && !Arc::ptr_eq(pty, &self.ready_session(session).await?)
             {
-                return Ok(false);
-            }
-            let _delivery = self.status_delivery.lock().unwrap();
-            if !self
-                .session(&pty.sref)
-                .is_some_and(|p| Arc::ptr_eq(&p, pty))
-            {
-                return Ok(false);
-            }
-            if !eligible()? {
-                return Ok(false);
-            }
-            let Some(current) = self.eligible_session(session)? else {
+                let _delivery = self.status_delivery.lock().unwrap();
+                if !self
+                    .session(&pty.sref)
+                    .is_some_and(|p| Arc::ptr_eq(&p, pty))
+                {
+                    return Ok(false);
+                }
+                if !eligible()? {
+                    return Ok(false);
+                }
+                if let Some(current) = self.eligible_session(session)? {
+                    if !Arc::ptr_eq(pty, &current) {
+                        return Ok(false);
+                    }
+                    return crate::server::write_acknowledged(
+                        pty,
+                        &SessionRef::Agent(session.clone()),
+                        data,
+                    )
+                    .map(|()| true);
+                }
                 anyhow::ensure!(feedback == FeedbackPolicy::Wait, "session needs feedback");
-                continue;
-            };
-            if !Arc::ptr_eq(pty, &current) {
-                return Ok(false);
             }
-            return crate::server::write_acknowledged(
-                pty,
-                &SessionRef::Agent(session.clone()),
-                data,
-            )
-            .map(|()| true);
+            submission.take();
+            self.ready_session(session).await?;
+            *submission = Some(pty.submission.lock().await);
         }
     }
 
@@ -6239,19 +6253,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heartbeat_and_wake_submit_two_intact_lines() {
+    async fn heartbeat_yields_a_submission_another_sender_holds() {
         let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
         let (wake, kick) = tokio::join!(
             daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
             daemon.submit_line(&id, &pty, "kick", FeedbackPolicy::Skip),
         );
         wake.unwrap();
-        kick.unwrap();
         let log = tmp.path().join("received");
-        let lines = tokio::time::timeout(Duration::from_secs(2), async {
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let text = std::fs::read_to_string(&log).unwrap_or_default();
-                if text.lines().count() == 2 {
+                if !text.is_empty() {
                     break text;
                 }
                 tokio::task::yield_now().await;
@@ -6260,9 +6273,33 @@ mod tests {
         .await
         .unwrap();
         daemon.kill_session(&pty.sref);
-        let mut lines: Vec<_> = lines.lines().collect();
-        lines.sort();
-        assert_eq!(lines, ["kick", "wake"]);
+        assert!(matches!(kick, Err(Undelivered::Superseded)), "{kick:?}");
+        assert_eq!(received, "wake\n");
+    }
+
+    #[tokio::test]
+    async fn a_wake_waiting_for_feedback_leaves_the_submission_free() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let wake = {
+            let (daemon, id, pty) = (daemon.clone(), id.clone(), pty.clone());
+            tokio::spawn(async move {
+                daemon
+                    .submit_line(&id, &pty, "wake", FeedbackPolicy::Wait)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let free = pty.submission.try_lock().is_ok();
+        wake.abort();
+        daemon.kill_session(&pty.sref);
+        assert!(
+            free,
+            "a wake held the submission while it waited for feedback"
+        );
     }
 
     #[tokio::test]
