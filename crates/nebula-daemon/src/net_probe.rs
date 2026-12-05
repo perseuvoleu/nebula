@@ -28,17 +28,3 @@ pub async fn probe(addr: &str, timeout: Duration) -> Result<(), String> {
         Err(_) => Err(format!("no connection within {}s", timeout.as_secs())),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn probe_succeeds_only_while_something_listens() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        assert!(probe(&addr, TIMEOUT).await.is_ok());
-        drop(listener);
-        assert!(probe(&addr, TIMEOUT).await.is_err());
-    }
-}

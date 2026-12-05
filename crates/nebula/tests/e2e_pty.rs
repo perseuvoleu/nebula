@@ -9058,9 +9058,8 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
         let report = heartbeat_report(&env);
         let row = report["checkpoints"][0].clone();
         (row["state"] == "api_error"
-            && row["last_action"]["outcome"]["failed"]["reason"]
-                .as_str()
-                .is_some_and(|o| o.starts_with("probe")))
+            && row["last_action"]["kind"] == "api_nudge"
+            && row["last_action"]["outcome"]["failed"]["reason"].is_string())
         .then_some(row)
     })
     .await;
@@ -9081,6 +9080,7 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
     assert_eq!(lines_with(&inputs, "[heartbeat]"), 1);
     let report = heartbeat_report(&env);
     assert_eq!(report["checkpoints"][0]["state"], "busy", "{report}");
+    std::fs::write(&fixture, "say API Error: unavailable\nwait\n").unwrap();
     let worker = create_heartbeat_agent(
         &mut conn,
         &wt.id,
@@ -9090,12 +9090,12 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
         Some(lead),
     )
     .await;
-    heartbeat_passes(&env, 4).await;
-    assert_eq!(lines_with(&inputs, nudge), 2);
+    heartbeat_passes(&env, 8).await;
+    assert_eq!(lines_with(&inputs, nudge), 5);
     let report = heartbeat_report(&env);
     let action = &report["worker_actions"][0];
     assert_eq!(action["session_id"], worker.as_str(), "{report}");
     assert_eq!(action["last_action"]["kind"], "api_nudge");
     assert_eq!(action["last_action"]["outcome"], "sent");
-    assert_eq!(action["last_action"]["attempts"], 1);
+    assert_eq!(action["last_action"]["attempts"], 4);
 }

@@ -90,8 +90,13 @@ pub(crate) struct Ledger {
     kicks: HashMap<AgentId, HeartbeatAction>,
     restarts: HashMap<AgentId, u32>,
     waiting: HashSet<AgentId>,
-    budget_seen: HashMap<AgentId, u64>,
-    budget_noted: HashSet<AgentId>,
+    budgets: HashMap<AgentId, BudgetClock>,
+}
+
+struct BudgetClock {
+    since_ms: u64,
+    attempts: u32,
+    delivered: bool,
 }
 
 impl Ledger {
@@ -131,6 +136,15 @@ impl Ledger {
                 _ => {}
             }
         }
+        for worker in inputs.workers.values().flatten().filter(|w| w.running) {
+            self.budgets
+                .entry(worker.id.clone())
+                .or_insert(BudgetClock {
+                    since_ms: now,
+                    attempts: 0,
+                    delivered: false,
+                });
+        }
         self.waiting = waiting;
         self.restarts.retain(|id, _| dead.contains(id));
         self.kicks.retain(|id, kick| {
@@ -154,20 +168,59 @@ impl Ledger {
         (now.saturating_sub(episode.since_ms) >= *gap).then_some(episode.sent + 1)
     }
 
-    fn api_sent(&mut self, id: &AgentId, now: u64) {
-        if let Some(episode) = self.api.get_mut(id) {
-            episode.sent += 1;
-            episode.since_ms = now;
+    fn record(
+        &mut self,
+        id: &AgentId,
+        plan: &Plan,
+        at_ms: u64,
+        outcome: ActionOutcome,
+    ) -> HeartbeatAction {
+        let (kind, attempts) = match plan {
+            Plan::ApiNudge { attempt } => {
+                if !matches!(outcome, ActionOutcome::Failed { .. }) {
+                    let episode = self.api.get_mut(id).expect("planned API-error episode");
+                    episode.sent = *attempt;
+                    episode.since_ms = at_ms;
+                }
+                (ActionKind::ApiNudge, *attempt as u32)
+            }
+            Plan::Continue => (
+                ActionKind::Continue,
+                self.kicks.get(id).map_or(1, |a| a.attempts + 1),
+            ),
+            Plan::Restart => {
+                let attempts = self.restarts.entry(id.clone()).or_default();
+                *attempts = attempts.saturating_add(1);
+                (ActionKind::Restart, *attempts)
+            }
+            Plan::BudgetNote { worker_id, .. } => {
+                let budget = self
+                    .budgets
+                    .get_mut(worker_id)
+                    .expect("observed worker budget");
+                budget.attempts = budget.attempts.saturating_add(1);
+                budget.delivered = outcome == ActionOutcome::Sent;
+                (ActionKind::BudgetNote, budget.attempts)
+            }
+        };
+        let action = HeartbeatAction {
+            kind,
+            at_ms,
+            attempts,
+            outcome,
+        };
+        if matches!(kind, ActionKind::Continue | ActionKind::Restart) {
+            self.kicks.insert(id.clone(), action.clone());
         }
+        tracing::info!(session = %id, ?action, "heartbeat action");
+        action
     }
 }
 
-/// The one action this pass takes for an observed open queue. Also records
-/// what the pass saw: API-error episodes, worker clocks, and waiting leads.
-pub(crate) fn decide(
-    row: &mut Checkpoint,
+fn decide(
+    row: &Checkpoint,
     workers: &[Worker],
-    ledger: &mut Ledger,
+    ledger: &Ledger,
     policy: &Policy,
     now: u64,
 ) -> Option<Plan> {
@@ -178,21 +231,6 @@ pub(crate) fn decide(
     }
     if matches!(row.state, S::Stale | S::Abandoned | S::Malformed { .. }) {
         return None;
-    }
-    let mut due = None;
-    for w in workers {
-        if !w.running || ledger.budget_noted.contains(&w.id) {
-            continue;
-        }
-        let seen = *ledger.budget_seen.entry(w.id.clone()).or_insert(now);
-        if due.is_none() && now.saturating_sub(seen) > w.minutes * 60_000 {
-            due = Some(Plan::BudgetNote {
-                worker: w.name.clone(),
-                minutes: w.minutes,
-                ticket: w.ticket.clone(),
-                worker_id: w.id.clone(),
-            });
-        }
     }
     match &row.state {
         S::Dead => return Some(Plan::Restart),
@@ -218,7 +256,18 @@ pub(crate) fn decide(
         S::NeedsFeedback => return None,
         _ => {}
     }
-    due
+    workers.iter().find_map(|worker| {
+        let budget = ledger.budgets.get(&worker.id)?;
+        (worker.running
+            && !budget.delivered
+            && now.saturating_sub(budget.since_ms) > worker.minutes * 60_000)
+            .then(|| Plan::BudgetNote {
+                worker: worker.name.clone(),
+                worker_id: worker.id.clone(),
+                minutes: worker.minutes,
+                ticket: worker.ticket.clone(),
+            })
+    })
 }
 
 fn millis() -> u64 {
@@ -403,30 +452,23 @@ pub(crate) async fn act(
             continue;
         }
         let at_ms = millis();
-        let (kind, result) = match &plan {
+        let result = match &plan {
             Plan::Continue => {
                 let Some(&changed) = inputs.revisions.get(&id) else {
                     continue;
                 };
-                (
-                    ActionKind::Continue,
-                    send(
-                        daemon,
-                        &id,
-                        &continue_prompt(&row.path),
-                        Predicate::Idle(changed),
-                    )
-                    .await,
+                send(
+                    daemon,
+                    &id,
+                    &continue_prompt(&row.path),
+                    Predicate::Idle(changed),
                 )
+                .await
             }
-            Plan::Restart => (
-                ActionKind::Restart,
-                restart_then_continue(daemon, &id, &row.path, policy.restart_wait).await,
-            ),
-            Plan::ApiNudge { .. } => {
-                let result = nudge_and_record(daemon, ledger, &id, at_ms).await;
-                (ActionKind::ApiNudge, result)
+            Plan::Restart => {
+                restart_then_continue(daemon, &id, &row.path, policy.restart_wait).await
             }
+            Plan::ApiNudge { .. } => api_nudge(daemon, &id).await,
             Plan::BudgetNote {
                 worker,
                 minutes,
@@ -436,37 +478,12 @@ pub(crate) async fn act(
                 let text = format!(
                     "[heartbeat] {worker} passed its {minutes}-minute budget on ticket {ticket}; ask it for its checkpoint message or redirect it."
                 );
-                let result = send(daemon, &id, &text, Predicate::Budget(worker_id)).await;
-                if result == Some(ActionOutcome::Sent) {
-                    ledger.budget_noted.insert(worker_id.clone());
-                }
-                (ActionKind::BudgetNote, result)
+                send(daemon, &id, &text, Predicate::Budget(worker_id)).await
             }
         };
-        let Some(result) = result else {
-            continue;
-        };
-        tracing::info!(session = %id, ?kind, outcome = ?result, "heartbeat action");
-        let attempts = match plan {
-            Plan::ApiNudge { attempt } => attempt as u32,
-            Plan::Continue => ledger.kicks.get(&id).map_or(1, |a| a.attempts + 1),
-            Plan::Restart => {
-                let attempts = ledger.restarts.entry(id.clone()).or_default();
-                *attempts = attempts.saturating_add(1);
-                *attempts
-            }
-            Plan::BudgetNote { .. } => 1,
-        };
-        let action = HeartbeatAction {
-            at_ms,
-            kind,
-            outcome: result,
-            attempts,
-        };
-        if matches!(kind, ActionKind::Continue | ActionKind::Restart) {
-            ledger.kicks.insert(id, action.clone());
+        if let Some(outcome) = result {
+            row.last_action = Some(ledger.record(&id, &plan, at_ms, outcome));
         }
-        row.last_action = Some(action);
     }
     let mut latest: std::collections::BTreeMap<_, _> = std::mem::take(&mut report.worker_actions)
         .into_iter()
@@ -481,7 +498,7 @@ pub(crate) async fn act(
         let Some(attempt) = ledger.nudge_due(id, policy, at_ms) else {
             continue;
         };
-        let Some(outcome) = nudge_and_record(daemon, ledger, id, at_ms).await else {
+        let Some(outcome) = api_nudge(daemon, id).await else {
             continue;
         };
         latest.insert(
@@ -489,29 +506,11 @@ pub(crate) async fn act(
             nebula_core::heartbeat::WorkerAction {
                 session_id: id.clone(),
                 session: name.clone(),
-                last_action: HeartbeatAction {
-                    at_ms,
-                    kind: ActionKind::ApiNudge,
-                    outcome,
-                    attempts: attempt as u32,
-                },
+                last_action: ledger.record(id, &Plan::ApiNudge { attempt }, at_ms, outcome),
             },
         );
     }
     report.worker_actions = latest.into_values().collect();
-}
-
-async fn nudge_and_record(
-    daemon: &Daemon,
-    ledger: &mut Ledger,
-    id: &AgentId,
-    at_ms: u64,
-) -> Option<ActionOutcome> {
-    let outcome = api_nudge(daemon, id).await?;
-    if !matches!(outcome, ActionOutcome::Failed { .. }) {
-        ledger.api_sent(id, at_ms);
-    }
-    Some(outcome)
 }
 
 async fn send(
@@ -689,16 +688,13 @@ mod tests {
         let mut ledger = Ledger::default();
         let mut idle = row(S::Idle);
         idle.idle_since_ms = Some(0);
+        assert_eq!(decide(&idle.clone(), &[], &ledger, &p, 19 * MIN), None);
         assert_eq!(
-            decide(&mut idle.clone(), &[], &mut ledger, &p, 19 * MIN),
-            None
-        );
-        assert_eq!(
-            decide(&mut idle.clone(), &[], &mut ledger, &p, 20 * MIN),
+            decide(&idle.clone(), &[], &ledger, &p, 20 * MIN),
             Some(Plan::Continue)
         );
         idle.children_running = 1;
-        assert_eq!(decide(&mut idle, &[], &mut ledger, &p, 60 * MIN), None);
+        assert_eq!(decide(&idle, &[], &ledger, &p, 60 * MIN), None);
         ledger.observe(
             std::slice::from_mut(&mut idle),
             &Inputs::default(),
@@ -712,15 +708,12 @@ mod tests {
             &Inputs::default(),
             61 * MIN,
         );
-        assert_eq!(decide(&mut idle, &[], &mut ledger, &p, 61 * MIN), None);
+        assert_eq!(decide(&idle, &[], &ledger, &p, 61 * MIN), None);
         assert_eq!(
-            decide(&mut row(S::Dead), &[], &mut ledger, &p, 0),
+            decide(&row(S::Dead), &[], &ledger, &p, 0),
             Some(Plan::Restart)
         );
-        assert_eq!(
-            decide(&mut row(S::Busy), &[], &mut ledger, &p, 60 * MIN),
-            None
-        );
+        assert_eq!(decide(&row(S::Busy), &[], &ledger, &p, 60 * MIN), None);
     }
 
     #[test]
@@ -734,22 +727,21 @@ mod tests {
             let mut ledger = Ledger::default();
             let mut r = row(state.clone());
             r.idle_since_ms = Some(0);
-            decide(&mut r.clone(), &[worker(true)], &mut ledger, &p, 0);
+            let mut inputs = Inputs::default();
+            inputs.workers.insert(r.path.clone(), vec![worker(true)]);
+            ledger.observe(&mut [r.clone()], &inputs, 0);
             assert_eq!(
-                decide(&mut r, &[worker(true)], &mut ledger, &p, 600 * MIN),
+                decide(&r, &[worker(true)], &ledger, &p, 600 * MIN),
                 None,
                 "{state}"
             );
         }
         let mut unresolved = row(malformed());
         unresolved.session_id = None;
-        assert_eq!(
-            decide(&mut unresolved, &[], &mut Ledger::default(), &p, 0),
-            None
-        );
+        assert_eq!(decide(&unresolved, &[], &Ledger::default(), &p, 0), None);
         let mut done = row(S::Done);
         done.queue = Some(Queue::Done);
-        assert_eq!(decide(&mut done, &[], &mut Ledger::default(), &p, 0), None);
+        assert_eq!(decide(&done, &[], &Ledger::default(), &p, 0), None);
     }
 
     #[test]
@@ -762,7 +754,7 @@ mod tests {
         let at = |ledger: &mut Ledger, now| {
             let mut rows = [row(S::ApiError), row(S::Stale)];
             ledger.observe(&mut rows, &Inputs::default(), now);
-            decide(&mut rows[0], &[], ledger, &p, now)
+            decide(&rows[0], &[], ledger, &p, now)
         };
         assert_eq!(at(&mut ledger, 0), None);
         assert_eq!(at(&mut ledger, MIN), None);
@@ -770,23 +762,43 @@ mod tests {
             at(&mut ledger, 2 * MIN),
             Some(Plan::ApiNudge { attempt: 1 })
         );
-        ledger.api_sent(&id, 2 * MIN);
+        ledger.record(
+            &id,
+            &Plan::ApiNudge { attempt: 1 },
+            2 * MIN,
+            ActionOutcome::Sent,
+        );
         assert_eq!(at(&mut ledger, 6 * MIN), None);
         assert_eq!(
             at(&mut ledger, 7 * MIN),
             Some(Plan::ApiNudge { attempt: 2 })
         );
-        ledger.api_sent(&id, 7 * MIN);
+        ledger.record(
+            &id,
+            &Plan::ApiNudge { attempt: 2 },
+            7 * MIN,
+            ActionOutcome::Sent,
+        );
         assert_eq!(
             at(&mut ledger, 22 * MIN),
             Some(Plan::ApiNudge { attempt: 3 })
         );
-        ledger.api_sent(&id, 22 * MIN);
+        ledger.record(
+            &id,
+            &Plan::ApiNudge { attempt: 3 },
+            22 * MIN,
+            ActionOutcome::Sent,
+        );
         assert_eq!(
             at(&mut ledger, 52 * MIN),
             Some(Plan::ApiNudge { attempt: 4 })
         );
-        ledger.api_sent(&id, 52 * MIN);
+        ledger.record(
+            &id,
+            &Plan::ApiNudge { attempt: 4 },
+            52 * MIN,
+            ActionOutcome::Sent,
+        );
         assert_eq!(at(&mut ledger, 600 * MIN), None);
         ledger.observe(&mut [row(S::Busy)], &Inputs::default(), 601 * MIN);
         assert_eq!(at(&mut ledger, 602 * MIN), None);
@@ -797,12 +809,27 @@ mod tests {
     }
 
     #[test]
+    fn planning_alone_never_starts_a_worker_budget_clock() {
+        let p = policy();
+        let ledger = Ledger::default();
+        let r = row(CheckpointState::Busy);
+        for now in [0, 60 * MIN] {
+            assert_eq!(decide(&r, &[worker(true)], &ledger, &p, now), None);
+        }
+    }
+
+    #[test]
     fn a_running_worker_past_its_budget_gets_one_note_to_its_lead() {
         use CheckpointState as S;
         let p = policy();
         let mut ledger = Ledger::default();
-        let at =
-            |ledger: &mut Ledger, w: Worker, now| decide(&mut row(S::Busy), &[w], ledger, &p, now);
+        let at = |ledger: &mut Ledger, w: Worker, now| {
+            let r = row(S::Busy);
+            let mut inputs = Inputs::default();
+            inputs.workers.insert(r.path.clone(), vec![w.clone()]);
+            ledger.observe(&mut [r.clone()], &inputs, now);
+            decide(&r, &[w], ledger, &p, now)
+        };
         assert_eq!(at(&mut ledger, worker(false), 0), None);
         assert_eq!(at(&mut ledger, worker(true), 10 * MIN), None);
         assert_eq!(at(&mut ledger, worker(true), 40 * MIN), None);
@@ -816,7 +843,12 @@ mod tests {
                 worker_id: worker(true).id,
             })
         );
-        ledger.budget_noted.insert(worker(true).id);
+        ledger.record(
+            &AgentId("lead".into()),
+            &note.unwrap(),
+            41 * MIN,
+            ActionOutcome::Sent,
+        );
         assert_eq!(at(&mut ledger, worker(true), 90 * MIN), None);
     }
 
