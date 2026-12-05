@@ -3834,15 +3834,15 @@ impl Daemon {
             SessionRef::Agent(id) => {
                 let lock = self.lifecycle_lock(id);
                 let _lifecycle = lock.lock().unwrap();
+                if let Some(pty) = self.session(sref) {
+                    return Ok(pty);
+                }
                 let agent = self.store.get_agent(id)?.context("agent not found")?;
                 let _execution = self
                     .checkout_locks
                     .try_session(&agent.worktree_id, "retry resume")?;
                 if agent.archived {
                     bail!("agent is archived — unarchive it first");
-                }
-                if let Some(pty) = self.session(sref) {
-                    return Ok(pty);
                 }
                 let worktree = self
                     .store
@@ -6164,6 +6164,18 @@ mod tests {
         spawn_live(&daemon, sref.clone(), tmp.path(), script);
         let pty = daemon.session(&sref).unwrap();
         (tmp, daemon, id, pty)
+    }
+
+    #[tokio::test]
+    async fn a_live_agent_attaches_while_its_checkout_is_changing() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("exec sleep 60");
+        let _changing = daemon
+            .checkout_locks
+            .change(&WorktreeId("w".into()), "switching primary".into())
+            .await;
+        let attached = daemon.ensure_session(&SessionRef::Agent(id), 80, 24);
+        daemon.kill_session(&pty.sref);
+        assert!(Arc::ptr_eq(&attached.unwrap(), &pty));
     }
 
     #[tokio::test]
