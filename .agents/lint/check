@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# .agents/lint/check <repo-relative path>... — the Rust lint gate the perseu-stack hooks run:
+# lint-file after each edit (one path), stop-gate at the end of a turn (every path the session edited).
+# Checks each existing .rs file under crates/ (vendor/ is not ours): rustfmt in check mode with
+# rustfmt.toml, then clippy -D warnings for the crates owning those files, findings kept to those files.
+# Exit 0 clean or nothing to check, 1 findings as `path:line: message`, 2 the check could not run.
+#
+# Clippy runs with --no-default-features: the default `ghostty` feature of nebula-tui and nebula
+# builds libghostty-vt with zig, so the cfg(feature = "ghostty") code is left to ticket-checks.
+# It uses its own target dir (target/agent-lint), so it neither waits on the cargo lock of a build
+# or test run nor flips the feature set of target/debug.
+# Clippy runs on every call: warm, after an edit, one file costs 0.9-1.7 s in nebula-core,
+# 1.9-2.8 s in nebula-daemon, 2.1-5.3 s in nebula and 2.4-6.3 s in nebula-tui (the upper ends after a
+# nebula-core edit), 0.1 s for a non-Rust file; the first run in a fresh worktree ~10 s (2026-12-05).
+set -u
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+cd "$root" || exit 2
+
+broken() { echo "agent-lint: $*" >&2; exit 2; }
+
+files=() crates=()
+for path in "$@"; do
+  case $path in crates/*/*.rs) ;; *) continue ;; esac
+  [ -f "$path" ] || continue
+  files+=("$path")
+  crate=${path#crates/}
+  crate=${crate%%/*}
+  case " ${crates[*]-} " in *" $crate "*) ;; *) crates+=("$crate") ;; esac
+done
+[ ${#files[@]} -gt 0 ] || exit 0
+command -v rustfmt >/dev/null || broken "rustfmt not found on PATH"
+command -v cargo >/dev/null || broken "cargo not found on PATH"
+command -v jq >/dev/null || broken "jq not found on PATH"
+
+findings=
+add() { findings="${findings:+$findings
+}$1"; }
+
+for file in "${files[@]}"; do
+  out=$(rustfmt --check --color never "$file" 2>&1)
+  code=$?
+  [ "$code" -eq 0 ] && continue
+  found=$(printf '%s\n' "$out" | awk -v file="$file" -v abs="$root/$file" '
+    /^Diff in / { at = $0; sub(/^Diff in /, "", at); sub(/:$/, "", at); n = split(at, part, ":")
+      path = substr(at, 1, length(at) - length(part[n]) - 1); line = part[n]; inside = (path == abs || path == file); next }
+    inside && /^[-+]/ { print file ":" line ": rustfmt: not formatted, run cargo fmt"; exit }
+    inside { line++ }
+    /^error/ { error = $0 }
+    / --> / && error != "" { at = $0; sub(/.* --> /, "", at); split(at, part, ":")
+      if (part[1] == abs || part[1] == file) { print file ":" part[2] ": rustfmt " error; exit } }')
+  [ -n "$found" ] || broken "rustfmt exited $code on $file without a finding: $(printf '%s' "$out" | head -1)"
+  add "$found"
+done
+
+packages=()
+for crate in "${crates[@]}"; do
+  name=$(sed -n 's/^name = "\(.*\)"/\1/p' "crates/$crate/Cargo.toml" 2>/dev/null | head -1)
+  [ -n "$name" ] && packages+=(-p "$name")
+done
+if [ ${#packages[@]} -gt 0 ]; then
+  json=$(CARGO_TARGET_DIR=${AGENT_LINT_TARGET_DIR:-$root/target/agent-lint} cargo clippy --quiet "${packages[@]}" \
+    --no-default-features --all-targets --message-format=json --color never -- -D warnings 2>/dev/null)
+  code=$?
+  touched=$(printf '%s\n' "${files[@]}" | jq -R . | jq -s .)
+  messages=$(printf '%s\n' "$json" | jq -r --argjson touched "$touched" '
+    select(.reason == "compiler-message") | .message
+    | (.spans[] | select(.is_primary)) as $span
+    | ((.code.code // "") | test("^(E[0-9]+)?$")) as $compile_error
+    | select(($touched | index($span.file_name)) or (.level == "error" and $compile_error))
+    | "\($span.file_name):\($span.line_start): \(.level)\(if .code.code then " " + .code.code else "" end): \(.message | gsub("\\s+"; " "))"' 2>/dev/null | sort -u)
+  [ "$code" -eq 0 ] || printf '%s\n' "$json" | jq -e 'select(.reason == "compiler-message" and .message.level == "error")' >/dev/null 2>&1 ||
+    broken "cargo clippy exited $code without a compiler error"
+  [ -z "$messages" ] || add "$messages"
+fi
+
+[ -n "$findings" ] || exit 0
+printf '%s\n' "$findings"
+exit 1
