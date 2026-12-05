@@ -2,7 +2,7 @@
 # .agents/lint/check <repo-relative path>... — the Rust lint gate the perseu-stack hooks run:
 # lint-file after each edit (one path), stop-gate at the end of a turn (every path the session edited).
 # Checks each existing .rs file under crates/ (vendor/ is not ours): rustfmt in check mode with
-# rustfmt.toml, then clippy -D warnings for the crates owning those files, findings kept to those files.
+# rustfmt.toml, then clippy -D warnings for the crates owning those files, labelling errors outside the edited files.
 # Exit 0 clean or nothing to check, 1 findings as `path:line: message`, 2 the check could not run.
 #
 # Clippy runs with --no-default-features: the default `ghostty` feature of nebula-tui and nebula
@@ -10,8 +10,8 @@
 # It uses its own target dir (target/agent-lint), so it neither waits on the cargo lock of a build
 # or test run nor flips the feature set of target/debug.
 # Clippy runs on every call: warm, after an edit, one file costs 0.9-1.7 s in nebula-core,
-# 1.9-2.8 s in nebula-daemon, 2.1-5.3 s in nebula and 2.4-6.3 s in nebula-tui (the upper ends after a
-# nebula-core edit), 0.1 s for a non-Rust file; the first run in a fresh worktree ~10 s (2026-12-05).
+# 1.9-2.8 s in nebula-daemon, 2.1-5.3 s in nebula and 2.4-6.3 s in nebula-tui (inferred cause of the upper ends:
+# rechecking nebula-core after an edit), 0.1 s for a non-Rust file; the first run in a fresh worktree ~10 s (2026-12-05).
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root" || exit 2
@@ -37,7 +37,7 @@ add() { findings="${findings:+$findings
 }$1"; }
 
 for file in "${files[@]}"; do
-  out=$(rustfmt --check --color never "$file" 2>&1)
+  out=$(rustfmt --check --config skip_children=true --color never "$file" 2>&1)
   code=$?
   [ "$code" -eq 0 ] && continue
   found=$(printf '%s\n' "$out" | awk -v file="$file" -v abs="$root/$file" '
@@ -65,11 +65,11 @@ if [ ${#packages[@]} -gt 0 ]; then
   messages=$(printf '%s\n' "$json" | jq -r --argjson touched "$touched" '
     select(.reason == "compiler-message") | .message
     | (.spans[] | select(.is_primary)) as $span
-    | ((.code.code // "") | test("^(E[0-9]+)?$")) as $compile_error
-    | select(($touched | index($span.file_name)) or (.level == "error" and $compile_error))
-    | "\($span.file_name):\($span.line_start): \(.level)\(if .code.code then " " + .code.code else "" end): \(.message | gsub("\\s+"; " "))"' 2>/dev/null | sort -u)
-  [ "$code" -eq 0 ] || printf '%s\n' "$json" | jq -e 'select(.reason == "compiler-message" and .message.level == "error")' >/dev/null 2>&1 ||
-    broken "cargo clippy exited $code without a compiler error"
+    | ($touched | index($span.file_name)) as $edited
+    | select($edited != null or .level == "error")
+    | "\($span.file_name):\($span.line_start): \(if $edited == null then "outside the edited files: " else "" end)\(.level)\(if .code.code then " " + .code.code else "" end): \(.message | gsub("\\s+"; " "))"' 2>/dev/null | sort -u)
+  [ "$code" -eq 0 ] || printf '%s\n' "$json" | jq -e 'select(.reason == "compiler-message" and .message.level == "error" and any(.message.spans[]; .is_primary))' >/dev/null 2>&1 ||
+    broken "cargo clippy exited $code without a located compiler error"
   [ -z "$messages" ] || add "$messages"
 fi
 
