@@ -7,7 +7,7 @@ use nebula_core::{AgentId, AgentStatus, SessionRef};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,7 +56,7 @@ impl Policy {
 /// A worker named by a contract under the checkpoint's prompts directory.
 #[derive(Clone, Debug)]
 pub(crate) struct Worker {
-    pub contract: PathBuf,
+    pub id: AgentId,
     pub name: String,
     pub minutes: u64,
     pub ticket: String,
@@ -74,7 +74,7 @@ pub(crate) enum Plan {
         worker: String,
         minutes: u64,
         ticket: String,
-        contract: PathBuf,
+        worker_id: AgentId,
     },
 }
 
@@ -90,8 +90,8 @@ pub(crate) struct Ledger {
     kicks: HashMap<AgentId, HeartbeatAction>,
     restarts: HashMap<AgentId, u32>,
     waiting: HashSet<AgentId>,
-    budget_seen: HashMap<(PathBuf, String), u64>,
-    budget_noted: HashSet<(PathBuf, String)>,
+    budget_seen: HashMap<AgentId, u64>,
+    budget_noted: HashSet<AgentId>,
 }
 
 impl Ledger {
@@ -181,17 +181,16 @@ pub(crate) fn decide(
     }
     let mut due = None;
     for w in workers {
-        let key = (w.contract.clone(), w.name.clone());
-        if !w.running || ledger.budget_noted.contains(&key) {
+        if !w.running || ledger.budget_noted.contains(&w.id) {
             continue;
         }
-        let seen = *ledger.budget_seen.entry(key).or_insert(now);
+        let seen = *ledger.budget_seen.entry(w.id.clone()).or_insert(now);
         if due.is_none() && now.saturating_sub(seen) > w.minutes * 60_000 {
             due = Some(Plan::BudgetNote {
                 worker: w.name.clone(),
                 minutes: w.minutes,
                 ticket: w.ticket.clone(),
-                contract: w.contract.clone(),
+                worker_id: w.id.clone(),
             });
         }
     }
@@ -229,17 +228,14 @@ fn millis() -> u64 {
         .as_millis() as u64
 }
 
-/// Workers of every actionable open queue, keyed by its lead. Runs on a blocking worker.
-pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<AgentId, Vec<Worker>> {
+/// Contract workers keyed by the canonical checkpoint path.
+pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<String, Vec<Worker>> {
     let mut out = HashMap::new();
     let Ok((_, trees, agents, _)) = daemon.store.load_tree() else {
         return out;
     };
     for row in &report.checkpoints {
-        let Some(lead) = row.session_id.clone() else {
-            continue;
-        };
-        if row.queue != Some(Queue::Open) {
+        if row.session_id.is_none() || row.queue != Some(Queue::Open) {
             continue;
         }
         let Some(dir) = Path::new(&row.path).parent().map(|p| p.join("prompts")) else {
@@ -261,29 +257,28 @@ pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<Agen
             .into_iter()
             .filter_map(|contract| {
                 let (name, minutes) = read_contract(&contract)?;
-                let running = agents.iter().any(|a| {
+                let agent = agents.iter().find(|a| {
                     (a.name == name || a.id.as_str() == name)
                         && !a.archived
-                        && a.status == AgentStatus::Running
                         && trees
                             .iter()
                             .any(|t| t.id == a.worktree_id && t.project_id == row.project_id)
-                });
+                })?;
                 let ticket = contract
                     .file_name()?
                     .to_str()?
                     .trim_end_matches("-contract.md")
                     .to_string();
                 Some(Worker {
-                    contract,
+                    id: agent.id.clone(),
                     name,
                     minutes,
                     ticket,
-                    running,
+                    running: agent.status == AgentStatus::Running,
                 })
             })
             .collect();
-        out.insert(lead, list);
+        out.insert(row.path.clone(), list);
     }
     out
 }
@@ -351,13 +346,13 @@ fn continue_prompt(path: &str) -> String {
 pub(crate) struct Inputs {
     pub spawned: std::collections::BTreeMap<AgentId, (String, CheckpointState)>,
     pub revisions: HashMap<AgentId, i64>,
-    pub workers: HashMap<AgentId, Vec<Worker>>,
+    pub workers: HashMap<String, Vec<Worker>>,
 }
 
 enum Predicate<'a> {
     Idle(i64),
     ApiError,
-    Budget(&'a str, &'a nebula_core::ProjectId),
+    Budget(&'a AgentId),
     Revived,
 }
 
@@ -372,20 +367,13 @@ impl Predicate<'_> {
             Self::Idle(_) | Self::Revived => Ok(state == CheckpointState::Idle
                 && crate::heartbeat::running_children(daemon, id)? == 0),
             Self::ApiError => Ok(state == CheckpointState::ApiError),
-            Self::Budget(name, project) => {
-                let (_, trees, agents, _) = daemon.store.load_tree()?;
-                Ok(matches!(
-                    state,
-                    CheckpointState::Idle | CheckpointState::Busy | CheckpointState::ApiError
-                ) && agents.iter().any(|a| {
-                    (a.name == *name || a.id.as_str() == *name)
-                        && !a.archived
-                        && a.status == AgentStatus::Running
-                        && trees
-                            .iter()
-                            .any(|t| t.id == a.worktree_id && &t.project_id == *project)
-                }))
-            }
+            Self::Budget(worker) => Ok(matches!(
+                state,
+                CheckpointState::Busy | CheckpointState::Idle | CheckpointState::ApiError
+            ) && daemon
+                .store
+                .get_agent(worker)?
+                .is_some_and(|a| !a.archived && a.status == AgentStatus::Running)),
         }
     }
 }
@@ -406,7 +394,7 @@ pub(crate) async fn act(
         };
         let lead_workers = inputs
             .workers
-            .get(&id)
+            .get(&row.path)
             .map(Vec::as_slice)
             .unwrap_or_default();
         let plan = decide(row, lead_workers, ledger, policy, millis());
@@ -443,25 +431,14 @@ pub(crate) async fn act(
                 worker,
                 minutes,
                 ticket,
-                contract,
+                worker_id,
             } => {
                 let text = format!(
                     "[heartbeat] {worker} passed its {minutes}-minute budget on ticket {ticket}; ask it for its checkpoint message or redirect it."
                 );
-                let result = send(
-                    daemon,
-                    &id,
-                    &text,
-                    Predicate::Budget(worker, &row.project_id),
-                )
-                .await;
-                if matches!(
-                    result,
-                    Some(ActionOutcome::Sent | ActionOutcome::Partial { .. })
-                ) {
-                    ledger
-                        .budget_noted
-                        .insert((contract.clone(), worker.clone()));
+                let result = send(daemon, &id, &text, Predicate::Budget(worker_id)).await;
+                if result == Some(ActionOutcome::Sent) {
+                    ledger.budget_noted.insert(worker_id.clone());
                 }
                 (ActionKind::BudgetNote, result)
             }
@@ -697,7 +674,7 @@ mod tests {
 
     fn worker(running: bool) -> Worker {
         Worker {
-            contract: "/repo/.scratch/e/prompts/07-contract.md".into(),
+            id: AgentId("worker-id".into()),
             name: "w7".into(),
             minutes: 30,
             ticket: "07".into(),
@@ -836,12 +813,10 @@ mod tests {
                 worker: "w7".into(),
                 minutes: 30,
                 ticket: "07".into(),
-                contract: worker(true).contract,
+                worker_id: worker(true).id,
             })
         );
-        ledger
-            .budget_noted
-            .insert((worker(true).contract, "w7".into()));
+        ledger.budget_noted.insert(worker(true).id);
         assert_eq!(at(&mut ledger, worker(true), 90 * MIN), None);
     }
 

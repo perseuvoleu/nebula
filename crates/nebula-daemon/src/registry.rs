@@ -6284,6 +6284,88 @@ mod tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn heartbeat_retries_an_unsubmitted_budget_note_once_for_the_worker_across_contracts() {
+        use crate::heartbeat_actions::{act, workers, Inputs, Ledger, Policy};
+        use nebula_core::heartbeat::{
+            ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
+        };
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        seed_agent(&daemon, "worker", "w", None);
+        let mut report = HeartbeatReport::default();
+        for effort in ["a", "b"] {
+            let dir = tmp.path().join(effort);
+            std::fs::create_dir_all(dir.join("prompts")).unwrap();
+            report.checkpoints.push(Checkpoint {
+                path: dir.join("orchestration.md").display().to_string(),
+                project_id: ProjectId("p".into()),
+                session_id: Some(id.clone()),
+                queue: Some(Queue::Open),
+                state: CheckpointState::Busy,
+                ..Checkpoint::default()
+            });
+        }
+        for ticket in ["01", "02"] {
+            std::fs::write(
+                tmp.path().join(format!("a/prompts/{ticket}-contract.md")),
+                "Session: worker\nBudget: 0\n",
+            )
+            .unwrap();
+        }
+        let inputs = Inputs {
+            workers: workers(&daemon, &report),
+            ..Inputs::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        let first = epoch_ms();
+        while epoch_ms() <= first {
+            tokio::task::yield_now().await;
+        }
+        let interrupt = async {
+            let mut seq = 0;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if pty
+                        .screen_since(&mut seq)
+                        .is_some_and(|s| s.contents().contains("[heartbeat]"))
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("first checkpoint's budget note was never typed");
+            daemon
+                .store
+                .set_agent_status(&id, AgentStatus::NeedsFeedback)
+                .unwrap();
+        };
+        tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs),
+            interrupt
+        );
+        let outcome =
+            |report: &HeartbeatReport| report.checkpoints[0].last_action.clone().unwrap().outcome;
+        assert!(matches!(outcome(&report), ActionOutcome::Partial { .. }));
+        pty.write_input(b"\x15").unwrap();
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Running)
+            .unwrap();
+        for _ in 0..3 {
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        }
+        daemon.kill_session(&pty.sref);
+        assert!(report.checkpoints[1].last_action.is_none());
+        assert_eq!(outcome(&report), ActionOutcome::Sent);
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(received.contains("ticket 01"), "{received}");
+    }
+
     async fn process_exits(pid: u32) -> bool {
         for _ in 0..50 {
             let alive = std::process::Command::new("kill")
