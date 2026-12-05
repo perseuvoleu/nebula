@@ -201,14 +201,44 @@ pub(crate) fn current_state(daemon: &Daemon, agent: &Agent) -> CheckpointState {
     )
 }
 
+enum ChildScreen {
+    Absent(SessionRef),
+    Live(Arc<PtySession>, u64),
+}
+
+pub(crate) struct SettledChildren {
+    revisions: crate::store::ChildRevisions,
+    screens: Vec<ChildScreen>,
+}
+
+impl SettledChildren {
+    /// Check that the same child rows and PTY output still support the continue.
+    pub(crate) fn unchanged(&self, daemon: &Daemon, lead: &AgentId) -> anyhow::Result<bool> {
+        Ok(daemon.store.child_revisions(lead)? == self.revisions
+            && self.screens.iter().all(|screen| match screen {
+                ChildScreen::Absent(session) => !daemon.is_alive(session),
+                ChildScreen::Live(pty, end_seq) => {
+                    daemon.current_pty(pty) && pty.end_seq() == *end_seq
+                }
+            }))
+    }
+}
+
 pub(crate) fn settled_children(
     daemon: &Daemon,
     id: &AgentId,
-) -> anyhow::Result<Option<crate::store::ChildRevisions>> {
+) -> anyhow::Result<Option<SettledChildren>> {
     let (_, _, agents, _) = daemon.store.load_tree()?;
     let mut revisions = crate::store::ChildRevisions::new();
+    let mut screens = Vec::new();
     for child in agents.iter().filter(|a| a.spawned_by.as_ref() == Some(id)) {
-        if current_state(daemon, child) == CheckpointState::Busy {
+        let session = SessionRef::Agent(child.id.clone());
+        let pty = daemon.session(&session);
+        screens.push(match &pty {
+            Some(pty) => ChildScreen::Live(pty.clone(), pty.end_seq()),
+            None => ChildScreen::Absent(session),
+        });
+        if classify(child, false, pty) == CheckpointState::Busy {
             return Ok(None);
         }
         revisions.insert(
@@ -216,7 +246,7 @@ pub(crate) fn settled_children(
             (child.status_changed_at, child.status, child.archived),
         );
     }
-    Ok(Some(revisions))
+    Ok(Some(SettledChildren { revisions, screens }))
 }
 
 struct Candidate<'a> {

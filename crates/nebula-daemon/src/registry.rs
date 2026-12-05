@@ -215,17 +215,17 @@ pub(crate) struct Seen {
 pub(crate) enum Related {
     None,
     Worker(AgentId, i64),
-    Children(crate::store::ChildRevisions),
+    Children(crate::heartbeat::SettledChildren),
 }
 
 impl Related {
-    fn unchanged(&self, store: &Store, lead: &AgentId) -> Result<bool> {
+    fn unchanged(&self, daemon: &Daemon, lead: &AgentId) -> Result<bool> {
         Ok(match self {
             Self::None => true,
-            Self::Worker(id, changed) => store.get_agent(id)?.is_some_and(|a| {
+            Self::Worker(id, changed) => daemon.store.get_agent(id)?.is_some_and(|a| {
                 !a.archived && a.status == AgentStatus::Running && a.status_changed_at == *changed
             }),
-            Self::Children(observed) => store.child_revisions(lead)? == *observed,
+            Self::Children(observed) => observed.unchanged(daemon, lead)?,
         })
     }
 }
@@ -993,7 +993,8 @@ impl Daemon {
                 "line contains a control character"
             )));
         }
-        let write = |enter: bool| {
+        let mut input_count_at_text = 0;
+        let mut write = |enter: bool| {
             let failed = if enter {
                 Undelivered::Enter
             } else {
@@ -1031,14 +1032,21 @@ impl Daemon {
                     if !enter
                         && (row.status_changed_at != seen.status_changed_at
                             || (seen.screen_bound && pty.end_seq() != seen.end_seq)
-                            || !seen.related.unchanged(&self.store, id).map_err(failed)?)
+                            || !seen.related.unchanged(self, id).map_err(failed)?)
                     {
                         return Err(Undelivered::Superseded);
                     }
                 }
                 Gate::Open => {}
             }
-            if !enter {
+            if enter {
+                if pty.client_input_count.load(Relaxed) != input_count_at_text {
+                    return Err(Undelivered::Enter(anyhow::anyhow!(
+                        "client input interrupted the submission"
+                    )));
+                }
+            } else {
+                input_count_at_text = pty.client_input_count.load(Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
             let data = if enter { b"\r" } else { line.as_bytes() };
@@ -1209,6 +1217,8 @@ impl Daemon {
     pub(crate) fn client_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
         let _delivery = self.status_delivery.lock().unwrap();
         if let Some(pty) = self.session(session) {
+            pty.client_input_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             pty.write_input(data)?;
             pty.last_client_input_at
                 .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
@@ -6767,6 +6777,54 @@ mod tests {
         assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_drops_a_continue_when_a_pi_child_draws_working_before_text() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let child = AgentId("child".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                kind: AgentKind::Pi,
+                spawned_by: Some(id.clone()),
+                ..daemon.store.get_agent(&id).unwrap().unwrap()
+            })
+            .unwrap();
+        let session = SessionRef::Agent(child);
+        spawn_live(
+            &daemon,
+            session.clone(),
+            tmp.path(),
+            "read x; printf 'Working (1s • esc to interrupt)'; exec cat",
+        );
+        let child_pty = daemon.session(&session).unwrap();
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                let gate = Predicate::Idle(changed).gate(&daemon, &id, &pty)?;
+                child_pty.write_input(b"start\r")?;
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(screen_until(&child_pty, |s| {
+                        s.contains("Working (1s • esc to interrupt)")
+                    }))
+                });
+                Ok(gate)
+            })
+            .await;
+        daemon.kill_session(&session);
+        daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+    }
+
     #[tokio::test]
     async fn heartbeat_submits_its_continue_when_a_child_changes_between_text_and_enter() {
         use crate::heartbeat_actions::Predicate;
@@ -6942,6 +7000,36 @@ mod tests {
         assert_eq!(outcome(&cleared), Some(ActionOutcome::Sent));
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_withholds_budget_enter_after_a_client_edit_and_stop() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let worker = AgentId("worker".into());
+        daemon.note_attached(&pty.sref);
+        daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+        let log = tmp.path().join("received");
+        let (result, ()) = tokio::join!(
+            daemon.submit_line_if(&id, &pty, "budget note", FeedbackPolicy::Skip, || {
+                Predicate::Budget(&worker).gate(&daemon, &id, &pty)
+            }),
+            async {
+                received_until(&log, |s| s == b"budget note").await;
+                daemon.client_input(&pty.sref, b" draft").unwrap();
+                daemon.apply_hook_event(&id, HookEvent::Stop, None);
+            }
+        );
+        let bytes = received_until(&log, |s| s.starts_with(b"budget note draft")).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(bytes, b"budget note draft");
+        assert!(
+            matches!(result, Err(Undelivered::Enter(_) | Undelivered::Attached)),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

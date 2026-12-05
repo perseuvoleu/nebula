@@ -66,6 +66,8 @@ pub struct PtySession {
     pub(crate) submission: tokio::sync::Mutex<()>,
     pub(crate) feedback_interrupted: std::sync::atomic::AtomicBool,
     pub(crate) last_client_input_at: std::sync::atomic::AtomicI64,
+    /// Number of client Input frames received over this PTY's lifetime.
+    pub(crate) client_input_count: std::sync::atomic::AtomicU64,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -175,6 +177,7 @@ impl PtySession {
             progress: Mutex::new(ProgressScanner::new()),
             feedback_interrupted: false.into(),
             last_client_input_at: i64::MIN.into(),
+            client_input_count: 0.into(),
             killed: std::sync::atomic::AtomicBool::new(false),
         });
 
