@@ -1487,7 +1487,7 @@ async fn settled_child_submits_a_line_and_interrupts_the_leads_wait() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert_eq!(
-        std::fs::read_to_string(lines).unwrap(),
+        consumed_lines(&lines, 1).await,
         format!("[nebula] worker \"child\" finished — nebula agent read {child}\n")
     );
 }

@@ -63,12 +63,20 @@ fn wake_line(edges: &[WakeEdge]) -> String {
         let suffix = if remaining == 0 { &read } else { &overflow };
         let separator = if i == 0 { "" } else { ", " };
         let status = edge.status.as_str();
-        let name: String = edge
+        let mut name = String::new();
+        for ch in edge
             .name
             .chars()
             .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-            .take(MAX_BYTES)
-            .collect();
+        {
+            if matches!(ch, '"' | '\\' | '$' | '`') {
+                name.push('\\');
+            }
+            name.push(ch);
+            if name.len() >= MAX_BYTES {
+                break;
+            }
+        }
         let fixed = line.len() + separator.len() + 3 + status.len() + suffix.len();
         if fixed + name.len() > MAX_BYTES {
             if i > 0 {
@@ -569,15 +577,8 @@ impl Daemon {
                 Effect::SetStatus(status) => {
                     let changed_at = match self.store.set_agent_status(agent_id, status) {
                         Ok(stamp) => {
-                            if matches!(
-                                status,
-                                AgentStatus::Finished
-                                    | AgentStatus::NeedsFeedback
-                                    | AgentStatus::Terminated
-                            ) {
-                                if let Err(e) = self.wake_parent(agent_id, status) {
-                                    tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
-                                }
+                            if let Err(e) = self.queue_parent_wake(agent_id, status) {
+                                tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
                             }
                             stamp
                         }
@@ -607,7 +608,13 @@ impl Daemon {
         }
     }
 
-    fn wake_parent(self: &Arc<Self>, id: &AgentId, status: AgentStatus) -> Result<()> {
+    fn queue_parent_wake(self: &Arc<Self>, id: &AgentId, status: AgentStatus) -> Result<()> {
+        if !matches!(
+            status,
+            AgentStatus::Finished | AgentStatus::NeedsFeedback | AgentStatus::Terminated
+        ) {
+            return Ok(());
+        }
         let child = self.store.get_agent(id)?.context("missing settled child")?;
         let Some(parent) = child.spawned_by else {
             return Ok(());
@@ -718,10 +725,17 @@ impl Daemon {
         crate::server::write_acknowledged(&pty, &session, line.as_bytes())?;
         tokio::time::sleep(Duration::from_millis(150)).await;
         anyhow::ensure!(
-            Arc::ptr_eq(&pty, &self.ready_parent(parent).await?),
-            "parent PTY changed before Enter"
+            Arc::ptr_eq(
+                &pty,
+                &self
+                    .ready_parent(parent)
+                    .await
+                    .context("wake text written but Enter withheld")?
+            ),
+            "wake text written but parent PTY changed before Enter"
         );
         crate::server::write_acknowledged(&pty, &session, b"\r")
+            .context("wake text written but Enter failed")
     }
 
     /// Read-only source validation for clean collection, including parked
