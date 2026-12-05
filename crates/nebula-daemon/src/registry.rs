@@ -2242,6 +2242,13 @@ impl Daemon {
         if current == branch {
             return Ok(());
         }
+        let moving_agent = match mover {
+            Some(SessionRef::Agent(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(holder) = self.live_writer(&primary.id, moving_agent)? {
+            bail!("\"{holder}\" {WRITER_HELD_REFUSAL} {current}; only it may move primary to \"{branch}\", so wait for it or archive it, then retry");
+        }
         if let Some(session) = mover {
             let owner = match session {
                 SessionRef::Agent(id) => self.store.get_agent(id)?.map(|a| a.worktree_id),
@@ -2277,13 +2284,6 @@ impl Daemon {
         }
         if let Some(path) = git::untracked_blocking_checkout(&primary.path, branch).await? {
             bail!("untracked \"{path}\" in primary would be overwritten by \"{branch}\"; move or commit it before switching");
-        }
-        let moving_agent = match mover {
-            Some(SessionRef::Agent(id)) => Some(id),
-            _ => None,
-        };
-        if let Some(holder) = self.live_writer(&primary.id, moving_agent)? {
-            bail!("\"{holder}\" {WRITER_HELD_REFUSAL} {current}; only it may move primary to \"{branch}\", so wait for it or archive it, then retry");
         }
         let occupants = self.primary_occupants(&primary.id, mover)?;
         if !occupants.is_empty() && !stop_busy {
@@ -6294,6 +6294,8 @@ exec sleep 60
         assert!(!daemon.is_alive(&holder_ref));
         assert_eq!(agent_row(&daemon, &holder).status, AgentStatus::Finished);
 
+        let repo = daemon.store.get_project(&pid).unwrap().unwrap().repo_path;
+        std::fs::write(repo.join("README.md"), "writer edits").unwrap();
         for stop_busy in [false, true] {
             let err = daemon
                 .checkout_primary(&pid, "feat", Some(&other), stop_busy)
@@ -6304,9 +6306,9 @@ exec sleep 60
                 "--stop-busy {stop_busy}: {err}"
             );
         }
-        let repo = daemon.store.get_project(&pid).unwrap().unwrap().repo_path;
         assert_eq!(git::current_branch(&repo).await.unwrap(), "main");
 
+        git_in(&repo, &["restore", "README.md"]);
         daemon
             .checkout_primary(&pid, "feat", Some(&holder_ref), true)
             .await

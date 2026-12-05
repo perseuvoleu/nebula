@@ -38,8 +38,6 @@ pub struct CollectOpts {
     pub dry_run: bool,
     /// Maximum time for a requested handoff turn.
     pub timeout: Duration,
-    /// The calling agent session (NEBULA_AGENT_ID); its own writer mark never blocks it.
-    pub caller: Option<String>,
 }
 
 /// Stable checkout identity in the JSON report, even before daemon discovery.
@@ -225,9 +223,8 @@ struct Target {
 }
 fn resolve(s: &Snapshot, o: &CollectOpts) -> Result<Target> {
     let cwd = std::env::current_dir()?;
-    let caller = o
-        .caller
-        .as_ref()
+    let caller = std::env::var("NEBULA_AGENT_ID")
+        .ok()
         .and_then(|id| s.agents.iter().find(|a| a.id.as_str() == id))
         .and_then(|a| s.worktrees.iter().find(|w| w.id == a.worktree_id));
     let local = if let Some(name) = &o.project {
@@ -388,8 +385,7 @@ fn check_sessions<'a>(s: &'a Snapshot, t: &Target, o: &CollectOpts) -> Result<Op
                     .any(|w| &w.id == id && w.project_id == t.local.id))
     };
     if let Some(holder) = s.agents.iter().find(|a| {
-        o.caller.as_deref() != Some(a.id.as_str())
-            && nebula_core::holds_writer(a, a.alive)
+        nebula_core::holds_writer(a, a.alive)
             && local_branch_owner(&a.worktree_id, a.branch.as_deref())
     }) {
         bail!(

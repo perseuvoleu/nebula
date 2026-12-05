@@ -7529,6 +7529,7 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
     ]);
     assert!(holder.status.success(), "{holder:?}");
 
+    std::fs::write(repo.join("README.md"), "writer edits").unwrap();
     for args in [
         &["switch", "feat"][..],
         &["switch", "feat", "--stop-busy"],
@@ -7545,6 +7546,7 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
 
     let archived = cli(&["agent", "archive", "holder"]);
     assert!(archived.status.success(), "{archived:?}");
+    git(&["restore", "README.md"]);
     let switched = cli(&["switch", "feat", "--stop-busy"]);
     assert!(switched.status.success(), "{switched:?}");
     assert_eq!(git(&["branch", "--show-current"]), "feat");

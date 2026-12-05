@@ -1632,7 +1632,6 @@ fn main() -> Result<()> {
                 agent,
                 dry_run,
                 timeout: std::time::Duration::from_secs(timeout),
-                caller: std::env::var("NEBULA_AGENT_ID").ok(),
             })
         }
         Some(Command::Sync {

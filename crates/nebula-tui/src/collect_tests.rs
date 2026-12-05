@@ -144,7 +144,6 @@ impl Fixture {
             agent: None,
             dry_run: false,
             timeout: Duration::from_secs(1),
-            caller: None,
         }
     }
     async fn run(&mut self, opts: &CollectOpts) -> Report {
@@ -253,7 +252,7 @@ async fn collect_refuses_a_parked_live_local_writer_even_when_its_checkout_chang
 }
 
 #[tokio::test]
-async fn collect_refuses_a_settled_local_writer_other_than_the_caller() {
+async fn collect_refuses_a_local_writer() {
     let mut f = Fixture::new();
     f.owner(AgentStatus::Finished);
     let mut writer = f.snapshot.agents.pop().unwrap();
@@ -261,28 +260,23 @@ async fn collect_refuses_a_settled_local_writer_other_than_the_caller() {
     writer.name = "Writer".into();
     writer.worktree_id = WorktreeId("local-root".into());
     writer.branch = Some("main".into());
-    writer.alive = false;
     writer.writer = true;
     f.snapshot.agents.push(writer);
-    let mut o = f.options(Mode::Branch);
-    let refused = f.run(&o).await;
-    assert!(
-        refused
-            .refusal
-            .as_deref()
-            .is_some_and(|s| s.contains("\"Writer\" is the writer")),
-        "{refused:?}"
-    );
+    let o = f.options(Mode::Branch);
+    for alive in [true, false] {
+        f.snapshot.agents[0].alive = alive;
+        let refused = f.run(&o).await;
+        assert!(
+            refused
+                .refusal
+                .as_deref()
+                .is_some_and(|s| s.contains("\"Writer\" is the writer")),
+            "{refused:?}"
+        );
+    }
     assert_eq!(
         git(&f.local, &["branch", "--show-current"]).unwrap(),
         "main"
-    );
-    o.caller = Some("local-writer".into());
-    let own = f.run(&o).await;
-    assert!(own.refusal.is_none(), "{own:?}");
-    assert_eq!(
-        git(&f.local, &["branch", "--show-current"]).unwrap(),
-        "feature"
     );
 }
 
