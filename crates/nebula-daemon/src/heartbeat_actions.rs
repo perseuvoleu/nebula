@@ -402,6 +402,7 @@ pub(crate) struct Inputs {
     pub spawned: std::collections::BTreeMap<AgentId, (String, CheckpointState)>,
     pub revisions: HashMap<AgentId, i64>,
     pub workers: HashMap<String, Vec<Worker>>,
+    pub registry_failed: bool,
 }
 
 enum Predicate<'a> {
@@ -440,6 +441,9 @@ pub(crate) async fn act(
     report: &mut HeartbeatReport,
     inputs: &Inputs,
 ) {
+    if inputs.registry_failed {
+        return;
+    }
     let mut acted = HashSet::new();
     ledger.observe(&mut report.checkpoints, inputs, millis());
     for row in &mut report.checkpoints {

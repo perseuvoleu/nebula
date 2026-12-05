@@ -6367,6 +6367,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_keeps_its_ledger_through_a_pass_that_could_not_read_the_registry() {
+        use crate::heartbeat_actions::{act, Inputs, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let idle = || {
+            let mut report = HeartbeatReport::default();
+            report.checkpoints.push(Checkpoint {
+                session_id: Some(id.clone()),
+                queue: Some(Queue::Open),
+                state: CheckpointState::Idle,
+                idle_since_ms: Some(0),
+                ..Checkpoint::default()
+            });
+            report
+        };
+        let mut inputs = Inputs::default();
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        inputs.revisions.insert(id.clone(), changed);
+        let failed = Inputs {
+            registry_failed: true,
+            ..Inputs::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        act(&daemon, &mut ledger, &policy, &mut idle(), &inputs).await;
+        act(
+            &daemon,
+            &mut ledger,
+            &policy,
+            &mut HeartbeatReport::default(),
+            &failed,
+        )
+        .await;
+        let mut after = idle();
+        act(&daemon, &mut ledger, &policy, &mut after, &inputs).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(after.checkpoints[0].last_action, None);
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
     async fn heartbeat_screen_poll_only_returns_new_output() {
         let (_tmp, daemon, id, pty) = heartbeat_session("cat");
         daemon

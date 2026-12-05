@@ -182,7 +182,10 @@ fn observe(
                 }
             }
         }
-        Err(e) => report.errors.push(bounded(format!("read registry: {e}"))),
+        Err(e) => {
+            inputs.registry_failed = true;
+            report.errors.push(bounded(format!("read registry: {e}")));
+        }
     }
     cap_errors(&mut report.errors);
     report.pass_count += 1;
