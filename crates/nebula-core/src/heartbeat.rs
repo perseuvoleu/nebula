@@ -27,6 +27,21 @@ pub struct HeartbeatReport {
     pub network_state: NetworkState,
     /// Time spent waiting for network reachability after that wake.
     pub network_wait_ms: Option<u64>,
+    /// Latest interventions for live workers outside the checkpoint list.
+    pub worker_actions: Vec<WorkerAction>,
+    /// The daemon acts on open queues; a ticket-09 daemon's frame decodes as false.
+    pub acting: bool,
+}
+
+/// A local worker's most recent heartbeat intervention.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerAction {
+    /// Local agent identity.
+    pub session_id: AgentId,
+    /// Registered session name.
+    pub session: String,
+    /// Last attempted nudge.
+    pub last_action: HeartbeatAction,
 }
 
 /// Reachability seen by the latest wake probe.
@@ -130,8 +145,9 @@ pub enum ActionKind {
 #[serde(rename_all = "snake_case")]
 pub enum ActionOutcome {
     Sent,
-    Partial,
+    Partial { reason: String },
     Failed { reason: String },
+    Skipped { reason: String },
 }
 
 /// Disposition declared by the checkpoint's author.
@@ -163,6 +179,22 @@ pub enum CheckpointState {
     WaitingOnChildren,
 }
 
+impl CheckpointState {
+    /// Whether a session still works the queue; stale, abandoned, malformed,
+    /// blocked and done rows are left behind.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self,
+            Self::Busy
+                | Self::Idle
+                | Self::Dead
+                | Self::ApiError
+                | Self::NeedsFeedback
+                | Self::WaitingOnChildren
+        )
+    }
+}
+
 impl std::fmt::Display for CheckpointState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -178,5 +210,17 @@ impl std::fmt::Display for CheckpointState {
             Self::Done => "done",
             Self::WaitingOnChildren => "waiting_on_children",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_delivery_preserves_its_reason_on_the_wire() {
+        let wire = serde_json::json!({"partial": {"reason": "submission unconfirmed"}});
+        let outcome: ActionOutcome = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(outcome).unwrap(), wire);
     }
 }

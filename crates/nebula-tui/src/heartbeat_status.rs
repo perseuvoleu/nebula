@@ -25,6 +25,49 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The footer's read: any failure, an older daemon included, is no report.
+pub(crate) async fn footer_report() -> Option<HeartbeatReport> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), read_report())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The footer's counts, taken once per report so a repaint does no scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FooterHeartbeat {
+    pub live_open: usize,
+    pub need_you: usize,
+    pub malformed: usize,
+    pub last_pass_ms: Option<u64>,
+}
+
+impl FooterHeartbeat {
+    pub fn from_report(report: &HeartbeatReport) -> Option<Self> {
+        let open: Vec<_> = report
+            .checkpoints
+            .iter()
+            .filter(|c| c.queue == Some(Queue::Open) && c.state.is_live())
+            .collect();
+        if open.is_empty() {
+            return None;
+        }
+        Some(Self {
+            live_open: open.len(),
+            need_you: open
+                .iter()
+                .filter(|c| c.state == CheckpointState::NeedsFeedback)
+                .count(),
+            malformed: report
+                .checkpoints
+                .iter()
+                .filter(|c| matches!(c.state, CheckpointState::Malformed { .. }))
+                .count(),
+            last_pass_ms: report.last_pass_ms,
+        })
+    }
+}
+
 async fn read_report() -> Result<HeartbeatReport> {
     let stream = try_connect(&nebula_core::paths::socket_path())
         .await
@@ -72,6 +115,21 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
     let at = |ms: u64| format!("{} ({} ago)", clock(ms), span(now.saturating_sub(ms)));
     let label = |t: Option<u64>| t.map(at).unwrap_or_else(|| "none".into());
     let mut out = String::new();
+    let action_text = |a: &nebula_core::heartbeat::HeartbeatAction| {
+        let kind = serde_json::to_value(a.kind).unwrap_or_default();
+        let outcome = match &a.outcome {
+            ActionOutcome::Sent => "sent".into(),
+            ActionOutcome::Partial { reason } => format!("partial: {reason}"),
+            ActionOutcome::Failed { reason } => format!("failed: {reason}"),
+            ActionOutcome::Skipped { reason } => format!("skipped: {reason}"),
+        };
+        format!(
+            "{} {outcome} x{} ({})",
+            kind.as_str().unwrap_or("-"),
+            a.attempts,
+            at(a.at_ms)
+        )
+    };
     let mut blocked = 0;
     let mut done = 0;
     for row in &report.checkpoints {
@@ -86,20 +144,7 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
                 let action = row
                     .last_action
                     .as_ref()
-                    .map(|a| {
-                        let kind = serde_json::to_value(a.kind).unwrap_or_default();
-                        let outcome = match &a.outcome {
-                            ActionOutcome::Sent => "sent".into(),
-                            ActionOutcome::Partial => "partial".into(),
-                            ActionOutcome::Failed { reason } => format!("failed: {reason}"),
-                        };
-                        format!(
-                            "{} {outcome} x{} ({})",
-                            kind.as_str().unwrap_or("-"),
-                            a.attempts,
-                            at(a.at_ms)
-                        )
-                    })
+                    .map(&action_text)
                     .unwrap_or_else(|| "-".into());
                 let _ = writeln!(
                     out,
@@ -117,6 +162,15 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
         for warning in &row.warnings {
             let _ = writeln!(out, "warning  {}  {warning}", row.path);
         }
+    }
+    for worker in &report.worker_actions {
+        let _ = writeln!(
+            out,
+            "worker {} ({})  last action {}",
+            worker.session,
+            worker.session_id,
+            action_text(&worker.last_action)
+        );
     }
     let _ = writeln!(out, "blocked {blocked}  done {done}");
     for name in ["malformed", "stale", "abandoned"] {
