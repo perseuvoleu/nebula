@@ -647,10 +647,14 @@ async fn restart_then_continue(
             })
         }
     };
-    let Some(revision) = ready_revision(daemon, id, &pty, *at_ms, policy.restart_wait).await else {
-        return Some(ActionOutcome::Partial {
-            reason: "restarted; session did not reach a ready prompt".into(),
-        });
+    let revision = match ready_revision(daemon, id, &pty, *at_ms, policy.restart_wait).await {
+        Ok(revision) => revision?,
+        Err(_) if !daemon.current_pty(&pty) => return None,
+        Err(_) => {
+            return Some(ActionOutcome::Partial {
+                reason: "restarted; session did not reach a ready prompt".into(),
+            })
+        }
     };
     *at_ms = millis();
     Some(
@@ -676,14 +680,14 @@ async fn restart_then_continue(
 async fn ready_revision(
     daemon: &Daemon,
     id: &AgentId,
-    pty: &crate::pty::PtySession,
+    pty: &Arc<PtySession>,
     started: u64,
     bound: Duration,
-) -> Option<i64> {
+) -> Result<Option<i64>, tokio::time::error::Elapsed> {
     let mut screens = pty.screen_updates();
     tokio::time::timeout(bound, async {
         loop {
-            if pty.was_killed() {
+            if !daemon.current_pty(pty) {
                 return None;
             }
             let agent = daemon.store.get_agent(id).ok()??;
@@ -700,8 +704,6 @@ async fn ready_revision(
         }
     })
     .await
-    .ok()
-    .flatten()
 }
 
 #[cfg(test)]

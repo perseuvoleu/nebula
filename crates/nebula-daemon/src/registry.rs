@@ -966,7 +966,7 @@ impl Daemon {
             .await
     }
 
-    fn current_pty(&self, pty: &Arc<PtySession>) -> bool {
+    pub(crate) fn current_pty(&self, pty: &Arc<PtySession>) -> bool {
         !pty.was_killed()
             && self
                 .session(&pty.sref)
@@ -6399,15 +6399,8 @@ mod tests {
     async fn heartbeat_restart_never_types_into_a_replacement_pty() {
         use crate::heartbeat_actions::{act, Ledger, Policy};
         use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
-        let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("startup");
-        std::fs::write(
-            &script,
-            "while [ ! -f ready ]; do sleep 0.02; done\nprintf '› '; cat > original",
-        )
-        .unwrap();
         let daemon = test_daemon_with(DaemonOverrides {
-            agent_cmd: Some(format!("sh {}", script.display())),
+            agent_cmd: Some("sleep 60".into()),
             ..DaemonOverrides::default()
         });
         let (_repo_dir, repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
@@ -6422,18 +6415,24 @@ mod tests {
             ..Checkpoint::default()
         });
         let replace = async {
-            let original = loop {
-                if let Some(pty) = daemon.remove_session(&sref) {
-                    break pty;
+            let original = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(pty) = daemon.remove_session(&sref) {
+                        break pty;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            };
+            })
+            .await
+            .expect("heartbeat did not restart the session");
             spawn_live(&daemon, sref.clone(), &repo, "cat > replacement");
-            std::fs::write(repo.join("ready"), "").unwrap();
             original
         };
         let mut ledger = Ledger::default();
-        let policy = Policy::from_env();
+        let policy = Policy {
+            restart_wait: Duration::from_secs(1),
+            ..Policy::from_env()
+        };
         let workers = Default::default();
         let (_, original) = tokio::join!(
             act(&daemon, &mut ledger, &policy, &mut report, &workers),
