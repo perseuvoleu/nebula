@@ -108,28 +108,6 @@ fn holds_only(screen: &vt100::Screen, line: &str) -> bool {
     input_area(screen).is_some_and(|area| squashed(&area) == squashed(line))
 }
 
-/// Where a submitted line stands in the input area, read on settled frames.
-#[derive(Default)]
-struct TypedLine {
-    seen: bool,
-    pending: bool,
-    only: bool,
-    cleared: bool,
-}
-
-impl TypedLine {
-    async fn read(&mut self, screens: &mut crate::pty::ScreenUpdates<'_>, line: &str) -> bool {
-        let Some(screen) = screens.settled().await else {
-            return false;
-        };
-        self.pending = input_contains(screen, line);
-        self.only = holds_only(screen, line);
-        self.cleared = self.seen && !self.pending;
-        self.seen |= self.pending;
-        true
-    }
-}
-
 /// The text after the prompt glyph when the cursor row is a composer.
 pub(crate) fn composer(screen: &vt100::Screen) -> Option<String> {
     let (row, _) = screen.cursor_position();
@@ -234,6 +212,8 @@ pub(crate) enum Undelivered {
     Text(anyhow::Error),
     #[error("text written but submission unconfirmed: {0:#}")]
     Enter(anyhow::Error),
+    #[error("unconfirmed")]
+    Unconfirmed,
     #[error("attached, draft in the input line")]
     Attached,
     #[error("attached before Enter; the text stays in the input line")]
@@ -1030,66 +1010,62 @@ impl Daemon {
             return Err(Undelivered::Superseded);
         }
         let mut screens = pty.screen_updates();
-        let mut typed = TypedLine::default();
-        for _ in 0..10 {
-            if typed.read(&mut screens, line).await {
-                break;
-            }
-        }
-        for enter in 0..2 {
-            if enter == 1 && !(typed.seen && typed.pending) {
-                break;
-            }
-            let blocked = AtomicBool::new(false);
-            if !self
-                .write_guarded(id, pty, b"\r", feedback, &mut submission, || {
-                    let block = attended.is_some_and(|was_attached| {
-                        self.attached(&pty.sref) && !(was_attached && typed.only)
-                    });
-                    blocked.store(block, Relaxed);
-                    Ok(!block)
-                })
-                .await
-                .map_err(Undelivered::Enter)?
-            {
-                return Err(match blocked.load(Relaxed) {
-                    true => Undelivered::AttachedBeforeEnter,
-                    false => Undelivered::Superseded,
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let screen = screens.changed();
+        let mut seen = screen.is_some_and(|s| input_contains(s, line));
+        let only = screen.is_some_and(|s| holds_only(s, line));
+        let blocked = AtomicBool::new(false);
+        if !self
+            .write_guarded(id, pty, b"\r", feedback, &mut submission, || {
+                let block = attended.is_some_and(|was_attached| {
+                    self.attached(&pty.sref) && !(was_attached && only)
                 });
-            }
-            let confirmed = async {
-                loop {
-                    let current = self
-                        .store
-                        .get_agent(id)
-                        .map_err(Undelivered::Enter)?
-                        .context("missing session")
-                        .map_err(Undelivered::Enter)?;
-                    if pty.was_killed()
-                        || !self
-                            .session(&pty.sref)
-                            .is_some_and(|p| Arc::ptr_eq(&p, pty))
-                    {
-                        return Err(Undelivered::Superseded);
-                    }
-                    if current.status == AgentStatus::Running
-                        && (current.status != before.status
-                            || current.status_changed_at != before.status_changed_at)
-                    {
-                        return Ok(());
-                    }
-                    if typed.read(&mut screens, line).await && typed.cleared {
-                        return Ok(());
-                    }
-                }
-            };
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), confirmed).await {
-                return result;
-            }
+                blocked.store(block, Relaxed);
+                Ok(!block)
+            })
+            .await
+            .map_err(Undelivered::Enter)?
+        {
+            return Err(if blocked.load(Relaxed) {
+                Undelivered::AttachedBeforeEnter
+            } else {
+                Undelivered::Superseded
+            });
         }
-        Err(Undelivered::Enter(anyhow::anyhow!(
-            "no running transition or cleared input after Enter"
-        )))
+        let confirmed = async {
+            loop {
+                if pty.was_killed()
+                    || !self
+                        .session(&pty.sref)
+                        .is_some_and(|p| Arc::ptr_eq(&p, pty))
+                {
+                    return Err(Undelivered::Superseded);
+                }
+                let current = self
+                    .store
+                    .get_agent(id)
+                    .map_err(Undelivered::Enter)?
+                    .context("missing session")
+                    .map_err(Undelivered::Enter)?;
+                if current.status == AgentStatus::Running
+                    && (current.status != before.status
+                        || current.status_changed_at != before.status_changed_at)
+                {
+                    return Ok(());
+                }
+                if let Some(screen) = screens.changed() {
+                    let pending = input_contains(screen, line);
+                    if seen && !pending {
+                        return Ok(());
+                    }
+                    seen |= pending;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), confirmed)
+            .await
+            .unwrap_or(Err(Undelivered::Unconfirmed))
     }
 
     /// A Wait sender gives up `submission` while the session needs feedback.
@@ -6853,7 +6829,10 @@ mod tests {
             .submit_line(&id, &pty, "wake", FeedbackPolicy::Wait)
             .await;
         daemon.kill_session(&pty.sref);
-        assert!(matches!(result, Err(Undelivered::Enter(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(Undelivered::Unconfirmed)),
+            "{result:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(tmp.path().join("received")).unwrap(),
             "wake\n"

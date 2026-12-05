@@ -605,7 +605,7 @@ async fn send_to(
                     reason: e.to_string(),
                 }
             }
-            Err(e @ Undelivered::Enter(_)) => ActionOutcome::Partial {
+            Err(e @ (Undelivered::Enter(_) | Undelivered::Unconfirmed)) => ActionOutcome::Partial {
                 reason: e.to_string(),
             },
             Err(e) => ActionOutcome::Failed {

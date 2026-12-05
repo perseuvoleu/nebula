@@ -8953,7 +8953,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
 }
 
 #[tokio::test]
-async fn heartbeat_confirms_a_restarted_codex_submission_after_a_swallowed_enter() {
+async fn heartbeat_reports_a_swallowed_enter_without_submitting_again() {
     let env = TestEnv::new();
     let repo = env.make_repo();
     open_queue(&repo, "recovery", "codex-lead");
@@ -8973,17 +8973,12 @@ if select.select([0], [], [], 1.5)[0]:
     log.write_text("input arrived during startup")
 os.write(1, "\r\n› ".encode())
 line = bytearray()
-enters = 0
 while True:
     byte = os.read(0, 1)
     if byte == b"\r":
-        enters += 1
-        if enters == 1:
-            os.write(1, b" [draft]")
-        if enters == 2:
-            with log.open("a") as out:
-                out.write(line.decode() + "\n")
-            os.write(1, "\r\n• Working (3s)\r\n".encode())
+        with log.open("a") as out:
+            out.write(line.decode() + "\n")
+        os.write(1, b" [draft]")
     else:
         line.extend(byte)
         os.write(1, byte)
@@ -9010,7 +9005,12 @@ while True:
     })
     .await
     .expect("restart did not complete");
-    assert_eq!(report["checkpoints"][0]["last_action"]["outcome"], "sent");
+    assert!(
+        report["checkpoints"][0]["last_action"]["outcome"]["partial"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("unconfirmed")),
+        "{report}"
+    );
     let action_at = report["checkpoints"][0]["last_action"]["at_ms"]
         .as_u64()
         .unwrap();
