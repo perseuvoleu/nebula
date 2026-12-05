@@ -6131,6 +6131,63 @@ mod tests {
         assert_eq!(lines, ["kick", "wake"]);
     }
 
+    #[tokio::test]
+    async fn heartbeat_restart_never_types_into_a_replacement_pty() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{
+            ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("startup");
+        std::fs::write(
+            &script,
+            "while [ ! -f ready ]; do sleep 0.02; done\nprintf '› '; cat > original",
+        )
+        .unwrap();
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some(format!("sh {}", script.display())),
+            ..DaemonOverrides::default()
+        });
+        let (_repo_dir, repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        let sref = SessionRef::Agent(id.clone());
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Dead,
+            ..Checkpoint::default()
+        });
+        let replace = async {
+            let original = loop {
+                if let Some(pty) = daemon.remove_session(&sref) {
+                    break pty;
+                }
+                tokio::task::yield_now().await;
+            };
+            spawn_live(&daemon, sref.clone(), &repo, "cat > replacement");
+            std::fs::write(repo.join("ready"), "").unwrap();
+            original
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        let workers = Default::default();
+        let (_, original) = tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &workers),
+            replace
+        );
+        original.kill();
+        daemon.kill_session(&sref);
+        assert!(matches!(
+            report.checkpoints[0].last_action.as_ref().unwrap().outcome,
+            ActionOutcome::Partial { .. }
+        ));
+        assert!(std::fs::read(repo.join("replacement"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
     async fn process_exits(pid: u32) -> bool {
         for _ in 0..50 {
             let alive = std::process::Command::new("kill")

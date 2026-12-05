@@ -1,3 +1,4 @@
+use crate::pty::PtySession;
 use crate::registry::Daemon;
 use nebula_core::heartbeat::{
     ActionKind, ActionOutcome, Checkpoint, CheckpointState, HeartbeatAction, HeartbeatReport, Queue,
@@ -339,8 +340,17 @@ async fn send(daemon: &Daemon, id: &AgentId, line: &str) -> ActionOutcome {
             reason: "session not running".into(),
         };
     };
+    send_to(daemon, id, &pty, line).await
+}
+
+async fn send_to(
+    daemon: &Daemon,
+    id: &AgentId,
+    pty: &Arc<PtySession>,
+    line: &str,
+) -> ActionOutcome {
     match daemon
-        .submit_line(id, &pty, line, crate::registry::FeedbackPolicy::Skip)
+        .submit_line(id, pty, line, crate::registry::FeedbackPolicy::Skip)
         .await
     {
         Ok(()) => ActionOutcome::Sent,
@@ -396,7 +406,7 @@ async fn restart_then_continue(
             reason: "restarted; session did not reach a ready prompt".into(),
         };
     }
-    match send(daemon, id, &continue_prompt(path)).await {
+    match send_to(daemon, id, &pty, &continue_prompt(path)).await {
         ActionOutcome::Sent => ActionOutcome::Sent,
         ActionOutcome::Partial { reason: why } | ActionOutcome::Failed { reason: why } => {
             ActionOutcome::Partial {
