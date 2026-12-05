@@ -62,13 +62,17 @@ impl Wake {
     }
 }
 
+async fn probe(addr: &str) -> bool {
+    matches!(
+        timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
 async fn wait_for_network(addr: &str) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        if matches!(
-            timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await,
-            Ok(Ok(_))
-        ) {
+        if probe(addr).await {
             return;
         }
         sleep(backoff).await;

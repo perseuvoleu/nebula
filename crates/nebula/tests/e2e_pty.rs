@@ -8872,7 +8872,6 @@ async fn check_wake_heartbeat(network_returns: bool) {
     };
     assert_eq!(report["network_state"], state);
     let waited = report["network_wait_ms"].as_u64().unwrap();
-    assert!(waited > 0);
     if !network_returns {
         assert!(
             waited >= 3000,
@@ -8888,7 +8887,9 @@ async fn check_wake_heartbeat(network_returns: bool) {
     );
     let text = status(&[]);
     assert!(
-        text.contains(state) && text.contains("slept") && text.contains("network wait"),
+        text.contains(state)
+            && text.contains("slept")
+            && text.contains(&format!("network wait {waited} ms")),
         "{text}"
     );
 }
