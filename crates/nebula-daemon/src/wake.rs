@@ -210,27 +210,12 @@ impl Wake {
     }
 }
 
-pub(crate) async fn probe(addrs: &[String], attempt: Duration) -> bool {
-    let mut connects = tokio::task::JoinSet::new();
-    for addr in addrs.iter().cloned() {
-        connects.spawn(async move {
-            matches!(
-                timeout(attempt, tokio::net::TcpStream::connect(addr)).await,
-                Ok(Ok(_))
-            )
-        });
-    }
-    while let Some(connected) = connects.join_next().await {
-        if connected.unwrap_or(false) {
-            return true;
-        }
-    }
-    false
-}
-
 async fn wait_for_network(addrs: &[String], timing: &Timing) {
     let mut backoff = timing.backoff;
-    while !probe(addrs, timing.attempt).await {
+    while crate::net_probe::probe_any(addrs, timing.attempt)
+        .await
+        .is_err()
+    {
         sleep(backoff).await;
         backoff = (2 * backoff).min(timing.backoff_cap);
     }
