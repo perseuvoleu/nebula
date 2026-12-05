@@ -27,7 +27,7 @@ mod wake;
 use anyhow::{bail, Context, Result};
 use nebula_core::paths;
 
-const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Entry point for the daemon process (already detached by the launcher,
 /// or running with --foreground).

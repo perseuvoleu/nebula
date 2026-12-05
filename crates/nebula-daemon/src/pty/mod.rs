@@ -216,30 +216,31 @@ impl PtySession {
     /// exited within [`KILL_GRACE`]. The group kill also reaps grandchildren
     /// that would otherwise hold the slave fd open (no EOF → reader thread,
     /// pump task, and the 1MB ring all pinned forever).
-    pub fn kill(&self) {
-        self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+    /// The caller can join the watchdog to wait for exit or escalation.
+    pub fn kill(&self) -> Option<std::thread::JoinHandle<()>> {
+        if self.killed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
         // Subscribe before signalling so an immediate exit can't be missed.
         let mut rx = self.events.subscribe();
         let _ = self.killer.lock().unwrap().kill();
-        let Some(pid) = self.child_pid else { return };
+        let pid = self.child_pid?;
         let sref = self.sref.clone();
         // Watchdog on a plain thread: it must not hold the session Arc (that
         // would pin the ring), and it outlives any tokio context `kill` was
         // called from.
-        std::thread::Builder::new()
+        let watchdog = std::thread::Builder::new()
             .name("pty-kill-watchdog".into())
             .stack_size(64 * 1024)
             .spawn(move || {
                 let deadline = std::time::Instant::now() + KILL_GRACE;
                 let nix_pid = nix::unistd::Pid::from_raw(pid as i32);
                 while std::time::Instant::now() < deadline {
-                    loop {
-                        use tokio::sync::broadcast::error::TryRecvError;
-                        match rx.try_recv() {
-                            Ok(PtyEvent::Exited { .. }) | Err(TryRecvError::Closed) => return,
-                            Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
-                            Err(TryRecvError::Empty) => break,
-                        }
+                    use tokio::sync::broadcast::error::TryRecvError;
+                    match rx.try_recv() {
+                        Ok(PtyEvent::Exited { .. }) | Err(TryRecvError::Closed) => return,
+                        Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
+                        Err(TryRecvError::Empty) => {}
                     }
                     // Reaped (ESRCH) strictly precedes the Exited broadcast,
                     // so this also covers an Exited lost to channel lag.
@@ -252,6 +253,7 @@ impl PtySession {
                 let _ = nix::sys::signal::killpg(nix_pid, nix::sys::signal::Signal::SIGKILL);
             })
             .expect("spawn pty kill watchdog");
+        Some(watchdog)
     }
 
     /// A kill was requested. The process may still be running.

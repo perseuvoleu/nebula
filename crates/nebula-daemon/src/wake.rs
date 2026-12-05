@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
 
 const SLEEP_THRESHOLD: Duration = Duration::from_secs(60);
+const PENDING_SLEEP_TOLERANCE: Duration = Duration::from_secs(5);
 const PROBE_ADDRS: [&str; 2] = ["api.anthropic.com:443", "api.openai.com:443"];
 const MAX_GAP_FILE_BYTES: u64 = 32;
 
@@ -49,8 +50,7 @@ impl Sample {
     fn slept_since(self, before: Self) -> Option<Duration> {
         let elapsed = self.continuous.checked_sub(before.continuous)?;
         let awake = self.uptime.checked_sub(before.uptime)?;
-        let slept = elapsed.checked_sub(awake)?;
-        (slept > SLEEP_THRESHOLD).then_some(slept)
+        elapsed.checked_sub(awake)
     }
 }
 
@@ -101,21 +101,23 @@ impl Detector {
     }
 
     fn observe(&mut self, now: Sample, user_idle: Option<Duration>) -> Option<Duration> {
-        if let Some(gap) = self
-            .last
-            .replace(now)
-            .and_then(|last| now.slept_since(last))
-        {
+        let last = self.last.replace(now)?;
+        let threshold = if self.pending() {
+            PENDING_SLEEP_TOLERANCE
+        } else {
+            SLEEP_THRESHOLD
+        };
+        if let Some(gap) = now.slept_since(last).filter(|gap| *gap > threshold) {
             let slept = self.candidate.map_or(Duration::ZERO, |c| c.slept) + gap;
             self.candidate = Some(Candidate {
                 slept,
-                since: now.uptime,
+                since: last.uptime,
             });
             return None;
         }
         let candidate = self.candidate?;
         let awake = now.uptime.saturating_sub(candidate.since);
-        let confirmed = awake >= self.confirm || user_idle.is_some_and(|idle| idle < awake);
+        let confirmed = awake >= self.confirm || user_idle.is_some_and(|idle| idle <= awake);
         confirmed.then(|| {
             self.candidate = None;
             candidate.slept
@@ -344,6 +346,33 @@ mod tests {
         night.truncate(night.len() - 1);
         night.push(Awake(45));
         assert_eq!(wakes(&night, None), [], "no awake window reached 90 s");
+    }
+
+    #[test]
+    fn short_sleeps_restart_the_pending_wake_and_add_to_its_sleep() {
+        use Step::*;
+        let mut night = vec![Asleep(600), Awake(45)];
+        for _ in 0..3 {
+            night.extend([Asleep(30), Awake(45)]);
+        }
+        assert_eq!(wakes(&night, None), []);
+        night.push(Awake(45));
+        assert_eq!(wakes(&night, None), [Duration::from_secs(690)]);
+    }
+
+    #[test]
+    fn key_at_wake_confirms_on_the_second_sample_without_more_input() {
+        let mut detector = Detector::new(PRODUCTION.confirm);
+        let sample = |continuous, uptime| Sample {
+            continuous: Duration::from_secs(continuous),
+            uptime: Duration::from_secs(uptime),
+        };
+        assert_eq!(detector.observe(sample(1000, 100), None), None);
+        assert_eq!(detector.observe(sample(1610, 110), None), None);
+        assert_eq!(
+            detector.observe(sample(1625, 125), Some(Duration::from_secs(25))),
+            Some(Duration::from_secs(600))
+        );
     }
 
     #[test]

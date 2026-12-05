@@ -8797,6 +8797,66 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
 }
 
 #[tokio::test]
+async fn wake_daemon_shutdown_waits_for_hup_immune_children() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let script = env.tmp.path().join("stubborn.sh");
+    write_executable(
+        &script,
+        "#!/bin/sh\ntrap '' HUP\necho $$ > \"$NEBULA_AGENT_ID.pid\"\nexec sleep 30\n",
+    );
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let worktree = add_project_get_main_worktree(&mut conn, &repo).await;
+    let live = create_agent_get_id(&mut conn, &worktree.id, "live", 2).await;
+    let stopping = create_agent_get_id(&mut conn, &worktree.id, "stopping", 3).await;
+    let live_pid = read_pidfile(&repo.join(format!("{live}.pid"))).await;
+    let stopping_pid = read_pidfile(&repo.join(format!("{stopping}.pid"))).await;
+    archive_agent(&mut conn, &stopping, 4).await;
+
+    write_frame(&mut conn, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon);
+    let survivors: Vec<_> = [live_pid, stopping_pid]
+        .into_iter()
+        .filter(|&pid| pid_alive(pid))
+        .collect();
+    for pid in &survivors {
+        std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+    }
+    assert!(
+        survivors.is_empty(),
+        "PTY children survived daemon shutdown: {survivors:?}"
+    );
+}
+
+#[tokio::test]
+async fn wake_pass_rejects_a_status_reply_after_its_deadline() {
+    let wake = WakeDaemon::start().await;
+    let pid = wake.daemon.id().to_string();
+    assert!(std::process::Command::new("kill")
+        .args(["-STOP", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let mut resume = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"sleep 1 && kill -CONT "$1""#, "resume", &pid])
+        .spawn()
+        .unwrap();
+    let reply = wake.wake_pass(1, Duration::from_millis(100)).await;
+    assert!(resume.wait().unwrap().success());
+    assert!(
+        reply.is_none(),
+        "accepted a stalled status reply: {reply:?}"
+    );
+}
+
+#[tokio::test]
 async fn wake_runs_heartbeat_when_the_network_returns() {
     check_wake_heartbeat(true).await;
 }
@@ -8812,7 +8872,7 @@ struct WakeDaemon {
     env: TestEnv,
     socket: Option<tokio::net::TcpSocket>,
     gap: PathBuf,
-    _daemon: DaemonChild,
+    daemon: DaemonChild,
 }
 
 impl WakeDaemon {
@@ -8837,23 +8897,25 @@ impl WakeDaemon {
             env,
             socket: Some(socket),
             gap,
-            _daemon: daemon,
+            daemon,
         };
         poll_until(Duration::from_secs(5), async || {
-            (wake.json()["last_trigger"] == "boot").then_some(())
+            (wake.json().await["last_trigger"] == "boot").then_some(())
         })
         .await
         .expect("boot heartbeat");
         wake
     }
 
-    fn status(&self, args: &[&str]) -> String {
-        let out = nebula_cmd()
+    async fn status(&self, args: &[&str]) -> String {
+        let out = tokio::process::Command::from(nebula_cmd())
             .arg("status")
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &self.env.runtime_dir)
             .env("NEBULA_DATA_DIR", self.env.tmp.path().join("data"))
+            .kill_on_drop(true)
             .output()
+            .await
             .unwrap();
         assert!(
             out.status.success(),
@@ -8867,8 +8929,8 @@ impl WakeDaemon {
         self.socket.take().unwrap().listen(backlog).unwrap()
     }
 
-    fn json(&self) -> serde_json::Value {
-        serde_json::from_str(&self.status(&["--json"])).unwrap()
+    async fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.status(&["--json"]).await).unwrap()
     }
 
     fn sleep_for(&self, total_ms: u64) {
@@ -8877,7 +8939,7 @@ impl WakeDaemon {
 
     async fn assert_no_pass_for(&self, window: Duration) {
         let early = poll_until(window, async || {
-            let data = self.json();
+            let data = self.json().await;
             (data["pass_count"] != 1 || !data["last_wake_ms"].is_null()).then_some(data)
         })
         .await;
@@ -8889,7 +8951,7 @@ impl WakeDaemon {
 
     async fn wake_pass(&self, pass_count: u64, within: Duration) -> Option<serde_json::Value> {
         poll_until(within, async || {
-            let data = self.json();
+            let data = self.json().await;
             (data["pass_count"] == pass_count).then_some(data)
         })
         .await
@@ -8948,7 +9010,7 @@ async fn check_wake_heartbeat(network_returns: bool) {
         "last wake {woke} outside {before_wake}..={after_wake}"
     );
     assert_slept(&report, 300_000);
-    let text = wake.status(&[]);
+    let text = wake.status(&[]).await;
     assert!(
         text.contains(&format!("network {state}")) && text.contains("slept"),
         "{text}"
