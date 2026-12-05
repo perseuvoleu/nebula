@@ -227,8 +227,10 @@ async fn main_loop(
     app.branch_tx = Some(branch_tx);
     let mut next_metrics_poll = tokio::time::Instant::now();
     let mut next_heartbeat_poll = tokio::time::Instant::now();
-    let (hb_tx, mut hb_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Option<nebula_core::heartbeat::HeartbeatReport>>();
+    let (hb_tx, mut hb_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        u64,
+        Option<nebula_core::heartbeat::HeartbeatReport>,
+    )>();
     let mut next_splash_frame = tokio::time::Instant::now();
     let mut next_sweep_frame = tokio::time::Instant::now();
     let mut next_ago_refresh = tokio::time::Instant::now() + AGO_REFRESH;
@@ -333,15 +335,15 @@ async fn main_loop(
             // the unknown request, which must not cost the session feed.
             _ = tokio::time::sleep_until(next_heartbeat_poll) => {
                 let tx = hb_tx.clone();
+                let gen = app.begin_heartbeat_poll();
                 tokio::spawn(async move {
-                    let _ = tx.send(crate::heartbeat_status::footer_report().await);
+                    let _ = tx.send((gen, crate::heartbeat_status::footer_report().await));
                 });
                 next_heartbeat_poll = tokio::time::Instant::now() + HEARTBEAT_POLL;
             }
-            report = hb_rx.recv() => {
-                if let Some(report) = report {
-                    app.heartbeat = report;
-                    app.dirty = true;
+            reply = hb_rx.recv() => {
+                if let Some((gen, report)) = reply {
+                    app.finish_heartbeat_poll(gen, report);
                 }
             }
             // First-run splash: while it's on screen nothing else repaints
@@ -12444,60 +12446,180 @@ mod tests {
         );
     }
 
-    #[test]
-    fn footer_summarizes_open_heartbeat_queues() {
-        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
-        let now = crate::hosts::now_ms() as u64;
-        let row = |queue, state| Checkpoint {
-            queue,
-            state,
-            ..Checkpoint::default()
-        };
-        let report = |checkpoints| HeartbeatReport {
+    fn heartbeat_report(
+        last_pass_ms: u64,
+        rows: Vec<(
+            Option<nebula_core::heartbeat::Queue>,
+            nebula_core::heartbeat::CheckpointState,
+        )>,
+    ) -> nebula_core::heartbeat::HeartbeatReport {
+        nebula_core::heartbeat::HeartbeatReport {
             pass_count: 4,
-            last_pass_ms: Some(now - 3 * 60 * 1000),
-            checkpoints,
-            ..HeartbeatReport::default()
-        };
+            last_pass_ms: Some(last_pass_ms),
+            checkpoints: rows
+                .into_iter()
+                .map(|(queue, state)| nebula_core::heartbeat::Checkpoint {
+                    queue,
+                    state,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn footer_line(app: &mut App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        buffer_text(&terminal)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn app_with_metrics() -> App {
         let mut app = App::new();
         seed_tree(&mut app);
-        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
-        let mut footer = |app: &mut App| {
-            terminal.draw(|f| ui::draw(f, app)).unwrap();
-            buffer_text(&terminal)
-                .lines()
-                .last()
-                .unwrap_or_default()
-                .to_string()
-        };
+        app.last_metrics = Some(nebula_core::MetricsSnapshot {
+            daemon_pid: 1,
+            daemon_rss_bytes: 200 * 1024 * 1024,
+            system_total_bytes: 0,
+            sessions: vec![],
+        });
+        app
+    }
 
-        app.heartbeat = Some(report(vec![
-            row(Some(Queue::Open), CheckpointState::Busy),
-            row(Some(Queue::Open), CheckpointState::Idle),
-            row(Some(Queue::Blocked), CheckpointState::Blocked),
-            row(
-                None,
-                CheckpointState::Malformed {
-                    reason: "invalid queue".into(),
-                },
+    fn receive_heartbeat(app: &mut App, report: nebula_core::heartbeat::HeartbeatReport) {
+        let gen = app.begin_heartbeat_poll();
+        app.finish_heartbeat_poll(gen, Some(report));
+    }
+
+    #[test]
+    fn footer_counts_live_open_queues_and_the_ones_that_need_you() {
+        use nebula_core::heartbeat::{CheckpointState as S, Queue};
+        let now = crate::hosts::now_ms() as u64;
+        let mut app = app_with_metrics();
+        let metrics_only = footer_line(&mut app, 160);
+
+        receive_heartbeat(
+            &mut app,
+            heartbeat_report(
+                now - 3 * 60 * 1000,
+                vec![
+                    (Some(Queue::Open), S::Busy),
+                    (Some(Queue::Open), S::Idle),
+                    (Some(Queue::Open), S::NeedsFeedback),
+                    (Some(Queue::Open), S::Stale),
+                    (Some(Queue::Open), S::Abandoned),
+                    (
+                        Some(Queue::Open),
+                        S::Malformed {
+                            reason: "line 2 is Host:".into(),
+                        },
+                    ),
+                    (Some(Queue::Blocked), S::Blocked),
+                    (
+                        None,
+                        S::Malformed {
+                            reason: "invalid queue".into(),
+                        },
+                    ),
+                ],
             ),
-        ]));
-        let shown = footer(&mut app);
-        assert!(
-            shown.contains("hb 2 open · 1 waking · 1 malformed · pass 3m ago"),
-            "open queues summarized in the footer:\n{shown}"
         );
+        let shown = footer_line(&mut app, 160);
+        for label in ["hb 3 open", "1 need you", "2 malformed", "pass 3m ago"] {
+            assert!(shown.contains(label), "{label:?} in the footer:\n{shown}");
+        }
+        assert!(!shown.contains("waking"), "{shown}");
 
-        app.heartbeat = Some(report(vec![row(Some(Queue::Done), CheckpointState::Done)]));
-        let shown = footer(&mut app);
-        assert!(
-            !shown.contains("hb "),
-            "no open queue, no segment:\n{shown}"
+        for rows in [
+            vec![(Some(Queue::Done), S::Done)],
+            vec![
+                (Some(Queue::Open), S::Stale),
+                (Some(Queue::Open), S::Abandoned),
+            ],
+        ] {
+            receive_heartbeat(&mut app, heartbeat_report(now, rows));
+            assert_eq!(footer_line(&mut app, 160), metrics_only);
+        }
+    }
+
+    #[test]
+    fn footer_heartbeat_yields_to_the_usage_readout() {
+        use nebula_core::heartbeat::{CheckpointState as S, Queue};
+        let now = crate::hosts::now_ms() as u64;
+        let short = heartbeat_report(now - 3 * 60 * 1000, vec![(Some(Queue::Open), S::Busy)]);
+        let long = heartbeat_report(
+            now - 3 * 60 * 1000,
+            vec![
+                (Some(Queue::Open), S::Busy),
+                (Some(Queue::Open), S::NeedsFeedback),
+                (
+                    None,
+                    S::Malformed {
+                        reason: "invalid queue".into(),
+                    },
+                ),
+            ],
         );
+        let mut app = app_with_metrics();
+        let usage = footer_line(&mut app, 80)
+            .trim()
+            .rsplit("  ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(usage.contains("agents"), "{usage}");
+        for (width, report, heartbeat_fits) in [
+            (80, short.clone(), true),
+            (80, long.clone(), false),
+            (40, short, false),
+            (40, long, false),
+        ] {
+            receive_heartbeat(&mut app, report);
+            let shown = footer_line(&mut app, width);
+            assert!(shown.trim_end().ends_with(&usage), "{width} cols:\n{shown}");
+            assert!(
+                shown.contains("◇"),
+                "{width} cols keeps the workspace:\n{shown}"
+            );
+            assert_eq!(
+                shown.contains("hb "),
+                heartbeat_fits,
+                "{width} cols:\n{shown}"
+            );
+        }
+    }
 
-        app.heartbeat = None;
-        let shown = footer(&mut app);
-        assert!(!shown.contains("hb "), "no report, no segment:\n{shown}");
+    #[test]
+    fn a_stale_heartbeat_poll_cannot_overwrite_a_newer_one() {
+        use nebula_core::heartbeat::{CheckpointState as S, Queue};
+        let now = crate::hosts::now_ms() as u64;
+        let mut app = app_with_metrics();
+        let older = app.begin_heartbeat_poll();
+        let newer = app.begin_heartbeat_poll();
+        app.finish_heartbeat_poll(
+            newer,
+            Some(heartbeat_report(now, vec![(Some(Queue::Open), S::Busy)])),
+        );
+        app.finish_heartbeat_poll(older, None);
+        let shown = footer_line(&mut app, 160);
+        assert!(shown.contains("hb 1 open"), "{shown}");
+    }
+
+    #[test]
+    fn a_pass_stamped_in_the_future_reads_as_just_now() {
+        use nebula_core::heartbeat::{CheckpointState as S, Queue};
+        let now = crate::hosts::now_ms() as u64;
+        let mut app = app_with_metrics();
+        receive_heartbeat(
+            &mut app,
+            heartbeat_report(now + 60_000, vec![(Some(Queue::Open), S::Busy)]),
+        );
+        let shown = footer_line(&mut app, 160);
+        assert!(shown.contains("pass just now"), "{shown}");
     }
 
     #[test]

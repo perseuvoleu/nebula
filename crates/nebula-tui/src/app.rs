@@ -2964,9 +2964,11 @@ pub struct App {
     /// for the footer's memory/session readout. Refreshed on a slow poll;
     /// the metrics modal shares the same replies at a faster cadence.
     pub last_metrics: Option<nebula_core::MetricsSnapshot>,
-    /// Latest heartbeat report for the footer's queue summary; None while
-    /// the daemon has not answered or cannot (an older daemon).
-    pub heartbeat: Option<nebula_core::heartbeat::HeartbeatReport>,
+    /// The footer's heartbeat counts; None while the daemon has not
+    /// answered, cannot (an older daemon) or has no live open queue.
+    pub heartbeat: Option<crate::heartbeat_status::FooterHeartbeat>,
+    /// Bumped per heartbeat poll; only the latest poll's reply lands.
+    pub heartbeat_gen: u64,
     /// This TUI process's own RSS, sampled alongside each metrics request
     /// (the daemon can't see us).
     pub client_rss_bytes: u64,
@@ -3102,6 +3104,7 @@ impl App {
             pr_recheck: HashMap::new(),
             last_metrics: None,
             heartbeat: None,
+            heartbeat_gen: 0,
             client_rss_bytes: 0,
             splash_epoch: std::time::Instant::now(),
             splash_preview: false,
@@ -3202,6 +3205,25 @@ impl App {
     /// footer can key its hints off it.
     pub fn splash_showing(&self) -> bool {
         !self.collapsed && self.splash_preview
+    }
+
+    pub fn begin_heartbeat_poll(&mut self) -> u64 {
+        self.heartbeat_gen += 1;
+        self.heartbeat_gen
+    }
+
+    pub fn finish_heartbeat_poll(
+        &mut self,
+        gen: u64,
+        report: Option<nebula_core::heartbeat::HeartbeatReport>,
+    ) {
+        if gen != self.heartbeat_gen {
+            return;
+        }
+        self.heartbeat = report
+            .as_ref()
+            .and_then(crate::heartbeat_status::FooterHeartbeat::from_report);
+        self.dirty = true;
     }
 
     /// The animated splash is on screen and should be ticking: nothing in

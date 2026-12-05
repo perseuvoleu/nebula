@@ -4869,8 +4869,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // connection state only when something is wrong.
     let mut spans = vec![Span::raw(" ")];
     // The open workspace leads the bar — it scopes everything else shown.
+    let workspace = format!("◇ {}", truncate(app.tree.active_workspace_name(), 20));
+    let left_min = 1 + workspace.chars().count() as u16;
     spans.push(Span::styled(
-        format!("◇ {}", truncate(app.tree.active_workspace_name(), 20)),
+        workspace,
         Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
     ));
     spans.push(Span::styled("  ·  ", Style::default().fg(th.dim)));
@@ -4908,20 +4910,37 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // Right edge: live session/process counts and nebula's total memory
     // footprint, fed by the footer metrics poll. The hints clip before the
     // readout does.
-    let usage = [footer_heartbeat(app), footer_usage(app)]
-        .into_iter()
-        .flatten()
-        .reduce(|a, b| format!("{a}  ·  {b}"));
+    let usage = footer_usage(app);
     let right_w = usage
         .as_ref()
         .map(|s| s.chars().count() as u16 + 2)
         .unwrap_or(0)
         .min(area.width);
+    let heartbeat = footer_heartbeat(app)
+        .map(|s| match usage {
+            Some(_) => format!("  {s}  ·"),
+            None => format!("  {s}"),
+        })
+        .filter(|s| s.chars().count() as u16 + right_w + left_min <= area.width);
+    let heartbeat_w = heartbeat.as_ref().map_or(0, |s| s.chars().count() as u16);
     let left = Rect {
-        width: area.width.saturating_sub(right_w),
+        width: area.width.saturating_sub(right_w + heartbeat_w),
         ..area
     };
     f.render_widget(Paragraph::new(Line::from(spans)), left);
+    if let Some(heartbeat) = heartbeat {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                heartbeat,
+                Style::default().fg(th.dim),
+            ))),
+            Rect {
+                x: area.x + left.width,
+                width: heartbeat_w,
+                ..area
+            },
+        );
+    }
     if let Some(usage) = usage {
         let right = Rect {
             x: area.x + area.width.saturating_sub(right_w),
@@ -4936,45 +4955,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// The heartbeat's open queues, the ones it is about to wake (idle, dead or
-/// API error), malformed checkpoints and the age of its last pass. None
-/// without a report or without an open queue.
 fn footer_heartbeat(app: &App) -> Option<String> {
-    use nebula_core::heartbeat::{CheckpointState, Queue};
-    let report = app.heartbeat.as_ref()?;
-    let open: Vec<_> = report
-        .checkpoints
-        .iter()
-        .filter(|c| c.queue == Some(Queue::Open))
-        .collect();
-    if open.is_empty() {
-        return None;
+    let hb = app.heartbeat.as_ref()?;
+    let mut parts = vec![format!("hb {} open", hb.live_open)];
+    if hb.need_you > 0 {
+        parts.push(format!("{} need you", hb.need_you));
     }
-    let waking = open
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.state,
-                CheckpointState::Idle | CheckpointState::Dead | CheckpointState::ApiError
-            )
-        })
-        .count();
-    let malformed = report
-        .checkpoints
-        .iter()
-        .filter(|c| matches!(c.state, CheckpointState::Malformed { .. }))
-        .count();
-    let mut parts = vec![format!("hb {} open", open.len())];
-    if waking > 0 {
-        parts.push(format!("{waking} waking"));
+    if hb.malformed > 0 {
+        parts.push(format!("{} malformed", hb.malformed));
     }
-    if malformed > 0 {
-        parts.push(format!("{malformed} malformed"));
-    }
-    if let Some(at) = report.last_pass_ms {
+    if let Some(at) = hb.last_pass_ms {
         parts.push(format!(
             "pass {}",
-            crate::hosts::ago_label(crate::hosts::now_ms() - at as i64)
+            crate::hosts::ago_label((crate::hosts::now_ms() - at as i64).max(0))
         ));
     }
     Some(parts.join(" · "))
