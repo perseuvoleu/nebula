@@ -12594,6 +12594,31 @@ mod tests {
     }
 
     #[test]
+    fn footer_heartbeat_yields_to_a_wide_workspace_name() {
+        use nebula_core::heartbeat::{CheckpointState as S, Queue};
+        let now = crate::hosts::now_ms() as u64;
+        let name = "星雲工作区星雲工作区星雲";
+        let mut app = app_with_metrics();
+        app.tree.workspaces = vec![nebula_core::Workspace {
+            id: app.tree.active_workspace.clone(),
+            name: name.into(),
+        }];
+        receive_heartbeat(
+            &mut app,
+            heartbeat_report(now - 3 * 60 * 1000, vec![(Some(Queue::Open), S::Busy)]),
+        );
+        let shown = footer_line(&mut app, 80);
+        assert!(
+            shown.replace(' ', "").contains(name),
+            "80 cols keeps the whole workspace name:\n{shown}"
+        );
+        assert!(
+            shown.trim_end().ends_with("0 agents · 0 terms · 200 MB"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn a_stale_heartbeat_poll_cannot_overwrite_a_newer_one() {
         use nebula_core::heartbeat::{CheckpointState as S, Queue};
         let now = crate::hosts::now_ms() as u64;
