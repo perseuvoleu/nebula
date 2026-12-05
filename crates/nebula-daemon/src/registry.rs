@@ -215,13 +215,31 @@ pub(crate) enum Undelivered {
 }
 
 /// What a sender's predicate held on, read outside the delivery lock.
-#[derive(Clone, Copy, Debug)]
 pub(crate) struct Seen {
     /// Ring position before the predicate rendered the screen.
     pub end_seq: u64,
     pub status_changed_at: i64,
     /// The predicate read the screen, so any later output invalidates it.
     pub screen_bound: bool,
+    pub related: Related,
+}
+
+pub(crate) enum Related {
+    None,
+    Worker(AgentId, i64),
+    Children(crate::store::ChildRevisions),
+}
+
+impl Related {
+    fn unchanged(&self, store: &Store, lead: &AgentId) -> Result<bool> {
+        Ok(match self {
+            Self::None => true,
+            Self::Worker(id, changed) => store.get_agent(id)?.is_some_and(|a| {
+                !a.archived && a.status == AgentStatus::Running && a.status_changed_at == *changed
+            }),
+            Self::Children(observed) => store.child_revisions(lead)? == *observed,
+        })
+    }
 }
 
 pub(crate) enum Gate {
@@ -1022,9 +1040,9 @@ impl Daemon {
                     {
                         return Err(Undelivered::Attached);
                     }
-                    if !enter
-                        && (row.status_changed_at != seen.status_changed_at
-                            || (seen.screen_bound && pty.end_seq() != seen.end_seq))
+                    if row.status_changed_at != seen.status_changed_at
+                        || (!enter && seen.screen_bound && pty.end_seq() != seen.end_seq)
+                        || !seen.related.unchanged(&self.store, id).map_err(failed)?
                     {
                         return Err(Undelivered::Superseded);
                     }
@@ -6707,6 +6725,7 @@ mod tests {
                     end_seq: pty.end_seq(),
                     status_changed_at: changed,
                     screen_bound: true,
+                    related: Related::None,
                 };
                 pty.write_input(b"x").unwrap();
                 for _ in 0..100 {
@@ -6724,6 +6743,66 @@ mod tests {
         assert!(std::fs::read(tmp.path().join("received"))
             .unwrap_or_default()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_drops_a_continue_when_a_child_starts_after_its_predicate() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let child = AgentId("child".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                spawned_by: Some(id.clone()),
+                ..daemon.store.get_agent(&id).unwrap().unwrap()
+            })
+            .unwrap();
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "cat");
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                let gate = Predicate::Idle(changed).gate(&daemon, &id, &pty)?;
+                daemon.apply_hook_event(&child, HookEvent::UserPromptSubmit, None);
+                Ok(gate)
+            })
+            .await;
+        daemon.kill_session(&child_session);
+        daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_drops_a_budget_note_when_the_worker_finishes_after_its_predicate() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let worker = AgentId("worker".into());
+        let result = daemon
+            .submit_line_if(&id, &pty, "note", FeedbackPolicy::Skip, || {
+                let gate = Predicate::Budget(&worker).gate(&daemon, &id, &pty)?;
+                daemon
+                    .store
+                    .set_agent_status(&worker, AgentStatus::Finished)?;
+                Ok(gate)
+            })
+            .await;
+        daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
     }
 
     fn idle_report(id: &AgentId) -> nebula_core::heartbeat::HeartbeatReport {

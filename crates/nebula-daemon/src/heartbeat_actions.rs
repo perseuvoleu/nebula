@@ -1,5 +1,5 @@
 use crate::pty::PtySession;
-use crate::registry::{Daemon, Gate, Seen};
+use crate::registry::{Daemon, Gate, Related, Seen};
 use nebula_core::heartbeat::{
     ActionKind, ActionOutcome, Checkpoint, CheckpointState, HeartbeatAction, HeartbeatReport, Queue,
 };
@@ -441,44 +441,57 @@ pub(crate) struct Inputs {
     pub registry_failed: bool,
 }
 
-enum Predicate<'a> {
+pub(crate) enum Predicate<'a> {
     Idle(i64),
     ApiError,
     Budget(&'a AgentId),
 }
 
 impl Predicate<'_> {
-    fn gate(&self, daemon: &Daemon, id: &AgentId, pty: &PtySession) -> anyhow::Result<Gate> {
+    pub(crate) fn gate(
+        &self,
+        daemon: &Daemon,
+        id: &AgentId,
+        pty: &PtySession,
+    ) -> anyhow::Result<Gate> {
         let end_seq = pty.end_seq();
         let Some(agent) = daemon.store.get_agent(id)? else {
             return Ok(Gate::Closed);
         };
         let state = crate::heartbeat::current_state(daemon, &agent);
-        let holds = match self {
-            Self::Idle(changed) if agent.status_changed_at != *changed => false,
-            Self::Idle(_) => {
-                state == CheckpointState::Idle
-                    && crate::heartbeat::running_children(daemon, id)? == 0
+        let related = match self {
+            Self::Idle(changed)
+                if state == CheckpointState::Idle && agent.status_changed_at == *changed =>
+            {
+                let Some(children) = crate::heartbeat::settled_children(daemon, id)? else {
+                    return Ok(Gate::Closed);
+                };
+                Related::Children(children)
             }
-            Self::ApiError => state == CheckpointState::ApiError,
-            Self::Budget(worker) => {
-                matches!(
+            Self::ApiError if state == CheckpointState::ApiError => Related::None,
+            Self::Budget(worker)
+                if matches!(
                     state,
                     CheckpointState::Busy | CheckpointState::Idle | CheckpointState::ApiError
-                ) && daemon
+                ) =>
+            {
+                let Some(worker) = daemon
                     .store
                     .get_agent(worker)?
-                    .is_some_and(|a| !a.archived && a.status == AgentStatus::Running)
+                    .filter(|a| !a.archived && a.status == AgentStatus::Running)
+                else {
+                    return Ok(Gate::Closed);
+                };
+                Related::Worker(worker.id, worker.status_changed_at)
             }
+            _ => return Ok(Gate::Closed),
         };
-        Ok(match holds {
-            true => Gate::Held(Seen {
-                end_seq,
-                status_changed_at: agent.status_changed_at,
-                screen_bound: !matches!(self, Self::Budget(_)),
-            }),
-            false => Gate::Closed,
-        })
+        Ok(Gate::Held(Seen {
+            end_seq,
+            status_changed_at: agent.status_changed_at,
+            screen_bound: !matches!(self, Self::Budget(_)),
+            related,
+        }))
     }
 }
 

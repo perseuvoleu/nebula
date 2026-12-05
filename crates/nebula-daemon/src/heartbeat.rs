@@ -201,11 +201,22 @@ pub(crate) fn current_state(daemon: &Daemon, agent: &Agent) -> CheckpointState {
     )
 }
 
-pub(crate) fn running_children(daemon: &Daemon, id: &AgentId) -> anyhow::Result<usize> {
+pub(crate) fn settled_children(
+    daemon: &Daemon,
+    id: &AgentId,
+) -> anyhow::Result<Option<crate::store::ChildRevisions>> {
     let (_, _, agents, _) = daemon.store.load_tree()?;
-    Ok(children_running(id, &agents, &|id| {
-        daemon.session(&SessionRef::Agent(id.clone()))
-    }))
+    let mut revisions = crate::store::ChildRevisions::new();
+    for child in agents.iter().filter(|a| a.spawned_by.as_ref() == Some(id)) {
+        if current_state(daemon, child) == CheckpointState::Busy {
+            return Ok(None);
+        }
+        revisions.insert(
+            child.id.clone(),
+            (child.status_changed_at, child.status, child.archived),
+        );
+    }
+    Ok(Some(revisions))
 }
 
 struct Candidate<'a> {
