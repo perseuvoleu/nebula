@@ -7489,6 +7489,69 @@ async fn agent_new_writer_exits_2_naming_the_live_holder_unless_forced() {
     wait_for_exit(&mut daemon.0);
 }
 
+#[tokio::test]
+async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["branch", "feat"]);
+    let script = env.tmp.path().join("idle-agent");
+    write_executable(&script, "#!/bin/sh\nexec sleep 60\n");
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    add_project_get_main_worktree(&mut c, &repo).await;
+    let cli = |args: &[&str]| {
+        nebula_cmd()
+            .args(args)
+            .args(["--project", "repo"])
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap()
+    };
+    let holder = cli(&[
+        "agent",
+        "new",
+        "--worktree",
+        "main",
+        "--name",
+        "holder",
+        "--writer",
+    ]);
+    assert!(holder.status.success(), "{holder:?}");
+
+    for args in [
+        &["switch", "feat"][..],
+        &["switch", "feat", "--stop-busy"],
+        &["worktree", "checkout", "feat"],
+    ] {
+        let out = cli(args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("\"holder\" is the writer on main"),
+            "{args:?}: {out:?}"
+        );
+        assert_eq!(git(&["branch", "--show-current"]), "main", "{args:?}");
+    }
+
+    let archived = cli(&["agent", "archive", "holder"]);
+    assert!(archived.status.success(), "{archived:?}");
+    let switched = cli(&["switch", "feat", "--stop-busy"]);
+    assert!(switched.status.success(), "{switched:?}");
+    assert_eq!(git(&["branch", "--show-current"]), "feat");
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon.0);
+}
+
 /// A second `agent new --writer` waits for the holder's PTY to end, then
 /// spawns as the writer; the id it prints names the session wherever a
 /// session name does.
