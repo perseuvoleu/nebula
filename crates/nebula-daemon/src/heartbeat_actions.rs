@@ -197,8 +197,13 @@ impl Ledger {
             ),
             Plan::Restart => {
                 let attempts = self.restarts.entry(id.clone()).or_default();
-                *attempts = attempts.saturating_add(1);
-                (ActionKind::Restart, *attempts)
+                if !skipped {
+                    *attempts = attempts.saturating_add(1);
+                }
+                (
+                    ActionKind::Restart,
+                    attempts.saturating_add(u32::from(skipped)),
+                )
             }
             Plan::BudgetNote { worker_id, .. } => {
                 let budget = self
@@ -473,11 +478,6 @@ impl Predicate<'_> {
                 end_seq,
                 status_changed_at: agent.status_changed_at,
                 screen_bound: !matches!(self, Self::Budget(_)),
-                input_empty: pty
-                    .screen_updates()
-                    .changed()
-                    .and_then(crate::registry::composer)
-                    .is_some_and(|text| text.is_empty()),
             }),
             false => Gate::Closed,
         })
@@ -600,11 +600,9 @@ async fn send_to(
         {
             Ok(()) => ActionOutcome::Sent,
             Err(Undelivered::Superseded) => return None,
-            Err(e @ (Undelivered::Attached | Undelivered::AttachedBeforeEnter)) => {
-                ActionOutcome::Skipped {
-                    reason: e.to_string(),
-                }
-            }
+            Err(e @ Undelivered::Attached) => ActionOutcome::Skipped {
+                reason: e.to_string(),
+            },
             Err(e @ (Undelivered::Enter(_) | Undelivered::Unconfirmed)) => ActionOutcome::Partial {
                 reason: e.to_string(),
             },
@@ -665,12 +663,12 @@ async fn restart_then_continue(
         )
         .await?
         {
-            ActionOutcome::Sent => ActionOutcome::Sent,
-            ActionOutcome::Partial { reason }
-            | ActionOutcome::Failed { reason }
-            | ActionOutcome::Skipped { reason } => ActionOutcome::Partial {
-                reason: format!("restarted; {reason}"),
-            },
+            outcome @ (ActionOutcome::Sent | ActionOutcome::Skipped { .. }) => outcome,
+            ActionOutcome::Partial { reason } | ActionOutcome::Failed { reason } => {
+                ActionOutcome::Partial {
+                    reason: format!("restarted; {reason}"),
+                }
+            }
         },
     )
 }

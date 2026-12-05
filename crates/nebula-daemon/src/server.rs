@@ -307,11 +307,8 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     reply(&out_tx, req_id, result.map(|_| None)).await;
                 }
                 ClientRequest::Input { session, data } => {
-                    if let Some(s) = daemon.session(&session) {
-                        match s.write_input(&data) {
-                            Ok(()) => note_submitted(&session, &data),
-                            Err(e) => tracing::warn!(error = %e, "pty write failed"),
-                        }
+                    if let Err(e) = daemon.client_input(&session, &data) {
+                        tracing::warn!(error = %e, "pty write failed");
                     }
                 }
                 ClientRequest::Resize {
@@ -951,7 +948,7 @@ pub(crate) fn write_acknowledged(
 /// message. Only a frame that is exactly Enter counts — legacy `\r` or the
 /// kitty `CSI 13 u` — so a pasted newline (still draft text) and the text
 /// frame of `agent send` (its Enter follows as its own frame) do not.
-fn note_submitted(session: &SessionRef, data: &[u8]) {
+pub(crate) fn note_submitted(session: &SessionRef, data: &[u8]) {
     use std::io::Write;
     let SessionRef::Agent(id) = session else {
         return;

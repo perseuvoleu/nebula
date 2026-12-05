@@ -64,6 +64,7 @@ enum ReaderMsg {
 pub struct PtySession {
     pub sref: SessionRef,
     pub(crate) submission: tokio::sync::Mutex<()>,
+    pub(crate) last_client_input_at: std::sync::atomic::AtomicI64,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -171,6 +172,7 @@ impl PtySession {
             last_size: Mutex::new((spec.cols, spec.rows)),
             kitty: Mutex::new(kitty::KittyScanner::new()),
             progress: Mutex::new(ProgressScanner::new()),
+            last_client_input_at: i64::MIN.into(),
             killed: std::sync::atomic::AtomicBool::new(false),
         });
 
