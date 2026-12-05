@@ -6411,6 +6411,57 @@ mod tests {
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
+    #[test]
+    fn heartbeat_contract_names_its_running_namesake_and_reports_an_ambiguous_one() {
+        use crate::heartbeat_actions::workers;
+        use nebula_core::heartbeat::{Checkpoint, HeartbeatReport, Queue};
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon();
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        for id in ["a-finished", "b-running"] {
+            seed_agent(&daemon, id, "w", None);
+            daemon
+                .store
+                .rename_agent(&AgentId(id.into()), "worker")
+                .unwrap();
+        }
+        let earlier = AgentId("a-finished".into());
+        daemon
+            .store
+            .set_agent_status(&earlier, AgentStatus::Finished)
+            .unwrap();
+        std::fs::create_dir_all(tmp.path().join("prompts")).unwrap();
+        std::fs::write(
+            tmp.path().join("prompts/01-contract.md"),
+            "Session: worker\nBudget: 5\n",
+        )
+        .unwrap();
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            path: tmp.path().join("orchestration.md").display().to_string(),
+            project_id: ProjectId("p".into()),
+            session_id: Some(AgentId("lead".into())),
+            queue: Some(Queue::Open),
+            ..Checkpoint::default()
+        });
+        let path = report.checkpoints[0].path.clone();
+        let named = |report: &mut HeartbeatReport| -> Vec<String> {
+            workers(&daemon, report)[&path]
+                .iter()
+                .map(|w| w.id.to_string())
+                .collect()
+        };
+        assert_eq!(named(&mut report), ["b-running"]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        daemon
+            .store
+            .set_agent_status(&earlier, AgentStatus::Running)
+            .unwrap();
+        assert!(named(&mut report).is_empty());
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    }
+
     #[tokio::test]
     async fn heartbeat_screen_poll_only_returns_new_output() {
         let (_tmp, daemon, id, pty) = heartbeat_session("cat");
@@ -6495,7 +6546,7 @@ mod tests {
             .unwrap();
         }
         let inputs = Inputs {
-            workers: workers(&daemon, &report),
+            workers: workers(&daemon, &mut report),
             ..Inputs::default()
         };
         let mut ledger = Ledger::default();

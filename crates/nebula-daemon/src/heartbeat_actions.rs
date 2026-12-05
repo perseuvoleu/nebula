@@ -283,9 +283,14 @@ fn millis() -> u64 {
         .as_millis() as u64
 }
 
-/// Contract workers keyed by the canonical checkpoint path.
-pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<String, Vec<Worker>> {
+/// Contract workers keyed by the canonical checkpoint path; an ambiguous
+/// contract session is reported in the pass errors and names no worker.
+pub(crate) fn workers(
+    daemon: &Daemon,
+    report: &mut HeartbeatReport,
+) -> HashMap<String, Vec<Worker>> {
     let mut out = HashMap::new();
+    let mut errors = Vec::new();
     let Ok((_, trees, agents, _)) = daemon.store.load_tree() else {
         return out;
     };
@@ -312,13 +317,33 @@ pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<Stri
             .into_iter()
             .filter_map(|contract| {
                 let (name, minutes) = read_contract(&contract)?;
-                let agent = agents.iter().find(|a| {
-                    (a.name == name || a.id.as_str() == name)
-                        && !a.archived
-                        && trees
-                            .iter()
-                            .any(|t| t.id == a.worktree_id && t.project_id == row.project_id)
-                })?;
+                let candidates: Vec<_> = agents
+                    .iter()
+                    .filter(|a| {
+                        (a.name == name || a.id.as_str() == name)
+                            && !a.archived
+                            && trees
+                                .iter()
+                                .any(|t| t.id == a.worktree_id && t.project_id == row.project_id)
+                    })
+                    .collect();
+                let running: Vec<_> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|a| a.status == AgentStatus::Running)
+                    .collect();
+                let agent = match (running.as_slice(), candidates.as_slice()) {
+                    ([agent], _) | ([], [agent]) => *agent,
+                    (_, []) => return None,
+                    _ => {
+                        errors.push(crate::heartbeat::bounded(format!(
+                            "{}: Session {name} matches {} unarchived sessions",
+                            contract.display(),
+                            candidates.len()
+                        )));
+                        return None;
+                    }
+                };
                 let ticket = contract
                     .file_name()?
                     .to_str()?
@@ -335,6 +360,7 @@ pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<Stri
             .collect();
         out.insert(row.path.clone(), list);
     }
+    report.errors.extend(errors);
     out
 }
 

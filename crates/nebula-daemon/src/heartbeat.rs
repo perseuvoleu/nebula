@@ -57,8 +57,8 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
             let started = Instant::now();
             let d = daemon.clone();
             let pass = tokio::task::spawn_blocking(move || {
-                let (report, mut inputs) = observe(&d, reason);
-                inputs.workers = crate::heartbeat_actions::workers(&d, &report);
+                let (mut report, mut inputs) = observe(&d, reason);
+                inputs.workers = crate::heartbeat_actions::workers(&d, &mut report);
                 (report, inputs)
             });
             match pass.await {
@@ -95,7 +95,7 @@ fn millis(time: SystemTime) -> u64 {
         .as_millis() as u64
 }
 
-fn bounded(mut text: String) -> String {
+pub(crate) fn bounded(mut text: String) -> String {
     if let Some((end, _)) = text.char_indices().nth(MAX_DIAGNOSTIC_CHARS) {
         text.truncate(end);
         text.push('…');
