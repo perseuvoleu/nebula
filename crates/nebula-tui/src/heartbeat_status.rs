@@ -1,7 +1,9 @@
 use crate::ipc::{handshake, try_connect, IncompatibleProtocol};
 use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
-use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport, NetworkState, Queue};
+use nebula_core::heartbeat::{
+    ActionOutcome, CheckpointState, HeartbeatReport, NetworkState, Queue,
+};
 use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
