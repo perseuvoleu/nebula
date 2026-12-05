@@ -59,11 +59,7 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
         loop {
             let started = Instant::now();
             let d = daemon.clone();
-            let pass = tokio::task::spawn_blocking(move || {
-                let (mut report, mut inputs) = observe(&d, reason);
-                inputs.workers = crate::heartbeat_actions::workers(&d, &mut report);
-                (report, inputs)
-            });
+            let pass = tokio::task::spawn_blocking(move || observe(&d, reason));
             match pass.await {
                 Ok((mut report, workers)) => {
                     let act = crate::heartbeat_actions::act(
@@ -184,6 +180,7 @@ fn observe(
                     Err(e) => push_error(&mut report.errors, &path, e),
                 }
             }
+            inputs.workers = crate::heartbeat_actions::workers(&trees, &agents, &mut report);
         }
         Err(e) => {
             inputs.registry_failed = true;

@@ -298,14 +298,12 @@ fn millis() -> u64 {
 /// Contract workers keyed by the canonical checkpoint path; an ambiguous
 /// contract session is reported in the pass errors and names no worker.
 pub(crate) fn workers(
-    daemon: &Daemon,
+    trees: &[nebula_core::Worktree],
+    agents: &[nebula_core::Agent],
     report: &mut HeartbeatReport,
 ) -> HashMap<String, Vec<Worker>> {
     let mut out = HashMap::new();
     let mut errors = Vec::new();
-    let Ok((_, trees, agents, _)) = daemon.store.load_tree() else {
-        return out;
-    };
     for row in &report.checkpoints {
         if row.session_id.is_none() || row.queue != Some(Queue::Open) {
             continue;

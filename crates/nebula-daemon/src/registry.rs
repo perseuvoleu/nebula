@@ -6558,7 +6558,14 @@ mod tests {
         use crate::heartbeat_actions::workers;
         use nebula_core::heartbeat::{Checkpoint, HeartbeatReport, Queue};
         let tmp = tempfile::tempdir().unwrap();
-        let daemon = test_daemon();
+        let db = tmp.path().join("registry.db");
+        let daemon = Daemon::new(
+            Arc::new(Store::open(&db).unwrap()),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+        );
         seed_projects(&daemon, &["p"]);
         seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
         for id in ["a-finished", "b-running"] {
@@ -6588,19 +6595,28 @@ mod tests {
             ..Checkpoint::default()
         });
         let path = report.checkpoints[0].path.clone();
-        let named = |report: &mut HeartbeatReport| -> Vec<String> {
-            workers(&daemon, report)[&path]
-                .iter()
-                .map(|w| w.id.to_string())
-                .collect()
-        };
-        assert_eq!(named(&mut report), ["b-running"]);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let observed = daemon.store.load_tree().unwrap();
         daemon
             .store
             .set_agent_status(&earlier, AgentStatus::Running)
             .unwrap();
-        assert!(named(&mut report).is_empty());
+        let ambiguous = daemon.store.load_tree().unwrap();
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute("ALTER TABLE projects RENAME TO unavailable", [])
+            .unwrap();
+        let named =
+            |report: &mut HeartbeatReport, snapshot: &crate::store::TreeRows| -> Vec<String> {
+                workers(&snapshot.1, &snapshot.2, report)
+                    .get(&path)
+                    .into_iter()
+                    .flatten()
+                    .map(|w| w.id.to_string())
+                    .collect()
+            };
+        assert_eq!(named(&mut report, &observed), ["b-running"]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(named(&mut report, &ambiguous).is_empty());
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
     }
 
@@ -6940,8 +6956,9 @@ os.write(1,s)'; exec cat > received"#,
             )
             .unwrap();
         }
+        let (_, trees, agents, _) = daemon.store.load_tree().unwrap();
         let inputs = Inputs {
-            workers: workers(&daemon, &mut report),
+            workers: workers(&trees, &agents, &mut report),
             ..Inputs::default()
         };
         let mut ledger = Ledger::default();
