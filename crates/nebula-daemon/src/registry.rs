@@ -64,7 +64,7 @@ fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
         first -= 1;
     }
     let input = screen.contents_between(first, 0, row, screen.size().1);
-    input.trim_end().ends_with(line.trim_end())
+    input.contains(line)
 }
 
 fn line_character(c: &char) -> bool {

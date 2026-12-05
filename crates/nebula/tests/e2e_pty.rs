@@ -8974,6 +8974,8 @@ while True:
     byte = os.read(0, 1)
     if byte == b"\r":
         enters += 1
+        if enters == 1:
+            os.write(1, b" [draft]")
         if enters == 2:
             with log.open("a") as out:
                 out.write(line.decode() + "\n")
