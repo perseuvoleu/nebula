@@ -451,6 +451,7 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE dispatches ADD COLUMN project TEXT;
     ",
+    "ALTER TABLE agents ADD COLUMN client_request_id TEXT;",
 ];
 
 /// A project's twin on a host, as the hook pointer needs it: the host, the
@@ -1651,6 +1652,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn migrate_v31_preserves_agents_without_a_client_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TABLE migration_env (host TEXT, user TEXT);
+                 INSERT INTO migration_env VALUES ('local', 'user');",
+            )
+            .unwrap();
+            for migration in MIGRATIONS.iter().take(31) {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 31;
+                 INSERT INTO projects (id, workspace_id, name, repo_path, created_at) VALUES ('p', 'default', 'project', '/repo', 0);
+                 INSERT INTO worktrees (id, project_id, path, branch, created_at) VALUES ('w', 'p', '/repo', 'main', 0);
+                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a', 'w', 'legacy', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let row: (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, client_request_id FROM agents WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("legacy".into(), None));
+    }
+
     fn columns(conn: &Connection, table: &str) -> Vec<String> {
         conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
             .unwrap()
@@ -1698,7 +1733,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         let expected: &[(&str, &[&str])] = &[
             (
                 "agents",
