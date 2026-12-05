@@ -67,6 +67,19 @@ fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
     input.contains(line)
 }
 
+fn prompt_text(row: &str) -> Option<&str> {
+    row.trim_start()
+        .strip_prefix(['❯', '›', '>'])
+        .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// The text after the prompt glyph when the cursor row is a composer.
+pub(crate) fn composer(screen: &vt100::Screen) -> Option<String> {
+    let (row, _) = screen.cursor_position();
+    let text = screen.rows(0, screen.size().1).nth(usize::from(row))?;
+    prompt_text(&text).map(|rest| rest.trim().to_owned())
+}
+
 fn line_character(c: &char) -> bool {
     !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
 }
@@ -6460,6 +6473,60 @@ mod tests {
             .unwrap();
         assert!(named(&mut report).is_empty());
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_restart_waits_for_the_live_composer_not_a_transcript_prompt() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{
+            ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("resume");
+        std::fs::write(
+            &script,
+            "printf '> earlier prompt\\r\\nresuming\\r\\n'; exec cat > typed",
+        )
+        .unwrap();
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some(format!("sh {}", script.display())),
+            ..DaemonOverrides::default()
+        });
+        let (_repo_dir, repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id.clone()),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Dead,
+            ..Checkpoint::default()
+        });
+        let policy = Policy {
+            restart_wait: Duration::from_secs(1),
+            revive_grace: Duration::ZERO,
+            ..Policy::from_env()
+        };
+        act(
+            &daemon,
+            &mut Ledger::default(),
+            &policy,
+            &mut report,
+            &Default::default(),
+        )
+        .await;
+        daemon.kill_session(&SessionRef::Agent(id));
+        assert!(std::fs::read(repo.join("typed"))
+            .unwrap_or_default()
+            .is_empty());
+        assert!(matches!(
+            report.checkpoints[0].last_action.as_ref().unwrap().outcome,
+            ActionOutcome::Partial { .. }
+        ));
     }
 
     #[tokio::test]

@@ -662,13 +662,10 @@ async fn ready_revision(
             if agent.status == AgentStatus::Finished && agent.status_changed_at > started as i64 {
                 return Some(agent.status_changed_at);
             }
-            if screens.changed().is_some_and(|screen| {
-                screen.rows(0, screen.size().1).any(|row| {
-                    row.trim_start()
-                        .strip_prefix(['❯', '›', '>'])
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-                })
-            }) {
+            if screens
+                .changed()
+                .is_some_and(|screen| crate::registry::composer(screen).is_some())
+            {
                 return Some(agent.status_changed_at);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

@@ -8863,7 +8863,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     std::fs::write(
         &agent,
         format!(
-            "#!/bin/sh\n[ -e {mark} ] || {{ printf '\\033]9;4;3;\\007'; sleep 1; touch {mark}; exit 0; }}\nexec {dir}/tests/replay/agent {fixture}\n",
+            "#!/bin/sh\n[ -e {mark} ] || {{ printf '\\033]9;4;3;\\007'; sleep 1; touch {mark}; exit 1; }}\nexec {dir}/tests/replay/agent {fixture}\n",
             mark = first_run.display(),
             dir = env!("CARGO_MANIFEST_DIR"),
             fixture = fixture.display(),
