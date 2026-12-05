@@ -22,6 +22,7 @@ pub mod relay;
 pub mod server;
 pub mod status;
 pub mod store;
+mod wake;
 
 use anyhow::{bail, Context, Result};
 use nebula_core::paths;
