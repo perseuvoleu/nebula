@@ -3353,6 +3353,8 @@ impl Daemon {
     /// degrades to a dead session the next attach/prewarm revives via
     /// `ensure_session`.
     pub fn move_agent(self: &Arc<Self>, id: &AgentId, worktree_id: &WorktreeId) -> Result<()> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         let _execution = self
             .checkout_locks
             .try_session(worktree_id, "retry session action")?;
@@ -5355,6 +5357,50 @@ mod tests {
             .move_agent(&AgentId("a1".into()), &WorktreeId("feat".into()))
             .unwrap();
         assert!(rx.try_recv().is_err(), "no broadcast for a no-op move");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_waits_for_the_agent_lifecycle_before_stopping_its_session() {
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        seed_projects(&daemon, &["p"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let feat = tmp.path().join("feat");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "root"]);
+        git_in(&repo, &["commit", "--allow-empty", "-m", "init"]);
+        git_in(
+            &repo,
+            &["worktree", "add", "-b", "feat", feat.to_str().unwrap()],
+        );
+        seed_worktree(&daemon, "p", "root", repo.to_str().unwrap(), true);
+        seed_worktree(&daemon, "p", "feat", feat.to_str().unwrap(), false);
+        let id = AgentId("a1".into());
+        seed_agent(&daemon, id.as_str(), "root", None);
+        let sref = SessionRef::Agent(id.clone());
+        spawn_live(&daemon, sref.clone(), &repo, "exec sleep 60");
+        let original = daemon.session(&sref).unwrap();
+        let (mover, stopped_while_held) = {
+            let lock = daemon.lifecycle_lock(&id);
+            let _held = lock.lock().unwrap();
+            let (daemon, id) = (daemon.clone(), id.clone());
+            let mover = tokio::task::spawn_blocking(move || {
+                daemon.move_agent(&id, &WorktreeId("feat".into()))
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            (mover, original.was_killed())
+        };
+        mover.await.unwrap().unwrap();
+        original.kill();
+        daemon.kill_session(&sref);
+        assert!(
+            !stopped_while_held,
+            "move stopped the session while another lifecycle change held it"
+        );
+        assert_eq!(agent_worktree(&daemon, "a1"), "feat");
     }
 
     fn seed_pending_agent(daemon: &Daemon, id: &str, worktree: &str) {
