@@ -5,6 +5,8 @@ use nebula_core::heartbeat::{
 };
 use nebula_core::{AgentId, AgentStatus, SessionRef};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,24 +24,31 @@ pub(crate) struct Policy {
 
 impl Policy {
     pub fn from_env() -> Self {
-        let secs = |name: &str, default: u64| {
+        let milliseconds = |value: &str| {
+            let ms = value
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(1000));
+            if ms.is_none() {
+                tracing::warn!(value, "invalid heartbeat duration in seconds");
+            }
+            ms
+        };
+        let duration = |name, default| {
             std::env::var(name)
                 .ok()
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| milliseconds(&v))
                 .unwrap_or(default)
         };
         let api_backoff_ms = std::env::var("NEBULA_HEARTBEAT_API_BACKOFF_SECONDS")
             .ok()
-            .and_then(|v| {
-                v.split(',')
-                    .map(|s| s.trim().parse::<u64>().ok().map(|s| s * 1000))
-                    .collect::<Option<Vec<_>>>()
-            })
+            .and_then(|v| v.split(',').map(milliseconds).collect::<Option<Vec<_>>>())
             .unwrap_or_else(|| vec![120_000, 300_000, 900_000, 1_800_000]);
         Self {
-            idle_ms: secs("NEBULA_HEARTBEAT_IDLE_SECONDS", 1200) * 1000,
+            idle_ms: duration("NEBULA_HEARTBEAT_IDLE_SECONDS", 1_200_000),
             api_backoff_ms,
-            restart_wait: Duration::from_secs(secs("NEBULA_HEARTBEAT_RESTART_WAIT", 20)),
+            restart_wait: Duration::from_millis(duration("NEBULA_HEARTBEAT_RESTART_WAIT", 20_000)),
         }
     }
 }
@@ -195,7 +204,7 @@ pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<Agen
         let list: Vec<Worker> = contracts
             .into_iter()
             .filter_map(|contract| {
-                let (name, minutes) = parse_contract(&std::fs::read_to_string(&contract).ok()?)?;
+                let (name, minutes) = read_contract(&contract)?;
                 let running = agents.iter().any(|a| {
                     (a.name == name || a.id.as_str() == name)
                         && !a.archived
@@ -223,6 +232,32 @@ pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<Agen
     out
 }
 
+fn read_contract(path: &Path) -> Option<(String, u64)> {
+    const LIMIT: u64 = 64 * 1024;
+    let read = || -> std::io::Result<String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > LIMIT {
+            return Err(std::io::Error::other(
+                "expected regular contract of at most 64 KiB",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(std::io::Error::other("contract exceeds 64 KiB"));
+        }
+        String::from_utf8(bytes).map_err(std::io::Error::other)
+    };
+    let text = read()
+        .inspect_err(|e| tracing::warn!(path = %path.display(), error = %e, "ignoring contract"))
+        .ok()?;
+    parse_contract(&text)
+}
+
 /// The worker's `Session:` and the minutes of `Budget:`: `worker N`, else its first number.
 fn parse_contract(text: &str) -> Option<(String, u64)> {
     let field = |key: &str| {
@@ -232,22 +267,21 @@ fn parse_contract(text: &str) -> Option<(String, u64)> {
     };
     let name = field("Session:").filter(|s| !s.is_empty())?;
     let budget = field("Budget:")?;
-    let number = |s: &str| {
-        let digits: String = s
-            .trim_start_matches(|c: char| !c.is_ascii_digit())
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        digits.parse().ok()
-    };
-    let minutes = budget
+    let source = budget
         .split_once("worker ")
-        .and_then(|(_, rest)| {
-            rest.starts_with(|c: char| c.is_ascii_digit())
-                .then(|| number(rest))
-        })
-        .flatten()
-        .or_else(|| number(budget))?;
+        .map(|(_, rest)| rest)
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(budget);
+    let digits = source.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let digits = digits.split(|c: char| !c.is_ascii_digit()).next()?;
+    let minutes = digits
+        .parse::<u64>()
+        .ok()
+        .filter(|v| v.checked_mul(60_000).is_some());
+    if minutes.is_none() {
+        tracing::warn!(name, "invalid or oversized worker budget");
+    }
+    let minutes = minutes?;
     Some((name.to_string(), minutes))
 }
 
@@ -618,6 +652,26 @@ mod tests {
             .budget_noted
             .insert((worker(true).contract, "w7".into()));
         assert_eq!(at(&mut ledger, worker(true), 90 * MIN), None);
+    }
+
+    #[test]
+    fn oversized_contracts_are_ignored_even_with_a_valid_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let contract = tmp.path().join("01-contract.md");
+        std::fs::write(
+            &contract,
+            format!("Session: worker\nBudget: 1\n{}", "x".repeat(65_536)),
+        )
+        .unwrap();
+        assert_eq!(read_contract(&contract), None);
+    }
+
+    #[test]
+    fn unrepresentable_budget_is_ignored() {
+        assert_eq!(
+            parse_contract("Session: w\nBudget: worker 18446744073709551615"),
+            None
+        );
     }
 
     #[test]
