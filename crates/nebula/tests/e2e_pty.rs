@@ -8775,6 +8775,7 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
         .contains("Host:"));
     assert_eq!(row("closed")["state"], "done");
     assert_eq!(report["last_trigger"], "interval");
+    assert_eq!(report["acting"], true, "{report}");
 
     write_frame(&mut conn, &ClientRequest::Shutdown)
         .await

@@ -29,6 +29,8 @@ pub struct HeartbeatReport {
     pub network_wait_ms: Option<u64>,
     /// Latest interventions for live workers outside the checkpoint list.
     pub worker_actions: Vec<WorkerAction>,
+    /// The daemon acts on open queues; a ticket-09 daemon's frame decodes as false.
+    pub acting: bool,
 }
 
 /// A local worker's most recent heartbeat intervention.

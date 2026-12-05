@@ -24,7 +24,10 @@ pub struct Heartbeat {
 impl Default for Heartbeat {
     fn default() -> Self {
         Self {
-            latest: RwLock::default(),
+            latest: RwLock::new(HeartbeatReport {
+                acting: true,
+                ..HeartbeatReport::default()
+            }),
             trigger: watch::channel(TriggerReason::Trigger).0,
         }
     }
