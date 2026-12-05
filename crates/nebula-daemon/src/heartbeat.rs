@@ -1,4 +1,5 @@
-use nebula_core::heartbeat::{HeartbeatReport, Queue};
+use nebula_core::heartbeat::{CheckpointState, HeartbeatReport, Queue};
+use nebula_core::AgentStatus;
 use std::io::{self, BufRead};
 use std::path::Path;
 use std::sync::RwLock;
@@ -85,9 +86,127 @@ fn read_header(path: &Path) -> io::Result<Option<Header>> {
     Ok(Some(h))
 }
 
+fn classify(
+    archived: bool,
+    stale: bool,
+    status: AgentStatus,
+    screen: Option<&str>,
+) -> CheckpointState {
+    use CheckpointState as S;
+    if archived {
+        return S::Abandoned;
+    }
+    if stale {
+        return S::Stale;
+    }
+    let Some(screen) = screen else { return S::Dead };
+    match status {
+        AgentStatus::NeedsFeedback => return S::NeedsFeedback,
+        AgentStatus::Running => return S::Busy,
+        _ => {}
+    }
+    for line in screen
+        .lines()
+        .rev()
+        .take(40)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(15)
+    {
+        let prompt = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+        if line.contains("esc to interrupt")
+            || ["Working", "Thinking", "Steering"].iter().any(|word| {
+                prompt
+                    .strip_prefix(word)
+                    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+            })
+        {
+            return S::Busy;
+        }
+        let error = line.trim_start_matches(|c: char| c.is_whitespace() || "⎿●⏺".contains(c));
+        if error.starts_with("API Error")
+            || error.to_ascii_lowercase().starts_with("connection error")
+        {
+            return S::ApiError;
+        }
+        if error
+            .split_once("Error")
+            .is_some_and(|(lead, _)| lead.chars().all(|c| c.is_ascii_alphabetic() || c == ' '))
+        {
+            return S::Idle;
+        }
+    }
+    S::Idle
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_queue_state_uses_liveness_and_current_prompt() {
+        use AgentStatus::{Finished, NeedsFeedback, Running};
+        use CheckpointState as S;
+        let old_error = format!("API Error: old\n{}> ", "output\n".repeat(15));
+        for (archived, stale, status, screen, expected) in [
+            (true, true, Finished, None, S::Abandoned),
+            (false, true, Finished, None, S::Stale),
+            (false, false, Running, None, S::Dead),
+            (
+                false,
+                false,
+                NeedsFeedback,
+                Some("Working"),
+                S::NeedsFeedback,
+            ),
+            (false, false, Running, Some("> "), S::Busy),
+            (
+                false,
+                false,
+                Finished,
+                Some("API Error: old\nWorking (12s)"),
+                S::Busy,
+            ),
+            (false, false, Finished, Some("● Thinking…"), S::Busy),
+            (false, false, Finished, Some("Steering"), S::Busy),
+            (false, false, Finished, Some("esc to interrupt"), S::Busy),
+            (
+                false,
+                false,
+                Finished,
+                Some(" ⎿ API Error: overloaded\n> "),
+                S::ApiError,
+            ),
+            (
+                false,
+                false,
+                Finished,
+                Some("Connection error: timed out"),
+                S::ApiError,
+            ),
+            (false, false, Finished, Some(&old_error), S::Idle),
+            (
+                false,
+                false,
+                Finished,
+                Some("API Error: old\nError: build failed"),
+                S::Idle,
+            ),
+            (
+                false,
+                false,
+                Finished,
+                Some("The API Error banner was fixed"),
+                S::Idle,
+            ),
+        ] {
+            assert_eq!(
+                classify(archived, stale, status, screen),
+                expected,
+                "{status:?} {screen:?}"
+            );
+        }
+    }
 
     #[test]
     fn checkpoint_headers_use_the_first_two_lines() {
