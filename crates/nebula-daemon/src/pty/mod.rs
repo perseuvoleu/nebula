@@ -63,6 +63,7 @@ enum ReaderMsg {
 
 pub struct PtySession {
     pub sref: SessionRef,
+    pub(crate) submission: tokio::sync::Mutex<()>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -131,6 +132,7 @@ impl PtySession {
         let (events, _) = broadcast::channel(256);
         let session = Arc::new(Self {
             sref,
+            submission: tokio::sync::Mutex::new(()),
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),

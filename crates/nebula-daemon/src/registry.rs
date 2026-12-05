@@ -861,6 +861,7 @@ impl Daemon {
                 "line contains a control character"
             )));
         }
+        let _submission = pty.submission.lock().await;
         self.write_guarded(id, pty, line.as_bytes(), feedback)
             .await
             .map_err(Undelivered::Text)?;
@@ -6050,6 +6051,33 @@ mod tests {
         .await
         .unwrap();
         daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_and_wake_submit_two_intact_lines() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let (wake, kick) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            daemon.submit_line(&id, &pty, "kick", FeedbackPolicy::Skip),
+        );
+        wake.unwrap();
+        kick.unwrap();
+        let log = tmp.path().join("received");
+        let lines = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if text.lines().count() == 2 {
+                    break text;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        daemon.kill_session(&pty.sref);
+        let mut lines: Vec<_> = lines.lines().collect();
+        lines.sort();
+        assert_eq!(lines, ["kick", "wake"]);
     }
 
     async fn process_exits(pid: u32) -> bool {
