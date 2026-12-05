@@ -20,6 +20,8 @@ pub(crate) struct Policy {
     /// Gap before each API-error nudge, from the episode start or the previous nudge.
     pub api_backoff_ms: Vec<u64>,
     pub restart_wait: Duration,
+    /// How long a dead session's status must have been still before a restart.
+    pub revive_grace: Duration,
 }
 
 impl Policy {
@@ -49,6 +51,10 @@ impl Policy {
             idle_ms: duration("NEBULA_HEARTBEAT_IDLE_SECONDS", 1_200_000),
             api_backoff_ms,
             restart_wait: Duration::from_millis(duration("NEBULA_HEARTBEAT_RESTART_WAIT", 20_000)),
+            revive_grace: Duration::from_millis(duration(
+                "NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS",
+                30_000,
+            )),
         }
     }
 }
@@ -465,7 +471,7 @@ pub(crate) async fn act(
                 .await
             }
             Plan::Restart => {
-                restart_then_continue(daemon, &id, &row.path, policy.restart_wait, &mut at_ms).await
+                restart_then_continue(daemon, &id, &row.path, policy, &mut at_ms).await
             }
             Plan::ApiNudge { .. } => api_nudge(daemon, &id).await,
             Plan::BudgetNote {
@@ -571,10 +577,10 @@ async fn restart_then_continue(
     daemon: &Arc<Daemon>,
     id: &AgentId,
     path: &str,
-    bound: Duration,
+    policy: &Policy,
     at_ms: &mut u64,
 ) -> Option<ActionOutcome> {
-    let pty = match daemon.revive_agent(id) {
+    let pty = match daemon.revive_agent(id, policy.revive_grace) {
         Ok(Some(pty)) => pty,
         Ok(None) => return None,
         Err(e) => {
@@ -583,7 +589,7 @@ async fn restart_then_continue(
             })
         }
     };
-    let Some(revision) = ready_revision(daemon, id, &pty, *at_ms, bound).await else {
+    let Some(revision) = ready_revision(daemon, id, &pty, *at_ms, policy.restart_wait).await else {
         return Some(ActionOutcome::Partial {
             reason: "restarted; session did not reach a ready prompt".into(),
         });
@@ -655,6 +661,7 @@ mod tests {
             idle_ms: 20 * MIN,
             api_backoff_ms: vec![2 * MIN, 5 * MIN, 15 * MIN, 30 * MIN],
             restart_wait: Duration::from_secs(1),
+            revive_grace: Duration::from_secs(30),
         }
     }
 

@@ -3730,26 +3730,38 @@ impl Daemon {
     }
 
     pub fn restart_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
-        self.respawn_agent(id, false).map(|_| ())
+        self.respawn_agent(id, None).map(|_| ())
     }
 
-    /// The heartbeat's restart of a session it saw dead; None when a PTY
-    /// came back before the lifecycle lock was taken.
-    pub(crate) fn revive_agent(self: &Arc<Self>, id: &AgentId) -> Result<Option<Arc<PtySession>>> {
-        self.respawn_agent(id, true)
+    /// The heartbeat's restart of a session it saw dead; None when a PTY came
+    /// back, the session never ran, or its status changed within `grace`
+    /// (a create may still be starting it).
+    pub(crate) fn revive_agent(
+        self: &Arc<Self>,
+        id: &AgentId,
+        grace: Duration,
+    ) -> Result<Option<Arc<PtySession>>> {
+        self.respawn_agent(id, Some(grace))
     }
 
     fn respawn_agent(
         self: &Arc<Self>,
         id: &AgentId,
-        only_dead: bool,
+        revive: Option<Duration>,
     ) -> Result<Option<Arc<PtySession>>> {
         let lock = self.lifecycle_lock(id);
         let _lifecycle = lock.lock().unwrap();
-        if only_dead && self.is_alive(&SessionRef::Agent(id.clone())) {
-            return Ok(None);
-        }
         let agent = self.store.get_agent(id)?.context("agent not found")?;
+        if let Some(grace) = revive {
+            let recent = epoch_ms().saturating_sub(agent.status_changed_at)
+                < i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
+            if self.is_alive(&SessionRef::Agent(id.clone()))
+                || agent.status == AgentStatus::Fresh
+                || recent
+            {
+                return Ok(None);
+            }
+        }
         let _execution = self
             .checkout_locks
             .try_session(&agent.worktree_id, "retry session action")?;
@@ -6143,7 +6155,7 @@ mod tests {
             jobs.push(tokio::task::spawn_blocking(move || {
                 barrier.wait();
                 if index == 0 {
-                    daemon.revive_agent(&id).ok().flatten()
+                    daemon.revive_agent(&id, Duration::ZERO).ok().flatten()
                 } else {
                     Some(
                         daemon
@@ -6314,6 +6326,44 @@ mod tests {
         .await;
         daemon.kill_session(&pty.sref);
         assert_eq!(report.checkpoints[0].last_action, None);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_revives_no_session_that_never_ran_or_changed_status_recently() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        let (_tmp, _repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        let policy = Policy::from_env();
+        for status in [AgentStatus::Fresh, AgentStatus::Finished] {
+            daemon.store.set_agent_status(&id, status).unwrap();
+            let mut report = HeartbeatReport::default();
+            report.checkpoints.push(Checkpoint {
+                session_id: Some(id.clone()),
+                queue: Some(Queue::Open),
+                state: CheckpointState::Dead,
+                ..Checkpoint::default()
+            });
+            act(
+                &daemon,
+                &mut Ledger::default(),
+                &policy,
+                &mut report,
+                &Default::default(),
+            )
+            .await;
+            let revived = daemon.remove_session(&SessionRef::Agent(id.clone()));
+            if let Some(pty) = &revived {
+                pty.kill();
+            }
+            assert!(revived.is_none(), "{status:?} session was revived");
+            assert_eq!(report.checkpoints[0].last_action, None, "{status:?}");
+        }
     }
 
     #[tokio::test]

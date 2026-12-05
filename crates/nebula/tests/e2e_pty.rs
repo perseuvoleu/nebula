@@ -8863,7 +8863,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     std::fs::write(
         &agent,
         format!(
-            "#!/bin/sh\n[ -e {mark} ] || {{ touch {mark}; exit 0; }}\nexec {dir}/tests/replay/agent {fixture}\n",
+            "#!/bin/sh\n[ -e {mark} ] || {{ printf '\\033]9;4;3;\\007'; sleep 1; touch {mark}; exit 0; }}\nexec {dir}/tests/replay/agent {fixture}\n",
             mark = first_run.display(),
             dir = env!("CARGO_MANIFEST_DIR"),
             fixture = fixture.display(),
@@ -8878,6 +8878,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
             ("NEBULA_HEARTBEAT_MS", "300"),
             ("NEBULA_HEARTBEAT_IDLE_SECONDS", "1"),
             ("NEBULA_HEARTBEAT_RESTART_WAIT", "10"),
+            ("NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS", "0"),
             ("REPLAY_INPUT_LOG", inputs.to_str().unwrap()),
         ],
     );
@@ -8958,9 +8959,11 @@ async fn heartbeat_confirms_a_restarted_codex_submission_after_a_swallowed_enter
     let script = env.tmp.path().join("composer.py");
     std::fs::write(
         &script,
-        r#"import os, pathlib, select, sys, tty
+        r#"import os, pathlib, select, sys, time, tty
 log = pathlib.Path(os.environ["REPLAY_INPUT_LOG"])
 if not log.exists():
+    os.write(1, b"\x1b]9;4;3;\x07")
+    time.sleep(1)
     log.touch()
     sys.exit(0)
 tty.setraw(0)
@@ -8992,6 +8995,7 @@ while True:
         &replay,
         &[
             ("NEBULA_HEARTBEAT_MS", "200"),
+            ("NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS", "0"),
             ("REPLAY_INPUT_LOG", log.to_str().unwrap()),
         ],
     );
