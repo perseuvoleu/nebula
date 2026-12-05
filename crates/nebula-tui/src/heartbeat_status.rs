@@ -76,6 +76,7 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
             ActionOutcome::Sent => "sent".into(),
             ActionOutcome::Partial { reason } => format!("partial: {reason}"),
             ActionOutcome::Failed { reason } => format!("failed: {reason}"),
+            ActionOutcome::Skipped { reason } => format!("skipped: {reason}"),
         };
         format!(
             "{} {outcome} x{} ({})",

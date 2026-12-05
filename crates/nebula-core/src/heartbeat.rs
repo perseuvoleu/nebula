@@ -145,6 +145,7 @@ pub enum ActionOutcome {
     Sent,
     Partial { reason: String },
     Failed { reason: String },
+    Skipped { reason: String },
 }
 
 /// Disposition declared by the checkpoint's author.

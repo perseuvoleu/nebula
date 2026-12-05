@@ -181,9 +181,10 @@ impl Ledger {
         at_ms: u64,
         outcome: ActionOutcome,
     ) -> HeartbeatAction {
+        let skipped = matches!(outcome, ActionOutcome::Skipped { .. });
         let (kind, attempts) = match plan {
             Plan::ApiNudge { attempt } => {
-                if !matches!(outcome, ActionOutcome::Failed { .. }) {
+                if matches!(outcome, ActionOutcome::Sent | ActionOutcome::Partial { .. }) {
                     let episode = self.api.get_mut(id).expect("planned API-error episode");
                     episode.sent = *attempt;
                     episode.since_ms = at_ms;
@@ -204,9 +205,14 @@ impl Ledger {
                     .budgets
                     .get_mut(worker_id)
                     .expect("observed worker budget");
-                budget.attempts = budget.attempts.saturating_add(1);
-                budget.delivered = outcome == ActionOutcome::Sent;
-                (ActionKind::BudgetNote, budget.attempts)
+                if !skipped {
+                    budget.attempts = budget.attempts.saturating_add(1);
+                    budget.delivered = outcome == ActionOutcome::Sent;
+                }
+                (
+                    ActionKind::BudgetNote,
+                    budget.attempts.saturating_add(u32::from(skipped)),
+                )
             }
         };
         let action = HeartbeatAction {
@@ -215,7 +221,7 @@ impl Ledger {
             attempts,
             outcome,
         };
-        if matches!(kind, ActionKind::Continue | ActionKind::Restart) {
+        if !skipped && matches!(kind, ActionKind::Continue | ActionKind::Restart) {
             self.kicks.insert(id.clone(), action.clone());
         }
         tracing::info!(session = %id, ?action, "heartbeat action");
@@ -466,6 +472,11 @@ impl Predicate<'_> {
                 end_seq,
                 status_changed_at: agent.status_changed_at,
                 screen_bound: !matches!(self, Self::Budget(_)),
+                input_empty: pty
+                    .screen_updates()
+                    .changed()
+                    .and_then(crate::registry::composer)
+                    .is_some_and(|text| text.is_empty()),
             }),
             false => Gate::Closed,
         })
@@ -588,6 +599,11 @@ async fn send_to(
         {
             Ok(()) => ActionOutcome::Sent,
             Err(Undelivered::Superseded) => return None,
+            Err(e @ (Undelivered::Attached | Undelivered::AttachedBeforeEnter)) => {
+                ActionOutcome::Skipped {
+                    reason: e.to_string(),
+                }
+            }
             Err(e @ Undelivered::Enter(_)) => ActionOutcome::Partial {
                 reason: e.to_string(),
             },
@@ -649,11 +665,11 @@ async fn restart_then_continue(
         .await?
         {
             ActionOutcome::Sent => ActionOutcome::Sent,
-            ActionOutcome::Partial { reason } | ActionOutcome::Failed { reason } => {
-                ActionOutcome::Partial {
-                    reason: format!("restarted; {reason}"),
-                }
-            }
+            ActionOutcome::Partial { reason }
+            | ActionOutcome::Failed { reason }
+            | ActionOutcome::Skipped { reason } => ActionOutcome::Partial {
+                reason: format!("restarted; {reason}"),
+            },
         },
     )
 }

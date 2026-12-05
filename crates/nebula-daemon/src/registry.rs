@@ -73,6 +73,39 @@ fn prompt_text(row: &str) -> Option<&str> {
         .filter(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
+/// The composer text from its prompt row through the cursor row, following
+/// soft wraps and indented continuation rows.
+fn input_area(screen: &vt100::Screen) -> Option<String> {
+    let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+    let cursor = usize::from(screen.cursor_position().0);
+    let mut first = cursor;
+    loop {
+        let row = rows.get(first)?;
+        if let Some(text) = prompt_text(row) {
+            let rest = rows.get(first + 1..=cursor).unwrap_or_default();
+            return Some(
+                std::iter::once(text)
+                    .chain(rest.iter().map(String::as_str))
+                    .collect(),
+            );
+        }
+        let continues = screen.row_wrapped(u16::try_from(first).ok()?.checked_sub(1)?)
+            || (row.starts_with(' ') && !row.trim().is_empty());
+        if !continues || cursor - first >= 10 {
+            return None;
+        }
+        first -= 1;
+    }
+}
+
+fn squashed(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn holds_only(screen: &vt100::Screen, line: &str) -> bool {
+    input_area(screen).is_some_and(|area| squashed(&area) == squashed(line))
+}
+
 /// The text after the prompt glyph when the cursor row is a composer.
 pub(crate) fn composer(screen: &vt100::Screen) -> Option<String> {
     let (row, _) = screen.cursor_position();
@@ -177,6 +210,10 @@ pub(crate) enum Undelivered {
     Text(anyhow::Error),
     #[error("text written but submission unconfirmed: {0:#}")]
     Enter(anyhow::Error),
+    #[error("attached, draft in the input line")]
+    Attached,
+    #[error("attached before Enter; the text stays in the input line")]
+    AttachedBeforeEnter,
 }
 
 /// What a sender's predicate held on, read outside the delivery lock.
@@ -187,6 +224,8 @@ pub(crate) struct Seen {
     pub status_changed_at: i64,
     /// The predicate read the screen, so any later output invalidates it.
     pub screen_bound: bool,
+    /// The composer at the cursor held no text; an attached session needs it.
+    pub input_empty: bool,
 }
 
 pub(crate) enum Gate {
@@ -927,7 +966,10 @@ impl Daemon {
             .map_err(Undelivered::Text)?
             .context("missing session")
             .map_err(Undelivered::Text)?;
-        let stale = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (stale, draft, attached_at_text): (AtomicBool, AtomicBool, AtomicBool) =
+            Default::default();
+        let mut attended = None;
         let mut written = false;
         for _ in 0..3 {
             let seen = match gate().map_err(Undelivered::Text)? {
@@ -935,21 +977,28 @@ impl Daemon {
                 Gate::Open => None,
                 Gate::Held(seen) => Some(seen),
             };
-            stale.store(false, std::sync::atomic::Ordering::Relaxed);
+            stale.store(false, Relaxed);
             written = self
                 .write_guarded(id, pty, line.as_bytes(), feedback, &mut submission, || {
                     let Some(seen) = seen else {
                         return Ok(true);
                     };
                     let row = self.store.get_agent(id)?.context("missing session")?;
+                    let attached = self.attached(&pty.sref);
                     let changed = row.status_changed_at != seen.status_changed_at
-                        || (seen.screen_bound && pty.end_seq() != seen.end_seq);
-                    stale.store(changed, std::sync::atomic::Ordering::Relaxed);
-                    Ok(!changed)
+                        || ((seen.screen_bound || attached) && pty.end_seq() != seen.end_seq);
+                    stale.store(changed, Relaxed);
+                    draft.store(!changed && attached && !seen.input_empty, Relaxed);
+                    attached_at_text.store(attached, Relaxed);
+                    Ok(!changed && !draft.load(Relaxed))
                 })
                 .await
                 .map_err(Undelivered::Text)?;
-            if written || !stale.load(std::sync::atomic::Ordering::Relaxed) {
+            if draft.load(Relaxed) {
+                return Err(Undelivered::Attached);
+            }
+            attended = seen.map(|_| attached_at_text.load(Relaxed));
+            if written || !stale.load(Relaxed) {
                 break;
             }
         }
@@ -958,6 +1007,7 @@ impl Daemon {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen_in_input = false;
+        let mut only_line = false;
         let mut screens = pty.screen_updates();
         for _ in 0..2 {
             if let Some(screen) = screens.changed() {
@@ -966,13 +1016,24 @@ impl Daemon {
                     return Ok(());
                 }
                 seen_in_input |= pending;
+                only_line = holds_only(screen, line);
             }
+            let blocked = AtomicBool::new(false);
             if !self
-                .write_guarded(id, pty, b"\r", feedback, &mut submission, || Ok(true))
+                .write_guarded(id, pty, b"\r", feedback, &mut submission, || {
+                    let block = attended.is_some_and(|was_attached| {
+                        self.attached(&pty.sref) && !(was_attached && only_line)
+                    });
+                    blocked.store(block, Relaxed);
+                    Ok(!block)
+                })
                 .await
                 .map_err(Undelivered::Enter)?
             {
-                return Err(Undelivered::Superseded);
+                return Err(match blocked.load(Relaxed) {
+                    true => Undelivered::AttachedBeforeEnter,
+                    false => Undelivered::Superseded,
+                });
             }
             let confirmed = async {
                 loop {
@@ -1001,6 +1062,7 @@ impl Daemon {
                             return Ok(());
                         }
                         seen_in_input |= pending;
+                        only_line = holds_only(screen, line);
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -1241,6 +1303,10 @@ impl Daemon {
     /// A client attached to `sref` (the server dedupes re-attaches per
     /// connection). While any attachment exists, the session counts as
     /// "in view".
+    pub(crate) fn attached(&self, sref: &SessionRef) -> bool {
+        self.attach_counts.lock().unwrap().contains_key(sref)
+    }
+
     pub fn note_attached(&self, sref: &SessionRef) {
         *self
             .attach_counts
@@ -6630,6 +6696,7 @@ mod tests {
                     end_seq: pty.end_seq(),
                     status_changed_at: changed,
                     screen_bound: true,
+                    input_empty: true,
                 };
                 pty.write_input(b"x").unwrap();
                 for _ in 0..100 {
@@ -6644,6 +6711,105 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         daemon.kill_session(&pty.sref);
         assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    fn idle_report(id: &AgentId) -> nebula_core::heartbeat::HeartbeatReport {
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id.clone()),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Idle,
+            idle_since_ms: Some(0),
+            ..Checkpoint::default()
+        });
+        report
+    }
+
+    async fn screen_until(pty: &PtySession, shows: impl Fn(&str) -> bool) {
+        let mut screens = pty.screen_updates();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if screens.changed().is_some_and(|s| shows(&s.contents())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("screen never showed the expected text");
+    }
+
+    fn finished_revisions(daemon: &Daemon, id: &AgentId) -> crate::heartbeat_actions::Inputs {
+        let changed = daemon
+            .store
+            .set_agent_status(id, AgentStatus::Finished)
+            .unwrap();
+        crate::heartbeat_actions::Inputs {
+            revisions: [(id.clone(), changed)].into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_waits_for_an_attached_session_to_clear_its_draft() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::ActionOutcome;
+        let (tmp, daemon, id, pty) = heartbeat_session(
+            "printf '› draft'; stty -echo; read x; stty echo; printf '\\r\\033[K› '; exec cat > received",
+        );
+        screen_until(&pty, |s| s.contains("› draft")).await;
+        daemon.note_attached(&pty.sref);
+        let inputs = finished_revisions(&daemon, &id);
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        let mut drafting = idle_report(&id);
+        act(&daemon, &mut ledger, &policy, &mut drafting, &inputs).await;
+        pty.write_input(b"\r").unwrap();
+        screen_until(&pty, |s| !s.contains("draft")).await;
+        let mut cleared = idle_report(&id);
+        act(&daemon, &mut ledger, &policy, &mut cleared, &inputs).await;
+        daemon.kill_session(&pty.sref);
+        let outcome = |report: &nebula_core::heartbeat::HeartbeatReport| {
+            report.checkpoints[0].last_action.clone().map(|a| a.outcome)
+        };
+        assert!(
+            matches!(outcome(&drafting), Some(ActionOutcome::Skipped { .. })),
+            "{:?}",
+            outcome(&drafting)
+        );
+        assert_eq!(outcome(&cleared), Some(ActionOutcome::Sent));
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_stops_before_enter_when_a_client_attaches_mid_submission() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::ActionOutcome;
+        let (tmp, daemon, id, pty) = heartbeat_session("printf '› '; exec cat > received");
+        screen_until(&pty, |s| s.contains('›')).await;
+        let inputs = finished_revisions(&daemon, &id);
+        let mut report = idle_report(&id);
+        let (mut ledger, policy) = (Ledger::default(), Policy::from_env());
+        let attach = async {
+            screen_until(&pty, |s| s.contains("[heartbeat]")).await;
+            daemon.note_attached(&pty.sref);
+        };
+        tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs),
+            attach
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        daemon.kill_session(&pty.sref);
+        let outcome = report.checkpoints[0].last_action.clone().map(|a| a.outcome);
+        assert!(
+            matches!(outcome, Some(ActionOutcome::Skipped { .. })),
+            "{outcome:?}"
+        );
         assert!(std::fs::read(tmp.path().join("received"))
             .unwrap_or_default()
             .is_empty());
