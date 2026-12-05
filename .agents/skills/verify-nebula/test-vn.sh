@@ -171,12 +171,12 @@ check "a failed up stops the daemon it started" sh -c "! pgrep -f '$NV_BIN' >/de
 check "a failed up removes its state dir" test ! -e "$NV_STATE"
 "$vn" up >/dev/null 2>&1 &
 up_pid=$!
-for _ in $(seq 50); do pgrep -f "$NV_BIN" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do daemon_pids=$(pgrep -f "$NV_BIN") && break; sleep 0.1; done
 kill -TERM "$up_pid"
 wait "$up_pid"
 check "an interrupted up stops the daemon it started" sh -c "! pgrep -f '$NV_BIN' >/dev/null"
 check "an interrupted up removes its state dir" test ! -e "$NV_STATE"
-pkill -f "$NV_BIN"
+kill -KILL $daemon_pids 2>/dev/null
 rm -f "$NV_BIN"
 unset NV_BIN
 
