@@ -36,6 +36,34 @@ const PREWARM_HOOK_BUFFER_CAP: usize = 64;
 /// screen is saved for `ReadSession`.
 const SAVED_SCREEN_LINES: usize = 200;
 
+const PARENT_WAKE_WINDOW: Duration = Duration::from_secs(2);
+
+struct WakeEdge {
+    id: AgentId,
+    name: String,
+    status: AgentStatus,
+}
+
+struct ParentBatch {
+    deadline: tokio::time::Instant,
+    edges: Vec<WakeEdge>,
+}
+
+fn wake_line(edges: &[WakeEdge]) -> String {
+    let first = &edges[0];
+    let prefix = if edges.len() == 1 {
+        "[nebula] worker ".to_owned()
+    } else {
+        format!("[nebula] {} workers settled: ", edges.len())
+    };
+    let entries = edges
+        .iter()
+        .map(|edge| format!("\"{}\" {}", edge.name, edge.status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{prefix}{entries} — nebula agent read {}", first.id)
+}
+
 /// A pre-spawned agent CLI waiting to be adopted by the next CreateAgent for
 /// the same (worktree, kind). The PTY lives in the normal sessions map under
 /// a pre-generated agent id, so its NEBULA_AGENT_ID env is already the id
@@ -83,6 +111,7 @@ pub struct Daemon {
     pub(crate) collect_events: broadcast::Sender<crate::collect::CollectEvent>,
     /// Orders source-side prompt/status delivery with guarded collect input.
     status_delivery: Mutex<()>,
+    parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
     sessions: Mutex<HashMap<SessionRef, Arc<PtySession>>>,
     status_machines: Mutex<HashMap<AgentId, AgentStatusMachine>>,
     /// Status machines for agent CLIs run by hand inside shell tabs (hook
@@ -155,6 +184,7 @@ impl Daemon {
             collect_owners: Mutex::new(HashSet::new()),
             collect_events: broadcast::channel(1024).0,
             status_delivery: Mutex::new(()),
+            parent_batches: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             status_machines: Mutex::new(HashMap::new()),
             terminal_status_machines: Mutex::new(HashMap::new()),
@@ -563,19 +593,46 @@ impl Daemon {
         let Some(parent) = child.spawned_by else {
             return Ok(());
         };
-        let daemon = self.clone();
-        let id = id.clone();
-        tokio::spawn(async move {
-            let line = format!(
-                "[nebula] worker \"{}\" {} — nebula agent read {id}",
-                child.name,
-                status.as_str()
-            );
-            if let Err(e) = daemon.submit_wake(&parent, &line).await {
+        let mut batches = self.parent_batches.lock().unwrap();
+        let start = !batches.contains_key(&parent);
+        let batch = batches
+            .entry(parent.clone())
+            .or_insert_with(|| ParentBatch {
+                deadline: tokio::time::Instant::now(),
+                edges: Vec::new(),
+            });
+        if batch.edges.is_empty() {
+            batch.deadline = tokio::time::Instant::now() + PARENT_WAKE_WINDOW;
+        }
+        batch.edges.push(WakeEdge {
+            id: id.clone(),
+            name: child.name,
+            status,
+        });
+        if start {
+            let daemon = self.clone();
+            tokio::spawn(async move { daemon.flush_parent_batches(parent).await });
+        }
+        Ok(())
+    }
+
+    async fn flush_parent_batches(&self, parent: AgentId) {
+        loop {
+            let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
+            tokio::time::sleep_until(deadline).await;
+            let edges = {
+                let mut batches = self.parent_batches.lock().unwrap();
+                std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
+            };
+            if let Err(e) = self.submit_wake(&parent, &wake_line(&edges)).await {
                 tracing::warn!(%parent, error = %e, "parent wake dropped");
             }
-        });
-        Ok(())
+            let mut batches = self.parent_batches.lock().unwrap();
+            if batches[&parent].edges.is_empty() {
+                batches.remove(&parent);
+                return;
+            }
+        }
     }
 
     async fn submit_wake(&self, parent: &AgentId, line: &str) -> Result<()> {

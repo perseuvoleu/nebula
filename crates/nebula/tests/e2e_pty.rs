@@ -1496,6 +1496,64 @@ async fn settled_child_submits_a_line_and_interrupts_the_leads_wait() {
     );
 }
 
+async fn consumed_lines(path: &Path, count: usize) -> String {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let text = std::fs::read_to_string(path).unwrap();
+            if text.lines().count() >= count {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("lead did not consume the expected wake")
+}
+
+#[tokio::test]
+async fn sibling_edges_share_a_wake_and_a_later_turn_gets_another() {
+    use nebula_core::AgentStatus::{Finished, Running, Terminated};
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    let a = spawn_wake_child(&env, &lead, "one");
+    let b = spawn_wake_child(&env, &lead, "two");
+    for id in [&a, &b] {
+        attach_agent(&mut c, id).await;
+        emit_progress(&mut c, id, "3", Running).await;
+    }
+    emit_progress(&mut c, &a, "0", Finished).await;
+    write_frame(
+        &mut c,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(b.clone()),
+            data: b"exit 1\n".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e|
+        matches!(e, ServerEvent::StatusChanged { agent, status: Terminated, .. } if agent == &b)
+    )
+    })
+    .await;
+    let batch = format!("[nebula] 2 workers settled: \"one\" finished, \"two\" terminated — nebula agent read {a}\n");
+    assert_eq!(consumed_lines(&lines, 1).await, batch);
+    emit_progress(&mut c, &a, "3", Running).await;
+    emit_progress(&mut c, &a, "0", Finished).await;
+    assert_eq!(
+        consumed_lines(&lines, 2).await,
+        format!("{batch}[nebula] worker \"one\" finished — nebula agent read {a}\n")
+    );
+}
+
 /// A message that lands while `agent wait` is still connecting counts: the
 /// wait's daemon connection is held at a gate (before handshake and
 /// snapshot), the message is sent, and the released wait must exit 3.
