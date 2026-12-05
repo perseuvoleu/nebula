@@ -102,7 +102,6 @@ pub(crate) struct Ledger {
 struct BudgetClock {
     since_ms: u64,
     attempts: u32,
-    delivered: bool,
 }
 
 impl Ledger {
@@ -148,7 +147,6 @@ impl Ledger {
                 .or_insert(BudgetClock {
                     since_ms: now,
                     attempts: 0,
-                    delivered: false,
                 });
         }
         self.waiting = waiting;
@@ -191,10 +189,7 @@ impl Ledger {
                 }
                 (ActionKind::ApiNudge, *attempt as u32)
             }
-            Plan::Continue => (
-                ActionKind::Continue,
-                self.kicks.get(id).map_or(1, |a| a.attempts + 1),
-            ),
+            Plan::Continue => (ActionKind::Continue, 1),
             Plan::Restart => {
                 let attempts = self.restarts.entry(id.clone()).or_default();
                 if !skipped {
@@ -212,7 +207,6 @@ impl Ledger {
                     .expect("observed worker budget");
                 if !skipped {
                     budget.attempts = budget.attempts.saturating_add(1);
-                    budget.delivered = outcome == ActionOutcome::Sent;
                 }
                 (
                     ActionKind::BudgetNote,
@@ -252,12 +246,7 @@ fn decide(
     match &row.state {
         S::Dead => return Some(Plan::Restart),
         S::Idle if row.children_running == 0 => {
-            let can_kick = ledger.kicks.get(&id).is_none_or(|kick| {
-                kick.outcome != ActionOutcome::Sent
-                    && kick.attempts < 2
-                    && now.saturating_sub(kick.at_ms) >= policy.idle_ms
-            });
-            if can_kick
+            if !ledger.kicks.contains_key(&id)
                 && row
                     .idle_since_ms
                     .is_some_and(|since| now.saturating_sub(since) >= policy.idle_ms)
@@ -276,8 +265,7 @@ fn decide(
     workers.iter().find_map(|worker| {
         let budget = ledger.budgets.get(&worker.id)?;
         (worker.running
-            && !budget.delivered
-            && budget.attempts < 2
+            && budget.attempts == 0
             && now.saturating_sub(budget.since_ms) > worker.minutes * 60_000)
             .then(|| Plan::BudgetNote {
                 worker: worker.name.clone(),

@@ -1028,9 +1028,10 @@ impl Daemon {
                     {
                         return Err(Undelivered::Attached);
                     }
-                    if row.status_changed_at != seen.status_changed_at
-                        || (!enter && seen.screen_bound && pty.end_seq() != seen.end_seq)
-                        || !seen.related.unchanged(&self.store, id).map_err(failed)?
+                    if !enter
+                        && (row.status_changed_at != seen.status_changed_at
+                            || (seen.screen_bound && pty.end_seq() != seen.end_seq)
+                            || !seen.related.unchanged(&self.store, id).map_err(failed)?)
                     {
                         return Err(Undelivered::Superseded);
                     }
@@ -6767,6 +6768,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_submits_its_continue_when_a_child_changes_between_text_and_enter() {
+        use crate::heartbeat_actions::Predicate;
+        for events in [
+            &[HookEvent::UserPromptSubmit][..],
+            &[HookEvent::UserPromptSubmit, HookEvent::Stop][..],
+        ] {
+            let (tmp, daemon, id, pty) =
+                heartbeat_session("stty -icanon; printf ready; exec cat > received");
+            screen_until(&pty, |s| s.contains("ready")).await;
+            let changed = daemon
+                .store
+                .set_agent_status(&id, AgentStatus::Finished)
+                .unwrap();
+            let child = AgentId("child".into());
+            daemon
+                .store
+                .insert_agent(&Agent {
+                    id: child.clone(),
+                    spawned_by: Some(id.clone()),
+                    ..daemon.store.get_agent(&id).unwrap().unwrap()
+                })
+                .unwrap();
+            let child_session = SessionRef::Agent(child.clone());
+            spawn_live(&daemon, child_session.clone(), tmp.path(), "cat");
+            let log = tmp.path().join("received");
+            let (result, ()) = tokio::join!(
+                daemon.submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                    Predicate::Idle(changed).gate(&daemon, &id, &pty)
+                }),
+                async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while std::fs::read(&log).unwrap_or_default() != b"kick" {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the text frame reached the PTY");
+                    for event in events {
+                        daemon.apply_hook_event(&child, event.clone(), None);
+                    }
+                }
+            );
+            daemon
+                .submit_line(&id, &pty, "wake", FeedbackPolicy::Skip)
+                .await
+                .ok();
+            daemon.kill_session(&child_session);
+            daemon.kill_session(&pty.sref);
+            assert!(
+                !matches!(result, Err(Undelivered::Superseded)),
+                "{events:?}: {result:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "kick\nwake\n",
+                "{events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn heartbeat_drops_a_budget_note_when_the_worker_finishes_after_its_predicate() {
         use crate::heartbeat_actions::Predicate;
         let (tmp, daemon, id, pty) =
@@ -7015,10 +7077,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heartbeat_retries_a_withheld_budget_enter_once_and_reaches_sent() {
+    async fn heartbeat_writes_nothing_more_after_a_withheld_budget_enter() {
         use crate::heartbeat_actions::{act, Inputs, Ledger, Policy, Worker};
         use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport};
-        let (tmp, daemon, id, pty) = heartbeat_session("printf ready; exec cat > received");
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
         screen_until(&pty, |s| s.contains("ready")).await;
         seed_agent(&daemon, "worker", "w", None);
         let mut report = idle_report(&id);
@@ -7057,16 +7120,11 @@ mod tests {
             async {
                 screen_until(&pty, |s| s.contains("[heartbeat]")).await;
                 daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
-                pty.write_input(b"\x15").unwrap();
                 daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
             }
         );
         let log = tmp.path().join("received");
-        assert!(
-            std::fs::read(&log).unwrap().is_empty(),
-            "the interrupted Enter reached the PTY"
-        );
-        let first = report.checkpoints[0].last_action.as_ref().unwrap();
+        let first = report.checkpoints[0].last_action.clone().unwrap();
         assert!(
             matches!(first.outcome, ActionOutcome::Partial { .. }),
             "{first:?}"
@@ -7075,17 +7133,54 @@ mod tests {
         for _ in 0..2 {
             act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
         }
-        let retry = report.checkpoints[0].last_action.as_ref().unwrap();
-        assert_eq!(retry.outcome, ActionOutcome::Sent);
-        assert_eq!(retry.attempts, 2);
-        let received = std::fs::read_to_string(log).unwrap();
-        assert_eq!(received.lines().count(), 1, "{received}");
-        assert!(received.starts_with("[heartbeat] worker"), "{received}");
         daemon.kill_session(&pty.sref);
+        assert_eq!(report.checkpoints[0].last_action.as_ref(), Some(&first));
+        let received = std::fs::read_to_string(log).unwrap();
+        assert_eq!(received.matches("[heartbeat]").count(), 1, "{received}");
+        assert!(!received.contains('\n'), "{received}");
     }
 
     #[tokio::test]
-    async fn heartbeat_retries_an_unconfirmed_budget_note_once_per_worker_across_contracts() {
+    async fn heartbeat_sends_no_second_continue_after_an_unconfirmed_one() {
+        use crate::heartbeat_actions::{act, Inputs, Ledger, Policy};
+        use nebula_core::heartbeat::ActionOutcome;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let mut report = idle_report(&id);
+        let inputs = Inputs {
+            revisions: [(id.clone(), changed)].into(),
+            ..Inputs::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy {
+            idle_ms: 0,
+            ..Policy::from_env()
+        };
+        for _ in 0..2 {
+            let tick = epoch_ms();
+            while epoch_ms() <= tick {
+                tokio::task::yield_now().await;
+            }
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        }
+        daemon.kill_session(&pty.sref);
+        let action = report.checkpoints[0].last_action.clone().unwrap();
+        assert!(
+            matches!(action.outcome, ActionOutcome::Partial { .. }),
+            "{action:?}"
+        );
+        assert_eq!(action.attempts, 1);
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sends_an_unconfirmed_budget_note_once_per_worker_across_contracts() {
         use crate::heartbeat_actions::{act, workers, Inputs, Ledger, Policy};
         use nebula_core::heartbeat::{
             ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
@@ -7135,9 +7230,9 @@ mod tests {
             matches!(action.outcome, ActionOutcome::Partial { .. }),
             "{action:?}"
         );
-        assert_eq!(action.attempts, 2);
+        assert_eq!(action.attempts, 1);
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
-        assert_eq!(received.lines().count(), 2, "{received}");
+        assert_eq!(received.lines().count(), 1, "{received}");
         assert!(
             received.lines().all(|l| l.contains("ticket 01")),
             "{received}"
