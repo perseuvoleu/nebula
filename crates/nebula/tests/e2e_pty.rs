@@ -8857,7 +8857,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     open_queue(&repo, "quiet-also", "idle-lead");
     open_queue(&repo, "crashed", "dead-lead");
     let fixture = env.tmp.path().join("lead");
-    std::fs::write(&fixture, "say ❯\nwait\n").unwrap();
+    std::fs::write(&fixture, "hook Stop\nsay ❯\nwait\n").unwrap();
     let first_run = env.tmp.path().join("first-run-done");
     let agent = env.tmp.path().join("agent.sh");
     std::fs::write(

@@ -402,7 +402,6 @@ enum Predicate<'a> {
     Idle(i64),
     ApiError,
     Budget(&'a AgentId),
-    Revived,
 }
 
 impl Predicate<'_> {
@@ -413,7 +412,7 @@ impl Predicate<'_> {
         let state = crate::heartbeat::current_state(daemon, &agent);
         match self {
             Self::Idle(changed) if agent.status_changed_at != *changed => Ok(false),
-            Self::Idle(_) | Self::Revived => Ok(state == CheckpointState::Idle
+            Self::Idle(_) => Ok(state == CheckpointState::Idle
                 && crate::heartbeat::running_children(daemon, id)? == 0),
             Self::ApiError => Ok(state == CheckpointState::ApiError),
             Self::Budget(worker) => Ok(matches!(
@@ -451,7 +450,7 @@ pub(crate) async fn act(
         if !acted.insert(id.clone()) {
             continue;
         }
-        let at_ms = millis();
+        let mut at_ms = millis();
         let result = match &plan {
             Plan::Continue => {
                 let Some(&changed) = inputs.revisions.get(&id) else {
@@ -466,7 +465,7 @@ pub(crate) async fn act(
                 .await
             }
             Plan::Restart => {
-                restart_then_continue(daemon, &id, &row.path, policy.restart_wait).await
+                restart_then_continue(daemon, &id, &row.path, policy.restart_wait, &mut at_ms).await
             }
             Plan::ApiNudge { .. } => api_nudge(daemon, &id).await,
             Plan::BudgetNote {
@@ -573,8 +572,8 @@ async fn restart_then_continue(
     id: &AgentId,
     path: &str,
     bound: Duration,
+    at_ms: &mut u64,
 ) -> Option<ActionOutcome> {
-    let started = millis();
     let pty = match daemon.revive_agent(id) {
         Ok(pty) => pty,
         Err(e) => {
@@ -583,13 +582,22 @@ async fn restart_then_continue(
             })
         }
     };
-    if !settled(daemon, id, &pty, started, bound).await {
+    let Some(revision) = ready_revision(daemon, id, &pty, *at_ms, bound).await else {
         return Some(ActionOutcome::Partial {
             reason: "restarted; session did not reach a ready prompt".into(),
         });
-    }
+    };
+    *at_ms = millis();
     Some(
-        match send_to(daemon, id, &pty, &continue_prompt(path), Predicate::Revived).await? {
+        match send_to(
+            daemon,
+            id,
+            &pty,
+            &continue_prompt(path),
+            Predicate::Idle(revision),
+        )
+        .await?
+        {
             ActionOutcome::Sent => ActionOutcome::Sent,
             ActionOutcome::Partial { reason } | ActionOutcome::Failed { reason } => {
                 ActionOutcome::Partial {
@@ -600,30 +608,22 @@ async fn restart_then_continue(
     )
 }
 
-async fn settled(
+async fn ready_revision(
     daemon: &Daemon,
     id: &AgentId,
     pty: &crate::pty::PtySession,
     started: u64,
     bound: Duration,
-) -> bool {
+) -> Option<i64> {
     let mut seq = 0;
     tokio::time::timeout(bound, async {
         loop {
             if pty.was_killed() {
-                return false;
+                return None;
             }
-            if daemon
-                .store
-                .get_agent(id)
-                .ok()
-                .flatten()
-                .is_some_and(|agent| {
-                    agent.status == AgentStatus::Finished
-                        && agent.status_changed_at > started as i64
-                })
-            {
-                return true;
+            let agent = daemon.store.get_agent(id).ok()??;
+            if agent.status == AgentStatus::Finished && agent.status_changed_at > started as i64 {
+                return Some(agent.status_changed_at);
             }
             if pty.screen_since(&mut seq).is_some_and(|screen| {
                 screen.rows(0, screen.size().1).any(|row| {
@@ -632,13 +632,14 @@ async fn settled(
                         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
                 })
             }) {
-                return true;
+                return Some(agent.status_changed_at);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .unwrap_or(false)
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
