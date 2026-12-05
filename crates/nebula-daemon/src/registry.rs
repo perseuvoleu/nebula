@@ -50,18 +50,37 @@ struct ParentBatch {
 }
 
 fn wake_line(edges: &[WakeEdge]) -> String {
-    let first = &edges[0];
-    let prefix = if edges.len() == 1 {
+    const MAX_BYTES: usize = 999;
+    let read = format!(" — nebula agent read {}", edges[0].id);
+    let mut line = if edges.len() == 1 {
         "[nebula] worker ".to_owned()
     } else {
         format!("[nebula] {} workers settled: ", edges.len())
     };
-    let entries = edges
-        .iter()
-        .map(|edge| format!("\"{}\" {}", edge.name, edge.status.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{prefix}{entries} — nebula agent read {}", first.id)
+    for (i, edge) in edges.iter().enumerate() {
+        let remaining = edges.len() - i - 1;
+        let overflow = format!(" … +{remaining} more — nebula agent list");
+        let suffix = if remaining == 0 { &read } else { &overflow };
+        let separator = if i == 0 { "" } else { ", " };
+        let status = edge.status.as_str();
+        let name: String = edge
+            .name
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+            .take(MAX_BYTES)
+            .collect();
+        let fixed = line.len() + separator.len() + 3 + status.len() + suffix.len();
+        if fixed + name.len() > MAX_BYTES {
+            if i > 0 {
+                return format!("{line} … +{} more — nebula agent list", remaining + 1);
+            }
+            let end = name.floor_char_boundary(MAX_BYTES - fixed - '…'.len_utf8());
+            return format!("{line}\"{}…\" {status}{suffix}", &name[..end]);
+        }
+        line.push_str(&format!("{separator}\"{name}\" {status}"));
+    }
+    line.push_str(&read);
+    line
 }
 
 /// A pre-spawned agent CLI waiting to be adopted by the next CreateAgent for
@@ -4159,6 +4178,29 @@ pub fn scrubbed_env_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_summaries_fit_one_pty_line_and_count_omitted_children() {
+        let edges: Vec<_> = (0..20)
+            .map(|i| WakeEdge {
+                id: AgentId(format!("child-{i}")),
+                name: format!("w{i}\n\r\x1b{}", "🌙".repeat(60)),
+                status: AgentStatus::Finished,
+            })
+            .collect();
+        let line = wake_line(&edges);
+        assert!(line.len() < 1000, "{} bytes", line.len());
+        assert!(!line.chars().any(char::is_control));
+        assert!(line.contains("w2🌙"));
+        assert!(line.ends_with("… +17 more — nebula agent list"), "{line}");
+        let single = wake_line(&[WakeEdge {
+            id: AgentId("only".into()),
+            name: "🌙".repeat(1000),
+            status: AgentStatus::NeedsFeedback,
+        }]);
+        assert!(single.len() < 1000);
+        assert!(single.ends_with("…\" needs_feedback — nebula agent read only"));
+    }
 
     #[test]
     fn spawn_command_per_kind_resume_shapes() {
