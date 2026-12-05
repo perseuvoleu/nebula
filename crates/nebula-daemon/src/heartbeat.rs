@@ -138,6 +138,25 @@ fn observe(
             let files = discover(&projects, &trees, &mut report.errors, &daemon.shutdown);
             let owners: HashMap<_, _> = trees.iter().map(|t| (&t.id, &t.project_id)).collect();
             let session = |id: &AgentId| daemon.session(&SessionRef::Agent(id.clone()));
+            let local_trees: std::collections::HashSet<_> = trees
+                .iter()
+                .filter(|t| {
+                    projects
+                        .iter()
+                        .any(|p| p.id == t.project_id && p.host.is_none())
+                })
+                .map(|t| &t.id)
+                .collect();
+            for agent in agents.iter().filter(|a| {
+                a.spawned_by.is_some() && !a.archived && local_trees.contains(&a.worktree_id)
+            }) {
+                if let Some(pty) = session(&agent.id).filter(|p| !p.was_killed()) {
+                    inputs.spawned.insert(
+                        agent.id.clone(),
+                        (agent.name.clone(), classify(agent, false, Some(pty))),
+                    );
+                }
+            }
             for (path, candidates) in files {
                 match observe_file(&path, &candidates, &owners, &agents, &session, now) {
                     Ok(Some(mut row)) => {

@@ -137,6 +137,8 @@ fn heartbeat_status_round_trips_on_its_own_request() {
             row("idle".into(), serde_json::json!({"at_ms":9, "kind":"api_nudge",
                 "outcome":{"failed":{"reason":"pty gone"}}, "attempts":2})),
         ],
+        "worker_actions":[{"session_id":"w", "session":"worker", "last_action": {
+            "at_ms":10, "kind":"api_nudge", "outcome":{"partial":{"reason":"unconfirmed"}}, "attempts":1}}],
         "errors":[], "pass_count":1, "last_pass_ms":123,
         "duration_ms":0, "last_trigger":"boot", "last_wake_ms":null,
         "network_state":"unreachable", "network_wait_ms":null, "sleep_duration_ms":null

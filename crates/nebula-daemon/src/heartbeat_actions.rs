@@ -97,7 +97,12 @@ pub(crate) struct Ledger {
 impl Ledger {
     fn observe(&mut self, rows: &mut [Checkpoint], inputs: &Inputs, now: u64) {
         use CheckpointState as S;
-        let mut errors = HashSet::new();
+        let mut errors: HashSet<_> = inputs
+            .spawned
+            .iter()
+            .filter(|(_, (_, state))| *state == S::ApiError)
+            .map(|(id, _)| id.clone())
+            .collect();
         let mut dead = HashSet::new();
         let mut waiting = HashSet::new();
         for row in rows {
@@ -141,6 +146,12 @@ impl Ledger {
                 sent: 0,
             });
         }
+    }
+
+    fn nudge_due(&self, id: &AgentId, policy: &Policy, now: u64) -> Option<usize> {
+        let episode = self.api.get(id)?;
+        let gap = policy.api_backoff_ms.iter().take(4).nth(episode.sent)?;
+        (now.saturating_sub(episode.since_ms) >= *gap).then_some(episode.sent + 1)
     }
 
     fn api_sent(&mut self, id: &AgentId, now: u64) {
@@ -201,13 +212,8 @@ pub(crate) fn decide(
             }
         }
         S::ApiError => {
-            let episode = ledger.api.get(&id)?;
-            if let Some(gap) = policy.api_backoff_ms.iter().take(4).nth(episode.sent) {
-                if now.saturating_sub(episode.since_ms) >= *gap {
-                    return Some(Plan::ApiNudge {
-                        attempt: episode.sent + 1,
-                    });
-                }
+            if let Some(attempt) = ledger.nudge_due(&id, policy, now) {
+                return Some(Plan::ApiNudge { attempt });
             }
         }
         S::NeedsFeedback => return None,
@@ -343,6 +349,7 @@ fn continue_prompt(path: &str) -> String {
 
 #[derive(Default)]
 pub(crate) struct Inputs {
+    pub spawned: std::collections::BTreeMap<AgentId, (String, CheckpointState)>,
     pub revisions: HashMap<AgentId, i64>,
     pub workers: HashMap<AgentId, Vec<Worker>>,
 }
@@ -429,13 +436,7 @@ pub(crate) async fn act(
                 restart_then_continue(daemon, &id, &row.path, policy.restart_wait).await,
             ),
             Plan::ApiNudge { .. } => {
-                let result = api_nudge(daemon, &id).await;
-                if matches!(
-                    result,
-                    Some(ActionOutcome::Sent | ActionOutcome::Partial { .. })
-                ) {
-                    ledger.api_sent(&id, at_ms);
-                }
+                let result = nudge_and_record(daemon, ledger, &id, at_ms).await;
                 (ActionKind::ApiNudge, result)
             }
             Plan::BudgetNote {
@@ -490,6 +491,50 @@ pub(crate) async fn act(
         }
         row.last_action = Some(action);
     }
+    let mut latest: std::collections::BTreeMap<_, _> = std::mem::take(&mut report.worker_actions)
+        .into_iter()
+        .filter(|w| inputs.spawned.contains_key(&w.session_id) && !acted.contains(&w.session_id))
+        .map(|w| (w.session_id.clone(), w))
+        .collect();
+    for (id, (name, state)) in &inputs.spawned {
+        if *state != CheckpointState::ApiError || acted.contains(id) {
+            continue;
+        }
+        let at_ms = millis();
+        let Some(attempt) = ledger.nudge_due(id, policy, at_ms) else {
+            continue;
+        };
+        let Some(outcome) = nudge_and_record(daemon, ledger, id, at_ms).await else {
+            continue;
+        };
+        latest.insert(
+            id.clone(),
+            nebula_core::heartbeat::WorkerAction {
+                session_id: id.clone(),
+                session: name.clone(),
+                last_action: HeartbeatAction {
+                    at_ms,
+                    kind: ActionKind::ApiNudge,
+                    outcome,
+                    attempts: attempt as u32,
+                },
+            },
+        );
+    }
+    report.worker_actions = latest.into_values().collect();
+}
+
+async fn nudge_and_record(
+    daemon: &Daemon,
+    ledger: &mut Ledger,
+    id: &AgentId,
+    at_ms: u64,
+) -> Option<ActionOutcome> {
+    let outcome = api_nudge(daemon, id).await?;
+    if !matches!(outcome, ActionOutcome::Failed { .. }) {
+        ledger.api_sent(id, at_ms);
+    }
+    Some(outcome)
 }
 
 async fn send(

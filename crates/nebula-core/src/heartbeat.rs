@@ -27,6 +27,19 @@ pub struct HeartbeatReport {
     pub network_state: NetworkState,
     /// Time spent waiting for network reachability after that wake.
     pub network_wait_ms: Option<u64>,
+    /// Latest interventions for live workers outside the checkpoint list.
+    pub worker_actions: Vec<WorkerAction>,
+}
+
+/// A local worker's most recent heartbeat intervention.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerAction {
+    /// Local agent identity.
+    pub session_id: AgentId,
+    /// Registered session name.
+    pub session: String,
+    /// Last attempted nudge.
+    pub last_action: HeartbeatAction,
 }
 
 /// Reachability seen by the latest wake probe.

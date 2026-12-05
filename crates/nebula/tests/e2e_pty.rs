@@ -9053,7 +9053,7 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
     let mut conn = connect(&env.sock()).await;
     handshake(&mut conn).await;
     let wt = add_project_get_main_worktree(&mut conn, &repo).await;
-    create_agent_get_id(&mut conn, &wt.id, "lead", 2).await;
+    let lead = create_agent_get_id(&mut conn, &wt.id, "lead", 2).await;
     let refused = poll_until(Duration::from_secs(10), async || {
         let report = heartbeat_report(&env);
         let row = report["checkpoints"][0].clone();
@@ -9081,4 +9081,21 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
     assert_eq!(lines_with(&inputs, "[heartbeat]"), 1);
     let report = heartbeat_report(&env);
     assert_eq!(report["checkpoints"][0]["state"], "busy", "{report}");
+    let worker = create_heartbeat_agent(
+        &mut conn,
+        &wt.id,
+        "worker",
+        3,
+        AgentKind::Claude,
+        Some(lead),
+    )
+    .await;
+    heartbeat_passes(&env, 4).await;
+    assert_eq!(lines_with(&inputs, nudge), 2);
+    let report = heartbeat_report(&env);
+    let action = &report["worker_actions"][0];
+    assert_eq!(action["session_id"], worker.as_str(), "{report}");
+    assert_eq!(action["last_action"]["kind"], "api_nudge");
+    assert_eq!(action["last_action"]["outcome"], "sent");
+    assert_eq!(action["last_action"]["attempts"], 1);
 }
