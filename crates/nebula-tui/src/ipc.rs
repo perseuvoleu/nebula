@@ -1743,6 +1743,8 @@ pub struct NewAgentOpts {
     /// `--dispatch ID`: the `todo run` dispatch this spawn fulfils; the
     /// owning daemon answers a repeat with the session it already started.
     pub dispatch: Option<nebula_core::DispatchId>,
+    /// A caller-chosen id for replaying this spawn within its project.
+    pub client_request_id: Option<String>,
 }
 
 /// Session name when the caller passed no `--name`: derived from the
@@ -1923,7 +1925,7 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
                 role: opts.role,
                 dispatch: opts.dispatch.clone(),
                 spawned_by_host: parent.as_ref().map(|p| p.host.clone()),
-                client_request_id: None,
+                client_request_id: opts.client_request_id.clone(),
             },
         )
         .await?;
@@ -1955,7 +1957,7 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
         Some(nebula_core::EntityId::Agent(id)) => id.to_string(),
         _ => String::new(),
     };
-    if opts.dispatch.is_some() {
+    if opts.dispatch.is_some() || opts.client_request_id.is_some() {
         let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
         let unlisted = || format!("the daemon answered with session {id} but does not list it");
         let agent = agents

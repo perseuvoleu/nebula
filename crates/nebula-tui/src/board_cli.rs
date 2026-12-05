@@ -672,6 +672,7 @@ async fn run_dispatch(
         no_card: false,
         role: Some(role),
         dispatch: Some(id.clone()),
+        client_request_id: None,
         parent,
     })
     .await;

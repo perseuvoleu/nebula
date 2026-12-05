@@ -2693,6 +2693,38 @@ fn run_moves_card_to_doing() {
 }
 
 #[test]
+fn agent_new_client_request_id_spawns_once_per_project() {
+    let env = board_env();
+    env.make_repo();
+    env.make_repo_named("other");
+    let spawn = |project, name| {
+        env.json(&[
+            "agent",
+            "new",
+            "--project",
+            project,
+            "--worktree",
+            "main",
+            "--client-request-id",
+            "retry-1",
+            "--name",
+            name,
+        ])
+    };
+    let first = spawn("repo", "original");
+    assert_eq!(spawn("repo", "retry"), first);
+    assert_eq!(first["name"], "original");
+    assert_eq!(agents_of(&env).len(), 1);
+    let other = spawn("other", "second");
+    assert_eq!(other["project"], "other");
+    assert_ne!(other["id"], first["id"]);
+    assert_eq!(
+        env.json(&["agent", "list", "--project", "other"])[0]["id"],
+        other["id"]
+    );
+}
+
+#[test]
 fn run_same_dispatch_spawns_once() {
     let env = board_env();
     env.make_repo();
