@@ -19,6 +19,7 @@ tui-term = "0.3"
 vt100 = "0.16"
 portable-pty = "0.9"
 futures = "0.3"
+libc = "0.2"
 # The Ghostty VT engine (feature `ghostty`, on by default) renders the
 # attached pane; vt100 + tui-term stay as the fallback and still back links,
 # selection and mouse modes. Needs zig 0.15.2 to build — see the Makefile.

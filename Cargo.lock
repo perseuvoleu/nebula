@@ -1239,6 +1239,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "futures",
+ "libc",
  "libghostty-vt",
  "nebula-core",
  "portable-pty",

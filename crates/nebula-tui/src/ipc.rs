@@ -116,6 +116,17 @@ fn libc_setsid() -> i32 {
     unsafe { setsid() }
 }
 
+#[derive(Debug)]
+pub(crate) struct IncompatibleProtocol(pub u32);
+
+impl std::fmt::Display for IncompatibleProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "daemon speaks protocol v{}, this client v{PROTOCOL_VERSION} — run `nebula kill` and relaunch", self.0)
+    }
+}
+
+impl std::error::Error for IncompatibleProtocol {}
+
 pub(crate) async fn handshake(mut stream: UnixStream) -> Result<Connection> {
     write_frame(
         &mut stream,
@@ -128,10 +139,7 @@ pub(crate) async fn handshake(mut stream: UnixStream) -> Result<Connection> {
         Some(ServerEvent::HelloOk { daemon_pid, .. }) => Ok(Connection { stream, daemon_pid }),
         Some(ServerEvent::Incompatible {
             daemon_protocol_version,
-        }) => bail!(
-            "daemon speaks protocol v{daemon_protocol_version}, this client v{PROTOCOL_VERSION} — \
-             run `nebula kill` and relaunch"
-        ),
+        }) => Err(IncompatibleProtocol(daemon_protocol_version).into()),
         other => bail!("unexpected handshake reply: {other:?}"),
     }
 }

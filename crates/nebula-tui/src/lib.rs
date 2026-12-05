@@ -21,6 +21,7 @@ pub mod fuzzy;
 pub mod ghostty_pane;
 pub mod git_diff;
 pub mod grep_search;
+mod heartbeat_status;
 pub mod hosts;
 mod html_viewer;
 pub mod ipc;
@@ -43,6 +44,8 @@ pub mod transcript;
 pub mod tree_browser;
 pub mod ui;
 pub mod vim_term;
+
+pub use heartbeat_status::run_heartbeat_status;
 
 use anyhow::Result;
 

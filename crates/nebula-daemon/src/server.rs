@@ -363,6 +363,10 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                         })
                     })
                 }
+                ClientRequest::GetHeartbeatStatus { req_id } => {
+                    let report = daemon.heartbeat.report();
+                    let _ = out_tx.send(ServerEvent::HeartbeatStatus { req_id, report }).await;
+                }
                 ClientRequest::GetMetrics { req_id } => {
                     // A machine-wide `ps` sweep takes tens of ms; keep it off
                     // the request loop so Input/Attach frames keep flowing.
