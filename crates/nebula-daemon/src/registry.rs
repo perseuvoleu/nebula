@@ -2284,6 +2284,13 @@ impl Daemon {
         if current == branch {
             return Ok(());
         }
+        let moving_agent = match mover {
+            Some(SessionRef::Agent(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(holder) = self.live_writer(&primary.id, moving_agent)? {
+            bail!("\"{holder}\" {WRITER_HELD_REFUSAL} {current}; only it may move primary to \"{branch}\", so wait for it or archive it, then retry");
+        }
         if let Some(session) = mover {
             let owner = match session {
                 SessionRef::Agent(id) => self.store.get_agent(id)?.map(|a| a.worktree_id),
@@ -2769,7 +2776,7 @@ impl Daemon {
         }
         self.validate_execution_branch(&worktree, expected_branch.or(Some(&worktree.branch)))?;
         if writer == WriterClaim::Exclusive {
-            if let Some(holder) = self.live_writer(worktree_id)? {
+            if let Some(holder) = self.live_writer(worktree_id, None)? {
                 bail!(nebula_core::board::Refusal::WriterHeld.message(format!(
                     "\"{holder}\" {WRITER_HELD_REFUSAL} {}; wait for it, archive it, or pass --force-writer after the user approves two writers",
                     worktree.branch
@@ -2887,28 +2894,23 @@ impl Daemon {
             .write_input_whole(b"\r")
     }
 
-    /// The unarchived writer on this checkout whose turn can still run:
-    /// a live PTY, or a status a resume picks up again. A daemon restart
-    /// sweeps a mid-turn holder to disconnected, which still holds.
-    fn live_writer(&self, worktree_id: &WorktreeId) -> Result<Option<String>> {
+    /// The name of this checkout's writer other than `except`.
+    fn live_writer(
+        &self,
+        worktree_id: &WorktreeId,
+        except: Option<&AgentId>,
+    ) -> Result<Option<String>> {
         let (_, _, agents, _) = self.store.load_tree()?;
         Ok(agents
             .into_iter()
-            .find(|a| &a.worktree_id == worktree_id && self.holds_writer(a))
+            .find(|a| {
+                &a.worktree_id == worktree_id && except != Some(&a.id) && self.holds_writer(a)
+            })
             .map(|a| a.name))
     }
 
     pub(crate) fn holds_writer(&self, a: &Agent) -> bool {
-        a.writer
-            && !a.archived
-            && (self.is_alive(&SessionRef::Agent(a.id.clone()))
-                || matches!(
-                    a.status,
-                    AgentStatus::Running
-                        | AgentStatus::NeedsFeedback
-                        | AgentStatus::Finished
-                        | AgentStatus::Disconnected
-                ))
+        nebula_core::holds_writer(a, self.is_alive(&SessionRef::Agent(a.id.clone())))
     }
 
     // ---- prewarm pool ----
@@ -6312,6 +6314,48 @@ exec sleep 60
             .await
             .unwrap();
         assert!(!agent_row(&daemon, &reviewer).writer);
+        daemon.kill_all();
+    }
+
+    #[tokio::test]
+    async fn a_settled_writer_on_primary_refuses_another_movers_switch_but_not_its_own() {
+        let (_tmp, _script, daemon, checkout, holder) = checkout_with_live_writer().await;
+        let pid = daemon
+            .store
+            .load_tree()
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|w| w.id == checkout)
+            .unwrap()
+            .project_id;
+        let other = create_on(&daemon, &checkout, "other").await;
+        daemon.apply_hook_event(&holder, HookEvent::Stop, None);
+        let holder_ref = SessionRef::Agent(holder.clone());
+        daemon.kill_session(&holder_ref);
+        assert!(!daemon.is_alive(&holder_ref));
+        assert_eq!(agent_row(&daemon, &holder).status, AgentStatus::Finished);
+
+        let repo = daemon.store.get_project(&pid).unwrap().unwrap().repo_path;
+        std::fs::write(repo.join("README.md"), "writer edits").unwrap();
+        for stop_busy in [false, true] {
+            let err = daemon
+                .checkout_primary(&pid, "feat", Some(&other), stop_busy)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("\"holder\" is the writer on main"),
+                "--stop-busy {stop_busy}: {err}"
+            );
+        }
+        assert_eq!(git::current_branch(&repo).await.unwrap(), "main");
+
+        git_in(&repo, &["restore", "README.md"]);
+        daemon
+            .checkout_primary(&pid, "feat", Some(&holder_ref), true)
+            .await
+            .unwrap();
+        assert_eq!(git::current_branch(&repo).await.unwrap(), "feat");
         daemon.kill_all();
     }
 

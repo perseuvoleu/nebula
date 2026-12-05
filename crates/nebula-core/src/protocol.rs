@@ -48,6 +48,22 @@ impl WriterClaim {
     }
 }
 
+/// True for an unarchived writer whose turn can still run: a live PTY, or a
+/// status a resume picks up again. A daemon restart sweeps a mid-turn holder
+/// to disconnected, which still holds.
+pub fn holds_writer(agent: &Agent, alive: bool) -> bool {
+    agent.writer
+        && !agent.archived
+        && (alive
+            || matches!(
+                agent.status,
+                AgentStatus::Running
+                    | AgentStatus::NeedsFeedback
+                    | AgentStatus::Finished
+                    | AgentStatus::Disconnected
+            ))
+}
+
 /// `CreateAgent`'s fields are positional on the wire, so its optional tail
 /// is cut from the end only: every slot stays while a later one is set.
 #[allow(clippy::too_many_arguments)]
