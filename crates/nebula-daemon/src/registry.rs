@@ -620,11 +620,16 @@ impl Daemon {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
+            let target = self.ready_parent(&parent).await;
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
             };
-            if let Err(e) = self.submit_wake(&parent, &wake_line(&edges)).await {
+            let result = match target {
+                Ok(pty) => self.submit_wake(&parent, pty, edges).await,
+                Err(error) => Err(error),
+            };
+            if let Err(e) = result {
                 tracing::warn!(%parent, error = %e, "parent wake dropped");
             }
             let mut batches = self.parent_batches.lock().unwrap();
@@ -635,20 +640,66 @@ impl Daemon {
         }
     }
 
-    async fn submit_wake(&self, parent: &AgentId, line: &str) -> Result<()> {
+    async fn ready_parent(&self, parent: &AgentId) -> Result<Arc<PtySession>> {
         let session = SessionRef::Agent(parent.clone());
-        let target = || -> Result<Arc<PtySession>> {
+        let mut events = self.events.subscribe();
+        loop {
             let row = self.store.get_agent(parent)?.context("missing parent")?;
             anyhow::ensure!(!row.archived, "parent archived");
-            self.session(&session)
+            let pty = self
+                .session(&session)
                 .filter(|pty| !pty.was_killed())
-                .context("parent PTY stopped")
-        };
-        let pty = target()?;
+                .context("parent PTY stopped")?;
+            if row.status != AgentStatus::NeedsFeedback {
+                return Ok(pty);
+            }
+            loop {
+                tokio::select! {
+                    _ = self.shutdown.cancelled() => bail!("daemon shutting down"),
+                    event = events.recv() => match event {
+                        Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == parent => break,
+                        Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == parent => break,
+                        Ok(ServerEvent::EntityRemoved { id: EntityId::Agent(id) }) if &id == parent => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Closed) => bail!("daemon event stream closed"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn submit_wake(
+        &self,
+        parent: &AgentId,
+        pty: Arc<PtySession>,
+        edges: Vec<WakeEdge>,
+    ) -> Result<()> {
+        let mut visible = Vec::new();
+        for edge in edges {
+            if self
+                .store
+                .get_agent(&edge.id)?
+                .is_some_and(|child| !child.archived)
+            {
+                visible.push(edge);
+            } else {
+                tracing::info!(%parent, child = %edge.id, "omitting archived or deleted child from wake");
+            }
+        }
+        if visible.is_empty() {
+            return Ok(());
+        }
+        let line = wake_line(&visible);
+        let session = SessionRef::Agent(parent.clone());
+        anyhow::ensure!(
+            Arc::ptr_eq(&pty, &self.ready_parent(parent).await?),
+            "parent PTY changed before text"
+        );
         crate::server::write_acknowledged(&pty, &session, line.as_bytes())?;
         tokio::time::sleep(Duration::from_millis(150)).await;
         anyhow::ensure!(
-            Arc::ptr_eq(&pty, &target()?),
+            Arc::ptr_eq(&pty, &self.ready_parent(parent).await?),
             "parent PTY changed before Enter"
         );
         crate::server::write_acknowledged(&pty, &session, b"\r")
