@@ -291,7 +291,7 @@ impl Daemon {
     /// Feed one hook (or synthetic) event through the agent's status machine
     /// and apply the resulting effects (persist + broadcast).
     pub fn apply_hook_event(
-        &self,
+        self: &Arc<Self>,
         agent_id: &AgentId,
         event: HookEvent,
         session_id: Option<String>,
@@ -412,7 +412,7 @@ impl Daemon {
     }
 
     /// Deferred-finish recheck across all machines (runs on a timer).
-    pub fn tick_status_machines(&self) {
+    pub fn tick_status_machines(self: &Arc<Self>) {
         let held: Vec<AgentId> = {
             let machines = self.status_machines.lock().unwrap();
             machines
@@ -514,12 +514,24 @@ impl Daemon {
         }
     }
 
-    fn apply_status_effects(&self, agent_id: &AgentId, effects: Vec<Effect>) {
+    fn apply_status_effects(self: &Arc<Self>, agent_id: &AgentId, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
                 Effect::SetStatus(status) => {
                     let changed_at = match self.store.set_agent_status(agent_id, status) {
-                        Ok(stamp) => stamp,
+                        Ok(stamp) => {
+                            if matches!(
+                                status,
+                                AgentStatus::Finished
+                                    | AgentStatus::NeedsFeedback
+                                    | AgentStatus::Terminated
+                            ) {
+                                if let Err(e) = self.wake_parent(agent_id, status) {
+                                    tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
+                                }
+                            }
+                            stamp
+                        }
                         Err(e) => {
                             tracing::warn!(error = %e, "persist status failed");
                             epoch_ms()
@@ -544,6 +556,45 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    fn wake_parent(self: &Arc<Self>, id: &AgentId, status: AgentStatus) -> Result<()> {
+        let child = self.store.get_agent(id)?.context("missing settled child")?;
+        let Some(parent) = child.spawned_by else {
+            return Ok(());
+        };
+        let daemon = self.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            let line = format!(
+                "[nebula] worker \"{}\" {} — nebula agent read {id}",
+                child.name,
+                status.as_str()
+            );
+            if let Err(e) = daemon.submit_wake(&parent, &line).await {
+                tracing::warn!(%parent, error = %e, "parent wake dropped");
+            }
+        });
+        Ok(())
+    }
+
+    async fn submit_wake(&self, parent: &AgentId, line: &str) -> Result<()> {
+        let session = SessionRef::Agent(parent.clone());
+        let target = || -> Result<Arc<PtySession>> {
+            let row = self.store.get_agent(parent)?.context("missing parent")?;
+            anyhow::ensure!(!row.archived, "parent archived");
+            self.session(&session)
+                .filter(|pty| !pty.was_killed())
+                .context("parent PTY stopped")
+        };
+        let pty = target()?;
+        crate::server::write_acknowledged(&pty, &session, line.as_bytes())?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        anyhow::ensure!(
+            Arc::ptr_eq(&pty, &target()?),
+            "parent PTY changed before Enter"
+        );
+        crate::server::write_acknowledged(&pty, &session, b"\r")
     }
 
     /// Read-only source validation for clean collection, including parked
@@ -2055,7 +2106,7 @@ impl Daemon {
         Ok(())
     }
 
-    async fn finish_stops(&self, mut stops: Vec<Stop>, branch: &str) -> Result<()> {
+    async fn finish_stops(self: &Arc<Self>, mut stops: Vec<Stop>, branch: &str) -> Result<()> {
         let started = Instant::now();
         loop {
             stops.retain(|stop| {
@@ -2079,7 +2130,7 @@ impl Daemon {
         }
     }
 
-    fn finalize_stop(&self, stop: &Stop) {
+    fn finalize_stop(self: &Arc<Self>, stop: &Stop) {
         self.unregister_if_current(&stop.sref, &stop.session);
         match stop.kind {
             StopKind::Park => self.publish_session_end(&stop.sref, SessionEnd::Parked),
@@ -2179,7 +2230,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn publish_session_end(&self, sref: &SessionRef, end: SessionEnd) {
+    fn publish_session_end(self: &Arc<Self>, sref: &SessionRef, end: SessionEnd) {
         match (sref, end) {
             (SessionRef::Agent(id), SessionEnd::Exited(exit_code)) => {
                 self.apply_hook_event(id, HookEvent::SessionEnded { exit_code }, None);

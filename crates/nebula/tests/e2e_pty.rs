@@ -1408,6 +1408,94 @@ async fn agent_wait_returns_early_when_the_caller_gets_a_message() {
     wait_for_exit(&mut daemon);
 }
 
+fn spawn_wake_child(
+    env: &TestEnv,
+    lead: &nebula_core::AgentId,
+    name: &str,
+) -> nebula_core::AgentId {
+    let output = agent_cli(
+        env,
+        &[
+            "new",
+            "--worktree",
+            "main",
+            "--name",
+            name,
+            "--project",
+            "repo",
+        ],
+        Some(lead),
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let created: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_value(created["id"].clone()).unwrap()
+}
+
+async fn record_lead_lines(c: &mut UnixStream, lead: &nebula_core::AgentId, path: &Path) {
+    attach_agent(c, lead).await;
+    write_frame(
+        c,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(lead.clone()),
+            data: format!(
+                "while IFS= read -r line; do printf '%s\\n' \"$line\"; done > '{}'\n",
+                path.display()
+            )
+            .into_bytes(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn settled_child_submits_a_line_and_interrupts_the_leads_wait() {
+    use nebula_core::AgentStatus::{Finished, Running};
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    let pending = spawn_wake_child(&env, &lead, "pending");
+    let child = spawn_wake_child(&env, &lead, "child");
+    for id in [&pending, &child] {
+        attach_agent(&mut c, id).await;
+        emit_progress(&mut c, id, "3", Running).await;
+    }
+
+    let (gate, real) = install_socket_gate(&env);
+    let waiting = agent_cli(
+        &env,
+        &["wait", "pending", "--timeout", "6", "--project", "repo"],
+        Some(&lead),
+    )
+    .spawn()
+    .unwrap();
+    client_subscribed(gate, real).await;
+    emit_progress(&mut c, &child, "0", Finished).await;
+    let out = tokio::task::spawn_blocking(move || waiting.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(lines).unwrap(),
+        format!("[nebula] worker \"child\" finished — nebula agent read {child}\n")
+    );
+}
+
 /// A message that lands while `agent wait` is still connecting counts: the
 /// wait's daemon connection is held at a gate (before handshake and
 /// snapshot), the message is sent, and the released wait must exit 3.
