@@ -250,9 +250,9 @@ fn parse_contract(text: &str) -> Option<(String, u64)> {
     Some((name.to_string(), minutes))
 }
 
-fn continue_prompt(effort: &str) -> String {
+fn continue_prompt(path: &str) -> String {
     format!(
-        "[heartbeat] Your turn ended while the queue is still open. Read .scratch/{effort}/orchestration.md and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down."
+        "[heartbeat] Your turn ended while the queue is still open. Read {path} and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down."
     )
 }
 
@@ -285,12 +285,12 @@ pub(crate) async fn act(
                 row.idle_since_ms = Some(at_ms);
                 (
                     ActionKind::Continue,
-                    send(daemon, &id, &continue_prompt(&row.effort)).await,
+                    send(daemon, &id, &continue_prompt(&row.path)).await,
                 )
             }
             Plan::Restart => (
                 ActionKind::Restart,
-                restart_then_continue(daemon, &id, &row.effort, policy.restart_wait).await,
+                restart_then_continue(daemon, &id, &row.path, policy.restart_wait).await,
             ),
             Plan::ApiNudge { .. } => {
                 let result = api_nudge(daemon, &id).await;
@@ -384,7 +384,7 @@ async fn api_nudge(daemon: &Daemon, id: &AgentId) -> ActionOutcome {
 async fn restart_then_continue(
     daemon: &Arc<Daemon>,
     id: &AgentId,
-    effort: &str,
+    path: &str,
     bound: Duration,
 ) -> ActionOutcome {
     let pty = match daemon.revive_agent(id) {
@@ -400,7 +400,7 @@ async fn restart_then_continue(
             reason: "restarted; session exited before the prompt".into(),
         };
     }
-    match send(daemon, id, &continue_prompt(effort)).await {
+    match send(daemon, id, &continue_prompt(path)).await {
         ActionOutcome::Sent => ActionOutcome::Sent,
         ActionOutcome::Partial { reason: why } | ActionOutcome::Failed { reason: why } => {
             ActionOutcome::Partial {

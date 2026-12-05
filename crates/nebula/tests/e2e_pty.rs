@@ -8845,7 +8845,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     open_queue(&repo, "quiet", "idle-lead");
     open_queue(&repo, "crashed", "dead-lead");
     let fixture = env.tmp.path().join("lead");
-    std::fs::write(&fixture, "say ready\nwait\nsay Working (1s)\nwait\n").unwrap();
+    std::fs::write(&fixture, "say ready\nwait\nsay • Working (1s)\nwait\n").unwrap();
     let first_run = env.tmp.path().join("first-run-done");
     let agent = env.tmp.path().join("agent.sh");
     std::fs::write(
@@ -8880,7 +8880,13 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     .expect("dead lead never ran");
     create_agent_get_id(&mut conn, &wt.id, "idle-lead", 3).await;
     let prompt = |effort: &str| {
-        format!("[heartbeat] Your turn ended while the queue is still open. Read .scratch/{effort}/orchestration.md and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down.")
+        let path = repo
+            .join(".scratch")
+            .join(effort)
+            .join("orchestration.md")
+            .canonicalize()
+            .unwrap();
+        format!("[heartbeat] Your turn ended while the queue is still open. Read {} and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down.", path.display())
     };
     poll_until(Duration::from_secs(20), async || {
         (lines_with(&inputs, &prompt("quiet")) > 0 && lines_with(&inputs, &prompt("crashed")) > 0)
@@ -8939,7 +8945,7 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
     let fixture = env.tmp.path().join("lead");
     std::fs::write(
         &fixture,
-        "say API Error: Connection error.\nwait\nsay Working (1s)\nwait\n",
+        "say API Error: Connection error.\nwait\nsay • Working (1s)\nwait\n",
     )
     .unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
