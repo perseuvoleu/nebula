@@ -109,6 +109,17 @@ impl ScreenUpdates<'_> {
         self.parser.process(&bytes);
         Some(self.parser.screen())
     }
+
+    /// The visible screen once no output arrived for 100 ms, else None.
+    pub(crate) async fn settled(&mut self) -> Option<&vt100::Screen> {
+        let seq = self.pty.end_seq();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if self.pty.end_seq() != seq {
+            return None;
+        }
+        self.changed();
+        Some(self.parser.screen())
+    }
 }
 
 pub struct SpawnSpec {

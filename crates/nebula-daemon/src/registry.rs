@@ -58,13 +58,15 @@ fn settles(status: AgentStatus) -> bool {
 }
 
 fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
-    let (row, _) = screen.cursor_position();
-    let mut first = row;
-    while first > 0 && screen.row_wrapped(first - 1) {
-        first -= 1;
-    }
-    let input = screen.contents_between(first, 0, row, screen.size().1);
-    input.contains(line)
+    let input = input_area(screen).unwrap_or_else(|| {
+        let (row, _) = screen.cursor_position();
+        let mut first = row;
+        while first > 0 && screen.row_wrapped(first - 1) {
+            first -= 1;
+        }
+        screen.contents_between(first, 0, row, screen.size().1)
+    });
+    squashed(&input).contains(&squashed(line))
 }
 
 fn prompt_text(row: &str) -> Option<&str> {
@@ -104,6 +106,28 @@ fn squashed(text: &str) -> String {
 
 fn holds_only(screen: &vt100::Screen, line: &str) -> bool {
     input_area(screen).is_some_and(|area| squashed(&area) == squashed(line))
+}
+
+/// Where a submitted line stands in the input area, read on settled frames.
+#[derive(Default)]
+struct TypedLine {
+    seen: bool,
+    pending: bool,
+    only: bool,
+    cleared: bool,
+}
+
+impl TypedLine {
+    async fn read(&mut self, screens: &mut crate::pty::ScreenUpdates<'_>, line: &str) -> bool {
+        let Some(screen) = screens.settled().await else {
+            return false;
+        };
+        self.pending = input_contains(screen, line);
+        self.only = holds_only(screen, line);
+        self.cleared = self.seen && !self.pending;
+        self.seen |= self.pending;
+        true
+    }
 }
 
 /// The text after the prompt glyph when the cursor row is a composer.
@@ -1005,24 +1029,22 @@ impl Daemon {
         if !written {
             return Err(Undelivered::Superseded);
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut seen_in_input = false;
-        let mut only_line = false;
         let mut screens = pty.screen_updates();
-        for _ in 0..2 {
-            if let Some(screen) = screens.changed() {
-                let pending = input_contains(screen, line);
-                if seen_in_input && !pending {
-                    return Ok(());
-                }
-                seen_in_input |= pending;
-                only_line = holds_only(screen, line);
+        let mut typed = TypedLine::default();
+        for _ in 0..10 {
+            if typed.read(&mut screens, line).await {
+                break;
+            }
+        }
+        for enter in 0..2 {
+            if enter == 1 && !(typed.seen && typed.pending) {
+                break;
             }
             let blocked = AtomicBool::new(false);
             if !self
                 .write_guarded(id, pty, b"\r", feedback, &mut submission, || {
                     let block = attended.is_some_and(|was_attached| {
-                        self.attached(&pty.sref) && !(was_attached && only_line)
+                        self.attached(&pty.sref) && !(was_attached && typed.only)
                     });
                     blocked.store(block, Relaxed);
                     Ok(!block)
@@ -1056,15 +1078,9 @@ impl Daemon {
                     {
                         return Ok(());
                     }
-                    if let Some(screen) = screens.changed() {
-                        let pending = input_contains(screen, line);
-                        if seen_in_input && !pending {
-                            return Ok(());
-                        }
-                        seen_in_input |= pending;
-                        only_line = holds_only(screen, line);
+                    if typed.read(&mut screens, line).await && typed.cleared {
+                        return Ok(());
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), confirmed).await {
@@ -1072,7 +1088,7 @@ impl Daemon {
             }
         }
         Err(Undelivered::Enter(anyhow::anyhow!(
-            "no running transition or cleared input after two Enters"
+            "no running transition or cleared input after Enter"
         )))
     }
 
@@ -6815,6 +6831,35 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn a_line_the_composer_wraps_itself_still_reads_as_typed_input() {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(
+            "› [heartbeat] the first half of a\r\n  line the composer wrapped\r\n  ? for shortcuts"
+                .as_bytes(),
+        );
+        assert!(input_contains(
+            parser.screen(),
+            "[heartbeat] the first half of a line the composer wrapped"
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_never_sends_a_second_enter_for_a_line_it_never_saw() {
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let result = daemon
+            .submit_line(&id, &pty, "wake", FeedbackPolicy::Wait)
+            .await;
+        daemon.kill_session(&pty.sref);
+        assert!(matches!(result, Err(Undelivered::Enter(_))), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("received")).unwrap(),
+            "wake\n"
+        );
+    }
+
     #[tokio::test]
     async fn heartbeat_screen_poll_only_returns_new_output() {
         let (_tmp, daemon, id, pty) = heartbeat_session("cat");
@@ -6871,12 +6916,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heartbeat_retries_an_unsubmitted_budget_note_once_for_the_worker_across_contracts() {
+    async fn heartbeat_retries_an_unconfirmed_budget_note_once_per_worker_across_contracts() {
         use crate::heartbeat_actions::{act, workers, Inputs, Ledger, Policy};
         use nebula_core::heartbeat::{
             ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
         };
-        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
         seed_agent(&daemon, "worker", "w", None);
         let mut report = HeartbeatReport::default();
         for effort in ["a", "b"] {
@@ -6904,52 +6951,27 @@ mod tests {
         };
         let mut ledger = Ledger::default();
         let policy = Policy::from_env();
-        act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
-        let first = epoch_ms();
-        while epoch_ms() <= first {
-            tokio::task::yield_now().await;
-        }
-        let interrupt = async {
-            let mut screens = pty.screen_updates();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if screens
-                        .changed()
-                        .is_some_and(|s| s.contents().contains("[heartbeat]"))
-                    {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("first checkpoint's budget note was never typed");
-            daemon
-                .store
-                .set_agent_status(&id, AgentStatus::NeedsFeedback)
-                .unwrap();
-        };
-        tokio::join!(
-            act(&daemon, &mut ledger, &policy, &mut report, &inputs),
-            interrupt
-        );
-        let outcome =
-            |report: &HeartbeatReport| report.checkpoints[0].last_action.clone().unwrap().outcome;
-        assert!(matches!(outcome(&report), ActionOutcome::Partial { .. }));
-        pty.write_input(b"\x15").unwrap();
-        daemon
-            .store
-            .set_agent_status(&id, AgentStatus::Running)
-            .unwrap();
-        for _ in 0..3 {
+        for _ in 0..4 {
+            let tick = epoch_ms();
+            while epoch_ms() <= tick {
+                tokio::task::yield_now().await;
+            }
             act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
         }
         daemon.kill_session(&pty.sref);
         assert!(report.checkpoints[1].last_action.is_none());
-        assert_eq!(outcome(&report), ActionOutcome::Sent);
+        let action = report.checkpoints[0].last_action.clone().unwrap();
+        assert!(
+            matches!(action.outcome, ActionOutcome::Partial { .. }),
+            "{action:?}"
+        );
+        assert_eq!(action.attempts, 2);
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
-        assert_eq!(received.lines().count(), 1, "{received}");
-        assert!(received.contains("ticket 01"), "{received}");
+        assert_eq!(received.lines().count(), 2, "{received}");
+        assert!(
+            received.lines().all(|l| l.contains("ticket 01")),
+            "{received}"
+        );
     }
 
     #[tokio::test]

@@ -272,6 +272,7 @@ fn decide(
         let budget = ledger.budgets.get(&worker.id)?;
         (worker.running
             && !budget.delivered
+            && budget.attempts < 2
             && now.saturating_sub(budget.since_ms) > worker.minutes * 60_000)
             .then(|| Plan::BudgetNote {
                 worker: worker.name.clone(),
