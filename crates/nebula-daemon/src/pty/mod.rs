@@ -82,6 +82,35 @@ pub struct PtySession {
     killed: std::sync::atomic::AtomicBool,
 }
 
+pub(crate) struct ScreenUpdates<'a> {
+    pty: &'a PtySession,
+    seq: u64,
+    parser: vt100::Parser,
+}
+
+impl ScreenUpdates<'_> {
+    /// Apply new output to the visible screen and return it only when changed.
+    pub(crate) fn changed(&mut self) -> Option<&vt100::Screen> {
+        let (cols, rows) = self.pty.size();
+        let size_changed = self.parser.screen().size() != (rows, cols);
+        let ring = self.pty.ring.lock().unwrap();
+        if self.seq == ring.end_seq() && !size_changed {
+            return None;
+        }
+        let (base, bytes) = ring.snapshot_from(Some(self.seq));
+        let missed_output = base != self.seq;
+        self.seq = ring.end_seq();
+        drop(ring);
+        if missed_output {
+            self.parser = vt100::Parser::new(rows, cols, 0);
+        } else if size_changed {
+            self.parser.screen_mut().set_size(rows, cols);
+        }
+        self.parser.process(&bytes);
+        Some(self.parser.screen())
+    }
+}
+
 pub struct SpawnSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -266,20 +295,14 @@ impl PtySession {
         self.ring.lock().unwrap().snapshot_from(from_seq)
     }
 
-    /// Return the visible screen only when output has advanced beyond the caller’s sequence.
-    pub(crate) fn screen_since(&self, seq: &mut u64) -> Option<vt100::Screen> {
-        let bytes = {
-            let ring = self.ring.lock().unwrap();
-            if ring.end_seq() == *seq {
-                return None;
-            }
-            *seq = ring.end_seq();
-            ring.snapshot_from(None).1
-        };
+    /// Follow the visible screen from the retained PTY output.
+    pub(crate) fn screen_updates(&self) -> ScreenUpdates<'_> {
         let (cols, rows) = self.size();
-        let mut parser = vt100::Parser::new(rows, cols, 0);
-        parser.process(&bytes);
-        Some(parser.screen().clone())
+        ScreenUpdates {
+            pty: self,
+            seq: 0,
+            parser: vt100::Parser::new(rows, cols, 0),
+        }
     }
 
     /// Last applied PTY size (cols, rows) — the grid ReadSession renders at.

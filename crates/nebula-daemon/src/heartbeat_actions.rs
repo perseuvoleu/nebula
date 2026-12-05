@@ -615,7 +615,7 @@ async fn ready_revision(
     started: u64,
     bound: Duration,
 ) -> Option<i64> {
-    let mut seq = 0;
+    let mut screens = pty.screen_updates();
     tokio::time::timeout(bound, async {
         loop {
             if pty.was_killed() {
@@ -625,7 +625,7 @@ async fn ready_revision(
             if agent.status == AgentStatus::Finished && agent.status_changed_at > started as i64 {
                 return Some(agent.status_changed_at);
             }
-            if pty.screen_since(&mut seq).is_some_and(|screen| {
+            if screens.changed().is_some_and(|screen| {
                 screen.rows(0, screen.size().1).any(|row| {
                     row.trim_start()
                         .strip_prefix(['❯', '›', '>'])

@@ -901,10 +901,10 @@ impl Daemon {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen_in_input = false;
-        let mut seq = 0;
+        let mut screens = pty.screen_updates();
         for _ in 0..2 {
-            if let Some(screen) = pty.screen_since(&mut seq) {
-                let pending = input_contains(&screen, line);
+            if let Some(screen) = screens.changed() {
+                let pending = input_contains(screen, line);
                 if seen_in_input && !pending {
                     return Ok(());
                 }
@@ -929,8 +929,8 @@ impl Daemon {
                     {
                         return Ok(());
                     }
-                    if let Some(screen) = pty.screen_since(&mut seq) {
-                        let pending = input_contains(&screen, line);
+                    if let Some(screen) = screens.changed() {
+                        let pending = input_contains(screen, line);
                         if seen_in_input && !pending {
                             return Ok(());
                         }
@@ -6232,13 +6232,9 @@ mod tests {
             .submit_line(&id, &pty, "hello", FeedbackPolicy::Skip)
             .await
             .unwrap();
-        let mut seq = 0;
-        assert!(pty
-            .screen_since(&mut seq)
-            .unwrap()
-            .contents()
-            .contains("hello"));
-        assert!(pty.screen_since(&mut seq).is_none());
+        let mut screens = pty.screen_updates();
+        assert!(screens.changed().unwrap().contents().contains("hello"));
+        assert!(screens.changed().is_none());
         daemon.kill_session(&pty.sref);
     }
 
@@ -6324,11 +6320,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let interrupt = async {
-            let mut seq = 0;
+            let mut screens = pty.screen_updates();
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if pty
-                        .screen_since(&mut seq)
+                    if screens
+                        .changed()
                         .is_some_and(|s| s.contents().contains("[heartbeat]"))
                     {
                         break;
@@ -6364,6 +6360,39 @@ mod tests {
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
         assert_eq!(received.lines().count(), 1, "{received}");
         assert!(received.contains("ticket 01"), "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_screen_keeps_visible_input_as_consumed_output_leaves_scrollback() {
+        let (_tmp, daemon, _, pty) = heartbeat_session(
+            "stty -echo; printf '› waiting'; while read step; do dd if=/dev/zero bs=262144 count=1 2>/dev/null; printf '%s' \"$step\"; done"
+        );
+        let mut screens = pty.screen_updates();
+        for i in 0..=4 {
+            let marker = if i == 0 {
+                "waiting".into()
+            } else {
+                format!("step{i}")
+            };
+            if i > 0 {
+                pty.write_input(format!("{marker}\r").as_bytes()).unwrap();
+            }
+            let text = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(screen) = screens.changed() {
+                        let text = screen.contents();
+                        if text.contains(&marker) {
+                            break text;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(text.contains("› waiting"), "{text}");
+        }
+        daemon.kill_session(&pty.sref);
     }
 
     async fn process_exits(pid: u32) -> bool {
