@@ -18,4 +18,5 @@ cargo fmt --check
 [web/deploy/prep-release.sh,.agents/checks/commands] bash -n web/deploy/prep-release.sh
 [scripts/**,.agents/checks/commands] sh scripts/sync-skills.test.sh
 [.agents/skills/verify-nebula/*,.agents/checks/commands] bash .agents/skills/verify-nebula/test-vn.sh
+[.agents/lint/**,.agents/checks/commands] bash .agents/lint/check.test.sh
 [AGENTS.md,.agents/context-budget.json,.agents/skills/**,crates/nebula-daemon/src/hooks/**,crates/nebula-daemon/examples/hook_lines.rs,.agents/checks/commands] $HOME/Projects/perseu-stack/bin/context-budget check
