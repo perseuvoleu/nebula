@@ -7006,6 +7006,76 @@ os.write(1,s)'; exec cat > received"#,
     }
 
     #[tokio::test]
+    async fn heartbeat_retries_a_withheld_budget_enter_once_and_reaches_sent() {
+        use crate::heartbeat_actions::{act, Inputs, Ledger, Policy, Worker};
+        use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport};
+        let (tmp, daemon, id, pty) = heartbeat_session("printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let mut report = idle_report(&id);
+        let row = &mut report.checkpoints[0];
+        row.state = CheckpointState::Busy;
+        let inputs = Inputs {
+            workers: [(
+                row.path.clone(),
+                vec![Worker {
+                    id: AgentId("worker".into()),
+                    name: "worker".into(),
+                    minutes: 0,
+                    ticket: "01".into(),
+                    running: true,
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        act(
+            &daemon,
+            &mut ledger,
+            &policy,
+            &mut HeartbeatReport::default(),
+            &inputs,
+        )
+        .await;
+        let start = epoch_ms();
+        while epoch_ms() <= start {
+            tokio::task::yield_now().await;
+        }
+        tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs),
+            async {
+                screen_until(&pty, |s| s.contains("[heartbeat]")).await;
+                daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+                pty.write_input(b"\x15").unwrap();
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+            }
+        );
+        let log = tmp.path().join("received");
+        assert!(
+            std::fs::read(&log).unwrap().is_empty(),
+            "the interrupted Enter reached the PTY"
+        );
+        let first = report.checkpoints[0].last_action.as_ref().unwrap();
+        assert!(
+            matches!(first.outcome, ActionOutcome::Partial { .. }),
+            "{first:?}"
+        );
+        assert_eq!(first.attempts, 1);
+        for _ in 0..2 {
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        }
+        let retry = report.checkpoints[0].last_action.as_ref().unwrap();
+        assert_eq!(retry.outcome, ActionOutcome::Sent);
+        assert_eq!(retry.attempts, 2);
+        let received = std::fs::read_to_string(log).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(received.starts_with("[heartbeat] worker"), "{received}");
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
     async fn heartbeat_retries_an_unconfirmed_budget_note_once_per_worker_across_contracts() {
         use crate::heartbeat_actions::{act, workers, Inputs, Ledger, Policy};
         use nebula_core::heartbeat::{
