@@ -8844,13 +8844,15 @@ async fn check_wake_heartbeat(network_returns: bool) {
     .await
     .expect("boot heartbeat");
     std::fs::write(&gap, "300000").unwrap();
-    let pending = poll_until(Duration::from_secs(5), async || {
+    let early = poll_until(Duration::from_millis(250), async || {
         let data = json();
-        data["last_wake_ms"].as_u64().map(|_| data)
+        (data["pass_count"] != 1 || !data["last_wake_ms"].is_null()).then_some(data)
     })
-    .await
-    .expect("injected sleep should be visible");
-    assert_eq!(pending["pass_count"], 1);
+    .await;
+    assert!(
+        early.is_none(),
+        "status changed before the wake pass: {early:?}"
+    );
     if network_returns {
         let listener = socket.listen(1).unwrap();
         tokio::time::timeout(Duration::from_secs(5), listener.accept())

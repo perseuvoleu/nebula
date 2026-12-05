@@ -1,5 +1,5 @@
 use crate::registry::Daemon;
-use nebula_core::heartbeat::{HeartbeatReport, TriggerReason};
+use nebula_core::heartbeat::{HeartbeatReport, NetworkState, TriggerReason};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
@@ -40,11 +40,11 @@ fn sample() -> Option<Sample> {
     })
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Wake {
     at: SystemTime,
     slept: Duration,
-    network: Option<(bool, Duration)>,
+    reachable: bool,
+    wait: Duration,
 }
 
 impl Wake {
@@ -55,10 +55,12 @@ impl Wake {
             .ok()
             .map(|d| d.as_millis() as u64);
         report.sleep_duration_ms = Some(self.slept.as_millis() as u64);
-        report.network_state = self
-            .network
-            .map(|(up, _)| if up { "reachable" } else { "unreachable" }.into());
-        report.network_wait_ms = self.network.map(|(_, wait)| wait.as_millis() as u64);
+        report.network_state = if self.reachable {
+            NetworkState::Reachable
+        } else {
+            NetworkState::Unreachable
+        };
+        report.network_wait_ms = Some(self.wait.as_millis() as u64);
     }
 }
 
@@ -112,19 +114,18 @@ pub(crate) fn start(daemon: Arc<Daemon>) {
             let Some(slept) = now.and_then(|n| n.slept_since(previous?)) else {
                 continue;
             };
-            let mut wake = Wake {
-                at: SystemTime::now(),
-                slept,
-                network: None,
-            };
-            *daemon.heartbeat.wake.write().unwrap() = Some(wake);
+            let at = SystemTime::now();
             let start = Instant::now();
             let reachable = tokio::select! {
                 _ = daemon.shutdown.cancelled() => return,
                 probe = timeout(probe_budget, wait_for_network(&addr)) => probe.is_ok(),
             };
-            wake.network = Some((reachable, start.elapsed()));
-            *daemon.heartbeat.wake.write().unwrap() = Some(wake);
+            *daemon.heartbeat.pending_wake.lock().unwrap() = Some(Wake {
+                at,
+                slept,
+                reachable,
+                wait: start.elapsed(),
+            });
             daemon.heartbeat.trigger(TriggerReason::Wake);
             before = read();
         }

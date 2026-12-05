@@ -18,7 +18,7 @@ const MAX_ERRORS: usize = 50;
 /// Local heartbeat observations shared with status clients.
 pub struct Heartbeat {
     latest: RwLock<HeartbeatReport>,
-    pub(crate) wake: RwLock<Option<crate::wake::Wake>>,
+    pub(crate) pending_wake: std::sync::Mutex<Option<crate::wake::Wake>>,
     trigger: watch::Sender<TriggerReason>,
 }
 
@@ -26,7 +26,7 @@ impl Default for Heartbeat {
     fn default() -> Self {
         Self {
             latest: RwLock::default(),
-            wake: RwLock::default(),
+            pending_wake: Default::default(),
             trigger: watch::channel(TriggerReason::Trigger).0,
         }
     }
@@ -40,11 +40,7 @@ impl Heartbeat {
 
     /// Snapshot of the last completed pass.
     pub fn report(&self) -> HeartbeatReport {
-        let mut report = self.latest.read().unwrap().clone();
-        if let Some(wake) = *self.wake.read().unwrap() {
-            wake.fill_report(&mut report);
-        }
-        report
+        self.latest.read().unwrap().clone()
     }
 }
 
@@ -60,7 +56,12 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
         loop {
             let d = daemon.clone();
             match tokio::task::spawn_blocking(move || observe(&d, reason)).await {
-                Ok(report) => *daemon.heartbeat.latest.write().unwrap() = report,
+                Ok(mut report) => {
+                    if let Some(wake) = daemon.heartbeat.pending_wake.lock().unwrap().take() {
+                        wake.fill_report(&mut report);
+                    }
+                    *daemon.heartbeat.latest.write().unwrap() = report;
+                }
                 Err(e) => tracing::error!("heartbeat pass failed: {e}"),
             }
             reason = tokio::select! {
@@ -107,7 +108,7 @@ fn idle_since(prior: Option<u64>, status_changed_at: i64, now: u64) -> u64 {
 fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
     let started = Instant::now();
     let now = millis(SystemTime::now());
-    let mut report = daemon.heartbeat.latest.read().unwrap().clone();
+    let mut report = daemon.heartbeat.report();
     let previous = std::mem::take(&mut report.checkpoints);
     report.errors.clear();
     match daemon.store.load_tree() {
