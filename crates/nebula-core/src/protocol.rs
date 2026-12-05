@@ -248,6 +248,12 @@ pub enum ClientRequest {
         project: ProjectId,
         branch: String,
     },
+    /// Acks with the session a keyed `CreateAgent` already started in the project, or none.
+    FindClientRequest {
+        req_id: u64,
+        project: ProjectId,
+        client_request_id: String,
+    },
     /// Conservative web removal: no sessions, clean and merged, branch preserved.
     CheckWorktreeRemoval {
         req_id: u64,

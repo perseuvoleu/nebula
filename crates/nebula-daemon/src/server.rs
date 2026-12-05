@@ -531,6 +531,17 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     )
                     .await;
                 }
+                ClientRequest::FindClientRequest {
+                    req_id,
+                    project,
+                    client_request_id,
+                } => {
+                    let found = nebula_core::validate_client_request_id(&client_request_id)
+                        .map_err(anyhow::Error::msg)
+                        .and_then(|id| daemon.store.agent_for_client_request(&project, id));
+                    reply(&out_tx, req_id, found.map(|id| id.map(nebula_core::EntityId::Agent)))
+                        .await;
+                }
                 ClientRequest::CheckWorktreeRemoval { req_id, id, branch, path, delete, report } => {
                     let daemon = daemon.clone();
                     let out_tx = out_tx.clone();

@@ -105,3 +105,12 @@ fn create_agent_client_request_id_preserves_unkeyed_bytes_and_round_trips() {
         "run-123"
     );
 }
+
+#[test]
+fn find_client_request_round_trips() {
+    let json = serde_json::json!({"FindClientRequest": {"req_id": 7, "project": "p", "client_request_id": "run-123"}});
+    let request: ClientRequest = serde_json::from_value(json.clone()).unwrap();
+    let decoded: ClientRequest =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&request).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+}

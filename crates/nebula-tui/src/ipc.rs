@@ -1787,6 +1787,22 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
     let mut conn = handshake(stream).await?;
     let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
     let project = resolve_project(&projects, &worktrees, &agents, opts.project.as_deref())?;
+    if let Some(key) = &opts.client_request_id {
+        write_frame(
+            &mut conn.stream,
+            &ClientRequest::FindClientRequest {
+                req_id: 1,
+                project: project.id.clone(),
+                client_request_id: key.clone(),
+            },
+        )
+        .await?;
+        if let Some(nebula_core::EntityId::Agent(id)) =
+            await_ack(&mut conn, 1, &mut Vec::new()).await?
+        {
+            return spawn_receipt(&mut conn, id.to_string()).await;
+        }
+    }
     if let Some(dispatch) = &opts.dispatch {
         let executor = project
             .host
@@ -1958,29 +1974,7 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
         _ => String::new(),
     };
     if opts.dispatch.is_some() || opts.client_request_id.is_some() {
-        let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
-        let unlisted = || format!("the daemon answered with session {id} but does not list it");
-        let agent = agents
-            .into_iter()
-            .find(|a| a.id.as_str() == id)
-            .with_context(unlisted)?;
-        let worktree = worktrees
-            .iter()
-            .find(|w| w.id == agent.worktree_id)
-            .with_context(unlisted)?;
-        let project = projects
-            .iter()
-            .find(|p| p.id == worktree.project_id)
-            .with_context(unlisted)?;
-        return Ok(serde_json::json!({
-            "id": id,
-            "name": agent.name,
-            "kind": agent.kind.as_str(),
-            "project": project.name,
-            "worktree": worktree.branch,
-            "card": agent.card_id,
-            "role": agent.role,
-        }));
+        return spawn_receipt(&mut conn, id).await;
     }
     Ok(serde_json::json!({
         "id": id,
@@ -1990,6 +1984,32 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
         "worktree": target.branch,
         "card": card,
         "role": opts.role,
+    }))
+}
+
+async fn spawn_receipt(conn: &mut Connection, id: String) -> Result<serde_json::Value> {
+    let (projects, worktrees, agents) = subscribe_snapshot(conn).await?;
+    let unlisted = || format!("the daemon answered with session {id} but does not list it");
+    let agent = agents
+        .into_iter()
+        .find(|a| a.id.as_str() == id)
+        .with_context(unlisted)?;
+    let worktree = worktrees
+        .iter()
+        .find(|w| w.id == agent.worktree_id)
+        .with_context(unlisted)?;
+    let project = projects
+        .iter()
+        .find(|p| p.id == worktree.project_id)
+        .with_context(unlisted)?;
+    Ok(serde_json::json!({
+        "id": id,
+        "name": agent.name,
+        "kind": agent.kind.as_str(),
+        "project": project.name,
+        "worktree": worktree.branch,
+        "card": agent.card_id,
+        "role": agent.role,
     }))
 }
 
