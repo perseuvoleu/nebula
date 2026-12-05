@@ -88,7 +88,7 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
                         let kind = serde_json::to_value(a.kind).unwrap_or_default();
                         let outcome = match &a.outcome {
                             ActionOutcome::Sent => "sent".into(),
-                            ActionOutcome::Partial => "partial".into(),
+                            ActionOutcome::Partial { reason } => format!("partial: {reason}"),
                             ActionOutcome::Failed { reason } => format!("failed: {reason}"),
                         };
                         format!(

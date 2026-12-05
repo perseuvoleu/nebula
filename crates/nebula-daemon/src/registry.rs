@@ -142,6 +142,12 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
     line
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedbackPolicy {
+    Wait,
+    Skip,
+}
+
 /// How far a guarded line got before it stopped.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Undelivered {
@@ -761,7 +767,7 @@ impl Daemon {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
-            let target = self.ready_parent(&parent).await;
+            let target = self.ready_session(&parent).await;
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
@@ -781,29 +787,29 @@ impl Daemon {
         }
     }
 
-    fn eligible_parent(&self, parent: &AgentId) -> Result<Option<Arc<PtySession>>> {
-        let row = self.store.get_agent(parent)?.context("missing parent")?;
-        anyhow::ensure!(!row.archived, "parent archived");
+    fn eligible_session(&self, session: &AgentId) -> Result<Option<Arc<PtySession>>> {
+        let row = self.store.get_agent(session)?.context("missing session")?;
+        anyhow::ensure!(!row.archived, "session archived");
         let pty = self
-            .session(&SessionRef::Agent(parent.clone()))
+            .session(&SessionRef::Agent(session.clone()))
             .filter(|pty| !pty.was_killed())
-            .context("parent PTY stopped")?;
+            .context("session PTY stopped")?;
         Ok((row.status != AgentStatus::NeedsFeedback).then_some(pty))
     }
 
-    async fn ready_parent(&self, parent: &AgentId) -> Result<Arc<PtySession>> {
+    async fn ready_session(&self, session: &AgentId) -> Result<Arc<PtySession>> {
         let mut events = self.events.subscribe();
         loop {
-            if let Some(pty) = self.eligible_parent(parent)? {
+            if let Some(pty) = self.eligible_session(session)? {
                 return Ok(pty);
             }
             loop {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => bail!("daemon shutting down"),
                     event = events.recv() => match event {
-                        Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == parent => break,
-                        Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == parent => break,
-                        Ok(ServerEvent::EntityRemoved { id: EntityId::Agent(id) }) if &id == parent => break,
+                        Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == session => break,
+                        Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == session => break,
+                        Ok(ServerEvent::EntityRemoved { id: EntityId::Agent(id) }) if &id == session => break,
                         Err(broadcast::error::RecvError::Lagged(_)) => break,
                         Err(broadcast::error::RecvError::Closed) => bail!("daemon event stream closed"),
                         _ => {}
@@ -839,7 +845,7 @@ impl Daemon {
         }
         let line = wake_line(&visible);
         Ok(self
-            .submit_line(parent, &pty, line.as_bytes(), true)
+            .submit_line(parent, &pty, line.as_bytes(), FeedbackPolicy::Wait)
             .await?)
     }
 
@@ -851,40 +857,40 @@ impl Daemon {
         id: &AgentId,
         pty: &Arc<PtySession>,
         line: &[u8],
-        wait: bool,
+        feedback: FeedbackPolicy,
     ) -> std::result::Result<(), Undelivered> {
-        self.write_to_ready_parent(id, pty, line, wait)
+        self.write_guarded(id, pty, line, feedback)
             .await
             .map_err(Undelivered::Text)?;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        self.write_to_ready_parent(id, pty, b"\r", wait)
+        self.write_guarded(id, pty, b"\r", feedback)
             .await
             .map_err(Undelivered::Enter)
     }
 
-    async fn write_to_ready_parent(
+    async fn write_guarded(
         &self,
-        parent: &AgentId,
+        session: &AgentId,
         pty: &Arc<PtySession>,
         data: &[u8],
-        wait: bool,
+        feedback: FeedbackPolicy,
     ) -> Result<()> {
         loop {
-            if wait {
+            if feedback == FeedbackPolicy::Wait {
                 anyhow::ensure!(
-                    Arc::ptr_eq(pty, &self.ready_parent(parent).await?),
-                    "parent PTY changed"
+                    Arc::ptr_eq(pty, &self.ready_session(session).await?),
+                    "session PTY changed"
                 );
             }
             let _delivery = self.status_delivery.lock().unwrap();
-            let Some(current) = self.eligible_parent(parent)? else {
-                anyhow::ensure!(wait, "session needs feedback");
+            let Some(current) = self.eligible_session(session)? else {
+                anyhow::ensure!(feedback == FeedbackPolicy::Wait, "session needs feedback");
                 continue;
             };
-            anyhow::ensure!(Arc::ptr_eq(pty, &current), "parent PTY changed");
+            anyhow::ensure!(Arc::ptr_eq(pty, &current), "session PTY changed");
             return crate::server::write_acknowledged(
                 pty,
-                &SessionRef::Agent(parent.clone()),
+                &SessionRef::Agent(session.clone()),
                 data,
             );
         }

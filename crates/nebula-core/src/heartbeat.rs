@@ -130,7 +130,7 @@ pub enum ActionKind {
 #[serde(rename_all = "snake_case")]
 pub enum ActionOutcome {
     Sent,
-    Partial,
+    Partial { reason: String },
     Failed { reason: String },
 }
 
@@ -178,5 +178,17 @@ impl std::fmt::Display for CheckpointState {
             Self::Done => "done",
             Self::WaitingOnChildren => "waiting_on_children",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_delivery_preserves_its_reason_on_the_wire() {
+        let wire = serde_json::json!({"partial": {"reason": "submission unconfirmed"}});
+        let outcome: ActionOutcome = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(outcome).unwrap(), wire);
     }
 }

@@ -294,7 +294,7 @@ pub(crate) async fn act(
             ),
             Plan::ApiNudge { .. } => {
                 let result = api_nudge(daemon, &id).await;
-                if !matches!(result, Outcome::Failed(_)) {
+                if !matches!(result, ActionOutcome::Failed { .. }) {
                     ledger.api_sent(&id, at_ms);
                 }
                 (ActionKind::ApiNudge, result)
@@ -309,7 +309,7 @@ pub(crate) async fn act(
                     "[heartbeat] {worker} passed its {minutes}-minute budget on ticket {ticket}; ask it for its checkpoint message or redirect it."
                 );
                 let result = send(daemon, &id, &text).await;
-                if !matches!(result, Outcome::Failed(_)) {
+                if !matches!(result, ActionOutcome::Failed { .. }) {
                     ledger
                         .budget_noted
                         .insert((contract.clone(), worker.clone()));
@@ -317,7 +317,7 @@ pub(crate) async fn act(
                 (ActionKind::BudgetNote, result)
             }
         };
-        tracing::info!(session = %id, ?kind, outcome = %result, "heartbeat action");
+        tracing::info!(session = %id, ?kind, outcome = ?result, "heartbeat action");
         let attempts = match (&plan, &row.last_action) {
             (Plan::ApiNudge { attempt }, _) => *attempt as u32,
             (_, Some(prior)) if prior.kind == kind => prior.attempts + 1,
@@ -326,59 +326,57 @@ pub(crate) async fn act(
         row.last_action = Some(HeartbeatAction {
             at_ms,
             kind,
-            outcome: result.into(),
+            outcome: result,
             attempts,
         });
     }
     ledger.api.retain(|id, _| api_errors.contains(id));
 }
 
-enum Outcome {
-    Sent,
-    Partial(String),
-    Failed(String),
-}
-
-impl From<Outcome> for ActionOutcome {
-    fn from(outcome: Outcome) -> Self {
-        match outcome {
-            Outcome::Sent => Self::Sent,
-            Outcome::Partial(_) => Self::Partial,
-            Outcome::Failed(reason) => Self::Failed { reason },
-        }
-    }
-}
-
-impl std::fmt::Display for Outcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Sent => f.write_str("sent"),
-            Self::Partial(why) => write!(f, "partial: {why}"),
-            Self::Failed(why) => write!(f, "failed: {why}"),
-        }
-    }
-}
-
-async fn send(daemon: &Daemon, id: &AgentId, line: &str) -> Outcome {
+async fn send(daemon: &Daemon, id: &AgentId, line: &str) -> ActionOutcome {
     let Some(pty) = daemon.session(&SessionRef::Agent(id.clone())) else {
-        return Outcome::Failed("session not running".into());
+        return ActionOutcome::Failed {
+            reason: "session not running".into(),
+        };
     };
-    match daemon.submit_line(id, &pty, line.as_bytes(), false).await {
-        Ok(()) => Outcome::Sent,
-        Err(e @ crate::registry::Undelivered::Enter(_)) => Outcome::Partial(e.to_string()),
-        Err(e) => Outcome::Failed(e.to_string()),
+    match daemon
+        .submit_line(
+            id,
+            &pty,
+            line.as_bytes(),
+            crate::registry::FeedbackPolicy::Skip,
+        )
+        .await
+    {
+        Ok(()) => ActionOutcome::Sent,
+        Err(e @ crate::registry::Undelivered::Enter(_)) => ActionOutcome::Partial {
+            reason: e.to_string(),
+        },
+        Err(e) => ActionOutcome::Failed {
+            reason: e.to_string(),
+        },
     }
 }
 
-async fn api_nudge(daemon: &Daemon, id: &AgentId) -> Outcome {
+async fn api_nudge(daemon: &Daemon, id: &AgentId) -> ActionOutcome {
     let kind = match daemon.store.get_agent(id) {
         Ok(Some(agent)) => agent.kind,
-        Ok(None) => return Outcome::Failed("session not found".into()),
-        Err(e) => return Outcome::Failed(format!("{e:#}")),
+        Ok(None) => {
+            return ActionOutcome::Failed {
+                reason: "session not found".into(),
+            }
+        }
+        Err(e) => {
+            return ActionOutcome::Failed {
+                reason: format!("{e:#}"),
+            }
+        }
     };
     let addr = crate::net_probe::provider_addr(kind);
     if let Err(e) = crate::net_probe::probe(&addr, crate::net_probe::TIMEOUT).await {
-        return Outcome::Failed(format!("probe {addr}: {e}"));
+        return ActionOutcome::Failed {
+            reason: format!("probe {addr}: {e}"),
+        };
     }
     send(daemon, id, API_NUDGE).await
 }
@@ -388,18 +386,26 @@ async fn restart_then_continue(
     id: &AgentId,
     effort: &str,
     bound: Duration,
-) -> Outcome {
+) -> ActionOutcome {
     let pty = match daemon.revive_agent(id) {
         Ok(pty) => pty,
-        Err(e) => return Outcome::Failed(format!("restart: {e:#}")),
+        Err(e) => {
+            return ActionOutcome::Failed {
+                reason: format!("restart: {e:#}"),
+            }
+        }
     };
     if !settled(&pty, bound).await {
-        return Outcome::Partial("restarted; session exited before the prompt".into());
+        return ActionOutcome::Partial {
+            reason: "restarted; session exited before the prompt".into(),
+        };
     }
     match send(daemon, id, &continue_prompt(effort)).await {
-        Outcome::Sent => Outcome::Sent,
-        Outcome::Partial(why) | Outcome::Failed(why) => {
-            Outcome::Partial(format!("restarted; {why}"))
+        ActionOutcome::Sent => ActionOutcome::Sent,
+        ActionOutcome::Partial { reason: why } | ActionOutcome::Failed { reason: why } => {
+            ActionOutcome::Partial {
+                reason: format!("restarted; {why}"),
+            }
         }
     }
 }
