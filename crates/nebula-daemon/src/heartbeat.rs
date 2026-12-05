@@ -310,7 +310,7 @@ fn observe_file<S: Screen>(
         project: candidate.project.name.clone(),
         project_id: candidate.project.id.clone(),
         queue: header.queue,
-        session: header.session,
+        session: header.session.map(bounded),
         session_id,
         state,
         warnings: header.warnings,
@@ -391,16 +391,36 @@ fn read_header(path: &Path) -> io::Result<Option<Header>> {
 }
 
 fn activity(line: &str) -> bool {
-    let status = line.trim_start_matches(|c: char| !c.is_alphanumeric());
-    line.contains("esc to interrupt")
-        || ["Working", "Thinking", "Steering"].iter().any(|word| {
-            status.strip_prefix(word).is_some_and(|rest| {
-                rest.is_empty()
-                    || rest.starts_with(['…', '('])
-                    || rest.starts_with(" (")
-                    || rest.starts_with("...")
-            })
+    for group in line.split('(').skip(1) {
+        if let Some((timer, _)) = group.split_once(" • esc to interrupt)") {
+            if !timer.trim().is_empty()
+                && timer.split_whitespace().all(|part| {
+                    part.strip_suffix(['h', 'm', 's']).is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    let Some(status) = line
+        .trim_start()
+        .strip_prefix(|c: char| "•●⏺·✢✳✶✻✽".contains(c) || ('⠁'..='⣿').contains(&c))
+    else {
+        return false;
+    };
+    ["Working", "Thinking", "Steering"].iter().any(|word| {
+        status.trim_start().strip_prefix(word).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('…')
+                || rest.starts_with("...")
+                || rest
+                    .trim_start()
+                    .strip_prefix('(')
+                    .is_some_and(|timer| timer.starts_with(|c: char| c.is_ascii_digit()))
         })
+    })
 }
 
 fn classify(agent: &Agent, stale: bool, session: Option<impl Screen>) -> CheckpointState {
@@ -483,12 +503,18 @@ mod tests {
         for (status, screen, expected) in [
             (NeedsFeedback, "Working", S::NeedsFeedback),
             (Running, "> ", S::Busy),
-            (Finished, "API Error: old\nWorking (12s)", S::Busy),
+            (Finished, "API Error: old\n• Working (12s)", S::Busy),
             (Finished, "• Working (3s • esc to interrupt)", S::Busy),
             (Finished, "● Thinking…", S::Busy),
             (Finished, "⠋ Working...", S::Busy),
-            (Finished, "Steering", S::Busy),
-            (Finished, "esc to interrupt", S::Busy),
+            (Finished, "  • Steering", S::Busy),
+            (Finished, "✻ Thinking…", S::Busy),
+            (Finished, "(3s • esc to interrupt)", S::Busy),
+            (Finished, "Press esc to interrupt the build.", S::Idle),
+            (Finished, "• Working (from home) is fine.", S::Idle),
+            (Finished, "> Thinking…", S::Idle),
+            (Finished, "Steering", S::Idle),
+            (Finished, "esc to interrupt", S::Idle),
             (Finished, "Working tree is clean\n> ", S::Idle),
             (
                 Finished,
@@ -546,9 +572,9 @@ mod tests {
             child("foreign", Running, false, &other),
         ];
         let screens: HashMap<&str, &str> = [
-            ("pi", "Working (12s)"),
+            ("pi", "• Working (12s)"),
             ("claude", "> "),
-            ("done", "Working tree is clean\n> "),
+            ("done", "Press esc to interrupt the build."),
             ("archived", "> "),
             ("foreign", "> "),
         ]
@@ -618,6 +644,30 @@ mod tests {
         assert_eq!(discover(&projects, &[], &mut Vec::new(), &cancel).len(), 1);
         cancel.cancel();
         assert!(discover(&projects, &[], &mut Vec::new(), &cancel).is_empty());
+    }
+
+    #[test]
+    fn malformed_checkpoint_bounds_the_reported_session_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orchestration.md");
+        let prefix = "界".repeat(300);
+        fs::write(&file, format!("Queue: open\nSession: {prefix}missing")).unwrap();
+        let candidate = Candidate {
+            project: &project(dir.path()),
+            effort: "effort".into(),
+        };
+        let row = observe_file(
+            &file,
+            &[candidate],
+            &HashMap::new(),
+            &[],
+            &|_| None::<&str>,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(row.state, CheckpointState::Malformed { .. }));
+        assert_eq!(row.session, Some(format!("{prefix}…")));
     }
 
     #[test]

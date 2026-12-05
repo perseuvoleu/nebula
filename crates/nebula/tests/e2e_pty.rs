@@ -8715,7 +8715,7 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
     seed(&linked, "closed", "Queue: done");
     seed(env.tmp.path(), "outside", "Queue: done");
     let fixture = env.tmp.path().join("working");
-    std::fs::write(&fixture, "say Working (12s)\nwait\n").unwrap();
+    std::fs::write(&fixture, "say • Working (12s)\nwait\n").unwrap();
     let replay = format!(
         "{}/tests/replay/agent {}",
         env!("CARGO_MANIFEST_DIR"),
