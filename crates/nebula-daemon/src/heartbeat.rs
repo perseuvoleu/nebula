@@ -18,6 +18,7 @@ const MAX_ERRORS: usize = 50;
 /// Local heartbeat observations shared with status clients.
 pub struct Heartbeat {
     latest: RwLock<HeartbeatReport>,
+    pub(crate) wake: RwLock<Option<crate::wake::Wake>>,
     trigger: watch::Sender<TriggerReason>,
 }
 
@@ -25,6 +26,7 @@ impl Default for Heartbeat {
     fn default() -> Self {
         Self {
             latest: RwLock::default(),
+            wake: RwLock::default(),
             trigger: watch::channel(TriggerReason::Trigger).0,
         }
     }
@@ -38,7 +40,11 @@ impl Heartbeat {
 
     /// Snapshot of the last completed pass.
     pub fn report(&self) -> HeartbeatReport {
-        self.latest.read().unwrap().clone()
+        let mut report = self.latest.read().unwrap().clone();
+        if let Some(wake) = *self.wake.read().unwrap() {
+            wake.fill_report(&mut report);
+        }
+        report
     }
 }
 
@@ -101,7 +107,7 @@ fn idle_since(prior: Option<u64>, status_changed_at: i64, now: u64) -> u64 {
 fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
     let started = Instant::now();
     let now = millis(SystemTime::now());
-    let mut report = daemon.heartbeat.report();
+    let mut report = daemon.heartbeat.latest.read().unwrap().clone();
     let previous = std::mem::take(&mut report.checkpoints);
     report.errors.clear();
     match daemon.store.load_tree() {

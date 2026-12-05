@@ -8795,3 +8795,77 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
         assert!(text.contains(field), "{field}: {text}");
     }
 }
+
+#[tokio::test]
+async fn wake_runs_heartbeat_when_the_network_returns() {
+    let env = TestEnv::new();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    let gap = env.tmp.path().join("sleep-ms");
+    let _daemon = env.spawn_daemon_with(
+        "/bin/sh",
+        &[
+            ("NEBULA_TEST_WAKE_GAP_FILE", gap.to_str().unwrap()),
+            ("NEBULA_WAKE_PROBE_ADDR", &addr),
+            ("NEBULA_HEARTBEAT_MS", "3600000"),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let status = |args: &[&str]| {
+        let out = nebula_cmd()
+            .arg("status")
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = || serde_json::from_str::<serde_json::Value>(&status(&["--json"])).unwrap();
+    poll_until(Duration::from_secs(5), async || {
+        (json()["last_trigger"] == "boot").then_some(())
+    })
+    .await
+    .expect("boot heartbeat");
+    std::fs::write(&gap, "300000").unwrap();
+    let pending = poll_until(Duration::from_secs(5), async || {
+        let data = json();
+        data["last_wake_ms"].as_u64().map(|_| data)
+    })
+    .await
+    .expect("injected sleep should be visible");
+    assert_eq!(pending["pass_count"], 1);
+    let listener = socket.listen(1).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("daemon did not connect")
+        .unwrap();
+    let report = poll_until(Duration::from_secs(5), async || {
+        let data = json();
+        (data["last_trigger"] == "wake").then_some(data)
+    })
+    .await
+    .expect("wake heartbeat after network recovery");
+    assert_eq!(report["pass_count"], 2);
+    assert_eq!(report["network_state"], "reachable");
+    assert!(report["network_wait_ms"].as_u64().unwrap() > 0);
+    assert!(
+        report["sleep_duration_ms"]
+            .as_u64()
+            .unwrap()
+            .abs_diff(300000)
+            < 100
+    );
+    let text = status(&[]);
+    assert!(
+        text.contains("reachable") && text.contains("slept") && text.contains("network wait"),
+        "{text}"
+    );
+}

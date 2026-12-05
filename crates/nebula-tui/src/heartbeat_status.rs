@@ -1,7 +1,7 @@
 use crate::ipc::{handshake, try_connect, IncompatibleProtocol};
 use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
-use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport, Queue};
+use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport, NetworkState, Queue};
 use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,6 +144,18 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
         label(report.last_pass_ms),
         label(report.last_wake_ms)
     );
+    if let Some(sleep) = report.sleep_duration_ms {
+        let state = match report.network_state {
+            NetworkState::Unknown => "unknown",
+            NetworkState::Reachable => "reachable",
+            NetworkState::Unreachable => "unreachable",
+        };
+        let _ = write!(out, "slept {sleep} ms  network {state}");
+        if let Some(wait) = report.network_wait_ms {
+            let _ = write!(out, "  network wait {wait} ms");
+        }
+        out.push('\n');
+    }
     out
 }
 
