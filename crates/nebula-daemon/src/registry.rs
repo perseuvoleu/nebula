@@ -722,6 +722,10 @@ impl Daemon {
                     let changed_at = match self.store.set_agent_status(agent_id, status) {
                         Ok(stamp) => {
                             if let Some(pty) = self.session(&SessionRef::Agent(agent_id.clone())) {
+                                if status == AgentStatus::NeedsFeedback {
+                                    pty.feedback_interrupted
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 pty.last_client_input_at
                                     .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
                             }
@@ -846,13 +850,22 @@ impl Daemon {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
-            let target = self.ready_session(&parent).await;
+            let pty = self.session(&SessionRef::Agent(parent.clone()));
+            let target = match &pty {
+                Some(pty) => {
+                    let submission = pty.submission.lock().await;
+                    self.ready_session(&parent, pty)
+                        .await
+                        .map(|()| (pty, submission))
+                }
+                None => Err(anyhow::anyhow!("session PTY stopped")),
+            };
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
             };
             let result = match target {
-                Ok(pty) => self.submit_wake(&parent, pty, edges).await,
+                Ok((pty, _submission)) => self.submit_wake(&parent, pty, edges).await,
                 Err(error) => Err(error),
             };
             if let Err(e) = result {
@@ -866,21 +879,14 @@ impl Daemon {
         }
     }
 
-    fn eligible_session(&self, session: &AgentId) -> Result<Option<Arc<PtySession>>> {
-        let row = self.store.get_agent(session)?.context("missing session")?;
-        anyhow::ensure!(!row.archived, "session archived");
-        let pty = self
-            .session(&SessionRef::Agent(session.clone()))
-            .filter(|pty| !pty.was_killed())
-            .context("session PTY stopped")?;
-        Ok((row.status != AgentStatus::NeedsFeedback).then_some(pty))
-    }
-
-    async fn ready_session(&self, session: &AgentId) -> Result<Arc<PtySession>> {
+    async fn ready_session(&self, session: &AgentId, pty: &Arc<PtySession>) -> Result<()> {
         let mut events = self.events.subscribe();
         loop {
-            if let Some(pty) = self.eligible_session(session)? {
-                return Ok(pty);
+            let row = self.store.get_agent(session)?.context("missing session")?;
+            anyhow::ensure!(!row.archived, "session archived");
+            anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
+            if row.status != AgentStatus::NeedsFeedback {
+                return Ok(());
             }
             loop {
                 tokio::select! {
@@ -901,7 +907,7 @@ impl Daemon {
     async fn submit_wake(
         &self,
         parent: &AgentId,
-        pty: Arc<PtySession>,
+        pty: &Arc<PtySession>,
         edges: Vec<WakeEdge>,
     ) -> Result<()> {
         let mut visible = Vec::new();
@@ -924,12 +930,13 @@ impl Daemon {
         }
         let line = wake_line(&visible);
         Ok(self
-            .submit_line(parent, &pty, &line, FeedbackPolicy::Wait)
+            .submit_locked(parent, pty, &line, FeedbackPolicy::Wait, Gate::Open)
             .await?)
     }
 
     /// Submit one printable line to the specified PTY, checking feedback before each frame.
-    pub(crate) async fn submit_line(
+    #[cfg(test)]
+    async fn submit_line(
         &self,
         id: &AgentId,
         pty: &Arc<PtySession>,
@@ -948,76 +955,109 @@ impl Daemon {
         feedback: FeedbackPolicy,
         gate: impl Fn() -> Result<Gate>,
     ) -> std::result::Result<(), Undelivered> {
-        if !line.chars().all(|c| line_character(&c)) {
-            return Err(Undelivered::Text(anyhow::anyhow!(
-                "line contains a control character"
-            )));
-        }
-        let mut submission = Some(match feedback {
+        let _submission = match feedback {
             FeedbackPolicy::Skip => pty
                 .submission
                 .try_lock()
                 .map_err(|_| Undelivered::Superseded)?,
             FeedbackPolicy::Wait => pty.submission.lock().await,
-        });
-        let before = self
-            .store
-            .get_agent(id)
-            .map_err(Undelivered::Text)?
-            .context("missing session")
-            .map_err(Undelivered::Text)?;
-        let observed = match gate().map_err(Undelivered::Text)? {
-            Gate::Closed => return Err(Undelivered::Superseded),
-            Gate::Open => None,
-            Gate::Held(seen) => Some(seen),
         };
-        let mut refusal = Undelivered::Superseded;
-        let mut eligible = |text: bool| {
-            let Some(seen) = observed else {
-                return Ok(true);
-            };
-            let row = self.store.get_agent(id)?.context("missing session")?;
-            if self.attached(&pty.sref)
-                && pty
-                    .last_client_input_at
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    >= row.status_changed_at
-            {
-                refusal = Undelivered::Attached;
-                return Ok(false);
-            }
-            Ok(!text
-                || (row.status_changed_at == seen.status_changed_at
-                    && (!seen.screen_bound || pty.end_seq() == seen.end_seq)))
-        };
-        if !self
-            .write_guarded(id, pty, line.as_bytes(), feedback, &mut submission, || {
-                eligible(true)
-            })
+        self.submit_locked(id, pty, line, feedback, gate().map_err(Undelivered::Text)?)
             .await
-            .map_err(Undelivered::Text)?
-        {
-            return Err(refusal);
+    }
+
+    fn current_pty(&self, pty: &Arc<PtySession>) -> bool {
+        !pty.was_killed()
+            && self
+                .session(&pty.sref)
+                .is_some_and(|p| Arc::ptr_eq(&p, pty))
+    }
+
+    async fn submit_locked(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        line: &str,
+        feedback: FeedbackPolicy,
+        gate: Gate,
+    ) -> std::result::Result<(), Undelivered> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !line.chars().all(|c| line_character(&c)) {
+            return Err(Undelivered::Text(anyhow::anyhow!(
+                "line contains a control character"
+            )));
         }
+        let write = |enter: bool| {
+            let failed = if enter {
+                Undelivered::Enter
+            } else {
+                Undelivered::Text
+            };
+            let _delivery = self.status_delivery.lock().unwrap();
+            if !self.current_pty(pty) {
+                return Err(Undelivered::Superseded);
+            }
+            let row = self
+                .store
+                .get_agent(id)
+                .map_err(failed)?
+                .context("missing session")
+                .map_err(failed)?;
+            if row.archived {
+                return Err(failed(anyhow::anyhow!("session archived")));
+            }
+            if row.status == AgentStatus::NeedsFeedback {
+                return Ok(None);
+            }
+            if enter && pty.feedback_interrupted.load(Relaxed) {
+                return Err(failed(anyhow::anyhow!(
+                    "feedback interrupted the submission"
+                )));
+            }
+            match &gate {
+                Gate::Closed => return Err(Undelivered::Superseded),
+                Gate::Held(seen) => {
+                    if self.attached(&pty.sref)
+                        && pty.last_client_input_at.load(Relaxed) >= row.status_changed_at
+                    {
+                        return Err(Undelivered::Attached);
+                    }
+                    if !enter
+                        && (row.status_changed_at != seen.status_changed_at
+                            || (seen.screen_bound && pty.end_seq() != seen.end_seq))
+                    {
+                        return Err(Undelivered::Superseded);
+                    }
+                }
+                Gate::Open => {}
+            }
+            if !enter {
+                pty.feedback_interrupted.store(false, Relaxed);
+            }
+            let data = if enter { b"\r" } else { line.as_bytes() };
+            crate::server::write_acknowledged(pty, &pty.sref, data).map_err(failed)?;
+            Ok(Some(row))
+        };
+        let before = loop {
+            if let Some(row) = write(false)? {
+                break row;
+            }
+            if feedback == FeedbackPolicy::Skip {
+                return Err(Undelivered::Superseded);
+            }
+            self.ready_session(id, pty)
+                .await
+                .map_err(Undelivered::Text)?;
+        };
         let mut screens = pty.screen_updates();
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
-        if !self
-            .write_guarded(id, pty, b"\r", feedback, &mut submission, || {
-                eligible(false)
-            })
-            .await
-            .map_err(Undelivered::Enter)?
-        {
-            return Err(refusal);
-        }
+        write(true)?
+            .context("feedback interrupted the submission")
+            .map_err(Undelivered::Enter)?;
         let confirmed = async {
             loop {
-                if pty.was_killed()
-                    || !self
-                        .session(&pty.sref)
-                        .is_some_and(|p| Arc::ptr_eq(&p, pty))
-                {
+                if !self.current_pty(pty) {
                     return Err(Undelivered::Superseded);
                 }
                 let current = self
@@ -1045,47 +1085,6 @@ impl Daemon {
         tokio::time::timeout(Duration::from_secs(5), confirmed)
             .await
             .unwrap_or(Err(Undelivered::Unconfirmed))
-    }
-
-    /// A Wait sender gives up `submission` while the session needs feedback.
-    async fn write_guarded<'p>(
-        &self,
-        session: &AgentId,
-        pty: &'p Arc<PtySession>,
-        data: &[u8],
-        feedback: FeedbackPolicy,
-        submission: &mut Option<tokio::sync::MutexGuard<'p, ()>>,
-        mut eligible: impl FnMut() -> Result<bool>,
-    ) -> Result<bool> {
-        loop {
-            {
-                let _delivery = self.status_delivery.lock().unwrap();
-                if !self
-                    .session(&pty.sref)
-                    .is_some_and(|p| Arc::ptr_eq(&p, pty))
-                {
-                    return Ok(false);
-                }
-                if !eligible()? {
-                    return Ok(false);
-                }
-                if let Some(current) = self.eligible_session(session)? {
-                    if !Arc::ptr_eq(pty, &current) {
-                        return Ok(false);
-                    }
-                    return crate::server::write_acknowledged(
-                        pty,
-                        &SessionRef::Agent(session.clone()),
-                        data,
-                    )
-                    .map(|()| true);
-                }
-                anyhow::ensure!(feedback == FeedbackPolicy::Wait, "session needs feedback");
-            }
-            submission.take();
-            self.ready_session(session).await?;
-            *submission = Some(pty.submission.lock().await);
-        }
     }
 
     /// Read-only source validation for clean collection, including parked
@@ -6358,28 +6357,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wake_waiting_for_feedback_leaves_the_submission_free() {
-        let (_tmp, daemon, id, pty) = heartbeat_session("cat > received");
-        daemon
-            .store
-            .set_agent_status(&id, AgentStatus::NeedsFeedback)
-            .unwrap();
-        let wake = {
-            let (daemon, id, pty) = (daemon.clone(), id.clone(), pty.clone());
-            tokio::spawn(async move {
-                daemon
-                    .submit_line(&id, &pty, "wake", FeedbackPolicy::Wait)
-                    .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let free = pty.submission.try_lock().is_ok();
-        wake.abort();
-        daemon.kill_session(&pty.sref);
-        assert!(
-            free,
-            "a wake held the submission while it waited for feedback"
+    async fn a_wake_waiting_for_feedback_is_the_only_line_submitted() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+        let (wake, kick) = tokio::join!(
+            biased;
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+                daemon.submit_line(&id, &pty, "kick", FeedbackPolicy::Skip).await
+            }
         );
+        assert_eq!(
+            std::fs::read(tmp.path().join("received")).unwrap(),
+            b"wake\n"
+        );
+        wake.unwrap();
+        assert!(matches!(kick, Err(Undelivered::Superseded)), "{kick:?}");
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn a_feedback_dialog_between_wake_frames_withholds_enter_even_after_it_closes() {
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let (wake, ()) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                screen_until(&pty, |s| s.contains("wake")).await;
+                daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+            }
+        );
+        assert_eq!(std::fs::read(tmp.path().join("received")).unwrap(), b"wake");
+        assert!(matches!(wake, Err(Undelivered::Enter(_))), "{wake:?}");
+        daemon.kill_session(&pty.sref);
     }
 
     #[tokio::test]
