@@ -288,6 +288,7 @@ pub struct Daemon {
     agent_lifecycle: Mutex<HashMap<AgentId, std::sync::Weak<Mutex<()>>>>,
     parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
     sessions: Mutex<HashMap<SessionRef, Arc<PtySession>>>,
+    pty_watchdogs: Mutex<Vec<std::thread::JoinHandle<()>>>,
     status_machines: Mutex<HashMap<AgentId, AgentStatusMachine>>,
     /// Status machines for agent CLIs run by hand inside shell tabs (hook
     /// events arriving under a `term:<id>` agent id). Dropped, and the
@@ -363,6 +364,7 @@ impl Daemon {
             agent_lifecycle: Mutex::default(),
             parent_batches: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            pty_watchdogs: Mutex::default(),
             status_machines: Mutex::new(HashMap::new()),
             terminal_status_machines: Mutex::new(HashMap::new()),
             hook_env,
@@ -509,6 +511,16 @@ impl Daemon {
             self.apply_terminal_hook_event(&TerminalId(tid.to_string()), event, session_id);
             return;
         }
+        self.apply_agent_hook_if(agent_id, event, session_id, || true);
+    }
+
+    fn apply_agent_hook_if(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        event: HookEvent,
+        session_id: Option<String>,
+        is_current: impl FnOnce() -> bool,
+    ) {
         let (probe, turn) = match self.status_machines.lock().unwrap().get(agent_id) {
             Some(m) => (m.wants_command_probe(&event), m.turn()),
             None => (
@@ -518,6 +530,9 @@ impl Daemon {
         };
         let command_running = probe.then(|| self.agent_command_running(agent_id));
         let _delivery = self.status_delivery.lock().unwrap();
+        if !is_current() {
+            return;
+        }
         let submitted = matches!(event, HookEvent::UserPromptSubmit);
         enum Outcome {
             Effects(Vec<Effect>),
@@ -1250,14 +1265,23 @@ impl Daemon {
         self.sessions.lock().unwrap().remove(sref)
     }
 
+    fn pending_pty_stops(&self) -> std::sync::MutexGuard<'_, Vec<std::thread::JoinHandle<()>>> {
+        let mut watchdogs = self.pty_watchdogs.lock().unwrap();
+        watchdogs.retain(|watchdog| !watchdog.is_finished());
+        watchdogs
+    }
+
     pub fn kill_session(&self, sref: &SessionRef) {
+        let mut watchdogs = self.pending_pty_stops();
         if let Some(s) = self.remove_session(sref) {
             self.save_screen(&s);
-            s.kill();
+            watchdogs.extend(s.kill());
         }
     }
 
+    /// Wait for every live or stopping PTY to exit or receive SIGKILL.
     pub fn kill_all(&self) {
+        let mut watchdogs = self.pending_pty_stops();
         let sessions: Vec<Arc<PtySession>> = self
             .sessions
             .lock()
@@ -1267,7 +1291,12 @@ impl Daemon {
             .collect();
         for s in sessions {
             self.save_screen(&s);
-            s.kill();
+            watchdogs.extend(s.kill());
+        }
+        let pending = std::mem::take(&mut *watchdogs);
+        drop(watchdogs);
+        for watchdog in pending {
+            watchdog.join().expect("pty kill watchdog panicked");
         }
     }
 
@@ -2618,8 +2647,9 @@ impl Daemon {
                 self.stamp_branch(&stop.sref, &current)?;
             }
         }
-        for stop in &stops {
-            stop.session.kill();
+        {
+            let mut watchdogs = self.pending_pty_stops();
+            watchdogs.extend(stops.iter().filter_map(|stop| stop.session.kill()));
         }
         self.finish_stops(stops, &current).await?;
         git::checkout(&project.repo_path, branch).await?;
@@ -4089,8 +4119,7 @@ impl Daemon {
             rows,
         };
         let sref = SessionRef::Agent(agent.id.clone());
-        let session = PtySession::spawn(sref, spec)?;
-        self.install_session(session.clone());
+        let session = self.spawn_session(sref, spec)?;
         if resumed {
             self.arm_resume_fallback(agent.clone(), worktree.clone(), session.clone(), cols, rows);
         }
@@ -4189,10 +4218,7 @@ impl Daemon {
             cols,
             rows,
         };
-        let sref = SessionRef::Terminal(terminal.id.clone());
-        let session = PtySession::spawn(sref, spec)?;
-        self.install_session(session.clone());
-        Ok(session)
+        self.spawn_session(SessionRef::Terminal(terminal.id.clone()), spec)
     }
 
     /// The hook env every nebula-spawned PTY gets: who it is and where to
@@ -4208,27 +4234,52 @@ impl Daemon {
         ]
     }
 
-    fn install_session(self: &Arc<Self>, session: Arc<PtySession>) {
-        if let SessionRef::Agent(id) = &session.sref {
-            if matches!(self.store.get_agent(id), Ok(Some(_))) {
-                self.apply_hook_event(id, HookEvent::PtySpawned, None);
-            }
+    fn spawn_session(
+        self: &Arc<Self>,
+        sref: SessionRef,
+        spec: SpawnSpec,
+    ) -> Result<Arc<PtySession>> {
+        let mut watchdogs = self.pending_pty_stops();
+        if self.shutdown.is_cancelled() {
+            bail!("daemon is shutting down");
         }
+        let (session, events) = PtySession::spawn_watched(sref, spec)?;
         self.touch_session(&session.sref);
-        self.sessions
+        let previous = self
+            .sessions
             .lock()
             .unwrap()
             .insert(session.sref.clone(), session.clone());
-        self.watch_for_exit(session);
+        if let Some(previous) = previous {
+            watchdogs.extend(previous.kill());
+        }
+        drop(watchdogs);
+        if let SessionRef::Agent(id) = &session.sref {
+            if matches!(self.store.get_agent(id), Ok(Some(_))) {
+                self.apply_agent_hook_if(id, HookEvent::PtySpawned, None, || {
+                    self.current_pty(&session)
+                });
+            }
+        }
+        self.watch_for_exit(session.clone(), events);
+        Ok(session)
     }
 
     /// Once the child dies: drop it from the registry, feed the status
     /// machine (agents), and tell subscribers the entity is no longer alive.
-    fn watch_for_exit(self: &Arc<Self>, session: Arc<PtySession>) {
+    fn watch_for_exit(
+        self: &Arc<Self>,
+        session: Arc<PtySession>,
+        mut rx: broadcast::Receiver<PtyEvent>,
+    ) {
         let daemon = self.clone();
-        let mut rx = session.events.subscribe();
         let sref = session.sref.clone();
         tokio::spawn(async move {
+            let progress = |id: &AgentId, busy| {
+                daemon.apply_agent_hook_if(id, HookEvent::Progress { busy }, None, || {
+                    daemon.current_pty(&session)
+                });
+            };
             loop {
                 match rx.recv().await {
                     Ok(PtyEvent::Exited { exit_code }) => {
@@ -4249,9 +4300,7 @@ impl Daemon {
                     // suppresses the idle notification because the user just
                     // pressed a key. See `pty::progress`.
                     Ok(PtyEvent::Progress { busy }) => match &sref {
-                        SessionRef::Agent(id) => {
-                            daemon.apply_hook_event(id, HookEvent::Progress { busy }, None);
-                        }
+                        SessionRef::Agent(id) => progress(id, busy),
                         // A shell tab running an agent CLI by hand: surface
                         // its busy/idle bit as a terminal upsert so the tab
                         // lights up like an agent's status dot.
@@ -4270,9 +4319,7 @@ impl Daemon {
                         // reconcile from its current reading rather than
                         // leaving the status stuck on a dropped edge.
                         match (&sref, session.progress_busy()) {
-                            (SessionRef::Agent(id), Some(busy)) => {
-                                daemon.apply_hook_event(id, HookEvent::Progress { busy }, None);
-                            }
+                            (SessionRef::Agent(id), Some(busy)) => progress(id, busy),
                             (SessionRef::Terminal(id), Some(_)) => {
                                 if let Ok(term) = daemon.terminal_entity(id) {
                                     daemon.broadcast(ServerEvent::EntityUpserted {
@@ -6241,7 +6288,7 @@ mod tests {
     }
 
     fn spawn_live(daemon: &Arc<Daemon>, sref: SessionRef, cwd: &Path, script: &str) -> u32 {
-        let session = PtySession::spawn(
+        let session = daemon.spawn_session(
             sref,
             SpawnSpec {
                 program: "/bin/sh".into(),
@@ -6252,11 +6299,8 @@ mod tests {
                 cols: 80,
                 rows: 24,
             },
-        )
-        .unwrap();
-        let pid = session.child_pid.unwrap();
-        daemon.install_session(session);
-        pid
+        );
+        session.unwrap().child_pid.unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
