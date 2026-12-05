@@ -206,6 +206,7 @@ pub struct Daemon {
     pub(crate) collect_events: broadcast::Sender<crate::collect::CollectEvent>,
     /// Orders source-side prompt/status delivery with guarded collect input.
     status_delivery: Mutex<()>,
+    agent_lifecycle: Mutex<HashMap<AgentId, std::sync::Weak<Mutex<()>>>>,
     parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
     sessions: Mutex<HashMap<SessionRef, Arc<PtySession>>>,
     status_machines: Mutex<HashMap<AgentId, AgentStatusMachine>>,
@@ -280,6 +281,7 @@ impl Daemon {
             collect_owners: Mutex::new(HashSet::new()),
             collect_events: broadcast::channel(1024).0,
             status_delivery: Mutex::new(()),
+            agent_lifecycle: Mutex::default(),
             parent_batches: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             status_machines: Mutex::new(HashMap::new()),
@@ -3525,6 +3527,8 @@ impl Daemon {
     }
 
     pub fn archive_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         self.kill_session(&SessionRef::Agent(id.clone()));
         self.store.set_agent_archived(id, true)?;
         let agent = self.agent_entity(id)?;
@@ -3600,6 +3604,8 @@ impl Daemon {
     }
 
     pub fn delete_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         let sref = SessionRef::Agent(id.clone());
         self.kill_session(&sref);
         self.last_cwd.lock().unwrap().remove(id);
@@ -3609,6 +3615,17 @@ impl Daemon {
             id: EntityId::Agent(id.clone()),
         });
         Ok(())
+    }
+
+    fn lifecycle_lock(&self, id: &AgentId) -> Arc<Mutex<()>> {
+        let mut locks = self.agent_lifecycle.lock().unwrap();
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn restart_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
@@ -3622,6 +3639,8 @@ impl Daemon {
     }
 
     fn respawn_agent(self: &Arc<Self>, id: &AgentId, only_dead: bool) -> Result<Arc<PtySession>> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         let agent = self.store.get_agent(id)?.context("agent not found")?;
         let _execution = self
             .checkout_locks
@@ -3720,17 +3739,19 @@ impl Daemon {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<PtySession>> {
-        if let Some(s) = self.session(sref) {
-            return Ok(s);
-        }
         match sref {
             SessionRef::Agent(id) => {
+                let lock = self.lifecycle_lock(id);
+                let _lifecycle = lock.lock().unwrap();
                 let agent = self.store.get_agent(id)?.context("agent not found")?;
                 let _execution = self
                     .checkout_locks
                     .try_session(&agent.worktree_id, "retry resume")?;
                 if agent.archived {
                     bail!("agent is archived — unarchive it first");
+                }
+                if let Some(pty) = self.session(sref) {
+                    return Ok(pty);
                 }
                 let worktree = self
                     .store
@@ -3743,6 +3764,9 @@ impl Daemon {
                 Ok(session)
             }
             SessionRef::Terminal(id) => {
+                if let Some(pty) = self.session(sref) {
+                    return Ok(pty);
+                }
                 let term = self.store.get_terminal(id)?.context("terminal not found")?;
                 let _execution = self
                     .checkout_locks
@@ -3863,6 +3887,15 @@ impl Daemon {
             })
             .await;
             if early_exit != Ok(true) || session.was_killed() {
+                return;
+            }
+            let lock = daemon.lifecycle_lock(&agent.id);
+            let _lifecycle = lock.lock().unwrap();
+            if daemon
+                .session(&session.sref)
+                .is_some_and(|p| !Arc::ptr_eq(&p, &session))
+                || session.was_killed()
+            {
                 return;
             }
             match daemon.store.get_agent(&agent.id) {
@@ -5943,6 +5976,44 @@ mod tests {
         let pid = session.child_pid.unwrap();
         daemon.install_session(session);
         pid
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_revival_and_concurrent_attaches_share_one_process() {
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        let (_tmp, _repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut jobs = Vec::new();
+        for index in 0..4 {
+            let (daemon, id, barrier) = (daemon.clone(), id.clone(), barrier.clone());
+            jobs.push(tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                if index == 0 {
+                    daemon.revive_agent(&id).ok()
+                } else {
+                    Some(
+                        daemon
+                            .ensure_session(&SessionRef::Agent(id), 80, 24)
+                            .unwrap(),
+                    )
+                }
+            }));
+        }
+        let mut sessions = Vec::new();
+        for job in jobs {
+            sessions.extend(job.await.unwrap());
+        }
+        let first = sessions[0].child_pid;
+        let same = sessions.iter().all(|pty| pty.child_pid == first);
+        for session in sessions {
+            session.kill();
+        }
+        assert!(same, "concurrent callers started different processes");
     }
 
     async fn process_exits(pid: u32) -> bool {
