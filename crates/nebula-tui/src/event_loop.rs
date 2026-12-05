@@ -76,6 +76,10 @@ const METRICS_POLL: Duration = Duration::from_secs(2);
 /// refreshed.
 const FOOTER_METRICS_POLL: Duration = Duration::from_secs(5);
 
+/// How often the footer's heartbeat summary is re-read; a reconnect reads it
+/// at once.
+const HEARTBEAT_POLL: Duration = Duration::from_secs(30);
+
 /// The one hotkey that isn't only a hotkey. Whatever the user binds to
 /// [`crate::keymap::Action::UnlockTerminal`], Ctrl+q also unlocks a locked
 /// pane — the alternative is a config that silently traps you inside a
@@ -222,6 +226,9 @@ async fn main_loop(
     let (branch_tx, mut branch_rx) = tokio::sync::mpsc::unbounded_channel::<BranchEvent>();
     app.branch_tx = Some(branch_tx);
     let mut next_metrics_poll = tokio::time::Instant::now();
+    let mut next_heartbeat_poll = tokio::time::Instant::now();
+    let (hb_tx, mut hb_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Option<nebula_core::heartbeat::HeartbeatReport>>();
     let mut next_splash_frame = tokio::time::Instant::now();
     let mut next_sweep_frame = tokio::time::Instant::now();
     let mut next_ago_refresh = tokio::time::Instant::now() + AGO_REFRESH;
@@ -322,6 +329,21 @@ async fn main_loop(
                 };
                 next_metrics_poll = tokio::time::Instant::now() + period;
             }
+            // Its own connection: an older daemon drops the connection on
+            // the unknown request, which must not cost the session feed.
+            _ = tokio::time::sleep_until(next_heartbeat_poll) => {
+                let tx = hb_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(crate::heartbeat_status::footer_report().await);
+                });
+                next_heartbeat_poll = tokio::time::Instant::now() + HEARTBEAT_POLL;
+            }
+            report = hb_rx.recv() => {
+                if let Some(report) = report {
+                    app.heartbeat = report;
+                    app.dirty = true;
+                }
+            }
             // First-run splash: while it's on screen nothing else repaints
             // an idle app, so tick the animation on a fixed cadence.
             _ = tokio::time::sleep_until(next_splash_frame), if app.splash_active() => {
@@ -368,6 +390,7 @@ async fn main_loop(
                         if channels.tx.send(ClientRequest::Subscribe).await.is_ok() {
                             app.conn = ConnState::Connected;
                             app.flash = Some("reconnected to daemon".into());
+                            next_heartbeat_poll = tokio::time::Instant::now();
                             // Ring seqs live in the daemon process: after a
                             // restart they mean nothing, so every parked
                             // parser has to replay from scratch.
@@ -12419,6 +12442,62 @@ mod tests {
             text.contains("1 agent · 1 term · 1.0 GB"),
             "footer readout rendered:\n{text}"
         );
+    }
+
+    #[test]
+    fn footer_summarizes_open_heartbeat_queues() {
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let now = crate::hosts::now_ms() as u64;
+        let row = |queue, state| Checkpoint {
+            queue,
+            state,
+            ..Checkpoint::default()
+        };
+        let report = |checkpoints| HeartbeatReport {
+            pass_count: 4,
+            last_pass_ms: Some(now - 3 * 60 * 1000),
+            checkpoints,
+            ..HeartbeatReport::default()
+        };
+        let mut app = App::new();
+        seed_tree(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        let mut footer = |app: &mut App| {
+            terminal.draw(|f| ui::draw(f, app)).unwrap();
+            buffer_text(&terminal)
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        app.heartbeat = Some(report(vec![
+            row(Some(Queue::Open), CheckpointState::Busy),
+            row(Some(Queue::Open), CheckpointState::Idle),
+            row(Some(Queue::Blocked), CheckpointState::Blocked),
+            row(
+                None,
+                CheckpointState::Malformed {
+                    reason: "invalid queue".into(),
+                },
+            ),
+        ]));
+        let shown = footer(&mut app);
+        assert!(
+            shown.contains("hb 2 open · 1 waking · 1 malformed · pass 3m ago"),
+            "open queues summarized in the footer:\n{shown}"
+        );
+
+        app.heartbeat = Some(report(vec![row(Some(Queue::Done), CheckpointState::Done)]));
+        let shown = footer(&mut app);
+        assert!(
+            !shown.contains("hb "),
+            "no open queue, no segment:\n{shown}"
+        );
+
+        app.heartbeat = None;
+        let shown = footer(&mut app);
+        assert!(!shown.contains("hb "), "no report, no segment:\n{shown}");
     }
 
     #[test]

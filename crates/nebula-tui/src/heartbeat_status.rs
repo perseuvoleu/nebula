@@ -23,6 +23,14 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The footer's read: any failure, an older daemon included, is no report.
+pub(crate) async fn footer_report() -> Option<HeartbeatReport> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), read_report())
+        .await
+        .ok()?
+        .ok()
+}
+
 async fn read_report() -> Result<HeartbeatReport> {
     let stream = try_connect(&nebula_core::paths::socket_path())
         .await

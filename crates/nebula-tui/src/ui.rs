@@ -4908,7 +4908,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // Right edge: live session/process counts and nebula's total memory
     // footprint, fed by the footer metrics poll. The hints clip before the
     // readout does.
-    let usage = footer_usage(app);
+    let usage = [footer_heartbeat(app), footer_usage(app)]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a}  ·  {b}"));
     let right_w = usage
         .as_ref()
         .map(|s| s.chars().count() as u16 + 2)
@@ -4931,6 +4934,50 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             right,
         );
     }
+}
+
+/// The heartbeat's open queues, the ones it is about to wake (idle, dead or
+/// API error), malformed checkpoints and the age of its last pass. None
+/// without a report or without an open queue.
+fn footer_heartbeat(app: &App) -> Option<String> {
+    use nebula_core::heartbeat::{CheckpointState, Queue};
+    let report = app.heartbeat.as_ref()?;
+    let open: Vec<_> = report
+        .checkpoints
+        .iter()
+        .filter(|c| c.queue == Some(Queue::Open))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let waking = open
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.state,
+                CheckpointState::Idle | CheckpointState::Dead | CheckpointState::ApiError
+            )
+        })
+        .count();
+    let malformed = report
+        .checkpoints
+        .iter()
+        .filter(|c| matches!(c.state, CheckpointState::Malformed { .. }))
+        .count();
+    let mut parts = vec![format!("hb {} open", open.len())];
+    if waking > 0 {
+        parts.push(format!("{waking} waking"));
+    }
+    if malformed > 0 {
+        parts.push(format!("{malformed} malformed"));
+    }
+    if let Some(at) = report.last_pass_ms {
+        parts.push(format!(
+            "pass {}",
+            crate::hosts::ago_label(crate::hosts::now_ms() - at as i64)
+        ));
+    }
+    Some(parts.join(" · "))
 }
 
 /// The footer's right-edge readout: live sessions, their process count,

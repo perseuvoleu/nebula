@@ -2964,6 +2964,9 @@ pub struct App {
     /// for the footer's memory/session readout. Refreshed on a slow poll;
     /// the metrics modal shares the same replies at a faster cadence.
     pub last_metrics: Option<nebula_core::MetricsSnapshot>,
+    /// Latest heartbeat report for the footer's queue summary; None while
+    /// the daemon has not answered or cannot (an older daemon).
+    pub heartbeat: Option<nebula_core::heartbeat::HeartbeatReport>,
     /// This TUI process's own RSS, sampled alongside each metrics request
     /// (the daemon can't see us).
     pub client_rss_bytes: u64,
@@ -3098,6 +3101,7 @@ impl App {
             pr_inflight: std::collections::HashSet::new(),
             pr_recheck: HashMap::new(),
             last_metrics: None,
+            heartbeat: None,
             client_rss_bytes: 0,
             splash_epoch: std::time::Instant::now(),
             splash_preview: false,
