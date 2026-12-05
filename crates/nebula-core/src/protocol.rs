@@ -470,6 +470,11 @@ pub enum ClientRequest {
         marker: String,
     },
 
+    /// Read the latest completed local checkpoint scan.
+    GetHeartbeatStatus {
+        req_id: u64,
+    },
+
     /// One point-in-time memory reading — the daemon plus every live
     /// session's process subtree. Answered by `ServerEvent::Metrics` with
     /// the same req_id (not an Ack).
@@ -693,6 +698,12 @@ pub enum ServerEvent {
     KittyFlags {
         session: SessionRef,
         flags: u8,
+    },
+
+    /// The cached local checkpoint scan, correlated to its reader.
+    HeartbeatStatus {
+        req_id: u64,
+        report: crate::heartbeat::HeartbeatReport,
     },
 
     /// Reply to `ClientRequest::GetMetrics`.

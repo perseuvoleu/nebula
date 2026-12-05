@@ -114,3 +114,22 @@ fn find_client_request_round_trips() {
         rmp_serde::from_slice(&rmp_serde::to_vec(&request).unwrap()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), json);
 }
+
+#[test]
+fn heartbeat_status_round_trips_on_its_own_request() {
+    let request = serde_json::json!({"GetHeartbeatStatus": {"req_id": 41}});
+    let decoded: ClientRequest = serde_json::from_value(request.clone()).unwrap();
+    let wire = rmp_serde::to_vec(&decoded).unwrap();
+    let decoded: ClientRequest = rmp_serde::from_slice(&wire).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+
+    let reply = serde_json::json!({"HeartbeatStatus": {"req_id":41, "report":{
+        "checkpoints":[], "errors":[], "pass_count":1, "last_pass_ms":123,
+        "duration_ms":0, "last_trigger":"boot", "last_wake_ms":null,
+        "network_state":null, "network_wait_ms":null, "sleep_duration_ms":null
+    }}});
+    let decoded: nebula_core::ServerEvent = serde_json::from_value(reply.clone()).unwrap();
+    let wire = rmp_serde::to_vec(&decoded).unwrap();
+    let decoded: nebula_core::ServerEvent = rmp_serde::from_slice(&wire).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+}
