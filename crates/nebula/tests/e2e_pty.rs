@@ -1835,6 +1835,165 @@ async fn agent_wait_on_a_host_returns_early_for_a_relayed_send() {
     wait_for_exit(&mut host_daemon);
 }
 
+struct RemoteChild {
+    _daemons: [DaemonChild; 2],
+    h: UnixStream,
+    c: UnixStream,
+    env: TestEnv,
+    _host_env: TestEnv,
+    lead: nebula_core::AgentId,
+    child: nebula_core::AgentId,
+    lines: PathBuf,
+    relay_down: PathBuf,
+    relay_pid: PathBuf,
+}
+
+async fn local_lead_with_a_child_on_a_host() -> RemoteChild {
+    let host_env = TestEnv::new();
+    let host_repo = host_env.make_repo();
+    let host_daemon = host_env.spawn_daemon();
+    let mut h = connect(&host_env.sock()).await;
+    handshake(&mut h).await;
+    add_project_get_main_worktree(&mut h, &host_repo).await;
+
+    let env = TestEnv::new();
+    let relay_down = env.tmp.path().join("relay-down");
+    let relay_pid = env.tmp.path().join("relay-pid");
+    let proxy = format!(
+        "[ -e '{}' ] && exit 1; echo $$ > '{}'; exec env NEBULA_RUNTIME_DIR='{}' NEBULA_DATA_DIR='{}' '{}' proxy",
+        relay_down.display(),
+        relay_pid.display(),
+        host_env.runtime_dir.display(),
+        host_env.tmp.path().join("data").display(),
+        env!("CARGO_BIN_EXE_nebula")
+    );
+    let daemon = env.spawn_daemon_with("/bin/sh", &[("NEBULA_RELAY_CMD", proxy.as_str())]);
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &env.make_repo()).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    write_frame(
+        &mut c,
+        &ClientRequest::AddProject {
+            req_id: 3,
+            path: host_repo,
+            name: None,
+            create_missing: false,
+            host: Some("testhost".into()),
+        },
+    )
+    .await
+    .unwrap();
+    read_events_until(&mut c, Duration::from_secs(15), |evs| {
+        evs.iter().any(|e| {
+            matches!(e, ServerEvent::EntityUpserted { entity: Entity::Worktree(w) }
+                if w.is_main && w.id != worktree.id)
+        })
+    })
+    .await;
+    let spawned = agent_cli(
+        &env,
+        &[
+            "new",
+            "--worktree",
+            "main",
+            "--name",
+            "child",
+            "--project",
+            "repo@testhost",
+        ],
+        Some(&lead),
+    )
+    .output()
+    .unwrap();
+    assert!(spawned.status.success(), "{spawned:?}");
+    let created: serde_json::Value = serde_json::from_slice(&spawned.stdout).unwrap();
+    let child: nebula_core::AgentId = serde_json::from_value(created["id"].clone()).unwrap();
+    attach_agent(&mut h, &child).await;
+    RemoteChild {
+        _daemons: [daemon, host_daemon],
+        h,
+        c,
+        env,
+        _host_env: host_env,
+        lead,
+        child,
+        lines,
+        relay_down,
+        relay_pid,
+    }
+}
+
+/// A lead on the laptop that spawned a worker on a host hears about it
+/// settling there through the viewer daemon's relay, with a read command
+/// that reaches the host.
+#[tokio::test]
+async fn a_child_settling_on_a_host_wakes_its_local_parent() {
+    use nebula_core::AgentStatus::{Finished, Running};
+    let mut s = local_lead_with_a_child_on_a_host().await;
+    emit_progress(&mut s.h, &s.child, "3", Running).await;
+    emit_progress(&mut s.h, &s.child, "0", Finished).await;
+    assert_eq!(
+        consumed_lines(&s.lines, 1).await,
+        format!(
+            "[nebula] worker \"child\" finished — nebula agent read {} --project repo@testhost\n",
+            s.child
+        )
+    );
+    let read = agent_cli(
+        &s.env,
+        &["read", s.child.as_str(), "--project", "repo@testhost"],
+        Some(&s.lead),
+    )
+    .output()
+    .unwrap();
+    assert!(read.status.success(), "{read:?}");
+}
+
+/// A settle the viewer missed while its relay was down arrives only inside
+/// the reconnect snapshot: it is state, not a new edge, so the lead gets
+/// no line for it, and the next live settle still wakes it once.
+#[tokio::test]
+async fn a_relay_reconnect_does_not_replay_a_settled_child_as_a_wake() {
+    use nebula_core::AgentStatus::{Finished, Running};
+    let mut s = local_lead_with_a_child_on_a_host().await;
+    std::fs::write(&s.relay_down, "").unwrap();
+    let pid = std::fs::read_to_string(&s.relay_pid).unwrap();
+    let killed = std::process::Command::new("kill")
+        .arg(pid.trim())
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    emit_progress(&mut s.h, &s.child, "3", Running).await;
+    emit_progress(&mut s.h, &s.child, "0", Finished).await;
+    std::fs::remove_file(&s.relay_down).unwrap();
+    let child = s.child.clone();
+    read_events_until(&mut s.c, Duration::from_secs(20), |evs| {
+        evs.iter().any(|e| {
+            matches!(e, ServerEvent::EntityUpserted { entity: Entity::Agent(a) }
+                if a.id == child && a.status == Finished)
+        })
+    })
+    .await;
+    let replayed = poll_until(Duration::from_secs(3), async || {
+        let text = std::fs::read_to_string(&s.lines).unwrap();
+        (!text.is_empty()).then_some(text)
+    })
+    .await;
+    assert_eq!(replayed, None, "a snapshot settle must not wake the lead");
+
+    emit_progress(&mut s.h, &child, "3", Running).await;
+    emit_progress(&mut s.h, &child, "0", Finished).await;
+    assert_eq!(
+        consumed_lines(&s.lines, 1).await,
+        format!(
+            "[nebula] worker \"child\" finished — nebula agent read {child} --project repo@testhost\n"
+        )
+    );
+}
+
 struct LeadAndWorker {
     daemon: DaemonChild,
     c: UnixStream,
@@ -7502,6 +7661,71 @@ async fn agent_new_writer_exits_2_naming_the_live_holder_unless_forced() {
         let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
         assert_eq!(shown["writer"], writer, "{name}: {show:?}");
     }
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon.0);
+}
+
+#[tokio::test]
+async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["branch", "feat"]);
+    let script = env.tmp.path().join("idle-agent");
+    write_executable(&script, "#!/bin/sh\nexec sleep 60\n");
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    add_project_get_main_worktree(&mut c, &repo).await;
+    let cli = |args: &[&str]| {
+        nebula_cmd()
+            .args(args)
+            .args(["--project", "repo"])
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap()
+    };
+    let holder = cli(&[
+        "agent",
+        "new",
+        "--worktree",
+        "main",
+        "--name",
+        "holder",
+        "--writer",
+    ]);
+    assert!(holder.status.success(), "{holder:?}");
+
+    std::fs::write(repo.join("README.md"), "writer edits").unwrap();
+    for args in [
+        &["switch", "feat"][..],
+        &["switch", "feat", "--stop-busy"],
+        &["worktree", "checkout", "feat"],
+    ] {
+        let out = cli(args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("\"holder\" is the writer on main"),
+            "{args:?}: {out:?}"
+        );
+        assert_eq!(git(&["branch", "--show-current"]), "main", "{args:?}");
+    }
+
+    let archived = cli(&["agent", "archive", "holder"]);
+    assert!(archived.status.success(), "{archived:?}");
+    git(&["restore", "README.md"]);
+    let switched = cli(&["switch", "feat", "--stop-busy"]);
+    assert!(switched.status.success(), "{switched:?}");
+    assert_eq!(git(&["branch", "--show-current"]), "feat");
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon.0);
 }

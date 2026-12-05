@@ -384,6 +384,16 @@ fn check_sessions<'a>(s: &'a Snapshot, t: &Target, o: &CollectOpts) -> Result<Op
                     .iter()
                     .any(|w| &w.id == id && w.project_id == t.local.id))
     };
+    if let Some(holder) = s.agents.iter().find(|a| {
+        nebula_core::holds_writer(a, a.alive)
+            && local_branch_owner(&a.worktree_id, a.branch.as_deref())
+    }) {
+        bail!(
+            "\"{}\" {} the local destination of \"{branch}\"; wait for it or archive it, then retry",
+            holder.name,
+            nebula_core::WRITER_HELD_REFUSAL
+        );
+    }
     if s.agents
         .iter()
         .any(|a| a.alive && !a.archived && local_branch_owner(&a.worktree_id, a.branch.as_deref()))
