@@ -8691,3 +8691,86 @@ async fn agent_list_exposes_persistent_status_activity() {
         "completion must advance activity"
     );
 }
+
+#[tokio::test]
+async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pass() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let linked = env.tmp.path().join("elsewhere");
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "-b", "topic"])
+        .arg(&linked)
+        .status()
+        .unwrap()
+        .success());
+    let seed = |root: &Path, effort: &str, header: &str| {
+        let dir = root.join(".scratch").join(effort);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("orchestration.md"), header).unwrap();
+    };
+    seed(&repo, "live", "Queue: open\nSession: lead");
+    seed(&linked, "invalid", "Queue: open\nHost: local");
+    seed(&linked, "closed", "Queue: done");
+    seed(env.tmp.path(), "outside", "Queue: done");
+    let fixture = env.tmp.path().join("working");
+    std::fs::write(&fixture, "say Working (12s)\nwait\n").unwrap();
+    let replay = format!(
+        "{}/tests/replay/agent {}",
+        env!("CARGO_MANIFEST_DIR"),
+        fixture.display()
+    );
+    let _daemon = env.spawn_daemon_with(&replay, &[("NEBULA_HEARTBEAT_MS", "1000")]);
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    let lead = create_agent_get_id(&mut conn, &wt.id, "lead", 2).await;
+    attach_agent(&mut conn, &lead).await;
+    let status = |args: &[&str]| {
+        let out = nebula_cmd()
+            .arg("status")
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = || serde_json::from_str::<serde_json::Value>(&status(&["--json"])).unwrap();
+    let report = poll_until(Duration::from_secs(8), async || {
+        let data = json();
+        data["checkpoints"]
+            .as_array()?
+            .iter()
+            .any(|c| c["state"] == "busy")
+            .then_some(data)
+    })
+    .await
+    .expect("periodic pass never observed working lead");
+    let rows = report["checkpoints"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|c| c["project"] == "repo"));
+    let row = |name| rows.iter().find(|c| c["effort"] == name).unwrap();
+    assert_eq!(row("live")["session_id"], lead.as_str());
+    assert_eq!(row("invalid")["state"], "malformed");
+    assert!(row("invalid")["reason"].as_str().unwrap().contains("Host:"));
+    assert_eq!(row("closed")["state"], "done");
+    assert_eq!(report["last_trigger"], "interval");
+    assert_eq!(json()["pass_count"], report["pass_count"]);
+    let text = status(&[]);
+    for field in [
+        "repo/live",
+        "busy",
+        "Host:",
+        "invalid/orchestration.md",
+        "last pass",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+}

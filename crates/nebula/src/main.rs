@@ -28,6 +28,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show orchestration checkpoints observed by the local daemon.
+    Status {
+        /// Print the complete cached report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage private previews on this host without contacting the daemon.
     Preview(preview::Args),
     /// Add a directory as a project, named after the repo's root directory
@@ -1077,6 +1083,7 @@ fn main() -> Result<()> {
     nebula_core::build_id::set(env!("NEBULA_BUILD_ID"));
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Status { json }) => nebula_tui::run_heartbeat_status(json),
         Some(Command::Preview(args)) => preview::run(args),
         Some(Command::Daemon { foreground }) => {
             init_daemon_logging(foreground)?;

@@ -79,6 +79,7 @@ async fn serve() -> Result<()> {
     daemon.ensure_relays();
     let rag_copy = rag_copy::start(daemon.store.clone(), daemon.shutdown.clone());
     board_report::spawn(daemon.clone());
+    heartbeat::start(daemon.clone());
 
     // Drain hook events into the status machines; a payload that reports a
     // cwd inside another worktree of the same project re-homes the agent row.
