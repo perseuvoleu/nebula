@@ -444,6 +444,9 @@ enum AgentCommand {
         /// the session that dispatch already started.
         #[arg(long, value_name = "ID")]
         dispatch: Option<String>,
+        /// Spawn once per project and id. A retry prints the original session.
+        #[arg(long, value_name = "ID", value_parser = parse_client_request_id, allow_hyphen_values = true, conflicts_with = "dispatch")]
+        client_request_id: Option<String>,
         /// Accepted for symmetry with the board verbs; the output is JSON anyway.
         #[arg(long)]
         json: bool,
@@ -1010,6 +1013,10 @@ fn parse_kind(text: &str) -> Result<nebula_core::AgentKind, String> {
     })
 }
 
+fn parse_client_request_id(text: &str) -> Result<String, &'static str> {
+    nebula_core::validate_client_request_id(text).map(str::to_owned)
+}
+
 fn parse_role(text: &str) -> Result<Role, String> {
     Role::parse(text)
         .ok_or_else(|| format!("{text:?} is not a role (worker, review, fix, verify, research)"))
@@ -1201,6 +1208,7 @@ fn main() -> Result<()> {
                 no_card,
                 role,
                 dispatch,
+                client_request_id,
                 ..
             } => nebula_tui::run_agent_new(nebula_tui::NewAgentOpts {
                 worktree,
@@ -1224,6 +1232,7 @@ fn main() -> Result<()> {
                     .as_deref()
                     .map(nebula_tui::board_cli::dispatch_id)
                     .transpose()?,
+                client_request_id,
                 parent: None,
             }),
             AgentCommand::Wait {

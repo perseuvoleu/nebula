@@ -2693,6 +2693,115 @@ fn run_moves_card_to_doing() {
 }
 
 #[test]
+fn agent_new_client_request_id_spawns_once_per_project() {
+    let env = board_env();
+    env.make_repo();
+    env.make_repo_named("other");
+    let spawn = |project, name| {
+        env.json(&[
+            "agent",
+            "new",
+            "--project",
+            project,
+            "--worktree",
+            "main",
+            "--client-request-id",
+            "retry-1",
+            "--name",
+            name,
+        ])
+    };
+    let first = spawn("repo", "original");
+    assert_eq!(spawn("repo", "retry"), first);
+    assert_eq!(first["name"], "original");
+    assert_eq!(agents_of(&env).len(), 1);
+    let other = spawn("other", "second");
+    assert_eq!(other["project"], "other");
+    assert_ne!(other["id"], first["id"]);
+    assert_eq!(
+        env.json(&["agent", "list", "--project", "other"])[0]["id"],
+        other["id"]
+    );
+}
+
+fn keyed_writer(extra: &[&str]) -> Vec<String> {
+    let mut argv = [
+        "agent",
+        "new",
+        "--project",
+        "repo",
+        "--client-request-id",
+        "once",
+        "--name",
+        "original",
+        "--worktree",
+        "main",
+        "--writer",
+        "--writer-wait",
+        "0",
+    ]
+    .map(String::from)
+    .to_vec();
+    argv.extend(extra.iter().map(|s| s.to_string()));
+    argv
+}
+
+fn keyed_retry_after_primary_moved(busy: bool) {
+    let env = board_env();
+    let repo = env.make_repo();
+    git(&repo, &["branch", "next"]);
+    let argv = keyed_writer(&[]);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let first = env.json(&argv);
+    env.json(&["agent", "archive", "original", "--project", "repo"]);
+    let moved = env.cli(&["worktree", "checkout", "next", "--project", "repo"], None);
+    assert!(moved.status.success(), "{}", stderr(&moved));
+    if busy {
+        env.json(&[
+            "agent",
+            "new",
+            "--project",
+            "repo",
+            "--worktree",
+            "next",
+            "--name",
+            "holder",
+            "--writer",
+        ]);
+    }
+    let retry = env.json(&argv);
+    assert_eq!(retry["id"], first["id"]);
+    assert_eq!(retry["name"], "original");
+    assert_eq!(retry["worktree"], "next");
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "next");
+}
+
+#[test]
+fn agent_new_client_request_id_replays_while_primary_is_busy() {
+    keyed_retry_after_primary_moved(true);
+}
+
+#[test]
+fn agent_new_client_request_id_replay_leaves_an_idle_primary_alone() {
+    keyed_retry_after_primary_moved(false);
+}
+
+#[test]
+fn agent_new_client_request_id_replays_with_the_board_offline() {
+    let mut board = board_env();
+    let here = viewer(&proxy_to(&board));
+    here.make_repo();
+    let card = add(&board, &["--project", "repo"], "Keyed");
+    let argv = keyed_writer(&["--card", card["id"].as_str().unwrap()]);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let first = here.json(&argv);
+    assert_eq!(first["card"], card["id"]);
+    stop(&mut board);
+    assert_eq!(here.json(&argv), first);
+    assert_eq!(agents_of(&here).len(), 1);
+}
+
+#[test]
 fn run_same_dispatch_spawns_once() {
     let env = board_env();
     env.make_repo();

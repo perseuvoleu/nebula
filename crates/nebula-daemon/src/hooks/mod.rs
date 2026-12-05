@@ -543,16 +543,17 @@ mod tests {
             code_mode_off: false,
         };
         store
-            .insert_agent_with_auto_title(&agent("pending"), true)
+            .insert_agent_for_spawn(&agent("pending"), true, None)
             .unwrap();
         store.insert_agent(&agent("titled")).unwrap();
         store
-            .insert_agent_with_auto_title(
+            .insert_agent_for_spawn(
                 &Agent {
                     kind: AgentKind::Antigravity,
                     ..agent("agy")
                 },
                 true,
+                None,
             )
             .unwrap();
         store

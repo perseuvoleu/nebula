@@ -7003,6 +7003,7 @@ fn create_default_agent(
         role: None,
         dispatch: None,
         spawned_by_host: None,
+        client_request_id: None,
     });
     // Same warm-slot refill as `create_agent`.
     if kind == AgentKind::Claude {
@@ -7370,6 +7371,7 @@ fn create_agent(
         role: None,
         dispatch: None,
         spawned_by_host: None,
+        client_request_id: None,
     });
     // The create consumes (or, off-spec, discards) the worktree's warm
     // Claude slot; refill it so the next create is instant too.

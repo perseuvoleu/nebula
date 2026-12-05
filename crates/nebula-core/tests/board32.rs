@@ -26,6 +26,7 @@ fn create_agent(card: Option<&str>, role: Option<Role>, dispatch: Option<&str>) 
         role,
         dispatch: dispatch.map(|d| DispatchId(d.into())),
         spawned_by_host: None,
+        client_request_id: None,
     }
 }
 

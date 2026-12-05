@@ -2748,16 +2748,31 @@ impl Daemon {
         spawned_by: Option<AgentId>,
         code_mode_off: bool,
         link: CardLink,
+        client_request_id: Option<&str>,
     ) -> Result<EntityId> {
+        if let Some(id) = client_request_id {
+            nebula_core::validate_client_request_id(id).map_err(anyhow::Error::msg)?;
+            if link.dispatch.is_some() {
+                bail!("client request id and dispatch cannot be combined");
+            }
+        }
         let _execution = self.checkout_locks.session(worktree_id).await;
         let worktree = self
             .store
             .get_worktree(worktree_id)?
             .context("worktree not found")?;
-        let _claim = match (writer, &link.dispatch) {
-            (WriterClaim::Off, None) => None,
+        let _claim = match (writer, &link.dispatch, client_request_id) {
+            (WriterClaim::Off, None, None) => None,
             _ => Some(self.writer_claims.lock().await),
         };
+        if let Some(request_id) = client_request_id {
+            if let Some(id) = self
+                .store
+                .agent_for_client_request(&worktree.project_id, request_id)?
+            {
+                return Ok(EntityId::Agent(id));
+            }
+        }
         if let Some(dispatch) = &link.dispatch {
             let (_, _, agents, _) = self.store.load_tree()?;
             if let Some(known) = agents
@@ -2832,7 +2847,7 @@ impl Daemon {
             code_mode_off,
         };
         self.store
-            .insert_agent_with_auto_title(&agent, auto_title)?;
+            .insert_agent_for_spawn(&agent, auto_title, client_request_id)?;
         let launched = match &link.parent_host {
             Some(host) => self.store.set_spawned_by_host(&agent.id, host),
             None => Ok(()),
@@ -5173,7 +5188,7 @@ mod tests {
     fn seed_pending_agent(daemon: &Daemon, id: &str, worktree: &str) {
         daemon
             .store
-            .insert_agent_with_auto_title(
+            .insert_agent_for_spawn(
                 &Agent {
                     id: AgentId(id.into()),
                     worktree_id: WorktreeId(worktree.into()),
@@ -5198,6 +5213,7 @@ mod tests {
                     code_mode_off: false,
                 },
                 true,
+                None,
             )
             .unwrap();
     }
@@ -6192,6 +6208,7 @@ exec sleep 60
                 None,
                 false,
                 CardLink::default(),
+                None,
             )
             .await
             .unwrap()
@@ -6221,6 +6238,7 @@ exec sleep 60
                 None,
                 false,
                 CardLink::default(),
+                None,
             )
             .await?;
         let EntityId::Agent(id) = id else { panic!() };
@@ -6252,6 +6270,31 @@ exec sleep 60
             .await
             .unwrap();
         (tmp, script, daemon, primary.id, holder)
+    }
+
+    #[tokio::test]
+    async fn client_request_replays_while_another_writer_holds_the_checkout() {
+        let (_tmp, _script, daemon, checkout, _holder) = checkout_with_live_writer().await;
+        let create = |writer| {
+            daemon.create_agent(
+                &checkout,
+                None,
+                "worker",
+                AgentKind::Claude,
+                None,
+                None,
+                false,
+                None,
+                writer,
+                None,
+                false,
+                CardLink::default(),
+                Some("request-42"),
+            )
+        };
+        let original = create(WriterClaim::Off).await.unwrap();
+        assert_eq!(create(WriterClaim::Exclusive).await.unwrap(), original);
+        daemon.kill_all();
     }
 
     #[tokio::test]
@@ -6477,6 +6520,7 @@ exec sleep 60
                     parent_host: Some("far".into()),
                     ..CardLink::default()
                 },
+                None,
             )
             .await;
         assert!(created.is_err(), "{created:?}");
@@ -6527,6 +6571,7 @@ exec sleep 60
                     parent_host: Some("far".into()),
                     ..CardLink::default()
                 },
+                None,
             )
         };
         fail_write(true);
@@ -7434,6 +7479,7 @@ exec sleep 60
                 None,
                 false,
                 CardLink::default(),
+                None,
             )
             .await
             .unwrap_err();
