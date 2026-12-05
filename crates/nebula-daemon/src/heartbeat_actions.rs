@@ -142,7 +142,7 @@ pub(crate) fn decide(
                 since_ms: now,
                 sent: 0,
             });
-            if let Some(gap) = policy.api_backoff_ms.get(episode.sent) {
+            if let Some(gap) = policy.api_backoff_ms.iter().take(4).nth(episode.sent) {
                 if now.saturating_sub(episode.since_ms) >= *gap {
                     return Some(Plan::ApiNudge {
                         attempt: episode.sent + 1,
@@ -535,7 +535,8 @@ mod tests {
     #[test]
     fn api_error_nudges_follow_the_backoff_and_stop_after_four() {
         use CheckpointState as S;
-        let p = policy();
+        let mut p = policy();
+        p.api_backoff_ms.push(0);
         let mut ledger = Ledger::default();
         let id = AgentId("lead".into());
         let at = |ledger: &mut Ledger, now| decide(&mut row(S::ApiError), &[], ledger, &p, now);
