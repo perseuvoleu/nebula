@@ -50,11 +50,18 @@ struct ParentBatch {
     edges: Vec<WakeEdge>,
 }
 
+fn settles(status: AgentStatus) -> bool {
+    matches!(
+        status,
+        AgentStatus::Finished | AgentStatus::NeedsFeedback | AgentStatus::Terminated
+    )
+}
+
 fn shell_word(text: &str) -> String {
     if !text.is_empty()
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
     {
         return text.to_owned();
     }
@@ -653,14 +660,14 @@ impl Daemon {
     }
 
     fn queue_parent_wake(self: &Arc<Self>, id: &AgentId, status: AgentStatus) -> Result<()> {
-        if !matches!(
-            status,
-            AgentStatus::Finished | AgentStatus::NeedsFeedback | AgentStatus::Terminated
-        ) {
+        if !settles(status) {
             return Ok(());
         }
         let child = self.store.get_agent(id)?.context("missing settled child")?;
         let Some(parent) = child.spawned_by.clone() else {
+            return Ok(());
+        };
+        let Some(parent_row) = self.store.get_agent(&parent)? else {
             return Ok(());
         };
         let project_of = |agent: &Agent| -> Result<ProjectId> {
@@ -670,7 +677,6 @@ impl Daemon {
                 .context("missing checkout")?
                 .project_id)
         };
-        let parent_row = self.store.get_agent(&parent)?.context("missing parent")?;
         let child_project = project_of(&child)?;
         let project = if child_project == project_of(&parent_row)? {
             None
@@ -682,6 +688,45 @@ impl Daemon {
                     .name,
             )
         };
+        self.enqueue_wake(
+            parent,
+            WakeEdge {
+                id: id.clone(),
+                name: child.name,
+                status,
+                project,
+            },
+        );
+        Ok(())
+    }
+
+    /// A mirrored child's status delta from its host: the parent's own
+    /// daemon is the one with its row, so every other viewer skips it.
+    pub(crate) fn queue_relayed_wake(
+        self: &Arc<Self>,
+        child: &Agent,
+        status: AgentStatus,
+        project: String,
+    ) {
+        let Some(parent) = child.spawned_by.clone().filter(|_| settles(status)) else {
+            return;
+        };
+        match self.store.get_agent(&parent) {
+            Ok(Some(_)) => self.enqueue_wake(
+                parent,
+                WakeEdge {
+                    id: child.id.clone(),
+                    name: child.name.clone(),
+                    status,
+                    project: Some(project),
+                },
+            ),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(%parent, error = %e, "could not queue parent wake"),
+        }
+    }
+
+    fn enqueue_wake(self: &Arc<Self>, parent: AgentId, edge: WakeEdge) {
         let mut batches = self.parent_batches.lock().unwrap();
         let start = !batches.contains_key(&parent);
         let batch = batches
@@ -693,17 +738,11 @@ impl Daemon {
         if batch.edges.is_empty() {
             batch.deadline = tokio::time::Instant::now() + PARENT_WAKE_WINDOW;
         }
-        batch.edges.push(WakeEdge {
-            id: id.clone(),
-            name: child.name,
-            status,
-            project,
-        });
+        batch.edges.push(edge);
         if start {
             let daemon = self.clone();
             tokio::spawn(async move { daemon.flush_parent_batches(parent).await });
         }
-        Ok(())
     }
 
     async fn flush_parent_batches(&self, parent: AgentId) {
@@ -770,11 +809,14 @@ impl Daemon {
     ) -> Result<()> {
         let mut visible = Vec::new();
         for edge in edges {
-            if self
-                .store
-                .get_agent(&edge.id)?
-                .is_some_and(|child| !child.archived)
-            {
+            let child = match self.store.get_agent(&edge.id)? {
+                Some(child) => Some(child),
+                None => self
+                    .mirrored()
+                    .into_iter()
+                    .find_map(|mirror| mirror.agents.into_iter().find(|a| a.id == edge.id)),
+            };
+            if child.is_some_and(|child| !child.archived) {
                 visible.push(edge);
             } else {
                 tracing::info!(%parent, child = %edge.id, "omitting archived or deleted child from wake");
