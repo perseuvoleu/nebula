@@ -78,10 +78,10 @@ async fn wait_for_network(addr: &str) {
 
 pub(crate) fn start(daemon: Arc<Daemon>) {
     let gap_file = std::env::var_os("NEBULA_TEST_WAKE_GAP_FILE");
-    let period = if gap_file.is_some() {
-        Duration::from_millis(50)
+    let (period, probe_budget) = if gap_file.is_some() {
+        (Duration::from_millis(50), Duration::from_secs(3))
     } else {
-        Duration::from_secs(15)
+        (Duration::from_secs(15), Duration::from_secs(120))
     };
     let addr =
         std::env::var("NEBULA_WAKE_PROBE_ADDR").unwrap_or_else(|_| "api.openai.com:443".into());
@@ -115,11 +115,11 @@ pub(crate) fn start(daemon: Arc<Daemon>) {
             };
             *daemon.heartbeat.wake.write().unwrap() = Some(wake);
             let start = Instant::now();
-            tokio::select! {
+            let reachable = tokio::select! {
                 _ = daemon.shutdown.cancelled() => return,
-                _ = wait_for_network(&addr) => {}
-            }
-            wake.network = Some((true, start.elapsed()));
+                probe = timeout(probe_budget, wait_for_network(&addr)) => probe.is_ok(),
+            };
+            wake.network = Some((reachable, start.elapsed()));
             *daemon.heartbeat.wake.write().unwrap() = Some(wake);
             daemon.heartbeat.trigger(TriggerReason::Wake);
             before = read();

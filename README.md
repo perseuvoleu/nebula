@@ -390,6 +390,13 @@ more). `NEBULA_EDITOR` overrides the configured editor. Overrides for
 tests/parallel instances: `NEBULA_RUNTIME_DIR`, `NEBULA_DATA_DIR`,
 `NEBULA_AGENT_CMD`, `NEBULA_INSTALL_URL`.
 
+To simulate sleep on an isolated test daemon, set `NEBULA_TEST_WAKE_GAP_FILE` to
+a temporary file path and `NEBULA_WAKE_PROBE_ADDR` to a local TCP host and port.
+After the boot heartbeat, write `300000` to the file to simulate five minutes
+of sleep. The file holds cumulative extra sleep in milliseconds. In this mode
+the daemon samples every 50 ms and gives the probe three seconds. Run
+`nebula status --json` against the same daemon to see the wake pass and result.
+
 ## Building
 
 ```

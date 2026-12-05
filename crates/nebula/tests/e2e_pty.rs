@@ -8798,6 +8798,15 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
 
 #[tokio::test]
 async fn wake_runs_heartbeat_when_the_network_returns() {
+    check_wake_heartbeat(true).await;
+}
+
+#[tokio::test]
+async fn wake_runs_heartbeat_after_the_network_budget_expires() {
+    check_wake_heartbeat(false).await;
+}
+
+async fn check_wake_heartbeat(network_returns: bool) {
     let env = TestEnv::new();
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -8842,20 +8851,34 @@ async fn wake_runs_heartbeat_when_the_network_returns() {
     .await
     .expect("injected sleep should be visible");
     assert_eq!(pending["pass_count"], 1);
-    let listener = socket.listen(1).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), listener.accept())
-        .await
-        .expect("daemon did not connect")
-        .unwrap();
+    if network_returns {
+        let listener = socket.listen(1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("daemon did not connect")
+            .unwrap();
+    }
     let report = poll_until(Duration::from_secs(5), async || {
         let data = json();
         (data["last_trigger"] == "wake").then_some(data)
     })
     .await
-    .expect("wake heartbeat after network recovery");
+    .expect("wake heartbeat after probe completes");
     assert_eq!(report["pass_count"], 2);
-    assert_eq!(report["network_state"], "reachable");
-    assert!(report["network_wait_ms"].as_u64().unwrap() > 0);
+    let state = if network_returns {
+        "reachable"
+    } else {
+        "unreachable"
+    };
+    assert_eq!(report["network_state"], state);
+    let waited = report["network_wait_ms"].as_u64().unwrap();
+    assert!(waited > 0);
+    if !network_returns {
+        assert!(
+            waited >= 3000,
+            "ended before the test probe budget: {waited} ms"
+        );
+    }
     assert!(
         report["sleep_duration_ms"]
             .as_u64()
@@ -8865,7 +8888,7 @@ async fn wake_runs_heartbeat_when_the_network_returns() {
     );
     let text = status(&[]);
     assert!(
-        text.contains("reachable") && text.contains("slept") && text.contains("network wait"),
+        text.contains(state) && text.contains("slept") && text.contains("network wait"),
         "{text}"
     );
 }
