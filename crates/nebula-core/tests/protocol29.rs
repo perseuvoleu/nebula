@@ -123,13 +123,56 @@ fn heartbeat_status_round_trips_on_its_own_request() {
     let decoded: ClientRequest = rmp_serde::from_slice(&wire).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), request);
 
+    let row = |state: serde_json::Value, action: serde_json::Value| {
+        serde_json::json!({
+            "path":"/r/.scratch/e/orchestration.md", "modified_ms":5, "effort":"e",
+            "project":"r", "project_id":"p", "queue":"open", "session":"lead",
+            "session_id":null, "state":state, "warnings":[], "idle_since_ms":null,
+            "children_running":0, "last_action":action
+        })
+    };
     let reply = serde_json::json!({"HeartbeatStatus": {"req_id":41, "report":{
-        "checkpoints":[], "errors":[], "pass_count":1, "last_pass_ms":123,
+        "checkpoints":[
+            row(serde_json::json!({"malformed":{"reason":"session not found"}}), serde_json::Value::Null),
+            row("idle".into(), serde_json::json!({"at_ms":9, "kind":"api_nudge",
+                "outcome":{"failed":{"reason":"pty gone"}}, "attempts":2})),
+        ],
+        "errors":[], "pass_count":1, "last_pass_ms":123,
         "duration_ms":0, "last_trigger":"boot", "last_wake_ms":null,
-        "network_state":null, "network_wait_ms":null, "sleep_duration_ms":null
+        "network_state":"unreachable", "network_wait_ms":null, "sleep_duration_ms":null
     }}});
     let decoded: nebula_core::ServerEvent = serde_json::from_value(reply.clone()).unwrap();
     let wire = rmp_serde::to_vec(&decoded).unwrap();
     let decoded: nebula_core::ServerEvent = rmp_serde::from_slice(&wire).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+}
+
+#[test]
+fn heartbeat_frames_from_a_daemon_without_trailing_fields_decode() {
+    use nebula_core::heartbeat::{Checkpoint, HeartbeatReport};
+    let report: HeartbeatReport = rmp_serde::from_slice(&rmp_serde::to_vec(&(3u64, 7u64)).unwrap())
+        .expect("a shorter report keeps decoding");
+    assert_eq!((report.pass_count, report.last_pass_ms), (3, Some(7)));
+    let row: Checkpoint = rmp_serde::from_slice(&rmp_serde::to_vec(&("/x", 5u64)).unwrap())
+        .expect("a shorter checkpoint keeps decoding");
+    let row = serde_json::to_value(row).unwrap();
+    assert_eq!(
+        (&row["path"], &row["modified_ms"]),
+        (&"/x".into(), &5.into())
+    );
+}
+
+#[test]
+fn hello_ok_keeps_its_wire_bytes() {
+    let wire = b"\x81\xa7HelloOk\x92\x1d\xcd\x30\x39";
+    let event = nebula_core::ServerEvent::HelloOk {
+        protocol_version: 29,
+        daemon_pid: 12345,
+    };
+    assert_eq!(rmp_serde::to_vec(&event).unwrap(), wire);
+    let decoded: nebula_core::ServerEvent = rmp_serde::from_slice(wire).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::json!({"HelloOk": {"protocol_version": 29, "daemon_pid": 12345}})
+    );
 }

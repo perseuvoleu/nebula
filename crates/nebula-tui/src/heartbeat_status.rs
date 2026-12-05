@@ -1,8 +1,9 @@
 use crate::ipc::{handshake, try_connect, IncompatibleProtocol};
 use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
-use nebula_core::heartbeat::{CheckpointState, HeartbeatReport, Queue};
+use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport, Queue};
 use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
+use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const NO_HEARTBEAT: &str = "this daemon has no heartbeat; upgrade and restart it";
@@ -13,7 +14,11 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string(&report)?);
     } else {
-        print_report(&report);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        print!("{}", report_text(&report, now));
     }
     Ok(())
 }
@@ -44,30 +49,58 @@ async fn read_report() -> Result<HeartbeatReport> {
     }
 }
 
-fn print_report(report: &HeartbeatReport) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let label = |t: Option<u64>| {
-        t.map(|ms| format!("{} ({}s ago)", ms, now.saturating_sub(ms) / 1000))
-            .unwrap_or_else(|| "none".into())
-    };
+fn span(ms: u64) -> String {
+    match ms / 1000 {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h", s / 3600),
+    }
+}
+
+fn clock(ms: u64) -> String {
+    let secs = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return ms.to_string();
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+fn report_text(report: &HeartbeatReport, now: u64) -> String {
+    let at = |ms: u64| format!("{} ({} ago)", clock(ms), span(now.saturating_sub(ms)));
+    let label = |t: Option<u64>| t.map(at).unwrap_or_else(|| "none".into());
+    let mut out = String::new();
     let mut blocked = 0;
     let mut done = 0;
     for row in &report.checkpoints {
-        match row.queue {
-            Some(Queue::Open) => {
+        match row.state {
+            CheckpointState::Blocked => blocked += 1,
+            CheckpointState::Done => done += 1,
+            _ if row.queue == Some(Queue::Open) => {
                 let idle = row
                     .idle_since_ms
-                    .map(|ms| format!("{}s", now.saturating_sub(ms) / 1000))
+                    .map(|ms| span(now.saturating_sub(ms)))
                     .unwrap_or_else(|| "-".into());
                 let action = row
                     .last_action
                     .as_ref()
-                    .map(|a| format!("{} {} ({})", a.action, a.outcome, label(Some(a.at_ms))))
+                    .map(|a| {
+                        let kind = serde_json::to_value(a.kind).unwrap_or_default();
+                        let outcome = match &a.outcome {
+                            ActionOutcome::Sent => "sent".into(),
+                            ActionOutcome::Partial => "partial".into(),
+                            ActionOutcome::Failed { reason } => format!("failed: {reason}"),
+                        };
+                        format!(
+                            "{} {outcome} x{} ({})",
+                            kind.as_str().unwrap_or("-"),
+                            a.attempts,
+                            at(a.at_ms)
+                        )
+                    })
                     .unwrap_or_else(|| "-".into());
-                println!(
+                let _ = writeln!(
+                    out,
                     "{}/{}  {}  {}  idle for {}  last action {}",
                     row.project,
                     row.effort,
@@ -77,34 +110,78 @@ fn print_report(report: &HeartbeatReport) {
                     action
                 );
             }
-            Some(Queue::Blocked) => blocked += 1,
-            Some(Queue::Done) => done += 1,
-            None => {}
+            _ => {}
         }
         for warning in &row.warnings {
-            println!("warning  {}  {warning}", row.path.display());
+            let _ = writeln!(out, "warning  {}  {warning}", row.path);
         }
     }
-    println!("blocked {blocked}  done {done}");
-    for (state, name) in [
-        (CheckpointState::Malformed, "malformed"),
-        (CheckpointState::Stale, "stale"),
-        (CheckpointState::Abandoned, "abandoned"),
-    ] {
-        for row in report.checkpoints.iter().filter(|r| r.state == state) {
-            println!(
-                "{name}  {}  {}",
-                row.path.display(),
-                row.reason.as_deref().unwrap_or("")
+    let _ = writeln!(out, "blocked {blocked}  done {done}");
+    for name in ["malformed", "stale", "abandoned"] {
+        for row in report
+            .checkpoints
+            .iter()
+            .filter(|r| r.state.to_string() == name)
+        {
+            let reason = match &row.state {
+                CheckpointState::Malformed { reason } => reason.as_str(),
+                _ => "",
+            };
+            let _ = writeln!(
+                out,
+                "{name}  {}  mtime {}  {reason}",
+                row.path,
+                at(row.modified_ms)
             );
         }
     }
     for error in &report.errors {
-        println!("scan error  {error}");
+        let _ = writeln!(out, "scan error  {error}");
     }
-    println!(
+    let _ = writeln!(
+        out,
         "last pass {}  last wake {}",
         label(report.last_pass_ms),
         label(report.last_wake_ms)
     );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nebula_core::heartbeat::Checkpoint;
+
+    #[test]
+    fn status_text_shows_clock_times_ages_and_problem_mtimes() {
+        let now = 1_764_931_200_000;
+        let modified_ms = now - 5 * 60_000;
+        let last_pass_ms = now - 12_000;
+        let report = HeartbeatReport {
+            pass_count: 3,
+            last_pass_ms: Some(last_pass_ms),
+            checkpoints: vec![Checkpoint {
+                path: "/r/.scratch/e/orchestration.md".into(),
+                modified_ms,
+                queue: Some(Queue::Open),
+                state: CheckpointState::Malformed {
+                    reason: "line 2 is Host:".into(),
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = report_text(&report, now);
+        let malformed = text
+            .lines()
+            .find(|l| l.starts_with("malformed"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(malformed.contains("mtime"), "{malformed}");
+        assert!(malformed.contains("(5m ago)"), "{malformed}");
+        assert!(malformed.contains("line 2 is Host:"), "{malformed}");
+        assert!(text.contains("(12s ago)"), "{text}");
+        for raw in [modified_ms, last_pass_ms] {
+            assert!(!text.contains(&raw.to_string()), "{text}");
+        }
+    }
 }

@@ -1,13 +1,19 @@
+use crate::pty::{render::ring_to_text, PtySession};
 use crate::registry::Daemon;
 use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue, TriggerReason};
-use nebula_core::{Agent, AgentStatus, Project, ProjectId, SessionRef, Worktree};
+use nebula_core::{Agent, AgentId, AgentStatus, Project, ProjectId, SessionRef, Worktree};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+const MAX_DIAGNOSTIC_CHARS: usize = 300;
+const MAX_ERRORS: usize = 50;
 
 /// Local heartbeat observations shared with status clients.
 pub struct Heartbeat {
@@ -36,7 +42,7 @@ impl Heartbeat {
     }
 }
 
-pub(crate) fn start(daemon: Arc<Daemon>) {
+pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
     let mut triggers = daemon.heartbeat.trigger.subscribe();
     let period = std::env::var("NEBULA_HEARTBEAT_MS")
         .ok()
@@ -47,13 +53,9 @@ pub(crate) fn start(daemon: Arc<Daemon>) {
         let mut reason = TriggerReason::Boot;
         loop {
             let d = daemon.clone();
-            let pass = tokio::task::spawn_blocking(move || observe(&d, reason));
-            tokio::select! {
-                _ = daemon.shutdown.cancelled() => break,
-                result = pass => match result {
-                    Ok(report) => *daemon.heartbeat.latest.write().unwrap() = report,
-                    Err(e) => tracing::error!("heartbeat pass failed: {e}"),
-                },
+            match tokio::task::spawn_blocking(move || observe(&d, reason)).await {
+                Ok(report) => *daemon.heartbeat.latest.write().unwrap() = report,
+                Err(e) => tracing::error!("heartbeat pass failed: {e}"),
             }
             reason = tokio::select! {
                 _ = daemon.shutdown.cancelled() => break,
@@ -61,13 +63,39 @@ pub(crate) fn start(daemon: Arc<Daemon>) {
                 _ = triggers.changed() => *triggers.borrow_and_update(),
             };
         }
-    });
+    })
 }
 
 fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn bounded(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_DIAGNOSTIC_CHARS) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+fn push_error(errors: &mut Vec<String>, path: &Path, e: impl Display) {
+    errors.push(bounded(format!("{}: {e}", path.display())));
+}
+
+fn cap_errors(errors: &mut Vec<String>) {
+    if errors.len() > MAX_ERRORS {
+        let more = errors.len() - MAX_ERRORS;
+        errors.truncate(MAX_ERRORS);
+        errors.push(format!("+{more} more"));
+    }
+}
+
+fn idle_since(prior: Option<u64>, status_changed_at: i64, now: u64) -> u64 {
+    prior.map_or(now, |since| {
+        since.max(u64::try_from(status_changed_at).unwrap_or(0))
+    })
 }
 
 fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
@@ -78,29 +106,37 @@ fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
     report.errors.clear();
     match daemon.store.load_tree() {
         Ok((projects, trees, agents, _)) => {
-            let files = discover(&projects, &trees, &mut report.errors);
+            let files = discover(&projects, &trees, &mut report.errors, &daemon.shutdown);
             let owners: HashMap<_, _> = trees.iter().map(|t| (&t.id, &t.project_id)).collect();
+            let session = |id: &AgentId| daemon.session(&SessionRef::Agent(id.clone()));
             for (path, candidates) in files {
-                let observed = observe_file(&path, &candidates, &owners, &agents, daemon, now);
-                match observed {
+                match observe_file(&path, &candidates, &owners, &agents, &session, now) {
                     Ok(Some(mut row)) => {
                         let prior = previous
                             .iter()
-                            .find(|p| p.path == path && p.session_id == row.session_id);
+                            .find(|p| p.path == row.path && p.session_id == row.session_id);
                         if row.state == CheckpointState::Idle {
-                            row.idle_since_ms =
-                                Some(prior.and_then(|p| p.idle_since_ms).unwrap_or(now));
+                            let changed = agents
+                                .iter()
+                                .find(|a| row.session_id.as_ref() == Some(&a.id))
+                                .map_or(0, |a| a.status_changed_at);
+                            row.idle_since_ms = Some(idle_since(
+                                prior.and_then(|p| p.idle_since_ms),
+                                changed,
+                                now,
+                            ));
                         }
                         row.last_action = prior.and_then(|p| p.last_action.clone());
                         report.checkpoints.push(row);
                     }
                     Ok(None) => {}
-                    Err(e) => report.errors.push(format!("{}: {e}", path.display())),
+                    Err(e) => push_error(&mut report.errors, &path, e),
                 }
             }
         }
-        Err(e) => report.errors.push(format!("read registry: {e}")),
+        Err(e) => report.errors.push(bounded(format!("read registry: {e}"))),
     }
+    cap_errors(&mut report.errors);
     report.last_pass_ms = Some(millis(SystemTime::now()));
     report.duration_ms = started.elapsed().as_millis() as u64;
     report.pass_count += 1;
@@ -117,6 +153,7 @@ fn discover<'a>(
     projects: &'a [Project],
     trees: &[Worktree],
     errors: &mut Vec<String>,
+    cancel: &CancellationToken,
 ) -> BTreeMap<PathBuf, Vec<Candidate<'a>>> {
     let mut files = BTreeMap::new();
     for project in projects.iter().filter(|p| p.host.is_none()) {
@@ -127,12 +164,15 @@ fn discover<'a>(
             .chain(std::iter::once(&project.repo_path))
             .collect();
         for root in roots {
+            if cancel.is_cancelled() {
+                return files;
+            }
             let scratch = root.join(".scratch");
             let entries = match fs::read_dir(&scratch) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && root.is_dir() => continue,
                 Err(e) => {
-                    errors.push(format!("{}: {e}", scratch.display()));
+                    push_error(errors, &scratch, e);
                     continue;
                 }
             };
@@ -140,7 +180,7 @@ fn discover<'a>(
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        errors.push(format!("{}: {e}", scratch.display()));
+                        push_error(errors, &scratch, e);
                         continue;
                     }
                 };
@@ -159,8 +199,8 @@ fn discover<'a>(
                         if matches!(
                             e.kind(),
                             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                        ) && fs::symlink_metadata(&path).is_err() => {}
+                    Err(e) => push_error(errors, &path, e),
                 }
             }
         }
@@ -168,12 +208,55 @@ fn discover<'a>(
     files
 }
 
-fn observe_file(
+trait Screen {
+    fn text(&self) -> String;
+}
+
+impl Screen for Arc<PtySession> {
+    fn text(&self) -> String {
+        let (cols, rows) = self.size();
+        let (_, bytes) = self.snapshot(None);
+        ring_to_text(&bytes, cols, rows, Some(40))
+    }
+}
+
+impl Screen for &str {
+    fn text(&self) -> String {
+        (*self).into()
+    }
+}
+
+fn resolve<'a, T>(
+    matches: impl Iterator<Item = (T, &'a Agent)>,
+) -> Result<(T, &'a Agent), &'static str> {
+    let (mut live, mut archived): (Vec<_>, Vec<_>) = matches.partition(|(_, a)| !a.archived);
+    if live.len() > 1 {
+        return Err("ambiguous session");
+    }
+    archived.sort_by_key(|(_, a)| a.archived_at);
+    live.pop()
+        .or_else(|| archived.pop())
+        .ok_or("session not found")
+}
+
+fn children_running<S: Screen>(
+    lead: &AgentId,
+    agents: &[Agent],
+    session: &impl Fn(&AgentId) -> Option<S>,
+) -> usize {
+    agents
+        .iter()
+        .filter(|a| a.spawned_by.as_ref() == Some(lead))
+        .filter(|a| classify(a, false, session(&a.id)) == CheckpointState::Busy)
+        .count()
+}
+
+fn observe_file<S: Screen>(
     path: &Path,
     candidates: &[Candidate],
     owners: &HashMap<&nebula_core::WorktreeId, &ProjectId>,
     agents: &[Agent],
-    daemon: &Daemon,
+    session: &impl Fn(&AgentId) -> Option<S>,
     now: u64,
 ) -> io::Result<Option<Checkpoint>> {
     let metadata = fs::metadata(path)?;
@@ -185,16 +268,17 @@ fn observe_file(
     };
     let modified_ms = millis(metadata.modified()?);
     let mut candidate = &candidates[0];
-    let mut reason = header.reason;
     let mut state = match header.queue {
         Some(Queue::Done) => CheckpointState::Done,
         Some(Queue::Blocked) => CheckpointState::Blocked,
-        _ => CheckpointState::Malformed,
+        _ => CheckpointState::Malformed {
+            reason: header.reason.unwrap_or_default(),
+        },
     };
     let mut session_id = None;
-    let mut children_running = 0;
+    let mut children = 0;
     if let Some(name) = &header.session {
-        let mut matches = agents.iter().filter_map(|a| {
+        let matches = agents.iter().filter_map(|a| {
             if a.id.as_str() != name && &a.name != name {
                 return None;
             }
@@ -204,45 +288,23 @@ fn observe_file(
                 .find(|c| &c.project.id == *owner)
                 .map(|c| (c, a))
         });
-        match (matches.next(), matches.next()) {
-            (Some((owner, agent)), None) => {
+        match resolve(matches) {
+            Ok((owner, agent)) => {
                 candidate = owner;
                 session_id = Some(agent.id.clone());
-                let live = daemon.session(&SessionRef::Agent(agent.id.clone()));
                 let stale = now.saturating_sub(modified_ms) > 86_400_000;
-                let screen = live.map(|pty| {
-                    if agent.archived
-                        || stale
-                        || matches!(
-                            agent.status,
-                            AgentStatus::Running | AgentStatus::NeedsFeedback
-                        )
-                    {
-                        return String::new();
-                    }
-                    let (cols, rows) = pty.size();
-                    let (_, bytes) = pty.snapshot(None);
-                    let mut parser = vt100::Parser::new(rows, cols, 0);
-                    parser.process(&bytes);
-                    parser.screen().contents()
-                });
-                state = classify(agent.archived, stale, agent.status, screen.as_deref());
-                children_running = agents
-                    .iter()
-                    .filter(|a| {
-                        a.spawned_by.as_ref() == Some(&agent.id)
-                            && !a.archived
-                            && a.status == AgentStatus::Running
-                            && daemon.is_alive(&SessionRef::Agent(a.id.clone()))
-                    })
-                    .count();
+                state = classify(agent, stale, session(&agent.id));
+                children = children_running(&agent.id, agents, session);
             }
-            (None, _) => reason = Some("session not found".into()),
-            _ => reason = Some("ambiguous session".into()),
+            Err(reason) => {
+                state = CheckpointState::Malformed {
+                    reason: reason.into(),
+                }
+            }
         }
     }
     Ok(Some(Checkpoint {
-        path: path.into(),
+        path: path.to_string_lossy().into_owned(),
         modified_ms,
         effort: candidate.effort.clone(),
         project: candidate.project.name.clone(),
@@ -251,10 +313,9 @@ fn observe_file(
         session: header.session,
         session_id,
         state,
-        reason,
         warnings: header.warnings,
         idle_since_ms: None,
-        children_running,
+        children_running: children,
         last_action: None,
     }))
 }
@@ -267,20 +328,19 @@ struct Header {
     warnings: Vec<String>,
 }
 
-fn queue_line(line: &str) -> Option<&str> {
-    line.strip_prefix("# ")
-        .unwrap_or(line)
-        .strip_prefix("Queue:")
-}
-
 fn read_header(path: &Path) -> io::Result<Option<Header>> {
     let file = std::fs::File::open(path)?;
     let mut lines = io::BufReader::new(file).lines().take(10);
     let first = lines.next().transpose()?.unwrap_or_default();
     let mut h = Header::default();
-    let Some(value) = queue_line(first.trim_end()) else {
+    let first = first.trim_end();
+    let Some(value) = first
+        .strip_prefix("# ")
+        .unwrap_or(first)
+        .strip_prefix("Queue:")
+    else {
         for line in lines {
-            if queue_line(&line?).is_some() {
+            if line?.starts_with("Queue:") {
                 h.reason = Some("Queue not on line 1".into());
                 return Ok(Some(h));
             }
@@ -300,7 +360,7 @@ fn read_header(path: &Path) -> io::Result<Option<Header>> {
             Queue::Done
         }
         _ => {
-            h.reason = Some(format!("unknown Queue value: {value}"));
+            h.reason = Some(bounded(format!("unknown Queue value: {value}")));
             return Ok(Some(h));
         }
     });
@@ -322,47 +382,52 @@ fn read_header(path: &Path) -> io::Result<Option<Header>> {
             } else {
                 line.split_inclusive(':').next().unwrap_or(&line)
             };
-            h.reason = Some(format!("line 2 is {key}; expected Session: <name or id>"));
+            h.reason = Some(bounded(format!(
+                "line 2 is {key}; expected Session: <name or id>"
+            )));
         }
     }
     Ok(Some(h))
 }
 
-fn classify(
-    archived: bool,
-    stale: bool,
-    status: AgentStatus,
-    screen: Option<&str>,
-) -> CheckpointState {
+fn activity(line: &str) -> bool {
+    let status = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    line.contains("esc to interrupt")
+        || ["Working", "Thinking", "Steering"].iter().any(|word| {
+            status.strip_prefix(word).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(['…', '('])
+                    || rest.starts_with(" (")
+                    || rest.starts_with("...")
+            })
+        })
+}
+
+fn classify(agent: &Agent, stale: bool, session: Option<impl Screen>) -> CheckpointState {
     use CheckpointState as S;
-    if archived {
+    if agent.archived {
         return S::Abandoned;
     }
     if stale {
         return S::Stale;
     }
-    let Some(screen) = screen else { return S::Dead };
-    match status {
+    let Some(session) = session else {
+        return S::Dead;
+    };
+    match agent.status {
         AgentStatus::NeedsFeedback => return S::NeedsFeedback,
         AgentStatus::Running => return S::Busy,
         _ => {}
     }
-    for line in screen
+    for line in session
+        .text()
         .lines()
         .rev()
-        .take(40)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .take(15)
     {
-        let prompt = line.trim_start_matches(|c: char| !c.is_alphanumeric());
-        if line.contains("esc to interrupt")
-            || ["Working", "Thinking", "Steering"].iter().any(|word| {
-                prompt
-                    .strip_prefix(word)
-                    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
-            })
-        {
+        if activity(line) {
             return S::Busy;
         }
         let error = line.trim_start_matches(|c: char| c.is_whitespace() || "⎿●⏺".contains(c));
@@ -385,69 +450,174 @@ fn classify(
 mod tests {
     use super::*;
 
+    fn agent(id: &str, status: AgentStatus) -> Agent {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "worktree_id": "w", "name": "lead", "status": status,
+            "archived": false, "session_id": null, "sort_order": 0, "alive": true,
+        }))
+        .unwrap()
+    }
+
+    fn project(root: &Path) -> Project {
+        serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "repo", "repo_path": root, "sort_order": 0,
+            "divider_after": false, "divider_label": null,
+            "divider_before": false, "divider_before_label": null,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn open_queue_state_uses_liveness_and_current_prompt() {
         use AgentStatus::{Finished, NeedsFeedback, Running};
         use CheckpointState as S;
         let old_error = format!("API Error: old\n{}> ", "output\n".repeat(15));
-        for (archived, stale, status, screen, expected) in [
-            (true, true, Finished, None, S::Abandoned),
-            (false, true, Finished, None, S::Stale),
-            (false, false, Running, None, S::Dead),
+        let mut archived = agent("a", Finished);
+        archived.archived = true;
+        assert_eq!(classify(&archived, true, None::<&str>), S::Abandoned);
+        assert_eq!(
+            classify(&agent("a", Finished), true, None::<&str>),
+            S::Stale
+        );
+        assert_eq!(classify(&agent("a", Running), false, None::<&str>), S::Dead);
+        for (status, screen, expected) in [
+            (NeedsFeedback, "Working", S::NeedsFeedback),
+            (Running, "> ", S::Busy),
+            (Finished, "API Error: old\nWorking (12s)", S::Busy),
+            (Finished, "• Working (3s • esc to interrupt)", S::Busy),
+            (Finished, "● Thinking…", S::Busy),
+            (Finished, "⠋ Working...", S::Busy),
+            (Finished, "Steering", S::Busy),
+            (Finished, "esc to interrupt", S::Busy),
+            (Finished, "Working tree is clean\n> ", S::Idle),
             (
-                false,
-                false,
-                NeedsFeedback,
-                Some("Working"),
-                S::NeedsFeedback,
-            ),
-            (false, false, Running, Some("> "), S::Busy),
-            (
-                false,
-                false,
                 Finished,
-                Some("API Error: old\nWorking (12s)"),
-                S::Busy,
-            ),
-            (false, false, Finished, Some("● Thinking…"), S::Busy),
-            (false, false, Finished, Some("Steering"), S::Busy),
-            (false, false, Finished, Some("esc to interrupt"), S::Busy),
-            (
-                false,
-                false,
-                Finished,
-                Some(" ⎿ API Error: overloaded\n> "),
-                S::ApiError,
-            ),
-            (
-                false,
-                false,
-                Finished,
-                Some("Connection error: timed out"),
-                S::ApiError,
-            ),
-            (false, false, Finished, Some(&old_error), S::Idle),
-            (
-                false,
-                false,
-                Finished,
-                Some("API Error: old\nError: build failed"),
+                "● Thinking about it, the fix is small.\n> ",
                 S::Idle,
             ),
-            (
-                false,
-                false,
-                Finished,
-                Some("The API Error banner was fixed"),
-                S::Idle,
-            ),
+            (Finished, " ⎿ API Error: overloaded\n> ", S::ApiError),
+            (Finished, "Connection error: timed out", S::ApiError),
+            (Finished, &old_error, S::Idle),
+            (Finished, "API Error: old\nError: build failed", S::Idle),
+            (Finished, "The API Error banner was fixed", S::Idle),
         ] {
             assert_eq!(
-                classify(archived, stale, status, screen),
+                classify(&agent("a", status), false, Some(screen)),
                 expected,
                 "{status:?} {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn idle_episode_restarts_after_a_turn_between_passes() {
+        let t0 = 1_000_000_000;
+        assert_eq!(idle_since(None, 0, t0), t0, "first idle pass");
+        assert_eq!(idle_since(Some(t0), t0 as i64 - 500, t0 + 300_000), t0);
+        assert_eq!(
+            idle_since(Some(t0), 0, t0 + 300_000),
+            t0,
+            "unknown change time"
+        );
+        assert_eq!(
+            idle_since(Some(t0), t0 as i64 + 180_000, t0 + 300_000),
+            t0 + 180_000,
+            "turn between passes"
+        );
+    }
+
+    #[test]
+    fn children_running_counts_live_children_that_work() {
+        use AgentStatus::{Finished, Running};
+        let lead = AgentId("lead".into());
+        let child = |id: &str, status, archived, by: &AgentId| {
+            let mut a = agent(id, status);
+            a.archived = archived;
+            a.spawned_by = Some(by.clone());
+            a
+        };
+        let other = AgentId("other".into());
+        let agents = [
+            child("pi", Finished, false, &lead),
+            child("claude", Running, false, &lead),
+            child("done", Finished, false, &lead),
+            child("dead", Running, false, &lead),
+            child("archived", Running, true, &lead),
+            child("foreign", Running, false, &other),
+        ];
+        let screens: HashMap<&str, &str> = [
+            ("pi", "Working (12s)"),
+            ("claude", "> "),
+            ("done", "Working tree is clean\n> "),
+            ("archived", "> "),
+            ("foreign", "> "),
+        ]
+        .into();
+        let session = |id: &AgentId| screens.get(id.as_str()).copied();
+        assert_eq!(children_running(&lead, &agents, &session), 2);
+    }
+
+    #[test]
+    fn session_resolves_among_unarchived_rows_first() {
+        use AgentStatus::Finished;
+        let named = |id: &str, archived: bool, archived_at: i64| {
+            let mut a = agent(id, Finished);
+            a.archived = archived;
+            a.archived_at = archived_at;
+            a
+        };
+        let pick = |agents: &[Agent]| {
+            resolve(agents.iter().map(|a| ((), a))).map(|(_, a)| a.id.as_str().to_owned())
+        };
+        let old = named("old", true, 1);
+        let newer = named("newer", true, 2);
+        let live = named("live", false, 0);
+        assert_eq!(pick(&[old.clone(), live.clone()]), Ok("live".into()));
+        assert_eq!(pick(&[old.clone(), newer.clone()]), Ok("newer".into()));
+        assert_eq!(
+            pick(&[live.clone(), live.clone()]),
+            Err("ambiguous session")
+        );
+        assert_eq!(pick(&[]), Err("session not found"));
+        assert_eq!(
+            classify(&old, false, None::<&str>),
+            CheckpointState::Abandoned
+        );
+    }
+
+    #[test]
+    fn discovery_reports_dangling_checkpoints_and_caps_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join(".scratch");
+        let dangling = scratch.join("dangling");
+        std::fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), dangling.join("orchestration.md"))
+            .unwrap();
+        std::fs::create_dir_all(scratch.join("notes")).unwrap();
+        let projects = [project(tmp.path())];
+        let mut errors = Vec::new();
+        let files = discover(&projects, &[], &mut errors, &CancellationToken::new());
+        assert!(files.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("dangling"), "{errors:?}");
+
+        let mut errors: Vec<String> = (0..60).map(|i| i.to_string()).collect();
+        cap_errors(&mut errors);
+        assert_eq!(errors.len(), MAX_ERRORS + 1);
+        assert_eq!(errors.last().unwrap(), "+10 more");
+    }
+
+    #[test]
+    fn a_cancelled_pass_stops_before_the_next_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let effort = tmp.path().join(".scratch/e");
+        std::fs::create_dir_all(&effort).unwrap();
+        std::fs::write(effort.join("orchestration.md"), "Queue: done").unwrap();
+        let projects = [project(tmp.path())];
+        let cancel = CancellationToken::new();
+        assert_eq!(discover(&projects, &[], &mut Vec::new(), &cancel).len(), 1);
+        cancel.cancel();
+        assert!(discover(&projects, &[], &mut Vec::new(), &cancel).is_empty());
     }
 
     #[test]
@@ -479,7 +649,17 @@ mod tests {
             assert!(diagnostic.contains(kind), "{diagnostic}");
         }
         assert!(read("Queue: opened").unwrap().reason.is_some());
+        let long = read(&format!("Queue: {}", "x".repeat(5000)))
+            .unwrap()
+            .reason
+            .unwrap();
+        assert!(
+            long.chars().count() <= MAX_DIAGNOSTIC_CHARS + 1,
+            "{}",
+            long.len()
+        );
         assert!(read("heading\nQueue: open").unwrap().reason.is_some());
+        assert!(read("intro\n# Queue: design notes").is_none());
         assert!(read(&format!("{}Queue: done", "text\n".repeat(10))).is_none());
     }
 }

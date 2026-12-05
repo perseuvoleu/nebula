@@ -8721,7 +8721,7 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
         env!("CARGO_MANIFEST_DIR"),
         fixture.display()
     );
-    let _daemon = env.spawn_daemon_with(&replay, &[("NEBULA_HEARTBEAT_MS", "1000")]);
+    let mut daemon = env.spawn_daemon_with(&replay, &[("NEBULA_HEARTBEAT_MS", "1000")]);
     let mut conn = connect(&env.sock()).await;
     handshake(&mut conn).await;
     let wt = add_project_get_main_worktree(&mut conn, &repo).await;
@@ -8758,19 +8758,40 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
     assert!(rows.iter().all(|c| c["project"] == "repo"));
     let row = |name| rows.iter().find(|c| c["effort"] == name).unwrap();
     assert_eq!(row("live")["session_id"], lead.as_str());
-    assert_eq!(row("invalid")["state"], "malformed");
-    assert!(row("invalid")["reason"].as_str().unwrap().contains("Host:"));
+    assert!(row("invalid")["state"]["malformed"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Host:"));
     assert_eq!(row("closed")["state"], "done");
     assert_eq!(report["last_trigger"], "interval");
-    assert_eq!(json()["pass_count"], report["pass_count"]);
+
+    write_frame(&mut conn, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon);
+    let _quiet = env.spawn_daemon_with(&replay, &[("NEBULA_HEARTBEAT_MS", "3600000")]);
+    connect(&env.sock()).await;
+    let report = poll_until(Duration::from_secs(8), async || {
+        let data = json();
+        (data["pass_count"] == 1).then_some(data)
+    })
+    .await
+    .expect("boot pass never completed");
+    assert_eq!(report["last_trigger"], "boot");
+    for _ in 0..3 {
+        assert_eq!(json()["pass_count"], 1, "a read ran a pass");
+    }
+    let last_pass = report["last_pass_ms"].as_u64().unwrap() / 1000;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    assert!(!unsafe { libc::localtime_r(&(last_pass as libc::time_t), &mut tm) }.is_null());
+    let clock = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
     let text = status(&[]);
     for field in [
         "repo/live",
-        "busy",
         "Host:",
         "invalid/orchestration.md",
-        "last pass",
+        &format!("last pass {clock} ("),
     ] {
-        assert!(text.contains(field), "{text}");
+        assert!(text.contains(field), "{field}: {text}");
     }
 }

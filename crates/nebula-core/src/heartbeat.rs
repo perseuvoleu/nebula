@@ -2,10 +2,10 @@
 
 use crate::{AgentId, ProjectId};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 /// The most recent completed pass. Before boot discovery, pass_count is zero.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HeartbeatReport {
     /// Completed passes since daemon startup.
     pub pass_count: u64,
@@ -23,10 +23,20 @@ pub struct HeartbeatReport {
     pub last_wake_ms: Option<u64>,
     /// Duration of the latest detected sleep.
     pub sleep_duration_ms: Option<u64>,
-    /// Latest wake probe outcome, absent before a probe.
-    pub network_state: Option<String>,
+    /// Latest wake probe outcome, unknown before a probe.
+    pub network_state: NetworkState,
     /// Time spent waiting for network reachability after that wake.
     pub network_wait_ms: Option<u64>,
+}
+
+/// Reachability seen by the latest wake probe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkState {
+    #[default]
+    Unknown,
+    Reachable,
+    Unreachable,
 }
 
 /// What scheduled the completed scan.
@@ -41,9 +51,10 @@ pub enum TriggerReason {
 
 /// One physical file, with ownership resolved from the local registry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Checkpoint {
-    /// Canonical path used to deduplicate aliases.
-    pub path: PathBuf,
+    /// Canonical path used to deduplicate aliases, lossily decoded as UTF-8.
+    pub path: String,
     /// File modification time used for staleness.
     pub modified_ms: u64,
     /// Directory name immediately under the registered checkout’s .scratch.
@@ -53,6 +64,7 @@ pub struct Checkpoint {
     /// Host-local registry identity of the owner.
     pub project_id: ProjectId,
     /// Parsed header disposition, absent for an invalid first line.
+    /// Readers count open queues here; `state` owns blocked and done.
     pub queue: Option<Queue>,
     /// Session selector from line two of an open checkpoint.
     pub session: Option<String>,
@@ -60,8 +72,6 @@ pub struct Checkpoint {
     pub session_id: Option<AgentId>,
     /// Observed queue or session condition for this pass.
     pub state: CheckpointState,
-    /// Diagnostic for a malformed checkpoint.
-    pub reason: Option<String>,
     /// Accepted header deviations that the author can correct.
     pub warnings: Vec<String>,
     /// First observation in the current continuous idle episode.
@@ -72,15 +82,56 @@ pub struct Checkpoint {
     pub last_action: Option<HeartbeatAction>,
 }
 
+impl Default for Checkpoint {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            modified_ms: 0,
+            effort: String::new(),
+            project: String::new(),
+            project_id: ProjectId(String::new()),
+            queue: None,
+            session: None,
+            session_id: None,
+            state: CheckpointState::default(),
+            warnings: Vec::new(),
+            idle_since_ms: None,
+            children_running: 0,
+            last_action: None,
+        }
+    }
+}
+
 /// The last attempted action and its observed result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeartbeatAction {
     /// Time of the action attempt.
     pub at_ms: u64,
     /// Operation attempted on behalf of the queue.
-    pub action: String,
-    /// Delivery result, including a failure reason when applicable.
-    pub outcome: String,
+    pub kind: ActionKind,
+    /// Delivery result.
+    pub outcome: ActionOutcome,
+    /// Consecutive attempts of this kind in the current episode, counting this one.
+    pub attempts: u32,
+}
+
+/// Operation the heartbeat performs on an open queue's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Continue,
+    Restart,
+    ApiNudge,
+    BudgetNote,
+}
+
+/// Delivery result of an action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    Sent,
+    Partial,
+    Failed { reason: String },
 }
 
 /// Disposition declared by the checkpoint's author.
@@ -93,9 +144,10 @@ pub enum Queue {
 }
 
 /// Observed condition of a discovered checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointState {
+    #[default]
     Busy,
     Idle,
     Dead,
@@ -103,7 +155,9 @@ pub enum CheckpointState {
     NeedsFeedback,
     Stale,
     Abandoned,
-    Malformed,
+    Malformed {
+        reason: String,
+    },
     Blocked,
     Done,
     WaitingOnChildren,
@@ -119,7 +173,7 @@ impl std::fmt::Display for CheckpointState {
             Self::NeedsFeedback => "needs_feedback",
             Self::Stale => "stale",
             Self::Abandoned => "abandoned",
-            Self::Malformed => "malformed",
+            Self::Malformed { .. } => "malformed",
             Self::Blocked => "blocked",
             Self::Done => "done",
             Self::WaitingOnChildren => "waiting_on_children",
