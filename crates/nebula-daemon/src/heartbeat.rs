@@ -1,5 +1,6 @@
 use crate::pty::{render::ring_to_text, PtySession};
 use crate::registry::Daemon;
+use crate::wake::Wake;
 use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue, TriggerReason};
 use nebula_core::{Agent, AgentId, AgentStatus, Project, ProjectId, SessionRef, Worktree};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -7,7 +8,7 @@ use std::fmt::Display;
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +19,7 @@ const MAX_ERRORS: usize = 50;
 /// Local heartbeat observations shared with status clients.
 pub struct Heartbeat {
     latest: RwLock<HeartbeatReport>,
-    pub(crate) pending_wake: std::sync::Mutex<Option<crate::wake::Wake>>,
+    pending_wake: Mutex<Option<Wake>>,
     trigger: watch::Sender<TriggerReason>,
 }
 
@@ -38,6 +39,32 @@ impl Heartbeat {
         self.trigger.send_replace(reason);
     }
 
+    /// Store a wake observation and trigger the pass that publishes it.
+    pub(crate) fn wake(&self, observation: Wake) {
+        let mut pending = self.pending_wake.lock().unwrap();
+        *pending = Some(observation);
+        self.trigger.send_replace(TriggerReason::Wake);
+    }
+
+    fn next_pass(
+        &self,
+        triggers: &mut watch::Receiver<TriggerReason>,
+    ) -> (TriggerReason, Option<Wake>) {
+        let mut pending = self.pending_wake.lock().unwrap();
+        let reason = *triggers.borrow_and_update();
+        match pending.take() {
+            Some(wake) => (TriggerReason::Wake, Some(wake)),
+            None => (reason, None),
+        }
+    }
+
+    fn publish(&self, mut report: HeartbeatReport, wake: Option<Wake>) {
+        if let Some(wake) = wake {
+            wake.fill_report(&mut report);
+        }
+        *self.latest.write().unwrap() = report;
+    }
+
     /// Snapshot of the last completed pass.
     pub fn report(&self) -> HeartbeatReport {
         self.latest.read().unwrap().clone()
@@ -52,22 +79,18 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
         .unwrap_or(300_000)
         .max(50);
     tokio::spawn(async move {
-        let mut reason = TriggerReason::Boot;
+        let mut pass: (_, Option<Wake>) = (TriggerReason::Boot, None);
         loop {
+            let (reason, wake) = pass;
             let d = daemon.clone();
             match tokio::task::spawn_blocking(move || observe(&d, reason)).await {
-                Ok(mut report) => {
-                    if let Some(wake) = daemon.heartbeat.pending_wake.lock().unwrap().take() {
-                        wake.fill_report(&mut report);
-                    }
-                    *daemon.heartbeat.latest.write().unwrap() = report;
-                }
+                Ok(report) => daemon.heartbeat.publish(report, wake),
                 Err(e) => tracing::error!("heartbeat pass failed: {e}"),
             }
-            reason = tokio::select! {
+            pass = tokio::select! {
                 _ = daemon.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(period)) => TriggerReason::Interval,
-                _ = triggers.changed() => *triggers.borrow_and_update(),
+                _ = tokio::time::sleep(Duration::from_millis(period)) => (TriggerReason::Interval, None),
+                _ = triggers.changed() => daemon.heartbeat.next_pass(&mut triggers),
             };
         }
     })
@@ -540,6 +563,32 @@ mod tests {
                 "{status:?} {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_wake_reaches_status_only_through_its_own_pass() {
+        let heartbeat = Heartbeat::default();
+        let mut triggers = heartbeat.trigger.subscribe();
+        heartbeat.wake(Wake {
+            at: UNIX_EPOCH + Duration::from_secs(1_000),
+            slept: Duration::from_secs(600),
+            network: nebula_core::heartbeat::NetworkState::Reachable,
+            wait: Duration::from_secs(2),
+        });
+        heartbeat.trigger(TriggerReason::Trigger);
+        heartbeat.publish(HeartbeatReport::default(), None);
+        assert_eq!(
+            heartbeat.report().last_wake_ms,
+            None,
+            "an interval pass published the wake"
+        );
+        let (reason, wake) = heartbeat.next_pass(&mut triggers);
+        assert!(matches!(reason, TriggerReason::Wake), "{reason:?}");
+        heartbeat.publish(HeartbeatReport::default(), wake);
+        let report = heartbeat.report();
+        assert_eq!(report.last_wake_ms, Some(1_000_000));
+        assert_eq!(report.sleep_duration_ms, Some(600_000));
+        assert_eq!(report.network_wait_ms, Some(2_000));
     }
 
     #[test]

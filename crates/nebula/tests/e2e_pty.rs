@@ -8806,28 +8806,53 @@ async fn wake_runs_heartbeat_after_the_network_budget_expires() {
     check_wake_heartbeat(false).await;
 }
 
-async fn check_wake_heartbeat(network_returns: bool) {
-    let env = TestEnv::new();
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = socket.local_addr().unwrap().to_string();
-    let gap = env.tmp.path().join("sleep-ms");
-    let _daemon = env.spawn_daemon_with(
-        "/bin/sh",
-        &[
-            ("NEBULA_TEST_WAKE_GAP_FILE", gap.to_str().unwrap()),
-            ("NEBULA_WAKE_PROBE_ADDR", &addr),
-            ("NEBULA_HEARTBEAT_MS", "3600000"),
-        ],
-    );
-    let mut conn = connect(&env.sock()).await;
-    handshake(&mut conn).await;
-    let status = |args: &[&str]| {
+const WAKE_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
+struct WakeDaemon {
+    env: TestEnv,
+    socket: Option<tokio::net::TcpSocket>,
+    gap: PathBuf,
+    _daemon: DaemonChild,
+}
+
+impl WakeDaemon {
+    async fn start() -> Self {
+        let env = TestEnv::new();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let gap = env.tmp.path().join("sleep-ms");
+        std::fs::write(&gap, "0").unwrap();
+        let daemon = env.spawn_daemon_with(
+            "/bin/sh",
+            &[
+                ("NEBULA_TEST_WAKE_GAP_FILE", gap.to_str().unwrap()),
+                ("NEBULA_WAKE_PROBE_ADDR", &addr),
+                ("NEBULA_HEARTBEAT_MS", "3600000"),
+            ],
+        );
+        let mut conn = connect(&env.sock()).await;
+        handshake(&mut conn).await;
+        let wake = Self {
+            env,
+            socket: Some(socket),
+            gap,
+            _daemon: daemon,
+        };
+        poll_until(Duration::from_secs(5), async || {
+            (wake.json()["last_trigger"] == "boot").then_some(())
+        })
+        .await
+        .expect("boot heartbeat");
+        wake
+    }
+
+    fn status(&self, args: &[&str]) -> String {
         let out = nebula_cmd()
             .arg("status")
             .args(args)
-            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
-            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .env("NEBULA_RUNTIME_DIR", &self.env.runtime_dir)
+            .env("NEBULA_DATA_DIR", self.env.tmp.path().join("data"))
             .output()
             .unwrap();
         assert!(
@@ -8836,37 +8861,74 @@ async fn check_wake_heartbeat(network_returns: bool) {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
-    };
-    let json = || serde_json::from_str::<serde_json::Value>(&status(&["--json"])).unwrap();
-    poll_until(Duration::from_secs(5), async || {
-        (json()["last_trigger"] == "boot").then_some(())
-    })
-    .await
-    .expect("boot heartbeat");
-    std::fs::write(&gap, "300000").unwrap();
-    let early = poll_until(Duration::from_millis(250), async || {
-        let data = json();
-        (data["pass_count"] != 1 || !data["last_wake_ms"].is_null()).then_some(data)
-    })
-    .await;
-    assert!(
-        early.is_none(),
-        "status changed before the wake pass: {early:?}"
-    );
-    if network_returns {
-        let listener = socket.listen(1).unwrap();
+    }
+
+    fn network_returns(&mut self, backlog: u32) -> tokio::net::TcpListener {
+        self.socket.take().unwrap().listen(backlog).unwrap()
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.status(&["--json"])).unwrap()
+    }
+
+    fn sleep_for(&self, total_ms: u64) {
+        std::fs::write(&self.gap, total_ms.to_string()).unwrap();
+    }
+
+    async fn assert_no_pass_for(&self, window: Duration) {
+        let early = poll_until(window, async || {
+            let data = self.json();
+            (data["pass_count"] != 1 || !data["last_wake_ms"].is_null()).then_some(data)
+        })
+        .await;
+        assert!(
+            early.is_none(),
+            "status changed before the wake pass: {early:?}"
+        );
+    }
+
+    async fn wake_pass(&self, pass_count: u64, within: Duration) -> Option<serde_json::Value> {
+        poll_until(within, async || {
+            let data = self.json();
+            (data["pass_count"] == pass_count).then_some(data)
+        })
+        .await
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn assert_slept(report: &serde_json::Value, ms: u64) {
+    let slept = report["sleep_duration_ms"].as_u64().unwrap();
+    assert!(slept.abs_diff(ms) < 100, "slept {slept} ms, injected {ms}");
+}
+
+async fn check_wake_heartbeat(network_returns: bool) {
+    let mut wake = WakeDaemon::start().await;
+    let before_wake = unix_ms();
+    wake.sleep_for(300_000);
+    wake.assert_no_pass_for(Duration::from_millis(250)).await;
+    let report = if network_returns {
+        let listener = wake.network_returns(1);
         tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("daemon did not connect")
             .unwrap();
-    }
-    let report = poll_until(Duration::from_secs(5), async || {
-        let data = json();
-        (data["last_trigger"] == "wake").then_some(data)
-    })
-    .await
-    .expect("wake heartbeat after probe completes");
-    assert_eq!(report["pass_count"], 2);
+        wake.wake_pass(2, WAKE_PROBE_BUDGET / 2)
+            .await
+            .expect("wake heartbeat right after the probe connected")
+    } else {
+        wake.wake_pass(2, 2 * WAKE_PROBE_BUDGET)
+            .await
+            .expect("wake heartbeat after the probe budget")
+    };
+    let after_wake = unix_ms();
+    assert_eq!(report["last_trigger"], "wake");
     let state = if network_returns {
         "reachable"
     } else {
@@ -8874,24 +8936,46 @@ async fn check_wake_heartbeat(network_returns: bool) {
     };
     assert_eq!(report["network_state"], state);
     let waited = report["network_wait_ms"].as_u64().unwrap();
-    if !network_returns {
-        assert!(
-            waited >= 3000,
-            "ended before the test probe budget: {waited} ms"
-        );
-    }
-    assert!(
-        report["sleep_duration_ms"]
-            .as_u64()
-            .unwrap()
-            .abs_diff(300000)
-            < 100
+    let budget = WAKE_PROBE_BUDGET.as_millis() as u64;
+    assert_eq!(
+        waited >= budget,
+        !network_returns,
+        "waited {waited} ms against a {budget} ms budget"
     );
-    let text = status(&[]);
+    let woke = report["last_wake_ms"].as_u64().expect("last wake");
     assert!(
-        text.contains(state)
-            && text.contains("slept")
-            && text.contains(&format!("network wait {waited} ms")),
+        (before_wake..=after_wake).contains(&woke),
+        "last wake {woke} outside {before_wake}..={after_wake}"
+    );
+    assert_slept(&report, 300_000);
+    let text = wake.status(&[]);
+    assert!(
+        text.contains(&format!("network {state}")) && text.contains("slept"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn wake_reports_a_sleep_that_began_during_the_probe() {
+    let mut wake = WakeDaemon::start().await;
+    wake.sleep_for(300_000);
+    wake.assert_no_pass_for(Duration::from_millis(1500)).await;
+    wake.sleep_for(900_000);
+    let listener = wake.network_returns(4);
+    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("daemon did not connect")
+        .unwrap();
+    let first = wake
+        .wake_pass(2, WAKE_PROBE_BUDGET)
+        .await
+        .expect("first wake heartbeat");
+    assert_slept(&first, 300_000);
+    let second = wake
+        .wake_pass(3, WAKE_PROBE_BUDGET)
+        .await
+        .expect("wake heartbeat for the sleep during the probe");
+    assert_eq!(second["last_trigger"], "wake");
+    assert_slept(&second, 600_000);
+    assert!(second["last_wake_ms"].as_u64() > first["last_wake_ms"].as_u64());
 }
