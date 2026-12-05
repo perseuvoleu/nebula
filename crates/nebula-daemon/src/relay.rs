@@ -872,7 +872,17 @@ async fn handle_event(
             let a = mirror.agents.iter_mut().find(|a| a.id == agent)?;
             a.status = status;
             a.status_changed_at = changed_at;
+            let child = a.clone();
+            let project = mirror
+                .worktrees
+                .iter()
+                .find(|w| w.id == child.worktree_id)
+                .and_then(|w| mirror.projects.iter().find(|p| p.id == w.project_id))
+                .map(|p| format!("{}@{}", p.name, relay.host));
             drop(mirror);
+            if let Some(project) = project {
+                daemon.queue_relayed_wake(&child, status, project);
+            }
             daemon.broadcast(ServerEvent::StatusChanged {
                 agent,
                 status,
