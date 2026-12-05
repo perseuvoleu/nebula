@@ -152,9 +152,9 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
             NetworkState::Reachable => "reachable",
             NetworkState::Unreachable => "unreachable",
         };
-        let _ = write!(out, "slept {sleep} ms  network {state}");
+        let _ = write!(out, "slept {}  network {state}", span(sleep));
         if let Some(wait) = report.network_wait_ms {
-            let _ = write!(out, "  network wait {wait} ms");
+            let _ = write!(out, "  network wait {}", span(wait));
         }
         out.push('\n');
     }
@@ -196,6 +196,29 @@ mod tests {
         assert!(text.contains("(12s ago)"), "{text}");
         for raw in [modified_ms, last_pass_ms] {
             assert!(!text.contains(&raw.to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn status_text_shows_sleep_and_network_wait_as_durations() {
+        let now = 1_764_931_200_000;
+        let report = HeartbeatReport {
+            last_wake_ms: Some(now - 60_000),
+            sleep_duration_ms: Some(8 * 3_600_000),
+            network_state: NetworkState::Unreachable,
+            network_wait_ms: Some(125_000),
+            ..Default::default()
+        };
+        let text = report_text(&report, now);
+        let line = text
+            .lines()
+            .find(|l| l.contains("slept"))
+            .unwrap_or_else(|| panic!("{text}"));
+        for part in ["8h", "network unreachable", "2m"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        for raw in ["28800000", "125000"] {
+            assert!(!text.contains(raw), "{text}");
         }
     }
 }
