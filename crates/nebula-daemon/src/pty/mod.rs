@@ -295,6 +295,10 @@ impl PtySession {
         self.ring.lock().unwrap().snapshot_from(from_seq)
     }
 
+    pub(crate) fn end_seq(&self) -> u64 {
+        self.ring.lock().unwrap().end_seq()
+    }
+
     /// Follow the visible screen from the retained PTY output.
     pub(crate) fn screen_updates(&self) -> ScreenUpdates<'_> {
         let (cols, rows) = self.size();

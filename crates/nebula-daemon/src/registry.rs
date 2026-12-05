@@ -179,6 +179,22 @@ pub(crate) enum Undelivered {
     Enter(anyhow::Error),
 }
 
+/// What a sender's predicate held on, read outside the delivery lock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    /// Ring position before the predicate rendered the screen.
+    pub end_seq: u64,
+    pub status_changed_at: i64,
+    /// The predicate read the screen, so any later output invalidates it.
+    pub screen_bound: bool,
+}
+
+pub(crate) enum Gate {
+    Open,
+    Closed,
+    Held(Seen),
+}
+
 /// A pre-spawned agent CLI waiting to be adopted by the next CreateAgent for
 /// the same (worktree, kind). The PTY lives in the normal sessions map under
 /// a pre-generated agent id, so its NEBULA_AGENT_ID env is already the id
@@ -881,7 +897,7 @@ impl Daemon {
         line: &str,
         feedback: FeedbackPolicy,
     ) -> std::result::Result<(), Undelivered> {
-        self.submit_line_if(id, pty, line, feedback, || Ok(true))
+        self.submit_line_if(id, pty, line, feedback, || Ok(Gate::Open))
             .await
     }
 
@@ -891,7 +907,7 @@ impl Daemon {
         pty: &Arc<PtySession>,
         line: &str,
         feedback: FeedbackPolicy,
-        eligible: impl Fn() -> Result<bool>,
+        gate: impl Fn() -> Result<Gate>,
     ) -> std::result::Result<(), Undelivered> {
         if !line.chars().all(|c| line_character(&c)) {
             return Err(Undelivered::Text(anyhow::anyhow!(
@@ -911,18 +927,33 @@ impl Daemon {
             .map_err(Undelivered::Text)?
             .context("missing session")
             .map_err(Undelivered::Text)?;
-        if !self
-            .write_guarded(
-                id,
-                pty,
-                line.as_bytes(),
-                feedback,
-                &mut submission,
-                eligible,
-            )
-            .await
-            .map_err(Undelivered::Text)?
-        {
+        let stale = std::sync::atomic::AtomicBool::new(false);
+        let mut written = false;
+        for _ in 0..3 {
+            let seen = match gate().map_err(Undelivered::Text)? {
+                Gate::Closed => return Err(Undelivered::Superseded),
+                Gate::Open => None,
+                Gate::Held(seen) => Some(seen),
+            };
+            stale.store(false, std::sync::atomic::Ordering::Relaxed);
+            written = self
+                .write_guarded(id, pty, line.as_bytes(), feedback, &mut submission, || {
+                    let Some(seen) = seen else {
+                        return Ok(true);
+                    };
+                    let row = self.store.get_agent(id)?.context("missing session")?;
+                    let changed = row.status_changed_at != seen.status_changed_at
+                        || (seen.screen_bound && pty.end_seq() != seen.end_seq);
+                    stale.store(changed, std::sync::atomic::Ordering::Relaxed);
+                    Ok(!changed)
+                })
+                .await
+                .map_err(Undelivered::Text)?;
+            if written || !stale.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        if !written {
             return Err(Undelivered::Superseded);
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -6564,6 +6595,58 @@ mod tests {
             report.checkpoints[0].last_action.as_ref().unwrap().outcome,
             ActionOutcome::Partial { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_predicate_runs_outside_the_delivery_lock() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let free = std::sync::atomic::AtomicBool::new(false);
+        daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                free.store(
+                    daemon.status_delivery.try_lock().is_ok(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(Gate::Open)
+            })
+            .await
+            .unwrap();
+        daemon.kill_session(&pty.sref);
+        assert!(free.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_drops_a_delivery_when_output_follows_its_predicate() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let changed = daemon
+            .store
+            .get_agent(&id)
+            .unwrap()
+            .unwrap()
+            .status_changed_at;
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                let seen = Seen {
+                    end_seq: pty.end_seq(),
+                    status_changed_at: changed,
+                    screen_bound: true,
+                };
+                pty.write_input(b"x").unwrap();
+                for _ in 0..100 {
+                    if pty.end_seq() != seen.end_seq {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(Gate::Held(seen))
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        daemon.kill_session(&pty.sref);
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap_or_default()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::pty::PtySession;
-use crate::registry::Daemon;
+use crate::registry::{Daemon, Gate, Seen};
 use nebula_core::heartbeat::{
     ActionKind, ActionOutcome, Checkpoint, CheckpointState, HeartbeatAction, HeartbeatReport, Queue,
 };
@@ -438,24 +438,37 @@ enum Predicate<'a> {
 }
 
 impl Predicate<'_> {
-    fn holds(&self, daemon: &Daemon, id: &AgentId) -> anyhow::Result<bool> {
+    fn gate(&self, daemon: &Daemon, id: &AgentId, pty: &PtySession) -> anyhow::Result<Gate> {
+        let end_seq = pty.end_seq();
         let Some(agent) = daemon.store.get_agent(id)? else {
-            return Ok(false);
+            return Ok(Gate::Closed);
         };
         let state = crate::heartbeat::current_state(daemon, &agent);
-        match self {
-            Self::Idle(changed) if agent.status_changed_at != *changed => Ok(false),
-            Self::Idle(_) => Ok(state == CheckpointState::Idle
-                && crate::heartbeat::running_children(daemon, id)? == 0),
-            Self::ApiError => Ok(state == CheckpointState::ApiError),
-            Self::Budget(worker) => Ok(matches!(
-                state,
-                CheckpointState::Busy | CheckpointState::Idle | CheckpointState::ApiError
-            ) && daemon
-                .store
-                .get_agent(worker)?
-                .is_some_and(|a| !a.archived && a.status == AgentStatus::Running)),
-        }
+        let holds = match self {
+            Self::Idle(changed) if agent.status_changed_at != *changed => false,
+            Self::Idle(_) => {
+                state == CheckpointState::Idle
+                    && crate::heartbeat::running_children(daemon, id)? == 0
+            }
+            Self::ApiError => state == CheckpointState::ApiError,
+            Self::Budget(worker) => {
+                matches!(
+                    state,
+                    CheckpointState::Busy | CheckpointState::Idle | CheckpointState::ApiError
+                ) && daemon
+                    .store
+                    .get_agent(worker)?
+                    .is_some_and(|a| !a.archived && a.status == AgentStatus::Running)
+            }
+        };
+        Ok(match holds {
+            true => Gate::Held(Seen {
+                end_seq,
+                status_changed_at: agent.status_changed_at,
+                screen_bound: !matches!(self, Self::Budget(_)),
+            }),
+            false => Gate::Closed,
+        })
     }
 }
 
@@ -569,7 +582,7 @@ async fn send_to(
     Some(
         match daemon
             .submit_line_if(id, pty, line, FeedbackPolicy::Skip, || {
-                predicate.holds(daemon, id)
+                predicate.gate(daemon, id, pty)
             })
             .await
         {
