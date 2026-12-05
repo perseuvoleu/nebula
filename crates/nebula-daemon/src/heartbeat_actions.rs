@@ -575,7 +575,8 @@ async fn restart_then_continue(
     at_ms: &mut u64,
 ) -> Option<ActionOutcome> {
     let pty = match daemon.revive_agent(id) {
-        Ok(pty) => pty,
+        Ok(Some(pty)) => pty,
+        Ok(None) => return None,
         Err(e) => {
             return Some(ActionOutcome::Failed {
                 reason: format!("restart: {e:#}"),

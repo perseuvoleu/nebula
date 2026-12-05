@@ -910,19 +910,28 @@ impl Daemon {
                 }
                 seen_in_input |= pending;
             }
-            self.write_guarded(id, pty, b"\r", feedback, || Ok(true))
+            if !self
+                .write_guarded(id, pty, b"\r", feedback, || Ok(true))
                 .await
-                .map_err(Undelivered::Enter)?;
+                .map_err(Undelivered::Enter)?
+            {
+                return Err(Undelivered::Superseded);
+            }
             let confirmed = async {
                 loop {
-                    let current = self.store.get_agent(id)?.context("missing session")?;
-                    anyhow::ensure!(
-                        !pty.was_killed()
-                            && self
-                                .session(&pty.sref)
-                                .is_some_and(|p| Arc::ptr_eq(&p, pty)),
-                        "session PTY changed"
-                    );
+                    let current = self
+                        .store
+                        .get_agent(id)
+                        .map_err(Undelivered::Enter)?
+                        .context("missing session")
+                        .map_err(Undelivered::Enter)?;
+                    if pty.was_killed()
+                        || !self
+                            .session(&pty.sref)
+                            .is_some_and(|p| Arc::ptr_eq(&p, pty))
+                    {
+                        return Err(Undelivered::Superseded);
+                    }
                     if current.status == AgentStatus::Running
                         && (current.status != before.status
                             || current.status_changed_at != before.status_changed_at)
@@ -940,7 +949,7 @@ impl Daemon {
                 }
             };
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), confirmed).await {
-                return result.map_err(Undelivered::Enter);
+                return result;
             }
         }
         Err(Undelivered::Enter(anyhow::anyhow!(
@@ -957,18 +966,17 @@ impl Daemon {
         eligible: impl Fn() -> Result<bool>,
     ) -> Result<bool> {
         loop {
-            if feedback == FeedbackPolicy::Wait {
-                anyhow::ensure!(
-                    Arc::ptr_eq(pty, &self.ready_session(session).await?),
-                    "session PTY changed"
-                );
+            if feedback == FeedbackPolicy::Wait
+                && !Arc::ptr_eq(pty, &self.ready_session(session).await?)
+            {
+                return Ok(false);
             }
             let _delivery = self.status_delivery.lock().unwrap();
             if !self
                 .session(&pty.sref)
                 .is_some_and(|p| Arc::ptr_eq(&p, pty))
             {
-                bail!("session PTY changed");
+                return Ok(false);
             }
             if !eligible()? {
                 return Ok(false);
@@ -977,7 +985,9 @@ impl Daemon {
                 anyhow::ensure!(feedback == FeedbackPolicy::Wait, "session needs feedback");
                 continue;
             };
-            anyhow::ensure!(Arc::ptr_eq(pty, &current), "session PTY changed");
+            if !Arc::ptr_eq(pty, &current) {
+                return Ok(false);
+            }
             return crate::server::write_acknowledged(
                 pty,
                 &SessionRef::Agent(session.clone()),
@@ -3723,22 +3733,26 @@ impl Daemon {
         self.respawn_agent(id, false).map(|_| ())
     }
 
-    /// The heartbeat's restart of a session it saw dead: refused when a PTY
-    /// came back before the checkout guard was taken.
-    pub(crate) fn revive_agent(self: &Arc<Self>, id: &AgentId) -> Result<Arc<PtySession>> {
+    /// The heartbeat's restart of a session it saw dead; None when a PTY
+    /// came back before the lifecycle lock was taken.
+    pub(crate) fn revive_agent(self: &Arc<Self>, id: &AgentId) -> Result<Option<Arc<PtySession>>> {
         self.respawn_agent(id, true)
     }
 
-    fn respawn_agent(self: &Arc<Self>, id: &AgentId, only_dead: bool) -> Result<Arc<PtySession>> {
+    fn respawn_agent(
+        self: &Arc<Self>,
+        id: &AgentId,
+        only_dead: bool,
+    ) -> Result<Option<Arc<PtySession>>> {
         let lock = self.lifecycle_lock(id);
         let _lifecycle = lock.lock().unwrap();
+        if only_dead && self.is_alive(&SessionRef::Agent(id.clone())) {
+            return Ok(None);
+        }
         let agent = self.store.get_agent(id)?.context("agent not found")?;
         let _execution = self
             .checkout_locks
             .try_session(&agent.worktree_id, "retry session action")?;
-        if only_dead && self.is_alive(&SessionRef::Agent(id.clone())) {
-            bail!("session is running again");
-        }
         if agent.archived {
             bail!("agent is archived — unarchive it first");
         }
@@ -3752,7 +3766,7 @@ impl Daemon {
         self.broadcast(ServerEvent::EntityUpserted {
             entity: Entity::Agent(self.agent_entity(id)?),
         });
-        Ok(session)
+        Ok(Some(session))
     }
 
     // ---- terminals ----
@@ -6129,7 +6143,7 @@ mod tests {
             jobs.push(tokio::task::spawn_blocking(move || {
                 barrier.wait();
                 if index == 0 {
-                    daemon.revive_agent(&id).ok()
+                    daemon.revive_agent(&id).ok().flatten()
                 } else {
                     Some(
                         daemon
@@ -6229,9 +6243,7 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_restart_never_types_into_a_replacement_pty() {
         use crate::heartbeat_actions::{act, Ledger, Policy};
-        use nebula_core::heartbeat::{
-            ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
-        };
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("startup");
         std::fs::write(
@@ -6274,13 +6286,34 @@ mod tests {
         );
         original.kill();
         daemon.kill_session(&sref);
-        assert!(matches!(
-            report.checkpoints[0].last_action.as_ref().unwrap().outcome,
-            ActionOutcome::Partial { .. }
-        ));
+        assert_eq!(report.checkpoints[0].last_action, None);
         assert!(std::fs::read(repo.join("replacement"))
             .unwrap_or_default()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_records_nothing_when_a_dead_session_is_alive_again() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let (_tmp, daemon, id, pty) = heartbeat_session("exec sleep 60");
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Dead,
+            ..Checkpoint::default()
+        });
+        act(
+            &daemon,
+            &mut Ledger::default(),
+            &Policy::from_env(),
+            &mut report,
+            &Default::default(),
+        )
+        .await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(report.checkpoints[0].last_action, None);
     }
 
     #[tokio::test]
