@@ -42,6 +42,7 @@ struct WakeEdge {
     id: AgentId,
     name: String,
     status: AgentStatus,
+    project: Option<String>,
 }
 
 struct ParentBatch {
@@ -49,9 +50,52 @@ struct ParentBatch {
     edges: Vec<WakeEdge>,
 }
 
-fn wake_line(edges: &[WakeEdge]) -> String {
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return text.to_owned();
+    }
+    let mut quoted = String::from('"');
+    for ch in text
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn wake_line(all_edges: &[WakeEdge]) -> String {
     const MAX_BYTES: usize = 999;
-    let read = format!(" — nebula agent read {}", edges[0].id);
+    let mut edges: Vec<&WakeEdge> = Vec::new();
+    for edge in all_edges {
+        match edges.iter_mut().find(|seen| seen.id == edge.id) {
+            Some(seen) => *seen = edge,
+            None => edges.push(edge),
+        }
+    }
+    let project_flag = |project: &Option<String>| {
+        project
+            .as_deref()
+            .map_or(String::new(), |p| format!(" --project {}", shell_word(p)))
+    };
+    let read = format!(
+        " — nebula agent read {}{}",
+        edges[0].id,
+        project_flag(&edges[0].project)
+    );
+    let list_scope = match edges.iter().map(|e| &e.project).collect::<HashSet<_>>() {
+        projects if projects.len() > 1 => " --all".to_owned(),
+        projects => project_flag(projects.into_iter().next().unwrap()),
+    };
+    let list = format!("nebula agent list{list_scope}");
     let mut line = if edges.len() == 1 {
         "[nebula] worker ".to_owned()
     } else {
@@ -59,7 +103,7 @@ fn wake_line(edges: &[WakeEdge]) -> String {
     };
     for (i, edge) in edges.iter().enumerate() {
         let remaining = edges.len() - i - 1;
-        let overflow = format!(" … +{remaining} more — nebula agent list");
+        let overflow = format!(" … +{remaining} more — {list}");
         let suffix = if remaining == 0 { &read } else { &overflow };
         let separator = if i == 0 { "" } else { ", " };
         let status = edge.status.as_str();
@@ -80,7 +124,7 @@ fn wake_line(edges: &[WakeEdge]) -> String {
         let fixed = line.len() + separator.len() + 3 + status.len() + suffix.len();
         if fixed + name.len() > MAX_BYTES {
             if i > 0 {
-                return format!("{line} … +{} more — nebula agent list", remaining + 1);
+                return format!("{line} … +{} more — {list}", remaining + 1);
             }
             let end = name.floor_char_boundary(MAX_BYTES - fixed - '…'.len_utf8());
             return format!("{line}\"{}…\" {status}{suffix}", &name[..end]);
@@ -616,8 +660,27 @@ impl Daemon {
             return Ok(());
         }
         let child = self.store.get_agent(id)?.context("missing settled child")?;
-        let Some(parent) = child.spawned_by else {
+        let Some(parent) = child.spawned_by.clone() else {
             return Ok(());
+        };
+        let project_of = |agent: &Agent| -> Result<ProjectId> {
+            Ok(self
+                .store
+                .get_worktree(&agent.worktree_id)?
+                .context("missing checkout")?
+                .project_id)
+        };
+        let parent_row = self.store.get_agent(&parent)?.context("missing parent")?;
+        let child_project = project_of(&child)?;
+        let project = if child_project == project_of(&parent_row)? {
+            None
+        } else {
+            Some(
+                self.store
+                    .get_project(&child_project)?
+                    .context("missing child project")?
+                    .name,
+            )
         };
         let mut batches = self.parent_batches.lock().unwrap();
         let start = !batches.contains_key(&parent);
@@ -634,6 +697,7 @@ impl Daemon {
             id: id.clone(),
             name: child.name,
             status,
+            project,
         });
         if start {
             let daemon = self.clone();
@@ -666,17 +730,20 @@ impl Daemon {
         }
     }
 
+    fn eligible_parent(&self, parent: &AgentId) -> Result<Option<Arc<PtySession>>> {
+        let row = self.store.get_agent(parent)?.context("missing parent")?;
+        anyhow::ensure!(!row.archived, "parent archived");
+        let pty = self
+            .session(&SessionRef::Agent(parent.clone()))
+            .filter(|pty| !pty.was_killed())
+            .context("parent PTY stopped")?;
+        Ok((row.status != AgentStatus::NeedsFeedback).then_some(pty))
+    }
+
     async fn ready_parent(&self, parent: &AgentId) -> Result<Arc<PtySession>> {
-        let session = SessionRef::Agent(parent.clone());
         let mut events = self.events.subscribe();
         loop {
-            let row = self.store.get_agent(parent)?.context("missing parent")?;
-            anyhow::ensure!(!row.archived, "parent archived");
-            let pty = self
-                .session(&session)
-                .filter(|pty| !pty.was_killed())
-                .context("parent PTY stopped")?;
-            if row.status != AgentStatus::NeedsFeedback {
+            if let Some(pty) = self.eligible_parent(parent)? {
                 return Ok(pty);
             }
             loop {
@@ -717,25 +784,37 @@ impl Daemon {
             return Ok(());
         }
         let line = wake_line(&visible);
-        let session = SessionRef::Agent(parent.clone());
-        anyhow::ensure!(
-            Arc::ptr_eq(&pty, &self.ready_parent(parent).await?),
-            "parent PTY changed before text"
-        );
-        crate::server::write_acknowledged(&pty, &session, line.as_bytes())?;
+        self.write_to_ready_parent(parent, &pty, line.as_bytes())
+            .await
+            .context("wake text not written")?;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        anyhow::ensure!(
-            Arc::ptr_eq(
-                &pty,
-                &self
-                    .ready_parent(parent)
-                    .await
-                    .context("wake text written but Enter withheld")?
-            ),
-            "wake text written but parent PTY changed before Enter"
-        );
-        crate::server::write_acknowledged(&pty, &session, b"\r")
-            .context("wake text written but Enter failed")
+        self.write_to_ready_parent(parent, &pty, b"\r")
+            .await
+            .context("wake text written but Enter withheld")
+    }
+
+    async fn write_to_ready_parent(
+        &self,
+        parent: &AgentId,
+        pty: &Arc<PtySession>,
+        data: &[u8],
+    ) -> Result<()> {
+        loop {
+            anyhow::ensure!(
+                Arc::ptr_eq(pty, &self.ready_parent(parent).await?),
+                "parent PTY changed"
+            );
+            let _delivery = self.status_delivery.lock().unwrap();
+            let Some(current) = self.eligible_parent(parent)? else {
+                continue;
+            };
+            anyhow::ensure!(Arc::ptr_eq(pty, &current), "parent PTY changed");
+            return crate::server::write_acknowledged(
+                pty,
+                &SessionRef::Agent(parent.clone()),
+                data,
+            );
+        }
     }
 
     /// Read-only source validation for clean collection, including parked
@@ -4193,6 +4272,57 @@ pub fn scrubbed_env_names() -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn edge(id: &str, status: AgentStatus, project: Option<&str>) -> WakeEdge {
+        WakeEdge {
+            id: AgentId(id.into()),
+            name: id.into(),
+            status,
+            project: project.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn wake_commands_name_the_child_project_when_it_differs_from_the_parent() {
+        let read = wake_line(&[edge("c1", AgentStatus::Finished, Some("other proj"))]);
+        assert!(
+            read.ends_with(r#"— nebula agent read c1 --project "other proj""#),
+            "{read}"
+        );
+        let many: Vec<_> = (0..40)
+            .map(|i| WakeEdge {
+                name: "x".repeat(60),
+                ..edge(&format!("c{i}"), AgentStatus::Finished, Some("other"))
+            })
+            .collect();
+        let list = wake_line(&many);
+        assert!(
+            list.ends_with("— nebula agent list --project other"),
+            "{list}"
+        );
+        let mut mixed = many;
+        mixed[0].project = None;
+        let list = wake_line(&mixed);
+        assert!(list.ends_with("— nebula agent list --all"), "{list}");
+    }
+
+    #[test]
+    fn a_child_with_several_edges_in_one_window_is_one_worker_with_its_latest_status() {
+        let one = wake_line(&[
+            edge("a", AgentStatus::NeedsFeedback, None),
+            edge("a", AgentStatus::Finished, None),
+        ]);
+        assert_eq!(one, r#"[nebula] worker "a" finished — nebula agent read a"#);
+        let two = wake_line(&[
+            edge("a", AgentStatus::NeedsFeedback, None),
+            edge("b", AgentStatus::Terminated, None),
+            edge("a", AgentStatus::Finished, None),
+        ]);
+        assert_eq!(
+            two,
+            r#"[nebula] 2 workers settled: "a" finished, "b" terminated — nebula agent read a"#
+        );
+    }
+
     #[test]
     fn wake_summaries_fit_one_pty_line_and_count_omitted_children() {
         let edges: Vec<_> = (0..20)
@@ -4200,6 +4330,7 @@ mod tests {
                 id: AgentId(format!("child-{i}")),
                 name: format!("w{i}\n\r\x1b{}", "🌙".repeat(60)),
                 status: AgentStatus::Finished,
+                project: None,
             })
             .collect();
         let line = wake_line(&edges);
@@ -4211,6 +4342,7 @@ mod tests {
             id: AgentId("only".into()),
             name: "🌙".repeat(1000),
             status: AgentStatus::NeedsFeedback,
+            project: None,
         }]);
         assert!(single.len() < 1000);
         assert!(single.ends_with("…\" needs_feedback — nebula agent read only"));
