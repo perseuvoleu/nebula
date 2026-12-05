@@ -80,11 +80,28 @@ fn create_agent_keeps_its_spawner_without_a_writer_claim() {
         role: None,
         dispatch: None,
         spawned_by_host: None,
+        client_request_id: None,
     };
     let wire = rmp_serde::to_vec(&request).unwrap();
     let decoded: ClientRequest = rmp_serde::from_slice(&wire).unwrap();
     assert_eq!(
         serde_json::to_value(&decoded).unwrap(),
         serde_json::to_value(&request).unwrap()
+    );
+}
+
+#[test]
+fn create_agent_client_request_id_preserves_unkeyed_bytes_and_round_trips() {
+    let legacy = b"\x81\xabCreateAgent\x99\x07\xa1w\xc0\xa6worker\xa5codex\xc0\xc0\xc3\xc0";
+    let unkeyed: ClientRequest = rmp_serde::from_slice(legacy).unwrap();
+    assert_eq!(rmp_serde::to_vec(&unkeyed).unwrap(), legacy);
+    let mut keyed = serde_json::to_value(unkeyed).unwrap();
+    keyed["CreateAgent"]["client_request_id"] = "run-123".into();
+    let request: ClientRequest = serde_json::from_value(keyed).unwrap();
+    let bytes = rmp_serde::to_vec(&request).unwrap();
+    let decoded: ClientRequest = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap()["CreateAgent"]["client_request_id"],
+        "run-123"
     );
 }

@@ -1923,6 +1923,7 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
                 role: opts.role,
                 dispatch: opts.dispatch.clone(),
                 spawned_by_host: parent.as_ref().map(|p| p.host.clone()),
+                client_request_id: None,
             },
         )
         .await?;

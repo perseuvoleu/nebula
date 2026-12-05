@@ -610,6 +610,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     role,
                     dispatch,
                     spawned_by_host,
+                    client_request_id: _,
                 } => {
                     reply(
                         &out_tx,

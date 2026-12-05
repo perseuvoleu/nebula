@@ -68,6 +68,7 @@ fn create_agent_wire<S: serde::Serializer>(
     role: &Option<Role>,
     dispatch: &Option<DispatchId>,
     spawned_by_host: &Option<String>,
+    client_request_id: &Option<String>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct;
@@ -79,6 +80,7 @@ fn create_agent_wire<S: serde::Serializer>(
         role.is_some(),
         dispatch.is_some(),
         spawned_by_host.is_some(),
+        client_request_id.is_some(),
     ];
     let tail = set.iter().rposition(|s| *s).map_or(0, |last| last + 1);
     let mut fields = serializer.serialize_struct("CreateAgent", 9 + tail)?;
@@ -111,6 +113,9 @@ fn create_agent_wire<S: serde::Serializer>(
     }
     if tail > 6 {
         fields.serialize_field("spawned_by_host", spawned_by_host)?;
+    }
+    if tail > 7 {
+        fields.serialize_field("client_request_id", client_request_id)?;
     }
     fields.end()
 }
@@ -326,6 +331,9 @@ pub enum ClientRequest {
         /// another one records the parent's host, not its own.
         #[serde(default)]
         spawned_by_host: Option<String>,
+        /// Caller-chosen id for replaying a spawn in the same project.
+        #[serde(default)]
+        client_request_id: Option<String>,
     },
     /// Fire-and-forget: pre-spawn an agent CLI for this (worktree, kind) so
     /// the next CreateAgent adopts an already-booted session. Sent the
