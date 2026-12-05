@@ -158,6 +158,8 @@ pub(crate) enum FeedbackPolicy {
 /// How far a guarded line got before it stopped.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Undelivered {
+    #[error("action is no longer applicable")]
+    Superseded,
     #[error("text not written: {0:#}")]
     Text(anyhow::Error),
     #[error("text written but submission unconfirmed: {0:#}")]
@@ -866,6 +868,18 @@ impl Daemon {
         line: &str,
         feedback: FeedbackPolicy,
     ) -> std::result::Result<(), Undelivered> {
+        self.submit_line_if(id, pty, line, feedback, || Ok(true))
+            .await
+    }
+
+    pub(crate) async fn submit_line_if(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        line: &str,
+        feedback: FeedbackPolicy,
+        eligible: impl Fn() -> Result<bool>,
+    ) -> std::result::Result<(), Undelivered> {
         if !line.chars().all(|c| line_character(&c)) {
             return Err(Undelivered::Text(anyhow::anyhow!(
                 "line contains a control character"
@@ -878,9 +892,13 @@ impl Daemon {
             .map_err(Undelivered::Text)?
             .context("missing session")
             .map_err(Undelivered::Text)?;
-        self.write_guarded(id, pty, line.as_bytes(), feedback)
+        if !self
+            .write_guarded(id, pty, line.as_bytes(), feedback, eligible)
             .await
-            .map_err(Undelivered::Text)?;
+            .map_err(Undelivered::Text)?
+        {
+            return Err(Undelivered::Superseded);
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen_in_input = false;
         let mut seq = 0;
@@ -892,7 +910,7 @@ impl Daemon {
                 }
                 seen_in_input |= pending;
             }
-            self.write_guarded(id, pty, b"\r", feedback)
+            self.write_guarded(id, pty, b"\r", feedback, || Ok(true))
                 .await
                 .map_err(Undelivered::Enter)?;
             let confirmed = async {
@@ -936,7 +954,8 @@ impl Daemon {
         pty: &Arc<PtySession>,
         data: &[u8],
         feedback: FeedbackPolicy,
-    ) -> Result<()> {
+        eligible: impl Fn() -> Result<bool>,
+    ) -> Result<bool> {
         loop {
             if feedback == FeedbackPolicy::Wait {
                 anyhow::ensure!(
@@ -945,6 +964,15 @@ impl Daemon {
                 );
             }
             let _delivery = self.status_delivery.lock().unwrap();
+            if !self
+                .session(&pty.sref)
+                .is_some_and(|p| Arc::ptr_eq(&p, pty))
+            {
+                bail!("session PTY changed");
+            }
+            if !eligible()? {
+                return Ok(false);
+            }
             let Some(current) = self.eligible_session(session)? else {
                 anyhow::ensure!(feedback == FeedbackPolicy::Wait, "session needs feedback");
                 continue;
@@ -954,7 +982,8 @@ impl Daemon {
                 pty,
                 &SessionRef::Agent(session.clone()),
                 data,
-            );
+            )
+            .map(|()| true);
         }
     }
 
@@ -6211,6 +6240,48 @@ mod tests {
             .contains("hello"));
         assert!(pty.screen_since(&mut seq).is_none());
         daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_drops_a_continue_if_the_session_runs_after_observation() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id.clone()),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Idle,
+            idle_since_ms: Some(0),
+            ..Checkpoint::default()
+        });
+        let mut inputs = crate::heartbeat_actions::Inputs::default();
+        inputs.revisions.insert(
+            id.clone(),
+            daemon
+                .store
+                .get_agent(&id)
+                .unwrap()
+                .unwrap()
+                .status_changed_at,
+        );
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Running)
+            .unwrap();
+        act(
+            &daemon,
+            &mut Ledger::default(),
+            &Policy::from_env(),
+            &mut report,
+            &inputs,
+        )
+        .await;
+        daemon.kill_session(&pty.sref);
+        assert!(report.checkpoints[0].last_action.is_none());
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap_or_default()
+            .is_empty());
     }
 
     async fn process_exits(pid: u32) -> bool {

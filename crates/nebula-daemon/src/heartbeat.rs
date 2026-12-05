@@ -57,9 +57,9 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
             let started = Instant::now();
             let d = daemon.clone();
             let pass = tokio::task::spawn_blocking(move || {
-                let report = observe(&d, reason);
-                let workers = crate::heartbeat_actions::workers(&d, &report);
-                (report, workers)
+                let (report, mut inputs) = observe(&d, reason);
+                inputs.workers = crate::heartbeat_actions::workers(&d, &report);
+                (report, inputs)
             });
             match pass.await {
                 Ok((mut report, workers)) => {
@@ -121,13 +121,20 @@ fn idle_since(prior: Option<u64>, status_changed_at: i64, now: u64) -> u64 {
     })
 }
 
-fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
+fn observe(
+    daemon: &Daemon,
+    reason: TriggerReason,
+) -> (HeartbeatReport, crate::heartbeat_actions::Inputs) {
+    let mut inputs = crate::heartbeat_actions::Inputs::default();
     let now = millis(SystemTime::now());
     let mut report = daemon.heartbeat.report();
     let previous = std::mem::take(&mut report.checkpoints);
     report.errors.clear();
     match daemon.store.load_tree() {
         Ok((projects, trees, agents, _)) => {
+            inputs
+                .revisions
+                .extend(agents.iter().map(|a| (a.id.clone(), a.status_changed_at)));
             let files = discover(&projects, &trees, &mut report.errors, &daemon.shutdown);
             let owners: HashMap<_, _> = trees.iter().map(|t| (&t.id, &t.project_id)).collect();
             let session = |id: &AgentId| daemon.session(&SessionRef::Agent(id.clone()));
@@ -161,7 +168,22 @@ fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
     cap_errors(&mut report.errors);
     report.pass_count += 1;
     report.last_trigger = Some(reason);
-    report
+    (report, inputs)
+}
+
+pub(crate) fn current_state(daemon: &Daemon, agent: &Agent) -> CheckpointState {
+    classify(
+        agent,
+        false,
+        daemon.session(&SessionRef::Agent(agent.id.clone())),
+    )
+}
+
+pub(crate) fn running_children(daemon: &Daemon, id: &AgentId) -> anyhow::Result<usize> {
+    let (_, _, agents, _) = daemon.store.load_tree()?;
+    Ok(children_running(id, &agents, &|id| {
+        daemon.session(&SessionRef::Agent(id.clone()))
+    }))
 }
 
 struct Candidate<'a> {

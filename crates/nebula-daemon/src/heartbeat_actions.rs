@@ -291,13 +291,55 @@ fn continue_prompt(path: &str) -> String {
     )
 }
 
+#[derive(Default)]
+pub(crate) struct Inputs {
+    pub revisions: HashMap<AgentId, i64>,
+    pub workers: HashMap<AgentId, Vec<Worker>>,
+}
+
+enum Predicate<'a> {
+    Idle(i64),
+    ApiError,
+    Budget(&'a str, &'a nebula_core::ProjectId),
+    Revived,
+}
+
+impl Predicate<'_> {
+    fn holds(&self, daemon: &Daemon, id: &AgentId) -> anyhow::Result<bool> {
+        let Some(agent) = daemon.store.get_agent(id)? else {
+            return Ok(false);
+        };
+        let state = crate::heartbeat::current_state(daemon, &agent);
+        match self {
+            Self::Idle(changed) if agent.status_changed_at != *changed => Ok(false),
+            Self::Idle(_) | Self::Revived => Ok(state == CheckpointState::Idle
+                && crate::heartbeat::running_children(daemon, id)? == 0),
+            Self::ApiError => Ok(state == CheckpointState::ApiError),
+            Self::Budget(name, project) => {
+                let (_, trees, agents, _) = daemon.store.load_tree()?;
+                Ok(matches!(
+                    state,
+                    CheckpointState::Idle | CheckpointState::Busy | CheckpointState::ApiError
+                ) && agents.iter().any(|a| {
+                    (a.name == *name || a.id.as_str() == *name)
+                        && !a.archived
+                        && a.status == AgentStatus::Running
+                        && trees
+                            .iter()
+                            .any(|t| t.id == a.worktree_id && &t.project_id == *project)
+                }))
+            }
+        }
+    }
+}
+
 /// Carry out each open queue's plan, one per session, and record it on the row.
 pub(crate) async fn act(
     daemon: &Arc<Daemon>,
     ledger: &mut Ledger,
     policy: &Policy,
     report: &mut HeartbeatReport,
-    workers: &HashMap<AgentId, Vec<Worker>>,
+    inputs: &Inputs,
 ) {
     let mut acted = HashSet::new();
     let mut api_errors = HashSet::new();
@@ -305,7 +347,11 @@ pub(crate) async fn act(
         let Some(id) = row.session_id.clone() else {
             continue;
         };
-        let lead_workers = workers.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let lead_workers = inputs
+            .workers
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let plan = decide(row, lead_workers, ledger, policy, millis());
         if row.state == CheckpointState::ApiError {
             api_errors.insert(id.clone());
@@ -317,10 +363,18 @@ pub(crate) async fn act(
         let at_ms = millis();
         let (kind, result) = match &plan {
             Plan::Continue => {
-                row.idle_since_ms = Some(at_ms);
+                let Some(&changed) = inputs.revisions.get(&id) else {
+                    continue;
+                };
                 (
                     ActionKind::Continue,
-                    send(daemon, &id, &continue_prompt(&row.path)).await,
+                    send(
+                        daemon,
+                        &id,
+                        &continue_prompt(&row.path),
+                        Predicate::Idle(changed),
+                    )
+                    .await,
                 )
             }
             Plan::Restart => (
@@ -329,7 +383,10 @@ pub(crate) async fn act(
             ),
             Plan::ApiNudge { .. } => {
                 let result = api_nudge(daemon, &id).await;
-                if !matches!(result, ActionOutcome::Failed { .. }) {
+                if matches!(
+                    result,
+                    Some(ActionOutcome::Sent | ActionOutcome::Partial { .. })
+                ) {
                     ledger.api_sent(&id, at_ms);
                 }
                 (ActionKind::ApiNudge, result)
@@ -343,8 +400,17 @@ pub(crate) async fn act(
                 let text = format!(
                     "[heartbeat] {worker} passed its {minutes}-minute budget on ticket {ticket}; ask it for its checkpoint message or redirect it."
                 );
-                let result = send(daemon, &id, &text).await;
-                if !matches!(result, ActionOutcome::Failed { .. }) {
+                let result = send(
+                    daemon,
+                    &id,
+                    &text,
+                    Predicate::Budget(worker, &row.project_id),
+                )
+                .await;
+                if matches!(
+                    result,
+                    Some(ActionOutcome::Sent | ActionOutcome::Partial { .. })
+                ) {
                     ledger
                         .budget_noted
                         .insert((contract.clone(), worker.clone()));
@@ -352,6 +418,12 @@ pub(crate) async fn act(
                 (ActionKind::BudgetNote, result)
             }
         };
+        let Some(result) = result else {
+            continue;
+        };
+        if kind == ActionKind::Continue {
+            row.idle_since_ms = Some(at_ms);
+        }
         tracing::info!(session = %id, ?kind, outcome = ?result, "heartbeat action");
         let attempts = match (&plan, &row.last_action) {
             (Plan::ApiNudge { attempt }, _) => *attempt as u32,
@@ -368,13 +440,14 @@ pub(crate) async fn act(
     ledger.api.retain(|id, _| api_errors.contains(id));
 }
 
-async fn send(daemon: &Daemon, id: &AgentId, line: &str) -> ActionOutcome {
-    let Some(pty) = daemon.session(&SessionRef::Agent(id.clone())) else {
-        return ActionOutcome::Failed {
-            reason: "session not running".into(),
-        };
-    };
-    send_to(daemon, id, &pty, line).await
+async fn send(
+    daemon: &Daemon,
+    id: &AgentId,
+    line: &str,
+    predicate: Predicate<'_>,
+) -> Option<ActionOutcome> {
+    let pty = daemon.session(&SessionRef::Agent(id.clone()))?;
+    send_to(daemon, id, &pty, line, predicate).await
 }
 
 async fn send_to(
@@ -382,42 +455,44 @@ async fn send_to(
     id: &AgentId,
     pty: &Arc<PtySession>,
     line: &str,
-) -> ActionOutcome {
-    match daemon
-        .submit_line(id, pty, line, crate::registry::FeedbackPolicy::Skip)
-        .await
-    {
-        Ok(()) => ActionOutcome::Sent,
-        Err(e @ crate::registry::Undelivered::Enter(_)) => ActionOutcome::Partial {
-            reason: e.to_string(),
+    predicate: Predicate<'_>,
+) -> Option<ActionOutcome> {
+    use crate::registry::{FeedbackPolicy, Undelivered};
+    Some(
+        match daemon
+            .submit_line_if(id, pty, line, FeedbackPolicy::Skip, || {
+                predicate.holds(daemon, id)
+            })
+            .await
+        {
+            Ok(()) => ActionOutcome::Sent,
+            Err(Undelivered::Superseded) => return None,
+            Err(e @ Undelivered::Enter(_)) => ActionOutcome::Partial {
+                reason: e.to_string(),
+            },
+            Err(e) => ActionOutcome::Failed {
+                reason: e.to_string(),
+            },
         },
-        Err(e) => ActionOutcome::Failed {
-            reason: e.to_string(),
-        },
-    }
+    )
 }
 
-async fn api_nudge(daemon: &Daemon, id: &AgentId) -> ActionOutcome {
+async fn api_nudge(daemon: &Daemon, id: &AgentId) -> Option<ActionOutcome> {
     let kind = match daemon.store.get_agent(id) {
-        Ok(Some(agent)) => agent.kind,
-        Ok(None) => {
-            return ActionOutcome::Failed {
-                reason: "session not found".into(),
-            }
-        }
+        Ok(agent) => agent?.kind,
         Err(e) => {
-            return ActionOutcome::Failed {
+            return Some(ActionOutcome::Failed {
                 reason: format!("{e:#}"),
-            }
+            })
         }
     };
     let addr = crate::net_probe::provider_addr(kind);
     if let Err(e) = crate::net_probe::probe(&addr, crate::net_probe::TIMEOUT).await {
-        return ActionOutcome::Failed {
+        return Some(ActionOutcome::Failed {
             reason: format!("probe {addr}: {e}"),
-        };
+        });
     }
-    send(daemon, id, API_NUDGE).await
+    send(daemon, id, API_NUDGE, Predicate::ApiError).await
 }
 
 async fn restart_then_continue(
@@ -425,29 +500,31 @@ async fn restart_then_continue(
     id: &AgentId,
     path: &str,
     bound: Duration,
-) -> ActionOutcome {
+) -> Option<ActionOutcome> {
     let started = millis();
     let pty = match daemon.revive_agent(id) {
         Ok(pty) => pty,
         Err(e) => {
-            return ActionOutcome::Failed {
+            return Some(ActionOutcome::Failed {
                 reason: format!("restart: {e:#}"),
-            }
+            })
         }
     };
     if !settled(daemon, id, &pty, started, bound).await {
-        return ActionOutcome::Partial {
+        return Some(ActionOutcome::Partial {
             reason: "restarted; session did not reach a ready prompt".into(),
-        };
+        });
     }
-    match send_to(daemon, id, &pty, &continue_prompt(path)).await {
-        ActionOutcome::Sent => ActionOutcome::Sent,
-        ActionOutcome::Partial { reason: why } | ActionOutcome::Failed { reason: why } => {
-            ActionOutcome::Partial {
-                reason: format!("restarted; {why}"),
+    Some(
+        match send_to(daemon, id, &pty, &continue_prompt(path), Predicate::Revived).await? {
+            ActionOutcome::Sent => ActionOutcome::Sent,
+            ActionOutcome::Partial { reason } | ActionOutcome::Failed { reason } => {
+                ActionOutcome::Partial {
+                    reason: format!("restarted; {reason}"),
+                }
             }
-        }
-    }
+        },
+    )
 }
 
 async fn settled(
