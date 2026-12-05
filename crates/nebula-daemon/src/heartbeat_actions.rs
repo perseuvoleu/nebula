@@ -87,11 +87,62 @@ struct ApiEpisode {
 #[derive(Default)]
 pub(crate) struct Ledger {
     api: HashMap<AgentId, ApiEpisode>,
+    kicks: HashMap<AgentId, HeartbeatAction>,
+    restarts: HashMap<AgentId, u32>,
+    waiting: HashSet<AgentId>,
     budget_seen: HashMap<(PathBuf, String), u64>,
     budget_noted: HashSet<(PathBuf, String)>,
 }
 
 impl Ledger {
+    fn observe(&mut self, rows: &mut [Checkpoint], inputs: &Inputs, now: u64) {
+        use CheckpointState as S;
+        let mut errors = HashSet::new();
+        let mut dead = HashSet::new();
+        let mut waiting = HashSet::new();
+        for row in rows {
+            let Some(id) = &row.session_id else {
+                continue;
+            };
+            match row.state {
+                S::Idle if row.children_running > 0 => {
+                    row.state = S::WaitingOnChildren;
+                    row.idle_since_ms = None;
+                    waiting.insert(id.clone());
+                }
+                S::Idle if self.waiting.contains(id) => {
+                    row.idle_since_ms = Some(now);
+                    self.kicks.remove(id);
+                }
+                S::Busy | S::Dead => {
+                    self.kicks.remove(id);
+                    if row.state == S::Dead {
+                        dead.insert(id.clone());
+                    }
+                }
+                S::ApiError => {
+                    errors.insert(id.clone());
+                }
+                _ => {}
+            }
+        }
+        self.waiting = waiting;
+        self.restarts.retain(|id, _| dead.contains(id));
+        self.kicks.retain(|id, kick| {
+            inputs
+                .revisions
+                .get(id)
+                .is_some_and(|changed| *changed <= kick.at_ms as i64)
+        });
+        self.api.retain(|id, _| errors.contains(id));
+        for id in errors {
+            self.api.entry(id).or_insert(ApiEpisode {
+                since_ms: now,
+                sent: 0,
+            });
+        }
+    }
+
     fn api_sent(&mut self, id: &AgentId, now: u64) {
         if let Some(episode) = self.api.get_mut(id) {
             episode.sent += 1;
@@ -114,9 +165,6 @@ pub(crate) fn decide(
     if row.queue != Some(Queue::Open) {
         return None;
     }
-    if row.state != S::ApiError {
-        ledger.api.remove(&id);
-    }
     if matches!(row.state, S::Stale | S::Abandoned | S::Malformed { .. }) {
         return None;
     }
@@ -138,20 +186,22 @@ pub(crate) fn decide(
     }
     match &row.state {
         S::Dead => return Some(Plan::Restart),
-        S::Idle if row.children_running > 0 => row.state = S::WaitingOnChildren,
-        S::Idle => {
-            if row
-                .idle_since_ms
-                .is_some_and(|since| now.saturating_sub(since) >= policy.idle_ms)
+        S::Idle if row.children_running == 0 => {
+            let can_kick = ledger.kicks.get(&id).is_none_or(|kick| {
+                kick.outcome != ActionOutcome::Sent
+                    && kick.attempts < 2
+                    && now.saturating_sub(kick.at_ms) >= policy.idle_ms
+            });
+            if can_kick
+                && row
+                    .idle_since_ms
+                    .is_some_and(|since| now.saturating_sub(since) >= policy.idle_ms)
             {
                 return Some(Plan::Continue);
             }
         }
         S::ApiError => {
-            let episode = ledger.api.entry(id).or_insert(ApiEpisode {
-                since_ms: now,
-                sent: 0,
-            });
+            let episode = ledger.api.get(&id)?;
             if let Some(gap) = policy.api_backoff_ms.iter().take(4).nth(episode.sent) {
                 if now.saturating_sub(episode.since_ms) >= *gap {
                     return Some(Plan::ApiNudge {
@@ -342,7 +392,7 @@ pub(crate) async fn act(
     inputs: &Inputs,
 ) {
     let mut acted = HashSet::new();
-    let mut api_errors = HashSet::new();
+    ledger.observe(&mut report.checkpoints, inputs, millis());
     for row in &mut report.checkpoints {
         let Some(id) = row.session_id.clone() else {
             continue;
@@ -353,9 +403,6 @@ pub(crate) async fn act(
             .map(Vec::as_slice)
             .unwrap_or_default();
         let plan = decide(row, lead_workers, ledger, policy, millis());
-        if row.state == CheckpointState::ApiError {
-            api_errors.insert(id.clone());
-        }
         let Some(plan) = plan else { continue };
         if !acted.insert(id.clone()) {
             continue;
@@ -421,23 +468,28 @@ pub(crate) async fn act(
         let Some(result) = result else {
             continue;
         };
-        if kind == ActionKind::Continue {
-            row.idle_since_ms = Some(at_ms);
-        }
         tracing::info!(session = %id, ?kind, outcome = ?result, "heartbeat action");
-        let attempts = match (&plan, &row.last_action) {
-            (Plan::ApiNudge { attempt }, _) => *attempt as u32,
-            (_, Some(prior)) if prior.kind == kind => prior.attempts + 1,
-            _ => 1,
+        let attempts = match plan {
+            Plan::ApiNudge { attempt } => attempt as u32,
+            Plan::Continue => ledger.kicks.get(&id).map_or(1, |a| a.attempts + 1),
+            Plan::Restart => {
+                let attempts = ledger.restarts.entry(id.clone()).or_default();
+                *attempts = attempts.saturating_add(1);
+                *attempts
+            }
+            Plan::BudgetNote { .. } => 1,
         };
-        row.last_action = Some(HeartbeatAction {
+        let action = HeartbeatAction {
             at_ms,
             kind,
             outcome: result,
             attempts,
-        });
+        };
+        if matches!(kind, ActionKind::Continue | ActionKind::Restart) {
+            ledger.kicks.insert(id, action.clone());
+        }
+        row.last_action = Some(action);
     }
-    ledger.api.retain(|id, _| api_errors.contains(id));
 }
 
 async fn send(
@@ -625,7 +677,20 @@ mod tests {
         );
         idle.children_running = 1;
         assert_eq!(decide(&mut idle, &[], &mut ledger, &p, 60 * MIN), None);
+        ledger.observe(
+            std::slice::from_mut(&mut idle),
+            &Inputs::default(),
+            60 * MIN,
+        );
         assert_eq!(idle.state, S::WaitingOnChildren);
+        idle.state = S::Idle;
+        idle.children_running = 0;
+        ledger.observe(
+            std::slice::from_mut(&mut idle),
+            &Inputs::default(),
+            61 * MIN,
+        );
+        assert_eq!(decide(&mut idle, &[], &mut ledger, &p, 61 * MIN), None);
         assert_eq!(
             decide(&mut row(S::Dead), &[], &mut ledger, &p, 0),
             Some(Plan::Restart)
@@ -672,7 +737,11 @@ mod tests {
         p.api_backoff_ms.push(0);
         let mut ledger = Ledger::default();
         let id = AgentId("lead".into());
-        let at = |ledger: &mut Ledger, now| decide(&mut row(S::ApiError), &[], ledger, &p, now);
+        let at = |ledger: &mut Ledger, now| {
+            let mut rows = [row(S::ApiError), row(S::Stale)];
+            ledger.observe(&mut rows, &Inputs::default(), now);
+            decide(&mut rows[0], &[], ledger, &p, now)
+        };
         assert_eq!(at(&mut ledger, 0), None);
         assert_eq!(at(&mut ledger, MIN), None);
         assert_eq!(
@@ -697,7 +766,7 @@ mod tests {
         );
         ledger.api_sent(&id, 52 * MIN);
         assert_eq!(at(&mut ledger, 600 * MIN), None);
-        decide(&mut row(S::Busy), &[], &mut ledger, &p, 601 * MIN);
+        ledger.observe(&mut [row(S::Busy)], &Inputs::default(), 601 * MIN);
         assert_eq!(at(&mut ledger, 602 * MIN), None);
         assert_eq!(
             at(&mut ledger, 604 * MIN),

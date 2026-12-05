@@ -8854,9 +8854,10 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     let env = TestEnv::new();
     let repo = env.make_repo();
     open_queue(&repo, "quiet", "idle-lead");
+    open_queue(&repo, "quiet-also", "idle-lead");
     open_queue(&repo, "crashed", "dead-lead");
     let fixture = env.tmp.path().join("lead");
-    std::fs::write(&fixture, "say ❯\nwait\nsay • Working (1s)\nwait\n").unwrap();
+    std::fs::write(&fixture, "say ❯\nwait\n").unwrap();
     let first_run = env.tmp.path().join("first-run-done");
     let agent = env.tmp.path().join("agent.sh");
     std::fs::write(
@@ -8912,6 +8913,7 @@ async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
     });
     heartbeat_passes(&env, 5).await;
     let log = std::fs::read_to_string(&inputs).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
     assert_eq!(
         log.lines().filter(|l| *l == prompt("quiet")).count(),
         1,
