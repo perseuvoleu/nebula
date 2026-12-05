@@ -340,12 +340,7 @@ async fn send(daemon: &Daemon, id: &AgentId, line: &str) -> ActionOutcome {
         };
     };
     match daemon
-        .submit_line(
-            id,
-            &pty,
-            line.as_bytes(),
-            crate::registry::FeedbackPolicy::Skip,
-        )
+        .submit_line(id, &pty, line, crate::registry::FeedbackPolicy::Skip)
         .await
     {
         Ok(()) => ActionOutcome::Sent,

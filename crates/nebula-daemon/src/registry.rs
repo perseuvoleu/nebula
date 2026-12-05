@@ -57,6 +57,10 @@ fn settles(status: AgentStatus) -> bool {
     )
 }
 
+fn line_character(c: &char) -> bool {
+    !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn shell_word(text: &str) -> String {
     if !text.is_empty()
         && text
@@ -66,10 +70,7 @@ fn shell_word(text: &str) -> String {
         return text.to_owned();
     }
     let mut quoted = String::from('"');
-    for ch in text
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-    {
+    for ch in text.chars().filter(line_character) {
         if matches!(ch, '"' | '\\' | '$' | '`') {
             quoted.push('\\');
         }
@@ -115,11 +116,7 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
         let separator = if i == 0 { "" } else { ", " };
         let status = edge.status.as_str();
         let mut name = String::new();
-        for ch in edge
-            .name
-            .chars()
-            .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        for ch in edge.name.chars().filter(line_character) {
             if matches!(ch, '"' | '\\' | '$' | '`') {
                 name.push('\\');
             }
@@ -847,21 +844,24 @@ impl Daemon {
         }
         let line = wake_line(&visible);
         Ok(self
-            .submit_line(parent, &pty, line.as_bytes(), FeedbackPolicy::Wait)
+            .submit_line(parent, &pty, &line, FeedbackPolicy::Wait)
             .await?)
     }
 
-    /// Text, then Enter as its own frame 150 ms later, each written to the same
-    /// PTY under the delivery guard. `wait` holds a write until a feedback
-    /// prompt clears; without it such a session refuses the write.
+    /// Submit one printable line to the specified PTY, checking feedback before each frame.
     pub(crate) async fn submit_line(
         &self,
         id: &AgentId,
         pty: &Arc<PtySession>,
-        line: &[u8],
+        line: &str,
         feedback: FeedbackPolicy,
     ) -> std::result::Result<(), Undelivered> {
-        self.write_guarded(id, pty, line, feedback)
+        if !line.chars().all(|c| line_character(&c)) {
+            return Err(Undelivered::Text(anyhow::anyhow!(
+                "line contains a control character"
+            )));
+        }
+        self.write_guarded(id, pty, line.as_bytes(), feedback)
             .await
             .map_err(Undelivered::Text)?;
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -6014,6 +6014,42 @@ mod tests {
             session.kill();
         }
         assert!(same, "concurrent callers started different processes");
+    }
+
+    fn heartbeat_session(
+        script: &str,
+    ) -> (tempfile::TempDir, Arc<Daemon>, AgentId, Arc<PtySession>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon();
+        let id = AgentId("lead".into());
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        seed_agent(&daemon, id.as_str(), "w", None);
+        let sref = SessionRef::Agent(id.clone());
+        spawn_live(&daemon, sref.clone(), tmp.path(), script);
+        let pty = daemon.session(&sref).unwrap();
+        (tmp, daemon, id, pty)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_rejects_multiline_text_before_writing() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let result = daemon
+            .submit_line(&id, &pty, "unsafe\nsecond", FeedbackPolicy::Skip)
+            .await;
+        assert!(matches!(result, Err(Undelivered::Text(_))));
+        daemon
+            .submit_line(&id, &pty, "safe", FeedbackPolicy::Skip)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::fs::read(tmp.path().join("received")).unwrap_or_default() != b"safe\n" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        daemon.kill_session(&pty.sref);
     }
 
     async fn process_exits(pid: u32) -> bool {
