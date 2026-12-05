@@ -63,6 +63,11 @@ enum ReaderMsg {
 
 pub struct PtySession {
     pub sref: SessionRef,
+    pub(crate) submission: tokio::sync::Mutex<()>,
+    pub(crate) feedback_interrupted: std::sync::atomic::AtomicBool,
+    pub(crate) last_client_input_at: std::sync::atomic::AtomicI64,
+    /// Number of client Input frames received over this PTY's lifetime.
+    pub(crate) client_input_count: std::sync::atomic::AtomicU64,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -79,6 +84,35 @@ pub struct PtySession {
     /// OSC 9;4 busy/idle tracking, likewise fed from live output.
     progress: Mutex<ProgressScanner>,
     killed: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) struct ScreenUpdates<'a> {
+    pty: &'a PtySession,
+    seq: u64,
+    parser: vt100::Parser,
+}
+
+impl ScreenUpdates<'_> {
+    /// Apply new output to the visible screen and return it only when changed.
+    pub(crate) fn changed(&mut self) -> Option<&vt100::Screen> {
+        let (cols, rows) = self.pty.size();
+        let size_changed = self.parser.screen().size() != (rows, cols);
+        let ring = self.pty.ring.lock().unwrap();
+        if self.seq == ring.end_seq() && !size_changed {
+            return None;
+        }
+        let (base, bytes) = ring.snapshot_from(Some(self.seq));
+        let missed_output = base != self.seq;
+        self.seq = ring.end_seq();
+        drop(ring);
+        if missed_output {
+            self.parser = vt100::Parser::new(rows, cols, 0);
+        } else if size_changed {
+            self.parser.screen_mut().set_size(rows, cols);
+        }
+        self.parser.process(&bytes);
+        Some(self.parser.screen())
+    }
 }
 
 pub struct SpawnSpec {
@@ -131,6 +165,7 @@ impl PtySession {
         let (events, _) = broadcast::channel(256);
         let session = Arc::new(Self {
             sref,
+            submission: tokio::sync::Mutex::new(()),
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),
@@ -140,6 +175,9 @@ impl PtySession {
             last_size: Mutex::new((spec.cols, spec.rows)),
             kitty: Mutex::new(kitty::KittyScanner::new()),
             progress: Mutex::new(ProgressScanner::new()),
+            feedback_interrupted: false.into(),
+            last_client_input_at: i64::MIN.into(),
+            client_input_count: 0.into(),
             killed: std::sync::atomic::AtomicBool::new(false),
         });
 
@@ -262,6 +300,20 @@ impl PtySession {
     /// Ring snapshot for attach replay: (base_seq, bytes).
     pub fn snapshot(&self, from_seq: Option<u64>) -> (u64, Vec<u8>) {
         self.ring.lock().unwrap().snapshot_from(from_seq)
+    }
+
+    pub(crate) fn end_seq(&self) -> u64 {
+        self.ring.lock().unwrap().end_seq()
+    }
+
+    /// Follow the visible screen from the retained PTY output.
+    pub(crate) fn screen_updates(&self) -> ScreenUpdates<'_> {
+        let (cols, rows) = self.size();
+        ScreenUpdates {
+            pty: self,
+            seq: 0,
+            parser: vt100::Parser::new(rows, cols, 0),
+        }
     }
 
     /// Last applied PTY size (cols, rows) — the grid ReadSession renders at.

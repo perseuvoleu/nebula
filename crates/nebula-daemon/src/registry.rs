@@ -57,6 +57,52 @@ fn settles(status: AgentStatus) -> bool {
     )
 }
 
+fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
+    let rows: Vec<_> = screen.rows(0, screen.size().1).collect();
+    let compact = |text: &str| {
+        text.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let needle = compact(line);
+    if let Some(first) = rows.iter().rposition(|row| has_prompt(row)) {
+        let mut end = first + 1;
+        while end < rows.len()
+            && (screen.row_wrapped((end - 1) as u16)
+                || (rows[end].starts_with(' ') && !rows[end].trim().is_empty()))
+        {
+            end += 1;
+        }
+        if compact(&rows[first..end].concat()).contains(&needle) {
+            return true;
+        }
+    }
+    let (row, _) = screen.cursor_position();
+    let mut first = row;
+    while first > 0 && screen.row_wrapped(first - 1) {
+        first -= 1;
+    }
+    compact(&screen.contents_between(first, 0, row, screen.size().1)).contains(&needle)
+}
+
+fn has_prompt(row: &str) -> bool {
+    row.trim_start()
+        .strip_prefix(['❯', '›', '>'])
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// A restarted agent has displayed a prompt on its cursor row.
+pub(crate) fn at_prompt(screen: &vt100::Screen) -> bool {
+    screen
+        .rows(0, screen.size().1)
+        .nth(usize::from(screen.cursor_position().0))
+        .is_some_and(|row| has_prompt(&row))
+}
+
+fn line_character(c: &char) -> bool {
+    !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn shell_word(text: &str) -> String {
     if !text.is_empty()
         && text
@@ -66,10 +112,7 @@ fn shell_word(text: &str) -> String {
         return text.to_owned();
     }
     let mut quoted = String::from('"');
-    for ch in text
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-    {
+    for ch in text.chars().filter(line_character) {
         if matches!(ch, '"' | '\\' | '$' | '`') {
             quoted.push('\\');
         }
@@ -115,11 +158,7 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
         let separator = if i == 0 { "" } else { ", " };
         let status = edge.status.as_str();
         let mut name = String::new();
-        for ch in edge
-            .name
-            .chars()
-            .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-        {
+        for ch in edge.name.chars().filter(line_character) {
             if matches!(ch, '"' | '\\' | '$' | '`') {
                 name.push('\\');
             }
@@ -140,6 +179,61 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
     }
     line.push_str(&read);
     line
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedbackPolicy {
+    Wait,
+    Skip,
+}
+
+/// How far a guarded line got before it stopped.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Undelivered {
+    #[error("action is no longer applicable")]
+    Superseded,
+    #[error("text not written: {0:#}")]
+    Text(anyhow::Error),
+    #[error("text written but submission unconfirmed: {0:#}")]
+    Enter(anyhow::Error),
+    #[error("unconfirmed")]
+    Unconfirmed,
+    #[error("attached, user input since the turn ended")]
+    Attached,
+}
+
+/// What a sender's predicate held on, read outside the delivery lock.
+pub(crate) struct Seen {
+    /// Ring position before the predicate rendered the screen.
+    pub end_seq: u64,
+    pub status_changed_at: i64,
+    /// The predicate read the screen, so any later output invalidates it.
+    pub screen_bound: bool,
+    pub related: Related,
+}
+
+pub(crate) enum Related {
+    None,
+    Worker(AgentId, i64),
+    Children(crate::heartbeat::SettledChildren),
+}
+
+impl Related {
+    fn unchanged(&self, daemon: &Daemon, lead: &AgentId) -> Result<bool> {
+        Ok(match self {
+            Self::None => true,
+            Self::Worker(id, changed) => daemon.store.get_agent(id)?.is_some_and(|a| {
+                !a.archived && a.status == AgentStatus::Running && a.status_changed_at == *changed
+            }),
+            Self::Children(observed) => observed.unchanged(daemon, lead)?,
+        })
+    }
+}
+
+pub(crate) enum Gate {
+    Open,
+    Closed,
+    Held(Seen),
 }
 
 /// A pre-spawned agent CLI waiting to be adopted by the next CreateAgent for
@@ -191,6 +285,7 @@ pub struct Daemon {
     pub(crate) collect_events: broadcast::Sender<crate::collect::CollectEvent>,
     /// Orders source-side prompt/status delivery with guarded collect input.
     status_delivery: Mutex<()>,
+    agent_lifecycle: Mutex<HashMap<AgentId, std::sync::Weak<Mutex<()>>>>,
     parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
     sessions: Mutex<HashMap<SessionRef, Arc<PtySession>>>,
     status_machines: Mutex<HashMap<AgentId, AgentStatusMachine>>,
@@ -265,6 +360,7 @@ impl Daemon {
             collect_owners: Mutex::new(HashSet::new()),
             collect_events: broadcast::channel(1024).0,
             status_delivery: Mutex::new(()),
+            agent_lifecycle: Mutex::default(),
             parent_batches: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             status_machines: Mutex::new(HashMap::new()),
@@ -631,6 +727,14 @@ impl Daemon {
                 Effect::SetStatus(status) => {
                     let changed_at = match self.store.set_agent_status(agent_id, status) {
                         Ok(stamp) => {
+                            if let Some(pty) = self.session(&SessionRef::Agent(agent_id.clone())) {
+                                if status == AgentStatus::NeedsFeedback {
+                                    pty.feedback_interrupted
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                pty.last_client_input_at
+                                    .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
+                            }
                             if let Err(e) = self.queue_parent_wake(agent_id, status) {
                                 tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
                             }
@@ -752,13 +856,22 @@ impl Daemon {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
-            let target = self.ready_parent(&parent).await;
+            let pty = self.session(&SessionRef::Agent(parent.clone()));
+            let target = match &pty {
+                Some(pty) => {
+                    let submission = pty.submission.lock().await;
+                    self.ready_session(&parent, pty)
+                        .await
+                        .map(|()| (pty, submission))
+                }
+                None => Err(anyhow::anyhow!("session PTY stopped")),
+            };
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
             };
             let result = match target {
-                Ok(pty) => self.submit_wake(&parent, pty, edges).await,
+                Ok((pty, _submission)) => self.submit_wake(&parent, pty, edges).await,
                 Err(error) => Err(error),
             };
             if let Err(e) = result {
@@ -772,29 +885,22 @@ impl Daemon {
         }
     }
 
-    fn eligible_parent(&self, parent: &AgentId) -> Result<Option<Arc<PtySession>>> {
-        let row = self.store.get_agent(parent)?.context("missing parent")?;
-        anyhow::ensure!(!row.archived, "parent archived");
-        let pty = self
-            .session(&SessionRef::Agent(parent.clone()))
-            .filter(|pty| !pty.was_killed())
-            .context("parent PTY stopped")?;
-        Ok((row.status != AgentStatus::NeedsFeedback).then_some(pty))
-    }
-
-    async fn ready_parent(&self, parent: &AgentId) -> Result<Arc<PtySession>> {
+    async fn ready_session(&self, session: &AgentId, pty: &Arc<PtySession>) -> Result<()> {
         let mut events = self.events.subscribe();
         loop {
-            if let Some(pty) = self.eligible_parent(parent)? {
-                return Ok(pty);
+            let row = self.store.get_agent(session)?.context("missing session")?;
+            anyhow::ensure!(!row.archived, "session archived");
+            anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
+            if row.status != AgentStatus::NeedsFeedback {
+                return Ok(());
             }
             loop {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => bail!("daemon shutting down"),
                     event = events.recv() => match event {
-                        Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == parent => break,
-                        Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == parent => break,
-                        Ok(ServerEvent::EntityRemoved { id: EntityId::Agent(id) }) if &id == parent => break,
+                        Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == session => break,
+                        Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == session => break,
+                        Ok(ServerEvent::EntityRemoved { id: EntityId::Agent(id) }) if &id == session => break,
                         Err(broadcast::error::RecvError::Lagged(_)) => break,
                         Err(broadcast::error::RecvError::Closed) => bail!("daemon event stream closed"),
                         _ => {}
@@ -807,7 +913,7 @@ impl Daemon {
     async fn submit_wake(
         &self,
         parent: &AgentId,
-        pty: Arc<PtySession>,
+        pty: &Arc<PtySession>,
         edges: Vec<WakeEdge>,
     ) -> Result<()> {
         let mut visible = Vec::new();
@@ -829,37 +935,168 @@ impl Daemon {
             return Ok(());
         }
         let line = wake_line(&visible);
-        self.write_to_ready_parent(parent, &pty, line.as_bytes())
-            .await
-            .context("wake text not written")?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        self.write_to_ready_parent(parent, &pty, b"\r")
-            .await
-            .context("wake text written but Enter withheld")
+        Ok(self
+            .submit_locked(parent, pty, &line, FeedbackPolicy::Wait, Gate::Open)
+            .await?)
     }
 
-    async fn write_to_ready_parent(
+    /// Submit one printable line to the specified PTY, checking feedback before each frame.
+    #[cfg(test)]
+    async fn submit_line(
         &self,
-        parent: &AgentId,
+        id: &AgentId,
         pty: &Arc<PtySession>,
-        data: &[u8],
-    ) -> Result<()> {
-        loop {
-            anyhow::ensure!(
-                Arc::ptr_eq(pty, &self.ready_parent(parent).await?),
-                "parent PTY changed"
-            );
-            let _delivery = self.status_delivery.lock().unwrap();
-            let Some(current) = self.eligible_parent(parent)? else {
-                continue;
-            };
-            anyhow::ensure!(Arc::ptr_eq(pty, &current), "parent PTY changed");
-            return crate::server::write_acknowledged(
-                pty,
-                &SessionRef::Agent(parent.clone()),
-                data,
-            );
+        line: &str,
+        feedback: FeedbackPolicy,
+    ) -> std::result::Result<(), Undelivered> {
+        self.submit_line_if(id, pty, line, feedback, || Ok(Gate::Open))
+            .await
+    }
+
+    pub(crate) async fn submit_line_if(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        line: &str,
+        feedback: FeedbackPolicy,
+        gate: impl Fn() -> Result<Gate>,
+    ) -> std::result::Result<(), Undelivered> {
+        let _submission = match feedback {
+            FeedbackPolicy::Skip => pty
+                .submission
+                .try_lock()
+                .map_err(|_| Undelivered::Superseded)?,
+            FeedbackPolicy::Wait => pty.submission.lock().await,
+        };
+        self.submit_locked(id, pty, line, feedback, gate().map_err(Undelivered::Text)?)
+            .await
+    }
+
+    pub(crate) fn current_pty(&self, pty: &Arc<PtySession>) -> bool {
+        !pty.was_killed()
+            && self
+                .session(&pty.sref)
+                .is_some_and(|p| Arc::ptr_eq(&p, pty))
+    }
+
+    async fn submit_locked(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        line: &str,
+        feedback: FeedbackPolicy,
+        gate: Gate,
+    ) -> std::result::Result<(), Undelivered> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !line.chars().all(|c| line_character(&c)) {
+            return Err(Undelivered::Text(anyhow::anyhow!(
+                "line contains a control character"
+            )));
         }
+        let mut input_count_at_text = 0;
+        let mut write = |enter: bool| {
+            let failed = if enter {
+                Undelivered::Enter
+            } else {
+                Undelivered::Text
+            };
+            let _delivery = self.status_delivery.lock().unwrap();
+            if !self.current_pty(pty) {
+                return Err(Undelivered::Superseded);
+            }
+            let row = self
+                .store
+                .get_agent(id)
+                .map_err(failed)?
+                .context("missing session")
+                .map_err(failed)?;
+            if row.archived {
+                return Err(failed(anyhow::anyhow!("session archived")));
+            }
+            if row.status == AgentStatus::NeedsFeedback {
+                return Ok(None);
+            }
+            if enter && pty.feedback_interrupted.load(Relaxed) {
+                return Err(failed(anyhow::anyhow!(
+                    "feedback interrupted the submission"
+                )));
+            }
+            match &gate {
+                Gate::Closed => return Err(Undelivered::Superseded),
+                Gate::Held(seen) => {
+                    if self.attached(&pty.sref)
+                        && pty.last_client_input_at.load(Relaxed) >= row.status_changed_at
+                    {
+                        return Err(Undelivered::Attached);
+                    }
+                    if !enter
+                        && (row.status_changed_at != seen.status_changed_at
+                            || (seen.screen_bound && pty.end_seq() != seen.end_seq)
+                            || !seen.related.unchanged(self, id).map_err(failed)?)
+                    {
+                        return Err(Undelivered::Superseded);
+                    }
+                }
+                Gate::Open => {}
+            }
+            if enter {
+                if pty.client_input_count.load(Relaxed) != input_count_at_text {
+                    return Err(Undelivered::Enter(anyhow::anyhow!(
+                        "client input interrupted the submission"
+                    )));
+                }
+            } else {
+                input_count_at_text = pty.client_input_count.load(Relaxed);
+                pty.feedback_interrupted.store(false, Relaxed);
+            }
+            let data = if enter { b"\r" } else { line.as_bytes() };
+            crate::server::write_acknowledged(pty, &pty.sref, data).map_err(failed)?;
+            Ok(Some(row))
+        };
+        while write(false)?.is_none() {
+            if feedback == FeedbackPolicy::Skip {
+                return Err(Undelivered::Superseded);
+            }
+            self.ready_session(id, pty)
+                .await
+                .map_err(Undelivered::Text)?;
+        }
+        let mut screens = pty.screen_updates();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
+        let before = write(true)?
+            .context("feedback interrupted the submission")
+            .map_err(Undelivered::Enter)?;
+        let confirmed = async {
+            loop {
+                if !self.current_pty(pty) {
+                    return Err(Undelivered::Superseded);
+                }
+                let current = self
+                    .store
+                    .get_agent(id)
+                    .map_err(Undelivered::Enter)?
+                    .context("missing session")
+                    .map_err(Undelivered::Enter)?;
+                if current.status == AgentStatus::Running
+                    && (current.status != before.status
+                        || current.status_changed_at != before.status_changed_at)
+                {
+                    return Ok(());
+                }
+                if let Some(screen) = screens.changed() {
+                    let pending = input_contains(screen, line);
+                    if seen && !pending {
+                        return Ok(());
+                    }
+                    seen |= pending;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), confirmed)
+            .await
+            .unwrap_or(Err(Undelivered::Unconfirmed))
     }
 
     /// Read-only source validation for clean collection, including parked
@@ -976,6 +1213,20 @@ impl Daemon {
         let _ = self.events.send(ev);
     }
 
+    /// Deliver an interactive client's Input frame to its current PTY.
+    pub(crate) fn client_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
+        let _delivery = self.status_delivery.lock().unwrap();
+        if let Some(pty) = self.session(session) {
+            pty.client_input_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pty.write_input(data)?;
+            pty.last_client_input_at
+                .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
+            crate::server::note_submitted(session, data);
+        }
+        Ok(())
+    }
+
     pub fn session(&self, sref: &SessionRef) -> Option<Arc<PtySession>> {
         self.sessions.lock().unwrap().get(sref).cloned()
     }
@@ -1048,6 +1299,10 @@ impl Daemon {
     /// A client attached to `sref` (the server dedupes re-attaches per
     /// connection). While any attachment exists, the session counts as
     /// "in view".
+    pub(crate) fn attached(&self, sref: &SessionRef) -> bool {
+        self.attach_counts.lock().unwrap().contains_key(sref)
+    }
+
     pub fn note_attached(&self, sref: &SessionRef) {
         *self
             .attach_counts
@@ -3228,6 +3483,8 @@ impl Daemon {
     /// degrades to a dead session the next attach/prewarm revives via
     /// `ensure_session`.
     pub fn move_agent(self: &Arc<Self>, id: &AgentId, worktree_id: &WorktreeId) -> Result<()> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         let _execution = self
             .checkout_locks
             .try_session(worktree_id, "retry session action")?;
@@ -3491,6 +3748,8 @@ impl Daemon {
     }
 
     pub fn archive_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         self.kill_session(&SessionRef::Agent(id.clone()));
         self.store.set_agent_archived(id, true)?;
         let agent = self.agent_entity(id)?;
@@ -3566,6 +3825,8 @@ impl Daemon {
     }
 
     pub fn delete_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         let sref = SessionRef::Agent(id.clone());
         self.kill_session(&sref);
         self.last_cwd.lock().unwrap().remove(id);
@@ -3577,8 +3838,50 @@ impl Daemon {
         Ok(())
     }
 
+    fn lifecycle_lock(&self, id: &AgentId) -> Arc<Mutex<()>> {
+        let mut locks = self.agent_lifecycle.lock().unwrap();
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn restart_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        self.respawn_agent(id, None).map(|_| ())
+    }
+
+    /// The heartbeat's restart of a session it saw dead; None when a PTY came
+    /// back, the session never ran, or its status changed within `grace`
+    /// (a create may still be starting it).
+    pub(crate) fn revive_agent(
+        self: &Arc<Self>,
+        id: &AgentId,
+        grace: Duration,
+    ) -> Result<Option<Arc<PtySession>>> {
+        self.respawn_agent(id, Some(grace))
+    }
+
+    fn respawn_agent(
+        self: &Arc<Self>,
+        id: &AgentId,
+        revive: Option<Duration>,
+    ) -> Result<Option<Arc<PtySession>>> {
+        let lock = self.lifecycle_lock(id);
+        let _lifecycle = lock.lock().unwrap();
         let agent = self.store.get_agent(id)?.context("agent not found")?;
+        if let Some(grace) = revive {
+            let recent = epoch_ms().saturating_sub(agent.status_changed_at)
+                < i64::try_from(grace.as_millis()).unwrap_or(i64::MAX);
+            if self.is_alive(&SessionRef::Agent(id.clone()))
+                || agent.status == AgentStatus::Fresh
+                || recent
+            {
+                return Ok(None);
+            }
+        }
         let _execution = self
             .checkout_locks
             .try_session(&agent.worktree_id, "retry session action")?;
@@ -3591,11 +3894,11 @@ impl Daemon {
             .context("worktree not found")?;
         self.validate_execution_branch(&worktree, agent.branch.as_deref())?;
         self.kill_session(&SessionRef::Agent(id.clone()));
-        self.spawn_agent_session(&agent, &worktree, 80, 24)?;
+        let session = self.spawn_agent_session(&agent, &worktree, 80, 24)?;
         self.broadcast(ServerEvent::EntityUpserted {
             entity: Entity::Agent(self.agent_entity(id)?),
         });
-        Ok(())
+        Ok(Some(session))
     }
 
     // ---- terminals ----
@@ -3673,11 +3976,13 @@ impl Daemon {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<PtySession>> {
-        if let Some(s) = self.session(sref) {
-            return Ok(s);
-        }
         match sref {
             SessionRef::Agent(id) => {
+                let lock = self.lifecycle_lock(id);
+                let _lifecycle = lock.lock().unwrap();
+                if let Some(pty) = self.session(sref) {
+                    return Ok(pty);
+                }
                 let agent = self.store.get_agent(id)?.context("agent not found")?;
                 let _execution = self
                     .checkout_locks
@@ -3696,6 +4001,9 @@ impl Daemon {
                 Ok(session)
             }
             SessionRef::Terminal(id) => {
+                if let Some(pty) = self.session(sref) {
+                    return Ok(pty);
+                }
                 let term = self.store.get_terminal(id)?.context("terminal not found")?;
                 let _execution = self
                     .checkout_locks
@@ -3816,6 +4124,15 @@ impl Daemon {
             })
             .await;
             if early_exit != Ok(true) || session.was_killed() {
+                return;
+            }
+            let lock = daemon.lifecycle_lock(&agent.id);
+            let _lifecycle = lock.lock().unwrap();
+            if daemon
+                .session(&session.sref)
+                .is_some_and(|p| !Arc::ptr_eq(&p, &session))
+                || session.was_killed()
+            {
                 return;
             }
             match daemon.store.get_agent(&agent.id) {
@@ -5188,6 +5505,50 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no broadcast for a no-op move");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_waits_for_the_agent_lifecycle_before_stopping_its_session() {
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        seed_projects(&daemon, &["p"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let feat = tmp.path().join("feat");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "root"]);
+        git_in(&repo, &["commit", "--allow-empty", "-m", "init"]);
+        git_in(
+            &repo,
+            &["worktree", "add", "-b", "feat", feat.to_str().unwrap()],
+        );
+        seed_worktree(&daemon, "p", "root", repo.to_str().unwrap(), true);
+        seed_worktree(&daemon, "p", "feat", feat.to_str().unwrap(), false);
+        let id = AgentId("a1".into());
+        seed_agent(&daemon, id.as_str(), "root", None);
+        let sref = SessionRef::Agent(id.clone());
+        spawn_live(&daemon, sref.clone(), &repo, "exec sleep 60");
+        let original = daemon.session(&sref).unwrap();
+        let (mover, stopped_while_held) = {
+            let lock = daemon.lifecycle_lock(&id);
+            let _held = lock.lock().unwrap();
+            let (daemon, id) = (daemon.clone(), id.clone());
+            let mover = tokio::task::spawn_blocking(move || {
+                daemon.move_agent(&id, &WorktreeId("feat".into()))
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            (mover, original.was_killed())
+        };
+        mover.await.unwrap().unwrap();
+        original.kill();
+        daemon.kill_session(&sref);
+        assert!(
+            !stopped_while_held,
+            "move stopped the session while another lifecycle change held it"
+        );
+        assert_eq!(agent_worktree(&daemon, "a1"), "feat");
+    }
+
     fn seed_pending_agent(daemon: &Daemon, id: &str, worktree: &str) {
         daemon
             .store
@@ -5896,6 +6257,1107 @@ mod tests {
         let pid = session.child_pid.unwrap();
         daemon.install_session(session);
         pid
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_revival_and_concurrent_attaches_share_one_process() {
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        let (_tmp, _repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut jobs = Vec::new();
+        for index in 0..4 {
+            let (daemon, id, barrier) = (daemon.clone(), id.clone(), barrier.clone());
+            jobs.push(tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                if index == 0 {
+                    daemon.revive_agent(&id, Duration::ZERO).ok().flatten()
+                } else {
+                    Some(
+                        daemon
+                            .ensure_session(&SessionRef::Agent(id), 80, 24)
+                            .unwrap(),
+                    )
+                }
+            }));
+        }
+        let mut sessions = Vec::new();
+        for job in jobs {
+            sessions.extend(job.await.unwrap());
+        }
+        let first = sessions[0].child_pid;
+        let same = sessions.iter().all(|pty| pty.child_pid == first);
+        for session in sessions {
+            session.kill();
+        }
+        assert!(same, "concurrent callers started different processes");
+    }
+
+    fn heartbeat_session(
+        script: &str,
+    ) -> (tempfile::TempDir, Arc<Daemon>, AgentId, Arc<PtySession>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon();
+        let id = AgentId("lead".into());
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        seed_agent(&daemon, id.as_str(), "w", None);
+        let sref = SessionRef::Agent(id.clone());
+        spawn_live(&daemon, sref.clone(), tmp.path(), script);
+        let pty = daemon.session(&sref).unwrap();
+        (tmp, daemon, id, pty)
+    }
+
+    #[tokio::test]
+    async fn a_live_agent_attaches_while_its_checkout_is_changing() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("exec sleep 60");
+        let _changing = daemon
+            .checkout_locks
+            .change(&WorktreeId("w".into()), "switching primary".into())
+            .await;
+        let attached = daemon.ensure_session(&SessionRef::Agent(id), 80, 24);
+        daemon.kill_session(&pty.sref);
+        assert!(Arc::ptr_eq(&attached.unwrap(), &pty));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_rejects_multiline_text_before_writing() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let result = daemon
+            .submit_line(&id, &pty, "unsafe\nsecond", FeedbackPolicy::Skip)
+            .await;
+        assert!(matches!(result, Err(Undelivered::Text(_))));
+        daemon
+            .submit_line(&id, &pty, "safe", FeedbackPolicy::Skip)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while std::fs::read(tmp.path().join("received")).unwrap_or_default() != b"safe\n" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_yields_a_submission_another_sender_holds() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let (wake, kick) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            daemon.submit_line(&id, &pty, "kick", FeedbackPolicy::Skip),
+        );
+        wake.unwrap();
+        let log = tmp.path().join("received");
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if !text.is_empty() {
+                    break text;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        daemon.kill_session(&pty.sref);
+        assert!(matches!(kick, Err(Undelivered::Superseded)), "{kick:?}");
+        assert_eq!(received, "wake\n");
+    }
+
+    #[tokio::test]
+    async fn a_wake_waiting_for_feedback_is_the_only_line_submitted() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+        let (wake, kick) = tokio::join!(
+            biased;
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+                daemon.submit_line(&id, &pty, "kick", FeedbackPolicy::Skip).await
+            }
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("received")).unwrap(),
+            b"wake\n"
+        );
+        wake.unwrap();
+        assert!(matches!(kick, Err(Undelivered::Superseded)), "{kick:?}");
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn a_feedback_dialog_between_wake_frames_withholds_enter_even_after_it_closes() {
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let (wake, ()) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                screen_until(&pty, |s| s.contains("wake")).await;
+                daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+            }
+        );
+        assert_eq!(std::fs::read(tmp.path().join("received")).unwrap(), b"wake");
+        assert!(matches!(wake, Err(Undelivered::Enter(_))), "{wake:?}");
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_restart_never_types_into_a_replacement_pty() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        let (_repo_dir, repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        let sref = SessionRef::Agent(id.clone());
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Dead,
+            ..Checkpoint::default()
+        });
+        let replace = async {
+            let original = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(pty) = daemon.remove_session(&sref) {
+                        break pty;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("heartbeat did not restart the session");
+            spawn_live(&daemon, sref.clone(), &repo, "cat > replacement");
+            original
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy {
+            restart_wait: Duration::from_secs(1),
+            ..Policy::from_env()
+        };
+        let workers = Default::default();
+        let (_, original) = tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &workers),
+            replace
+        );
+        original.kill();
+        daemon.kill_session(&sref);
+        assert_eq!(report.checkpoints[0].last_action, None);
+        assert!(std::fs::read(repo.join("replacement"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_records_nothing_when_a_dead_session_is_alive_again() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let (_tmp, daemon, id, pty) = heartbeat_session("exec sleep 60");
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Dead,
+            ..Checkpoint::default()
+        });
+        act(
+            &daemon,
+            &mut Ledger::default(),
+            &Policy::from_env(),
+            &mut report,
+            &Default::default(),
+        )
+        .await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(report.checkpoints[0].last_action, None);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_revives_no_session_that_never_ran_or_changed_status_recently() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some("sleep 60".into()),
+            ..DaemonOverrides::default()
+        });
+        let (_tmp, _repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        let policy = Policy::from_env();
+        for status in [AgentStatus::Fresh, AgentStatus::Finished] {
+            daemon.store.set_agent_status(&id, status).unwrap();
+            let mut report = HeartbeatReport::default();
+            report.checkpoints.push(Checkpoint {
+                session_id: Some(id.clone()),
+                queue: Some(Queue::Open),
+                state: CheckpointState::Dead,
+                ..Checkpoint::default()
+            });
+            act(
+                &daemon,
+                &mut Ledger::default(),
+                &policy,
+                &mut report,
+                &Default::default(),
+            )
+            .await;
+            let revived = daemon.remove_session(&SessionRef::Agent(id.clone()));
+            if let Some(pty) = &revived {
+                pty.kill();
+            }
+            assert!(revived.is_none(), "{status:?} session was revived");
+            assert_eq!(report.checkpoints[0].last_action, None, "{status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_its_ledger_through_a_pass_that_could_not_read_the_registry() {
+        use crate::heartbeat_actions::{act, Inputs, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let idle = || {
+            let mut report = HeartbeatReport::default();
+            report.checkpoints.push(Checkpoint {
+                session_id: Some(id.clone()),
+                queue: Some(Queue::Open),
+                state: CheckpointState::Idle,
+                idle_since_ms: Some(0),
+                ..Checkpoint::default()
+            });
+            report
+        };
+        let mut inputs = Inputs::default();
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        inputs.revisions.insert(id.clone(), changed);
+        let failed = Inputs {
+            registry_failed: true,
+            ..Inputs::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        act(&daemon, &mut ledger, &policy, &mut idle(), &inputs).await;
+        act(
+            &daemon,
+            &mut ledger,
+            &policy,
+            &mut HeartbeatReport::default(),
+            &failed,
+        )
+        .await;
+        let mut after = idle();
+        act(&daemon, &mut ledger, &policy, &mut after, &inputs).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(after.checkpoints[0].last_action, None);
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[test]
+    fn heartbeat_contract_names_its_running_namesake_and_reports_an_ambiguous_one() {
+        use crate::heartbeat_actions::workers;
+        use nebula_core::heartbeat::{Checkpoint, HeartbeatReport, Queue};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("registry.db");
+        let daemon = Daemon::new(
+            Arc::new(Store::open(&db).unwrap()),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+        );
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        for id in ["a-finished", "b-running"] {
+            seed_agent(&daemon, id, "w", None);
+            daemon
+                .store
+                .rename_agent(&AgentId(id.into()), "worker")
+                .unwrap();
+        }
+        let earlier = AgentId("a-finished".into());
+        daemon
+            .store
+            .set_agent_status(&earlier, AgentStatus::Finished)
+            .unwrap();
+        std::fs::create_dir_all(tmp.path().join("prompts")).unwrap();
+        std::fs::write(
+            tmp.path().join("prompts/01-contract.md"),
+            "Session: worker\nBudget: 5\n",
+        )
+        .unwrap();
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            path: tmp.path().join("orchestration.md").display().to_string(),
+            project_id: ProjectId("p".into()),
+            session_id: Some(AgentId("lead".into())),
+            queue: Some(Queue::Open),
+            ..Checkpoint::default()
+        });
+        let path = report.checkpoints[0].path.clone();
+        let observed = daemon.store.load_tree().unwrap();
+        daemon
+            .store
+            .set_agent_status(&earlier, AgentStatus::Running)
+            .unwrap();
+        let ambiguous = daemon.store.load_tree().unwrap();
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute("ALTER TABLE projects RENAME TO unavailable", [])
+            .unwrap();
+        let named =
+            |report: &mut HeartbeatReport, snapshot: &crate::store::TreeRows| -> Vec<String> {
+                workers(&snapshot.1, &snapshot.2, report)
+                    .get(&path)
+                    .into_iter()
+                    .flatten()
+                    .map(|w| w.id.to_string())
+                    .collect()
+            };
+        assert_eq!(named(&mut report, &observed), ["b-running"]);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(named(&mut report, &ambiguous).is_empty());
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_restart_waits_for_the_live_composer_not_a_transcript_prompt() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{
+            ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("resume");
+        std::fs::write(
+            &script,
+            "printf '> earlier prompt\\r\\nresuming\\r\\n'; exec cat > typed",
+        )
+        .unwrap();
+        let daemon = test_daemon_with(DaemonOverrides {
+            agent_cmd: Some(format!("sh {}", script.display())),
+            ..DaemonOverrides::default()
+        });
+        let (_repo_dir, repo, daemon, _, wt) = primary_with_feat_on(daemon).await;
+        let id = AgentId("lead".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), None);
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id.clone()),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Dead,
+            ..Checkpoint::default()
+        });
+        let policy = Policy {
+            restart_wait: Duration::from_secs(1),
+            revive_grace: Duration::ZERO,
+            ..Policy::from_env()
+        };
+        act(
+            &daemon,
+            &mut Ledger::default(),
+            &policy,
+            &mut report,
+            &Default::default(),
+        )
+        .await;
+        daemon.kill_session(&SessionRef::Agent(id));
+        assert!(std::fs::read(repo.join("typed"))
+            .unwrap_or_default()
+            .is_empty());
+        assert!(matches!(
+            report.checkpoints[0].last_action.as_ref().unwrap().outcome,
+            ActionOutcome::Partial { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_predicate_runs_outside_the_delivery_lock() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let free = std::sync::atomic::AtomicBool::new(false);
+        daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                free.store(
+                    daemon.status_delivery.try_lock().is_ok(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(Gate::Open)
+            })
+            .await
+            .unwrap();
+        daemon.kill_session(&pty.sref);
+        assert!(free.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_drops_a_delivery_when_output_follows_its_predicate() {
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let changed = daemon
+            .store
+            .get_agent(&id)
+            .unwrap()
+            .unwrap()
+            .status_changed_at;
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                let seen = Seen {
+                    end_seq: pty.end_seq(),
+                    status_changed_at: changed,
+                    screen_bound: true,
+                    related: Related::None,
+                };
+                pty.write_input(b"x").unwrap();
+                for _ in 0..100 {
+                    if pty.end_seq() != seen.end_seq {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(Gate::Held(seen))
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        daemon.kill_session(&pty.sref);
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_drops_a_continue_when_a_child_starts_after_its_predicate() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let child = AgentId("child".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                spawned_by: Some(id.clone()),
+                ..daemon.store.get_agent(&id).unwrap().unwrap()
+            })
+            .unwrap();
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "cat");
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                let gate = Predicate::Idle(changed).gate(&daemon, &id, &pty)?;
+                daemon.apply_hook_event(&child, HookEvent::UserPromptSubmit, None);
+                Ok(gate)
+            })
+            .await;
+        daemon.kill_session(&child_session);
+        daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_drops_a_continue_when_a_pi_child_draws_working_before_text() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let child = AgentId("child".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                kind: AgentKind::Pi,
+                spawned_by: Some(id.clone()),
+                ..daemon.store.get_agent(&id).unwrap().unwrap()
+            })
+            .unwrap();
+        let session = SessionRef::Agent(child);
+        spawn_live(
+            &daemon,
+            session.clone(),
+            tmp.path(),
+            "read x; printf 'Working (1s • esc to interrupt)'; exec cat",
+        );
+        let child_pty = daemon.session(&session).unwrap();
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                let gate = Predicate::Idle(changed).gate(&daemon, &id, &pty)?;
+                child_pty.write_input(b"start\r")?;
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(screen_until(&child_pty, |s| {
+                        s.contains("Working (1s • esc to interrupt)")
+                    }))
+                });
+                Ok(gate)
+            })
+            .await;
+        daemon.kill_session(&session);
+        daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_submits_its_continue_when_a_child_changes_between_text_and_enter() {
+        use crate::heartbeat_actions::Predicate;
+        for events in [
+            &[HookEvent::UserPromptSubmit][..],
+            &[HookEvent::UserPromptSubmit, HookEvent::Stop][..],
+        ] {
+            let (tmp, daemon, id, pty) =
+                heartbeat_session("stty -icanon; printf ready; exec cat > received");
+            screen_until(&pty, |s| s.contains("ready")).await;
+            let changed = daemon
+                .store
+                .set_agent_status(&id, AgentStatus::Finished)
+                .unwrap();
+            let child = AgentId("child".into());
+            daemon
+                .store
+                .insert_agent(&Agent {
+                    id: child.clone(),
+                    spawned_by: Some(id.clone()),
+                    ..daemon.store.get_agent(&id).unwrap().unwrap()
+                })
+                .unwrap();
+            let child_session = SessionRef::Agent(child.clone());
+            spawn_live(&daemon, child_session.clone(), tmp.path(), "cat");
+            let log = tmp.path().join("received");
+            let (result, ()) = tokio::join!(
+                daemon.submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                    Predicate::Idle(changed).gate(&daemon, &id, &pty)
+                }),
+                async {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while std::fs::read(&log).unwrap_or_default() != b"kick" {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the text frame reached the PTY");
+                    for event in events {
+                        daemon.apply_hook_event(&child, event.clone(), None);
+                    }
+                }
+            );
+            daemon
+                .submit_line(&id, &pty, "wake", FeedbackPolicy::Skip)
+                .await
+                .ok();
+            daemon.kill_session(&child_session);
+            daemon.kill_session(&pty.sref);
+            assert!(
+                !matches!(result, Err(Undelivered::Superseded)),
+                "{events:?}: {result:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "kick\nwake\n",
+                "{events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_drops_a_budget_note_when_the_worker_finishes_after_its_predicate() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let worker = AgentId("worker".into());
+        let result = daemon
+            .submit_line_if(&id, &pty, "note", FeedbackPolicy::Skip, || {
+                let gate = Predicate::Budget(&worker).gate(&daemon, &id, &pty)?;
+                daemon
+                    .store
+                    .set_agent_status(&worker, AgentStatus::Finished)?;
+                Ok(gate)
+            })
+            .await;
+        daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap()
+            .is_empty());
+        assert!(matches!(result, Err(Undelivered::Superseded)), "{result:?}");
+    }
+
+    fn idle_report(id: &AgentId) -> nebula_core::heartbeat::HeartbeatReport {
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id.clone()),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Idle,
+            idle_since_ms: Some(0),
+            ..Checkpoint::default()
+        });
+        report
+    }
+
+    async fn screen_until(pty: &PtySession, shows: impl Fn(&str) -> bool) {
+        let mut screens = pty.screen_updates();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if screens.changed().is_some_and(|s| shows(&s.contents())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("screen never showed the expected text");
+    }
+
+    async fn received_until(path: &Path, matches: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                if matches(&bytes) {
+                    return bytes;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("PTY did not receive expected input")
+    }
+
+    fn finished_revisions(daemon: &Daemon, id: &AgentId) -> crate::heartbeat_actions::Inputs {
+        let changed = daemon
+            .store
+            .set_agent_status(id, AgentStatus::Finished)
+            .unwrap();
+        crate::heartbeat_actions::Inputs {
+            revisions: [(id.clone(), changed)].into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_skips_attached_client_input_until_the_next_status_change() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::ActionOutcome;
+        let (tmp, daemon, id, pty) = heartbeat_session(
+            "stty -echo; printf ready; read x; stty echo; touch accepted; exec cat > received",
+        );
+        screen_until(&pty, |s| s.contains("ready")).await;
+        daemon.note_attached(&pty.sref);
+        let inputs = finished_revisions(&daemon, &id);
+        daemon.client_input(&pty.sref, b"user\r").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tmp.path().join("accepted").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        let mut drafting = idle_report(&id);
+        act(&daemon, &mut ledger, &policy, &mut drafting, &inputs).await;
+        daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+        let inputs = finished_revisions(&daemon, &id);
+        let mut cleared = idle_report(&id);
+        act(&daemon, &mut ledger, &policy, &mut cleared, &inputs).await;
+        daemon.kill_session(&pty.sref);
+        let outcome = |report: &nebula_core::heartbeat::HeartbeatReport| {
+            report.checkpoints[0].last_action.clone().map(|a| a.outcome)
+        };
+        assert!(
+            matches!(outcome(&drafting), Some(ActionOutcome::Skipped { .. })),
+            "{:?}",
+            outcome(&drafting)
+        );
+        assert_eq!(outcome(&cleared), Some(ActionOutcome::Sent));
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_withholds_budget_enter_after_a_client_edit_and_stop() {
+        use crate::heartbeat_actions::Predicate;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let worker = AgentId("worker".into());
+        daemon.note_attached(&pty.sref);
+        daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+        let log = tmp.path().join("received");
+        let (result, ()) = tokio::join!(
+            daemon.submit_line_if(&id, &pty, "budget note", FeedbackPolicy::Skip, || {
+                Predicate::Budget(&worker).gate(&daemon, &id, &pty)
+            }),
+            async {
+                received_until(&log, |s| s == b"budget note").await;
+                daemon.client_input(&pty.sref, b" draft").unwrap();
+                daemon.apply_hook_event(&id, HookEvent::Stop, None);
+            }
+        );
+        let bytes = received_until(&log, |s| s.starts_with(b"budget note draft")).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(bytes, b"budget note draft");
+        assert!(
+            matches!(result, Err(Undelivered::Enter(_) | Undelivered::Attached)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_stops_before_enter_when_an_attached_client_edits_mid_submission() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::ActionOutcome;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon -echo; printf '› '; exec cat > received");
+        let log = tmp.path().join("received");
+        screen_until(&pty, |s| s.contains('›')).await;
+        let inputs = finished_revisions(&daemon, &id);
+        let mut report = idle_report(&id);
+        let (mut ledger, policy) = (Ledger::default(), Policy::from_env());
+        daemon.note_attached(&pty.sref);
+        let edit = async {
+            received_until(&log, |s| s.starts_with(b"[heartbeat]")).await;
+            daemon.client_input(&pty.sref, b" edit").unwrap();
+        };
+        tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs),
+            edit
+        );
+        let bytes = received_until(&log, |s| s.windows(5).any(|w| w == b" edit")).await;
+        daemon.kill_session(&pty.sref);
+        let outcome = report.checkpoints[0].last_action.clone().map(|a| a.outcome);
+        assert!(
+            matches!(outcome, Some(ActionOutcome::Skipped { .. })),
+            "{outcome:?}"
+        );
+        assert!(
+            bytes.ends_with(b" edit") && !bytes.contains(&b'\n'),
+            "{bytes:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_the_composer_wraps_itself_still_reads_as_typed_input() {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(
+            "› [heartbeat] the first half of a\r\n  line the composer wrapped\r\n  ? for shortcuts"
+                .as_bytes(),
+        );
+        assert!(input_contains(
+            parser.screen(),
+            "[heartbeat] the first half of a line the composer wrapped"
+        ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_never_sends_a_second_enter_for_a_line_it_never_saw() {
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let log = tmp.path().join("received");
+        let (result, ()) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                received_until(&log, |s| s == b"wake").await;
+                daemon
+                    .store
+                    .set_agent_status(&id, AgentStatus::Running)
+                    .unwrap();
+            }
+        );
+        daemon.kill_session(&pty.sref);
+        assert!(
+            matches!(result, Err(Undelivered::Unconfirmed)),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("received")).unwrap(),
+            "wake\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_screen_poll_only_returns_new_output() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("cat");
+        daemon
+            .submit_line(&id, &pty, "hello", FeedbackPolicy::Skip)
+            .await
+            .unwrap();
+        let mut screens = pty.screen_updates();
+        assert!(screens.changed().unwrap().contents().contains("hello"));
+        assert!(screens.changed().is_none());
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_drops_a_continue_if_the_session_runs_after_observation() {
+        use crate::heartbeat_actions::{act, Ledger, Policy};
+        use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue};
+        let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
+        let mut report = HeartbeatReport::default();
+        report.checkpoints.push(Checkpoint {
+            session_id: Some(id.clone()),
+            queue: Some(Queue::Open),
+            state: CheckpointState::Idle,
+            idle_since_ms: Some(0),
+            ..Checkpoint::default()
+        });
+        let mut inputs = crate::heartbeat_actions::Inputs::default();
+        inputs.revisions.insert(
+            id.clone(),
+            daemon
+                .store
+                .get_agent(&id)
+                .unwrap()
+                .unwrap()
+                .status_changed_at,
+        );
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Running)
+            .unwrap();
+        act(
+            &daemon,
+            &mut Ledger::default(),
+            &Policy::from_env(),
+            &mut report,
+            &inputs,
+        )
+        .await;
+        daemon.kill_session(&pty.sref);
+        assert!(report.checkpoints[0].last_action.is_none());
+        assert!(std::fs::read(tmp.path().join("received"))
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_writes_nothing_more_after_a_withheld_budget_enter() {
+        use crate::heartbeat_actions::{act, Inputs, Ledger, Policy, Worker};
+        use nebula_core::heartbeat::{ActionOutcome, CheckpointState, HeartbeatReport};
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let mut report = idle_report(&id);
+        let row = &mut report.checkpoints[0];
+        row.state = CheckpointState::Busy;
+        let inputs = Inputs {
+            workers: [(
+                row.path.clone(),
+                vec![Worker {
+                    id: AgentId("worker".into()),
+                    name: "worker".into(),
+                    minutes: 0,
+                    ticket: "01".into(),
+                    running: true,
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        act(
+            &daemon,
+            &mut ledger,
+            &policy,
+            &mut HeartbeatReport::default(),
+            &inputs,
+        )
+        .await;
+        let start = epoch_ms();
+        while epoch_ms() <= start {
+            tokio::task::yield_now().await;
+        }
+        tokio::join!(
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs),
+            async {
+                screen_until(&pty, |s| s.contains("[heartbeat]")).await;
+                daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+            }
+        );
+        let log = tmp.path().join("received");
+        let first = report.checkpoints[0].last_action.clone().unwrap();
+        assert!(
+            matches!(first.outcome, ActionOutcome::Partial { .. }),
+            "{first:?}"
+        );
+        assert_eq!(first.attempts, 1);
+        for _ in 0..2 {
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        }
+        daemon.kill_session(&pty.sref);
+        assert_eq!(report.checkpoints[0].last_action.as_ref(), Some(&first));
+        let received = std::fs::read_to_string(log).unwrap();
+        assert_eq!(received.matches("[heartbeat]").count(), 1, "{received}");
+        assert!(!received.contains('\n'), "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sends_no_second_continue_after_an_unconfirmed_one() {
+        use crate::heartbeat_actions::{act, Inputs, Ledger, Policy};
+        use nebula_core::heartbeat::ActionOutcome;
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let changed = daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let mut report = idle_report(&id);
+        let inputs = Inputs {
+            revisions: [(id.clone(), changed)].into(),
+            ..Inputs::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy {
+            idle_ms: 0,
+            ..Policy::from_env()
+        };
+        for _ in 0..2 {
+            let tick = epoch_ms();
+            while epoch_ms() <= tick {
+                tokio::task::yield_now().await;
+            }
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        }
+        daemon.kill_session(&pty.sref);
+        let action = report.checkpoints[0].last_action.clone().unwrap();
+        assert!(
+            matches!(action.outcome, ActionOutcome::Partial { .. }),
+            "{action:?}"
+        );
+        assert_eq!(action.attempts, 1);
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sends_an_unconfirmed_budget_note_once_per_worker_across_contracts() {
+        use crate::heartbeat_actions::{act, workers, Inputs, Ledger, Policy};
+        use nebula_core::heartbeat::{
+            ActionOutcome, Checkpoint, CheckpointState, HeartbeatReport, Queue,
+        };
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "worker", "w", None);
+        let mut report = HeartbeatReport::default();
+        for effort in ["a", "b"] {
+            let dir = tmp.path().join(effort);
+            std::fs::create_dir_all(dir.join("prompts")).unwrap();
+            report.checkpoints.push(Checkpoint {
+                path: dir.join("orchestration.md").display().to_string(),
+                project_id: ProjectId("p".into()),
+                session_id: Some(id.clone()),
+                queue: Some(Queue::Open),
+                state: CheckpointState::Busy,
+                ..Checkpoint::default()
+            });
+        }
+        for ticket in ["01", "02"] {
+            std::fs::write(
+                tmp.path().join(format!("a/prompts/{ticket}-contract.md")),
+                "Session: worker\nBudget: 0\n",
+            )
+            .unwrap();
+        }
+        let (_, trees, agents, _) = daemon.store.load_tree().unwrap();
+        let inputs = Inputs {
+            workers: workers(&trees, &agents, &mut report),
+            ..Inputs::default()
+        };
+        let mut ledger = Ledger::default();
+        let policy = Policy::from_env();
+        for _ in 0..4 {
+            let tick = epoch_ms();
+            while epoch_ms() <= tick {
+                tokio::task::yield_now().await;
+            }
+            act(&daemon, &mut ledger, &policy, &mut report, &inputs).await;
+        }
+        daemon.kill_session(&pty.sref);
+        assert!(report.checkpoints[1].last_action.is_none());
+        let action = report.checkpoints[0].last_action.clone().unwrap();
+        assert!(
+            matches!(action.outcome, ActionOutcome::Partial { .. }),
+            "{action:?}"
+        );
+        assert_eq!(action.attempts, 1);
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(
+            received.lines().all(|l| l.contains("ticket 01")),
+            "{received}"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_screen_keeps_visible_input_as_consumed_output_leaves_scrollback() {
+        let (_tmp, daemon, _, pty) = heartbeat_session(
+            "stty -echo; printf '› waiting'; while read step; do dd if=/dev/zero bs=262144 count=1 2>/dev/null; printf '%s' \"$step\"; done"
+        );
+        let mut screens = pty.screen_updates();
+        for i in 0..=4 {
+            let marker = if i == 0 {
+                "waiting".into()
+            } else {
+                format!("step{i}")
+            };
+            if i > 0 {
+                pty.write_input(format!("{marker}\r").as_bytes()).unwrap();
+            }
+            let text = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(screen) = screens.changed() {
+                        let text = screen.contents();
+                        if text.contains(&marker) {
+                            break text;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(text.contains("› waiting"), "{text}");
+        }
+        daemon.kill_session(&pty.sref);
     }
 
     async fn process_exits(pid: u32) -> bool {

@@ -137,9 +137,12 @@ fn heartbeat_status_round_trips_on_its_own_request() {
             row("idle".into(), serde_json::json!({"at_ms":9, "kind":"api_nudge",
                 "outcome":{"failed":{"reason":"pty gone"}}, "attempts":2})),
         ],
+        "worker_actions":[{"session_id":"w", "session":"worker", "last_action": {
+            "at_ms":10, "kind":"api_nudge", "outcome":{"partial":{"reason":"unconfirmed"}}, "attempts":1}}],
         "errors":[], "pass_count":1, "last_pass_ms":123,
         "duration_ms":0, "last_trigger":"boot", "last_wake_ms":null,
-        "network_state":"unreachable", "network_wait_ms":null, "sleep_duration_ms":null
+        "network_state":"unreachable", "network_wait_ms":null, "sleep_duration_ms":null,
+        "acting":true
     }}});
     let decoded: nebula_core::ServerEvent = serde_json::from_value(reply.clone()).unwrap();
     let wire = rmp_serde::to_vec(&decoded).unwrap();
@@ -160,6 +163,22 @@ fn heartbeat_frames_from_a_daemon_without_trailing_fields_decode() {
         (&row["path"], &row["modified_ms"]),
         (&"/x".into(), &5.into())
     );
+}
+
+#[test]
+fn a_report_from_a_daemon_that_does_not_act_decodes_as_not_acting() {
+    use nebula_core::heartbeat::HeartbeatReport;
+    let current = rmp_serde::to_vec(&HeartbeatReport {
+        acting: true,
+        ..HeartbeatReport::default()
+    })
+    .unwrap();
+    let (fields, rest) = current.split_first().unwrap();
+    let (tail, observed) = rest.split_at(rest.len() - 2);
+    assert_eq!((*fields, observed), (0x9c, &[0x90, 0xc3][..]));
+    let ticket09 = [&[0x9a][..], tail].concat();
+    let report: HeartbeatReport = rmp_serde::from_slice(&ticket09).unwrap();
+    assert!(!report.acting);
 }
 
 #[test]

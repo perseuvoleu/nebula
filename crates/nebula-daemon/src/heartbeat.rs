@@ -24,7 +24,10 @@ pub struct Heartbeat {
 impl Default for Heartbeat {
     fn default() -> Self {
         Self {
-            latest: RwLock::default(),
+            latest: RwLock::new(HeartbeatReport {
+                acting: true,
+                ..HeartbeatReport::default()
+            }),
             trigger: watch::channel(TriggerReason::Trigger).0,
         }
     }
@@ -49,12 +52,31 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300_000)
         .max(50);
+    let policy = crate::heartbeat_actions::Policy::from_env();
     tokio::spawn(async move {
         let mut reason = TriggerReason::Boot;
+        let mut ledger = crate::heartbeat_actions::Ledger::default();
         loop {
+            let started = Instant::now();
             let d = daemon.clone();
-            match tokio::task::spawn_blocking(move || observe(&d, reason)).await {
-                Ok(report) => *daemon.heartbeat.latest.write().unwrap() = report,
+            let pass = tokio::task::spawn_blocking(move || observe(&d, reason));
+            match pass.await {
+                Ok((mut report, workers)) => {
+                    let act = crate::heartbeat_actions::act(
+                        &daemon,
+                        &mut ledger,
+                        &policy,
+                        &mut report,
+                        &workers,
+                    );
+                    tokio::select! {
+                        _ = daemon.shutdown.cancelled() => break,
+                        _ = act => {}
+                    }
+                    report.last_pass_ms = Some(millis(SystemTime::now()));
+                    report.duration_ms = started.elapsed().as_millis() as u64;
+                    *daemon.heartbeat.latest.write().unwrap() = report;
+                }
                 Err(e) => tracing::error!("heartbeat pass failed: {e}"),
             }
             reason = tokio::select! {
@@ -72,7 +94,7 @@ fn millis(time: SystemTime) -> u64 {
         .as_millis() as u64
 }
 
-fn bounded(mut text: String) -> String {
+pub(crate) fn bounded(mut text: String) -> String {
     if let Some((end, _)) = text.char_indices().nth(MAX_DIAGNOSTIC_CHARS) {
         text.truncate(end);
         text.push('…');
@@ -98,17 +120,42 @@ fn idle_since(prior: Option<u64>, status_changed_at: i64, now: u64) -> u64 {
     })
 }
 
-fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
-    let started = Instant::now();
+fn observe(
+    daemon: &Daemon,
+    reason: TriggerReason,
+) -> (HeartbeatReport, crate::heartbeat_actions::Inputs) {
+    let mut inputs = crate::heartbeat_actions::Inputs::default();
     let now = millis(SystemTime::now());
     let mut report = daemon.heartbeat.report();
     let previous = std::mem::take(&mut report.checkpoints);
     report.errors.clear();
     match daemon.store.load_tree() {
         Ok((projects, trees, agents, _)) => {
+            inputs
+                .revisions
+                .extend(agents.iter().map(|a| (a.id.clone(), a.status_changed_at)));
             let files = discover(&projects, &trees, &mut report.errors, &daemon.shutdown);
             let owners: HashMap<_, _> = trees.iter().map(|t| (&t.id, &t.project_id)).collect();
             let session = |id: &AgentId| daemon.session(&SessionRef::Agent(id.clone()));
+            let local_trees: std::collections::HashSet<_> = trees
+                .iter()
+                .filter(|t| {
+                    projects
+                        .iter()
+                        .any(|p| p.id == t.project_id && p.host.is_none())
+                })
+                .map(|t| &t.id)
+                .collect();
+            for agent in agents.iter().filter(|a| {
+                a.spawned_by.is_some() && !a.archived && local_trees.contains(&a.worktree_id)
+            }) {
+                if let Some(pty) = session(&agent.id).filter(|p| !p.was_killed()) {
+                    inputs.spawned.insert(
+                        agent.id.clone(),
+                        (agent.name.clone(), classify(agent, false, Some(pty))),
+                    );
+                }
+            }
             for (path, candidates) in files {
                 match observe_file(&path, &candidates, &owners, &agents, &session, now) {
                     Ok(Some(mut row)) => {
@@ -133,15 +180,73 @@ fn observe(daemon: &Daemon, reason: TriggerReason) -> HeartbeatReport {
                     Err(e) => push_error(&mut report.errors, &path, e),
                 }
             }
+            inputs.workers = crate::heartbeat_actions::workers(&trees, &agents, &mut report);
         }
-        Err(e) => report.errors.push(bounded(format!("read registry: {e}"))),
+        Err(e) => {
+            inputs.registry_failed = true;
+            report.errors.push(bounded(format!("read registry: {e}")));
+        }
     }
     cap_errors(&mut report.errors);
-    report.last_pass_ms = Some(millis(SystemTime::now()));
-    report.duration_ms = started.elapsed().as_millis() as u64;
     report.pass_count += 1;
     report.last_trigger = Some(reason);
-    report
+    (report, inputs)
+}
+
+pub(crate) fn current_state(daemon: &Daemon, agent: &Agent) -> CheckpointState {
+    classify(
+        agent,
+        false,
+        daemon.session(&SessionRef::Agent(agent.id.clone())),
+    )
+}
+
+enum ChildScreen {
+    Absent(SessionRef),
+    Live(Arc<PtySession>, u64),
+}
+
+pub(crate) struct SettledChildren {
+    revisions: crate::store::ChildRevisions,
+    screens: Vec<ChildScreen>,
+}
+
+impl SettledChildren {
+    /// Check that the same child rows and PTY output still support the continue.
+    pub(crate) fn unchanged(&self, daemon: &Daemon, lead: &AgentId) -> anyhow::Result<bool> {
+        Ok(daemon.store.child_revisions(lead)? == self.revisions
+            && self.screens.iter().all(|screen| match screen {
+                ChildScreen::Absent(session) => !daemon.is_alive(session),
+                ChildScreen::Live(pty, end_seq) => {
+                    daemon.current_pty(pty) && pty.end_seq() == *end_seq
+                }
+            }))
+    }
+}
+
+pub(crate) fn settled_children(
+    daemon: &Daemon,
+    id: &AgentId,
+) -> anyhow::Result<Option<SettledChildren>> {
+    let (_, _, agents, _) = daemon.store.load_tree()?;
+    let mut revisions = crate::store::ChildRevisions::new();
+    let mut screens = Vec::new();
+    for child in agents.iter().filter(|a| a.spawned_by.as_ref() == Some(id)) {
+        let session = SessionRef::Agent(child.id.clone());
+        let pty = daemon.session(&session);
+        screens.push(match &pty {
+            Some(pty) => ChildScreen::Live(pty.clone(), pty.end_seq()),
+            None => ChildScreen::Absent(session),
+        });
+        if classify(child, false, pty) == CheckpointState::Busy {
+            return Ok(None);
+        }
+        revisions.insert(
+            child.id.clone(),
+            (child.status_changed_at, child.status, child.archived),
+        );
+    }
+    Ok(Some(SettledChildren { revisions, screens }))
 }
 
 struct Candidate<'a> {

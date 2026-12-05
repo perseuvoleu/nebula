@@ -3731,6 +3731,17 @@ async fn create_agent_get_id(
     name: &str,
     req_id: u64,
 ) -> nebula_core::AgentId {
+    create_heartbeat_agent(c, worktree, name, req_id, AgentKind::Claude, None).await
+}
+
+async fn create_heartbeat_agent(
+    c: &mut UnixStream,
+    worktree: &nebula_core::WorktreeId,
+    name: &str,
+    req_id: u64,
+    kind: AgentKind,
+    spawned_by: Option<nebula_core::AgentId>,
+) -> nebula_core::AgentId {
     write_frame(
         c,
         &ClientRequest::CreateAgent {
@@ -3738,13 +3749,13 @@ async fn create_agent_get_id(
             req_id,
             worktree: worktree.clone(),
             name: name.into(),
-            kind: AgentKind::Claude,
+            kind,
             model: None,
             effort: None,
             auto_title: false,
             prompt: None,
             writer: WriterClaim::Off,
-            spawned_by: None,
+            spawned_by,
             code_mode_off: false,
             card: None,
             role: None,
@@ -8715,7 +8726,7 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
     seed(&linked, "closed", "Queue: done");
     seed(env.tmp.path(), "outside", "Queue: done");
     let fixture = env.tmp.path().join("working");
-    std::fs::write(&fixture, "say • Working (12s)\nwait\n").unwrap();
+    std::fs::write(&fixture, "say • Working (12s)\nsay ›\nwait\n").unwrap();
     let replay = format!(
         "{}/tests/replay/agent {}",
         env!("CARGO_MANIFEST_DIR"),
@@ -8764,6 +8775,7 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
         .contains("Host:"));
     assert_eq!(row("closed")["state"], "done");
     assert_eq!(report["last_trigger"], "interval");
+    assert_eq!(report["acting"], true, "{report}");
 
     write_frame(&mut conn, &ClientRequest::Shutdown)
         .await
@@ -8794,4 +8806,302 @@ async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pas
     ] {
         assert!(text.contains(field), "{field}: {text}");
     }
+}
+
+fn heartbeat_report(env: &TestEnv) -> serde_json::Value {
+    let out = nebula_cmd()
+        .args(["status", "--json"])
+        .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+        .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn open_queue(repo: &Path, effort: &str, session: &str) {
+    let dir = repo.join(".scratch").join(effort);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("orchestration.md"),
+        format!("Queue: open\nSession: {session}\n"),
+    )
+    .unwrap();
+}
+
+async fn heartbeat_passes(env: &TestEnv, n: u64) {
+    let start = heartbeat_report(env)["pass_count"].as_u64().unwrap();
+    poll_until(Duration::from_secs(10), async || {
+        (heartbeat_report(env)["pass_count"].as_u64()? >= start + n).then_some(())
+    })
+    .await
+    .expect("heartbeat passes stalled");
+}
+
+fn lines_with(log: &Path, needle: &str) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(needle))
+        .count()
+}
+
+#[tokio::test]
+async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "quiet", "idle-lead");
+    open_queue(&repo, "quiet-also", "idle-lead");
+    open_queue(&repo, "crashed", "dead-lead");
+    let fixture = env.tmp.path().join("lead");
+    std::fs::write(&fixture, "hook Stop\nsay ❯\nwait\n").unwrap();
+    let first_run = env.tmp.path().join("first-run-done");
+    let agent = env.tmp.path().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n[ -e {mark} ] || {{ printf '\\033]9;4;3;\\007'; sleep 1; touch {mark}; exit 1; }}\nexec {dir}/tests/replay/agent {fixture}\n",
+            mark = first_run.display(),
+            dir = env!("CARGO_MANIFEST_DIR"),
+            fixture = fixture.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let inputs = env.tmp.path().join("inputs");
+    let _daemon = env.spawn_daemon_with(
+        agent.to_str().unwrap(),
+        &[
+            ("NEBULA_HEARTBEAT_MS", "300"),
+            ("NEBULA_HEARTBEAT_IDLE_SECONDS", "1"),
+            ("NEBULA_HEARTBEAT_RESTART_WAIT", "10"),
+            ("NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS", "0"),
+            ("REPLAY_INPUT_LOG", inputs.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    create_agent_get_id(&mut conn, &wt.id, "dead-lead", 2).await;
+    poll_until(Duration::from_secs(5), async || {
+        first_run.exists().then_some(())
+    })
+    .await
+    .expect("dead lead never ran");
+    create_agent_get_id(&mut conn, &wt.id, "idle-lead", 3).await;
+    let prompt = |effort: &str| {
+        let path = repo
+            .join(".scratch")
+            .join(effort)
+            .join("orchestration.md")
+            .canonicalize()
+            .unwrap();
+        format!("[heartbeat] Your turn ended while the queue is still open. Read {} and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down.", path.display())
+    };
+    poll_until(Duration::from_secs(20), async || {
+        (lines_with(&inputs, &prompt("quiet")) > 0 && lines_with(&inputs, &prompt("crashed")) > 0)
+            .then_some(())
+    })
+    .await
+    .unwrap_or_else(|| {
+        panic!(
+            "both leads were not prompted: {:?}",
+            std::fs::read_to_string(&inputs)
+        )
+    });
+    heartbeat_passes(&env, 5).await;
+    let log = std::fs::read_to_string(&inputs).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert_eq!(
+        log.lines().filter(|l| *l == prompt("quiet")).count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        log.lines().filter(|l| *l == prompt("crashed")).count(),
+        1,
+        "{log}"
+    );
+    let report = heartbeat_report(&env);
+    let action = |effort: &str| {
+        let row = report["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["effort"] == effort)
+            .unwrap()
+            .clone();
+        (
+            row["last_action"]["kind"].clone(),
+            row["last_action"]["outcome"].clone(),
+        )
+    };
+    assert_eq!(
+        action("quiet"),
+        ("continue".into(), "sent".into()),
+        "{report}"
+    );
+    assert_eq!(
+        action("crashed"),
+        ("restart".into(), "sent".into()),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_reports_a_swallowed_enter_without_submitting_again() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "recovery", "codex-lead");
+    let script = env.tmp.path().join("composer.py");
+    std::fs::write(
+        &script,
+        r#"import os, pathlib, select, sys, time, tty
+log = pathlib.Path(os.environ["REPLAY_INPUT_LOG"])
+if not log.exists():
+    os.write(1, b"\x1b]9;4;3;\x07")
+    time.sleep(1)
+    log.touch()
+    sys.exit(0)
+tty.setraw(0)
+os.write(1, b"Loading workspace...")
+if select.select([0], [], [], 1.5)[0]:
+    log.write_text("input arrived during startup")
+os.write(1, "\r\n› ".encode())
+line = bytearray()
+while True:
+    byte = os.read(0, 1)
+    if byte == b"\r":
+        with log.open("a") as out:
+            out.write(line.decode() + "\n")
+        os.write(1, b" [draft]\r\n? for shortcuts")
+    else:
+        line.extend(byte)
+        os.write(1, byte)
+"#,
+    )
+    .unwrap();
+    let log = env.tmp.path().join("submitted");
+    let replay = format!("python3 {}", script.display());
+    let _daemon = env.spawn_daemon_with(
+        &replay,
+        &[
+            ("NEBULA_HEARTBEAT_MS", "200"),
+            ("NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS", "0"),
+            ("REPLAY_INPUT_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    create_heartbeat_agent(&mut conn, &wt.id, "codex-lead", 2, AgentKind::Codex, None).await;
+    let report = poll_until(Duration::from_secs(22), async || {
+        let report = heartbeat_report(&env);
+        (report["checkpoints"][0]["last_action"]["kind"] == "restart").then_some(report)
+    })
+    .await
+    .expect("restart did not complete");
+    assert_eq!(
+        report["checkpoints"][0]["last_action"]["outcome"],
+        serde_json::json!({"partial": {"reason": "unconfirmed"}}),
+        "{report}"
+    );
+    let action_at = report["checkpoints"][0]["last_action"]["at_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(report["duration_ms"].as_u64().unwrap() >= 5_000, "{report}");
+    assert!(
+        report["last_pass_ms"].as_u64().unwrap() >= action_at + 5_000,
+        "{report}"
+    );
+    let submitted = std::fs::read_to_string(log).unwrap();
+    assert!(
+        submitted.starts_with("[heartbeat]") && submitted.ends_with('\n'),
+        "{submitted:?}"
+    );
+    assert_eq!(submitted.matches("[heartbeat]").count(), 1);
+}
+
+#[tokio::test]
+async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "flaky", "lead");
+    let fixture = env.tmp.path().join("lead");
+    std::fs::write(
+        &fixture,
+        "say API Error: Connection error.\nwait\nsay • Working (1s)\nwait\n",
+    )
+    .unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let inputs = env.tmp.path().join("inputs");
+    let replay = format!(
+        "{}/tests/replay/agent {}",
+        env!("CARGO_MANIFEST_DIR"),
+        fixture.display()
+    );
+    let _daemon = env.spawn_daemon_with(
+        &replay,
+        &[
+            ("NEBULA_HEARTBEAT_MS", "300"),
+            ("NEBULA_HEARTBEAT_API_BACKOFF_SECONDS", "0,0,0,0"),
+            ("NEBULA_HEARTBEAT_PROBE_ADDR", &addr.to_string()),
+            ("REPLAY_INPUT_LOG", inputs.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    let lead = create_agent_get_id(&mut conn, &wt.id, "lead", 2).await;
+    let refused = poll_until(Duration::from_secs(10), async || {
+        let report = heartbeat_report(&env);
+        let row = report["checkpoints"][0].clone();
+        (row["state"] == "api_error"
+            && row["last_action"]["kind"] == "api_nudge"
+            && row["last_action"]["outcome"]["failed"]["reason"].is_string())
+        .then_some(row)
+    })
+    .await;
+    assert!(
+        refused.is_some(),
+        "probe gate never refused: {}",
+        heartbeat_report(&env)
+    );
+    assert_eq!(lines_with(&inputs, "[heartbeat]"), 0);
+    let _provider = std::net::TcpListener::bind(addr).unwrap();
+    let nudge = "[heartbeat] The last turn ended on a connection/API error. Continue from where you stopped.";
+    poll_until(Duration::from_secs(10), async || {
+        (lines_with(&inputs, nudge) > 0).then_some(())
+    })
+    .await
+    .expect("no nudge after the provider came up");
+    heartbeat_passes(&env, 5).await;
+    assert_eq!(lines_with(&inputs, "[heartbeat]"), 1);
+    let report = heartbeat_report(&env);
+    assert_eq!(report["checkpoints"][0]["state"], "busy", "{report}");
+    std::fs::write(&fixture, "say API Error: unavailable\nwait\n").unwrap();
+    let worker = create_heartbeat_agent(
+        &mut conn,
+        &wt.id,
+        "worker",
+        3,
+        AgentKind::Claude,
+        Some(lead),
+    )
+    .await;
+    heartbeat_passes(&env, 8).await;
+    assert_eq!(lines_with(&inputs, nudge), 5);
+    let report = heartbeat_report(&env);
+    let action = &report["worker_actions"][0];
+    assert_eq!(action["session_id"], worker.as_str(), "{report}");
+    assert_eq!(action["last_action"]["kind"], "api_nudge");
+    assert_eq!(action["last_action"]["outcome"], "sent");
+    assert_eq!(action["last_action"]["attempts"], 4);
 }

@@ -470,6 +470,8 @@ pub struct Store {
 
 pub type TreeRows = (Vec<Project>, Vec<Worktree>, Vec<Agent>, Vec<TerminalTab>);
 
+pub(crate) type ChildRevisions = std::collections::BTreeMap<AgentId, (i64, AgentStatus, bool)>;
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1231,6 +1233,20 @@ impl Store {
         Ok(rows
             .next()?
             .map(|row| PathBuf::from(row.get::<_, String>(0).unwrap())))
+    }
+
+    /// Revisions and eligibility of the lead's current children.
+    pub(crate) fn child_revisions(&self, parent: &AgentId) -> Result<ChildRevisions> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, status_changed_at, status, archived FROM agents WHERE spawned_by = ?1",
+        )?;
+        let rows = stmt.query_map([parent.as_str()], |row| {
+            let status =
+                AgentStatus::parse(&row.get::<_, String>(2)?).unwrap_or(AgentStatus::Fresh);
+            Ok((AgentId(row.get(0)?), (row.get(1)?, status, row.get(3)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_agent(&self, id: &AgentId) -> Result<Option<Agent>> {
