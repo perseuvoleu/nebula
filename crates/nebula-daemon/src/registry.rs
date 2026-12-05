@@ -1044,21 +1044,18 @@ impl Daemon {
             crate::server::write_acknowledged(pty, &pty.sref, data).map_err(failed)?;
             Ok(Some(row))
         };
-        let before = loop {
-            if let Some(row) = write(false)? {
-                break row;
-            }
+        while write(false)?.is_none() {
             if feedback == FeedbackPolicy::Skip {
                 return Err(Undelivered::Superseded);
             }
             self.ready_session(id, pty)
                 .await
                 .map_err(Undelivered::Text)?;
-        };
+        }
         let mut screens = pty.screen_updates();
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
-        write(true)?
+        let before = write(true)?
             .context("feedback interrupted the submission")
             .map_err(Undelivered::Enter)?;
         let confirmed = async {
@@ -6820,6 +6817,20 @@ mod tests {
         .expect("screen never showed the expected text");
     }
 
+    async fn received_until(path: &Path, matches: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                if matches(&bytes) {
+                    return bytes;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("PTY did not receive expected input")
+    }
+
     fn finished_revisions(daemon: &Daemon, id: &AgentId) -> crate::heartbeat_actions::Inputs {
         let changed = daemon
             .store
@@ -6875,34 +6886,32 @@ mod tests {
     async fn heartbeat_stops_before_enter_when_an_attached_client_edits_mid_submission() {
         use crate::heartbeat_actions::{act, Ledger, Policy};
         use nebula_core::heartbeat::ActionOutcome;
-        let (tmp, daemon, id, pty) = heartbeat_session(
-            r#"stty -icanon -echo; printf '› '; python3 -c 'import os; s=b""
-while not s.endswith(b"down."): s+=os.read(0,1)
-os.write(1,s)'; exec cat > received"#,
-        );
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -icanon -echo; printf '› '; exec cat > received");
+        let log = tmp.path().join("received");
         screen_until(&pty, |s| s.contains('›')).await;
         let inputs = finished_revisions(&daemon, &id);
         let mut report = idle_report(&id);
         let (mut ledger, policy) = (Ledger::default(), Policy::from_env());
         daemon.note_attached(&pty.sref);
         let edit = async {
-            screen_until(&pty, |s| s.contains("[heartbeat]")).await;
+            received_until(&log, |s| s.starts_with(b"[heartbeat]")).await;
             daemon.client_input(&pty.sref, b" edit").unwrap();
         };
         tokio::join!(
             act(&daemon, &mut ledger, &policy, &mut report, &inputs),
             edit
         );
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let bytes = received_until(&log, |s| s.windows(5).any(|w| w == b" edit")).await;
         daemon.kill_session(&pty.sref);
         let outcome = report.checkpoints[0].last_action.clone().map(|a| a.outcome);
         assert!(
             matches!(outcome, Some(ActionOutcome::Skipped { .. })),
             "{outcome:?}"
         );
-        assert_eq!(
-            std::fs::read(tmp.path().join("received")).unwrap(),
-            b" edit"
+        assert!(
+            bytes.ends_with(b" edit") && !bytes.contains(&b'\n'),
+            "{bytes:?}"
         );
     }
 
@@ -6922,11 +6931,23 @@ os.write(1,s)'; exec cat > received"#,
     #[tokio::test]
     async fn heartbeat_never_sends_a_second_enter_for_a_line_it_never_saw() {
         let (tmp, daemon, id, pty) =
-            heartbeat_session("stty -echo; printf ready; exec cat > received");
+            heartbeat_session("stty -icanon -echo; printf ready; exec cat > received");
         screen_until(&pty, |s| s.contains("ready")).await;
-        let result = daemon
-            .submit_line(&id, &pty, "wake", FeedbackPolicy::Wait)
-            .await;
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Finished)
+            .unwrap();
+        let log = tmp.path().join("received");
+        let (result, ()) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                received_until(&log, |s| s == b"wake").await;
+                daemon
+                    .store
+                    .set_agent_status(&id, AgentStatus::Running)
+                    .unwrap();
+            }
+        );
         daemon.kill_session(&pty.sref);
         assert!(
             matches!(result, Err(Undelivered::Unconfirmed)),

@@ -9005,10 +9005,9 @@ while True:
     })
     .await
     .expect("restart did not complete");
-    assert!(
-        report["checkpoints"][0]["last_action"]["outcome"]["partial"]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("unconfirmed")),
+    assert_eq!(
+        report["checkpoints"][0]["last_action"]["outcome"],
+        serde_json::json!({"partial": {"reason": "unconfirmed"}}),
         "{report}"
     );
     let action_at = report["checkpoints"][0]["last_action"]["at_ms"]

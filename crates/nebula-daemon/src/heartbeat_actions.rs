@@ -668,24 +668,20 @@ async fn restart_then_continue(
         }
     };
     *at_ms = millis();
-    Some(
-        match send_to(
-            daemon,
-            id,
-            &pty,
-            &continue_prompt(path),
-            Predicate::Idle(revision),
-        )
-        .await?
-        {
-            outcome @ (ActionOutcome::Sent | ActionOutcome::Skipped { .. }) => outcome,
-            ActionOutcome::Partial { reason } | ActionOutcome::Failed { reason } => {
-                ActionOutcome::Partial {
-                    reason: format!("restarted; {reason}"),
-                }
-            }
-        },
+    let outcome = send_to(
+        daemon,
+        id,
+        &pty,
+        &continue_prompt(path),
+        Predicate::Idle(revision),
     )
+    .await?;
+    Some(match outcome {
+        ActionOutcome::Failed { reason } => ActionOutcome::Partial {
+            reason: format!("restarted; {reason}"),
+        },
+        other => other,
+    })
 }
 
 async fn ready_revision(
