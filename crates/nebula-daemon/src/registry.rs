@@ -142,6 +142,15 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
     line
 }
 
+/// How far a guarded line got before it stopped.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Undelivered {
+    #[error("text not written: {0:#}")]
+    Text(anyhow::Error),
+    #[error("text written but Enter withheld: {0:#}")]
+    Enter(anyhow::Error),
+}
+
 /// A pre-spawned agent CLI waiting to be adopted by the next CreateAgent for
 /// the same (worktree, kind). The PTY lives in the normal sessions map under
 /// a pre-generated agent id, so its NEBULA_AGENT_ID env is already the id
@@ -829,13 +838,28 @@ impl Daemon {
             return Ok(());
         }
         let line = wake_line(&visible);
-        self.write_to_ready_parent(parent, &pty, line.as_bytes())
+        Ok(self
+            .submit_line(parent, &pty, line.as_bytes(), true)
+            .await?)
+    }
+
+    /// Text, then Enter as its own frame 150 ms later, each written to the same
+    /// PTY under the delivery guard. `wait` holds a write until a feedback
+    /// prompt clears; without it such a session refuses the write.
+    pub(crate) async fn submit_line(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        line: &[u8],
+        wait: bool,
+    ) -> std::result::Result<(), Undelivered> {
+        self.write_to_ready_parent(id, pty, line, wait)
             .await
-            .context("wake text not written")?;
+            .map_err(Undelivered::Text)?;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        self.write_to_ready_parent(parent, &pty, b"\r")
+        self.write_to_ready_parent(id, pty, b"\r", wait)
             .await
-            .context("wake text written but Enter withheld")
+            .map_err(Undelivered::Enter)
     }
 
     async fn write_to_ready_parent(
@@ -843,14 +867,18 @@ impl Daemon {
         parent: &AgentId,
         pty: &Arc<PtySession>,
         data: &[u8],
+        wait: bool,
     ) -> Result<()> {
         loop {
-            anyhow::ensure!(
-                Arc::ptr_eq(pty, &self.ready_parent(parent).await?),
-                "parent PTY changed"
-            );
+            if wait {
+                anyhow::ensure!(
+                    Arc::ptr_eq(pty, &self.ready_parent(parent).await?),
+                    "parent PTY changed"
+                );
+            }
             let _delivery = self.status_delivery.lock().unwrap();
             let Some(current) = self.eligible_parent(parent)? else {
+                anyhow::ensure!(wait, "session needs feedback");
                 continue;
             };
             anyhow::ensure!(Arc::ptr_eq(pty, &current), "parent PTY changed");
@@ -3578,10 +3606,23 @@ impl Daemon {
     }
 
     pub fn restart_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
+        self.respawn_agent(id, false).map(|_| ())
+    }
+
+    /// The heartbeat's restart of a session it saw dead: refused when a PTY
+    /// came back before the checkout guard was taken.
+    pub(crate) fn revive_agent(self: &Arc<Self>, id: &AgentId) -> Result<Arc<PtySession>> {
+        self.respawn_agent(id, true)
+    }
+
+    fn respawn_agent(self: &Arc<Self>, id: &AgentId, only_dead: bool) -> Result<Arc<PtySession>> {
         let agent = self.store.get_agent(id)?.context("agent not found")?;
         let _execution = self
             .checkout_locks
             .try_session(&agent.worktree_id, "retry session action")?;
+        if only_dead && self.is_alive(&SessionRef::Agent(id.clone())) {
+            bail!("session is running again");
+        }
         if agent.archived {
             bail!("agent is archived — unarchive it first");
         }
@@ -3591,11 +3632,11 @@ impl Daemon {
             .context("worktree not found")?;
         self.validate_execution_branch(&worktree, agent.branch.as_deref())?;
         self.kill_session(&SessionRef::Agent(id.clone()));
-        self.spawn_agent_session(&agent, &worktree, 80, 24)?;
+        let session = self.spawn_agent_session(&agent, &worktree, 80, 24)?;
         self.broadcast(ServerEvent::EntityUpserted {
             entity: Entity::Agent(self.agent_entity(id)?),
         });
-        Ok(())
+        Ok(session)
     }
 
     // ---- terminals ----

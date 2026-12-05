@@ -49,12 +49,32 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300_000)
         .max(50);
+    let policy = crate::heartbeat_actions::Policy::from_env();
     tokio::spawn(async move {
         let mut reason = TriggerReason::Boot;
+        let mut ledger = crate::heartbeat_actions::Ledger::default();
         loop {
             let d = daemon.clone();
-            match tokio::task::spawn_blocking(move || observe(&d, reason)).await {
-                Ok(report) => *daemon.heartbeat.latest.write().unwrap() = report,
+            let pass = tokio::task::spawn_blocking(move || {
+                let report = observe(&d, reason);
+                let workers = crate::heartbeat_actions::workers(&d, &report);
+                (report, workers)
+            });
+            match pass.await {
+                Ok((mut report, workers)) => {
+                    let act = crate::heartbeat_actions::act(
+                        &daemon,
+                        &mut ledger,
+                        &policy,
+                        &mut report,
+                        &workers,
+                    );
+                    tokio::select! {
+                        _ = daemon.shutdown.cancelled() => break,
+                        _ = act => {}
+                    }
+                    *daemon.heartbeat.latest.write().unwrap() = report;
+                }
                 Err(e) => tracing::error!("heartbeat pass failed: {e}"),
             }
             reason = tokio::select! {

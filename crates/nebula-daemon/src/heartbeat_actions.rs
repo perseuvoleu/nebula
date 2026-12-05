@@ -1,0 +1,607 @@
+use crate::registry::Daemon;
+use nebula_core::heartbeat::{
+    ActionKind, ActionOutcome, Checkpoint, CheckpointState, HeartbeatAction, HeartbeatReport, Queue,
+};
+use nebula_core::{AgentId, AgentStatus, SessionRef};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const API_NUDGE: &str =
+    "[heartbeat] The last turn ended on a connection/API error. Continue from where you stopped.";
+
+/// Tunables, read once per daemon from the shell heartbeat's variables.
+pub(crate) struct Policy {
+    pub idle_ms: u64,
+    /// Gap before each API-error nudge, from the episode start or the previous nudge.
+    pub api_backoff_ms: Vec<u64>,
+    pub restart_wait: Duration,
+}
+
+impl Policy {
+    pub fn from_env() -> Self {
+        let secs = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let api_backoff_ms = std::env::var("NEBULA_HEARTBEAT_API_BACKOFF_SECONDS")
+            .ok()
+            .and_then(|v| {
+                v.split(',')
+                    .map(|s| s.trim().parse::<u64>().ok().map(|s| s * 1000))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_else(|| vec![120_000, 300_000, 900_000, 1_800_000]);
+        Self {
+            idle_ms: secs("NEBULA_HEARTBEAT_IDLE_SECONDS", 1200) * 1000,
+            api_backoff_ms,
+            restart_wait: Duration::from_secs(secs("NEBULA_HEARTBEAT_RESTART_WAIT", 20)),
+        }
+    }
+}
+
+/// A worker named by a contract under the checkpoint's prompts directory.
+#[derive(Clone, Debug)]
+pub(crate) struct Worker {
+    pub contract: PathBuf,
+    pub name: String,
+    pub minutes: u64,
+    pub ticket: String,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    Continue,
+    Restart,
+    ApiNudge {
+        attempt: usize,
+    },
+    BudgetNote {
+        worker: String,
+        minutes: u64,
+        ticket: String,
+        contract: PathBuf,
+    },
+}
+
+struct ApiEpisode {
+    since_ms: u64,
+    sent: usize,
+}
+
+/// What earlier passes did, kept in daemon memory by the pass loop.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    api: HashMap<AgentId, ApiEpisode>,
+    budget_seen: HashMap<(PathBuf, String), u64>,
+    budget_noted: HashSet<(PathBuf, String)>,
+}
+
+impl Ledger {
+    fn api_sent(&mut self, id: &AgentId, now: u64) {
+        if let Some(episode) = self.api.get_mut(id) {
+            episode.sent += 1;
+            episode.since_ms = now;
+        }
+    }
+}
+
+/// The one action this pass takes for an observed open queue. Also records
+/// what the pass saw: API-error episodes, worker clocks, and waiting leads.
+pub(crate) fn decide(
+    row: &mut Checkpoint,
+    workers: &[Worker],
+    ledger: &mut Ledger,
+    policy: &Policy,
+    now: u64,
+) -> Option<Plan> {
+    use CheckpointState as S;
+    let id = row.session_id.clone()?;
+    if row.queue != Some(Queue::Open) {
+        return None;
+    }
+    if row.state != S::ApiError {
+        ledger.api.remove(&id);
+    }
+    if matches!(row.state, S::Stale | S::Abandoned | S::Malformed { .. }) {
+        return None;
+    }
+    let mut due = None;
+    for w in workers {
+        let key = (w.contract.clone(), w.name.clone());
+        if !w.running || ledger.budget_noted.contains(&key) {
+            continue;
+        }
+        let seen = *ledger.budget_seen.entry(key).or_insert(now);
+        if due.is_none() && now.saturating_sub(seen) > w.minutes * 60_000 {
+            due = Some(Plan::BudgetNote {
+                worker: w.name.clone(),
+                minutes: w.minutes,
+                ticket: w.ticket.clone(),
+                contract: w.contract.clone(),
+            });
+        }
+    }
+    match &row.state {
+        S::Dead => return Some(Plan::Restart),
+        S::Idle if row.children_running > 0 => row.state = S::WaitingOnChildren,
+        S::Idle => {
+            if row
+                .idle_since_ms
+                .is_some_and(|since| now.saturating_sub(since) >= policy.idle_ms)
+            {
+                return Some(Plan::Continue);
+            }
+        }
+        S::ApiError => {
+            let episode = ledger.api.entry(id).or_insert(ApiEpisode {
+                since_ms: now,
+                sent: 0,
+            });
+            if let Some(gap) = policy.api_backoff_ms.get(episode.sent) {
+                if now.saturating_sub(episode.since_ms) >= *gap {
+                    return Some(Plan::ApiNudge {
+                        attempt: episode.sent + 1,
+                    });
+                }
+            }
+        }
+        S::NeedsFeedback => return None,
+        _ => {}
+    }
+    due
+}
+
+fn millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Workers of every actionable open queue, keyed by its lead. Runs on a blocking worker.
+pub(crate) fn workers(daemon: &Daemon, report: &HeartbeatReport) -> HashMap<AgentId, Vec<Worker>> {
+    let mut out = HashMap::new();
+    let Ok((_, trees, agents, _)) = daemon.store.load_tree() else {
+        return out;
+    };
+    for row in &report.checkpoints {
+        let Some(lead) = row.session_id.clone() else {
+            continue;
+        };
+        if row.queue != Some(Queue::Open) {
+            continue;
+        }
+        let Some(dir) = Path::new(&row.path).parent().map(|p| p.join("prompts")) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut contracts: Vec<_> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("-contract.md"))
+            })
+            .collect();
+        contracts.sort();
+        let list: Vec<Worker> = contracts
+            .into_iter()
+            .filter_map(|contract| {
+                let (name, minutes) = parse_contract(&std::fs::read_to_string(&contract).ok()?)?;
+                let running = agents.iter().any(|a| {
+                    (a.name == name || a.id.as_str() == name)
+                        && !a.archived
+                        && a.status == AgentStatus::Running
+                        && trees
+                            .iter()
+                            .any(|t| t.id == a.worktree_id && t.project_id == row.project_id)
+                });
+                let ticket = contract
+                    .file_name()?
+                    .to_str()?
+                    .trim_end_matches("-contract.md")
+                    .to_string();
+                Some(Worker {
+                    contract,
+                    name,
+                    minutes,
+                    ticket,
+                    running,
+                })
+            })
+            .collect();
+        out.insert(lead, list);
+    }
+    out
+}
+
+/// The worker's `Session:` and the minutes of `Budget:`: `worker N`, else its first number.
+fn parse_contract(text: &str) -> Option<(String, u64)> {
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.trim_end_matches('\r').strip_prefix(key))
+            .map(str::trim)
+    };
+    let name = field("Session:").filter(|s| !s.is_empty())?;
+    let budget = field("Budget:")?;
+    let number = |s: &str| {
+        let digits: String = s
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    };
+    let minutes = budget
+        .split_once("worker ")
+        .and_then(|(_, rest)| {
+            rest.starts_with(|c: char| c.is_ascii_digit())
+                .then(|| number(rest))
+        })
+        .flatten()
+        .or_else(|| number(budget))?;
+    Some((name.to_string(), minutes))
+}
+
+fn continue_prompt(effort: &str) -> String {
+    format!(
+        "[heartbeat] Your turn ended while the queue is still open. Read .scratch/{effort}/orchestration.md and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down."
+    )
+}
+
+/// Carry out each open queue's plan, one per session, and record it on the row.
+pub(crate) async fn act(
+    daemon: &Arc<Daemon>,
+    ledger: &mut Ledger,
+    policy: &Policy,
+    report: &mut HeartbeatReport,
+    workers: &HashMap<AgentId, Vec<Worker>>,
+) {
+    let mut acted = HashSet::new();
+    let mut api_errors = HashSet::new();
+    for row in &mut report.checkpoints {
+        let Some(id) = row.session_id.clone() else {
+            continue;
+        };
+        let lead_workers = workers.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let plan = decide(row, lead_workers, ledger, policy, millis());
+        if row.state == CheckpointState::ApiError {
+            api_errors.insert(id.clone());
+        }
+        let Some(plan) = plan else { continue };
+        if !acted.insert(id.clone()) {
+            continue;
+        }
+        let at_ms = millis();
+        let (kind, result) = match &plan {
+            Plan::Continue => {
+                row.idle_since_ms = Some(at_ms);
+                (
+                    ActionKind::Continue,
+                    send(daemon, &id, &continue_prompt(&row.effort)).await,
+                )
+            }
+            Plan::Restart => (
+                ActionKind::Restart,
+                restart_then_continue(daemon, &id, &row.effort, policy.restart_wait).await,
+            ),
+            Plan::ApiNudge { .. } => {
+                let result = api_nudge(daemon, &id).await;
+                if !matches!(result, Outcome::Failed(_)) {
+                    ledger.api_sent(&id, at_ms);
+                }
+                (ActionKind::ApiNudge, result)
+            }
+            Plan::BudgetNote {
+                worker,
+                minutes,
+                ticket,
+                contract,
+            } => {
+                let text = format!(
+                    "[heartbeat] {worker} passed its {minutes}-minute budget on ticket {ticket}; ask it for its checkpoint message or redirect it."
+                );
+                let result = send(daemon, &id, &text).await;
+                if !matches!(result, Outcome::Failed(_)) {
+                    ledger
+                        .budget_noted
+                        .insert((contract.clone(), worker.clone()));
+                }
+                (ActionKind::BudgetNote, result)
+            }
+        };
+        tracing::info!(session = %id, ?kind, outcome = %result, "heartbeat action");
+        let attempts = match (&plan, &row.last_action) {
+            (Plan::ApiNudge { attempt }, _) => *attempt as u32,
+            (_, Some(prior)) if prior.kind == kind => prior.attempts + 1,
+            _ => 1,
+        };
+        row.last_action = Some(HeartbeatAction {
+            at_ms,
+            kind,
+            outcome: result.into(),
+            attempts,
+        });
+    }
+    ledger.api.retain(|id, _| api_errors.contains(id));
+}
+
+enum Outcome {
+    Sent,
+    Partial(String),
+    Failed(String),
+}
+
+impl From<Outcome> for ActionOutcome {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Sent => Self::Sent,
+            Outcome::Partial(_) => Self::Partial,
+            Outcome::Failed(reason) => Self::Failed { reason },
+        }
+    }
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sent => f.write_str("sent"),
+            Self::Partial(why) => write!(f, "partial: {why}"),
+            Self::Failed(why) => write!(f, "failed: {why}"),
+        }
+    }
+}
+
+async fn send(daemon: &Daemon, id: &AgentId, line: &str) -> Outcome {
+    let Some(pty) = daemon.session(&SessionRef::Agent(id.clone())) else {
+        return Outcome::Failed("session not running".into());
+    };
+    match daemon.submit_line(id, &pty, line.as_bytes(), false).await {
+        Ok(()) => Outcome::Sent,
+        Err(e @ crate::registry::Undelivered::Enter(_)) => Outcome::Partial(e.to_string()),
+        Err(e) => Outcome::Failed(e.to_string()),
+    }
+}
+
+async fn api_nudge(daemon: &Daemon, id: &AgentId) -> Outcome {
+    let kind = match daemon.store.get_agent(id) {
+        Ok(Some(agent)) => agent.kind,
+        Ok(None) => return Outcome::Failed("session not found".into()),
+        Err(e) => return Outcome::Failed(format!("{e:#}")),
+    };
+    let addr = crate::net_probe::provider_addr(kind);
+    if let Err(e) = crate::net_probe::probe(&addr, crate::net_probe::TIMEOUT).await {
+        return Outcome::Failed(format!("probe {addr}: {e}"));
+    }
+    send(daemon, id, API_NUDGE).await
+}
+
+async fn restart_then_continue(
+    daemon: &Arc<Daemon>,
+    id: &AgentId,
+    effort: &str,
+    bound: Duration,
+) -> Outcome {
+    let pty = match daemon.revive_agent(id) {
+        Ok(pty) => pty,
+        Err(e) => return Outcome::Failed(format!("restart: {e:#}")),
+    };
+    if !settled(&pty, bound).await {
+        return Outcome::Partial("restarted; session exited before the prompt".into());
+    }
+    match send(daemon, id, &continue_prompt(effort)).await {
+        Outcome::Sent => Outcome::Sent,
+        Outcome::Partial(why) | Outcome::Failed(why) => {
+            Outcome::Partial(format!("restarted; {why}"))
+        }
+    }
+}
+
+/// Waits until the new session has drawn output and gone quiet, at most `bound`.
+/// False when the process was stopped meanwhile.
+async fn settled(pty: &crate::pty::PtySession, bound: Duration) -> bool {
+    const QUIET: Duration = Duration::from_millis(1000);
+    let end = tokio::time::Instant::now() + bound;
+    let written = || {
+        let (base, bytes) = pty.snapshot(None);
+        base + bytes.len() as u64
+    };
+    let mut last = (written(), tokio::time::Instant::now());
+    while tokio::time::Instant::now() < end {
+        if pty.was_killed() {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = written();
+        if now != last.0 {
+            last = (now, tokio::time::Instant::now());
+        } else if now > 0 && last.1.elapsed() >= QUIET {
+            break;
+        }
+    }
+    !pty.was_killed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nebula_core::ProjectId;
+
+    const MIN: u64 = 60_000;
+
+    fn policy() -> Policy {
+        Policy {
+            idle_ms: 20 * MIN,
+            api_backoff_ms: vec![2 * MIN, 5 * MIN, 15 * MIN, 30 * MIN],
+            restart_wait: Duration::from_secs(1),
+        }
+    }
+
+    fn row(state: CheckpointState) -> Checkpoint {
+        Checkpoint {
+            path: "/repo/.scratch/e/orchestration.md".into(),
+            modified_ms: 0,
+            effort: "e".into(),
+            project: "repo".into(),
+            project_id: ProjectId("p".into()),
+            queue: Some(Queue::Open),
+            session: Some("lead".into()),
+            session_id: Some(AgentId("lead".into())),
+            state,
+            ..Checkpoint::default()
+        }
+    }
+
+    fn worker(running: bool) -> Worker {
+        Worker {
+            contract: "/repo/.scratch/e/prompts/07-contract.md".into(),
+            name: "w7".into(),
+            minutes: 30,
+            ticket: "07".into(),
+            running,
+        }
+    }
+
+    #[test]
+    fn idle_lead_is_continued_after_the_idle_window_unless_children_run() {
+        use CheckpointState as S;
+        let p = policy();
+        let mut ledger = Ledger::default();
+        let mut idle = row(S::Idle);
+        idle.idle_since_ms = Some(0);
+        assert_eq!(
+            decide(&mut idle.clone(), &[], &mut ledger, &p, 19 * MIN),
+            None
+        );
+        assert_eq!(
+            decide(&mut idle.clone(), &[], &mut ledger, &p, 20 * MIN),
+            Some(Plan::Continue)
+        );
+        idle.children_running = 1;
+        assert_eq!(decide(&mut idle, &[], &mut ledger, &p, 60 * MIN), None);
+        assert_eq!(idle.state, S::WaitingOnChildren);
+        assert_eq!(
+            decide(&mut row(S::Dead), &[], &mut ledger, &p, 0),
+            Some(Plan::Restart)
+        );
+        assert_eq!(
+            decide(&mut row(S::Busy), &[], &mut ledger, &p, 60 * MIN),
+            None
+        );
+    }
+
+    #[test]
+    fn unactionable_checkpoints_get_no_action_even_with_a_worker_over_budget() {
+        use CheckpointState as S;
+        let p = policy();
+        let malformed = || S::Malformed {
+            reason: "line 2 is Host:".into(),
+        };
+        for state in [S::NeedsFeedback, S::Stale, S::Abandoned, malformed()] {
+            let mut ledger = Ledger::default();
+            let mut r = row(state.clone());
+            r.idle_since_ms = Some(0);
+            decide(&mut r.clone(), &[worker(true)], &mut ledger, &p, 0);
+            assert_eq!(
+                decide(&mut r, &[worker(true)], &mut ledger, &p, 600 * MIN),
+                None,
+                "{state}"
+            );
+        }
+        let mut unresolved = row(malformed());
+        unresolved.session_id = None;
+        assert_eq!(
+            decide(&mut unresolved, &[], &mut Ledger::default(), &p, 0),
+            None
+        );
+        let mut done = row(S::Done);
+        done.queue = Some(Queue::Done);
+        assert_eq!(decide(&mut done, &[], &mut Ledger::default(), &p, 0), None);
+    }
+
+    #[test]
+    fn api_error_nudges_follow_the_backoff_and_stop_after_four() {
+        use CheckpointState as S;
+        let p = policy();
+        let mut ledger = Ledger::default();
+        let id = AgentId("lead".into());
+        let at = |ledger: &mut Ledger, now| decide(&mut row(S::ApiError), &[], ledger, &p, now);
+        assert_eq!(at(&mut ledger, 0), None);
+        assert_eq!(at(&mut ledger, MIN), None);
+        assert_eq!(
+            at(&mut ledger, 2 * MIN),
+            Some(Plan::ApiNudge { attempt: 1 })
+        );
+        ledger.api_sent(&id, 2 * MIN);
+        assert_eq!(at(&mut ledger, 6 * MIN), None);
+        assert_eq!(
+            at(&mut ledger, 7 * MIN),
+            Some(Plan::ApiNudge { attempt: 2 })
+        );
+        ledger.api_sent(&id, 7 * MIN);
+        assert_eq!(
+            at(&mut ledger, 22 * MIN),
+            Some(Plan::ApiNudge { attempt: 3 })
+        );
+        ledger.api_sent(&id, 22 * MIN);
+        assert_eq!(
+            at(&mut ledger, 52 * MIN),
+            Some(Plan::ApiNudge { attempt: 4 })
+        );
+        ledger.api_sent(&id, 52 * MIN);
+        assert_eq!(at(&mut ledger, 600 * MIN), None);
+        decide(&mut row(S::Busy), &[], &mut ledger, &p, 601 * MIN);
+        assert_eq!(at(&mut ledger, 602 * MIN), None);
+        assert_eq!(
+            at(&mut ledger, 604 * MIN),
+            Some(Plan::ApiNudge { attempt: 1 })
+        );
+    }
+
+    #[test]
+    fn a_running_worker_past_its_budget_gets_one_note_to_its_lead() {
+        use CheckpointState as S;
+        let p = policy();
+        let mut ledger = Ledger::default();
+        let at =
+            |ledger: &mut Ledger, w: Worker, now| decide(&mut row(S::Busy), &[w], ledger, &p, now);
+        assert_eq!(at(&mut ledger, worker(false), 0), None);
+        assert_eq!(at(&mut ledger, worker(true), 10 * MIN), None);
+        assert_eq!(at(&mut ledger, worker(true), 40 * MIN), None);
+        let note = at(&mut ledger, worker(true), 41 * MIN);
+        assert_eq!(
+            note,
+            Some(Plan::BudgetNote {
+                worker: "w7".into(),
+                minutes: 30,
+                ticket: "07".into(),
+                contract: worker(true).contract,
+            })
+        );
+        ledger
+            .budget_noted
+            .insert((worker(true).contract, "w7".into()));
+        assert_eq!(at(&mut ledger, worker(true), 90 * MIN), None);
+    }
+
+    #[test]
+    fn contract_budget_prefers_worker_minutes() {
+        let contract = "Session: t3 10 heartbeat\r\nBudget: worker 45, reviewer 15\n";
+        assert_eq!(
+            parse_contract(contract),
+            Some(("t3 10 heartbeat".into(), 45))
+        );
+        assert_eq!(
+            parse_contract("Session: w\nBudget: 25 min"),
+            Some(("w".into(), 25))
+        );
+        assert_eq!(parse_contract("Budget: worker 45"), None);
+    }
+}
