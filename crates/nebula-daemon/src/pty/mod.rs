@@ -266,11 +266,20 @@ impl PtySession {
         self.ring.lock().unwrap().snapshot_from(from_seq)
     }
 
-    pub(crate) fn screen(&self) -> vt100::Screen {
+    /// Return the visible screen only when output has advanced beyond the caller’s sequence.
+    pub(crate) fn screen_since(&self, seq: &mut u64) -> Option<vt100::Screen> {
+        let bytes = {
+            let ring = self.ring.lock().unwrap();
+            if ring.end_seq() == *seq {
+                return None;
+            }
+            *seq = ring.end_seq();
+            ring.snapshot_from(None).1
+        };
         let (cols, rows) = self.size();
         let mut parser = vt100::Parser::new(rows, cols, 0);
-        parser.process(&self.snapshot(None).1);
-        parser.screen().clone()
+        parser.process(&bytes);
+        Some(parser.screen().clone())
     }
 
     /// Last applied PTY size (cols, rows) — the grid ReadSession renders at.

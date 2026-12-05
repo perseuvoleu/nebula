@@ -57,8 +57,7 @@ fn settles(status: AgentStatus) -> bool {
     )
 }
 
-fn input_contains(pty: &PtySession, line: &str) -> bool {
-    let screen = pty.screen();
+fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
     let (row, _) = screen.cursor_position();
     let mut first = row;
     while first > 0 && screen.row_wrapped(first - 1) {
@@ -884,8 +883,15 @@ impl Daemon {
             .map_err(Undelivered::Text)?;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen_in_input = false;
+        let mut seq = 0;
         for _ in 0..2 {
-            seen_in_input |= input_contains(pty, line);
+            if let Some(screen) = pty.screen_since(&mut seq) {
+                let pending = input_contains(&screen, line);
+                if seen_in_input && !pending {
+                    return Ok(());
+                }
+                seen_in_input |= pending;
+            }
             self.write_guarded(id, pty, b"\r", feedback)
                 .await
                 .map_err(Undelivered::Enter)?;
@@ -905,11 +911,13 @@ impl Daemon {
                     {
                         return Ok(());
                     }
-                    let pending = input_contains(pty, line);
-                    if seen_in_input && !pending {
-                        return Ok(());
+                    if let Some(screen) = pty.screen_since(&mut seq) {
+                        let pending = input_contains(&screen, line);
+                        if seen_in_input && !pending {
+                            return Ok(());
+                        }
+                        seen_in_input |= pending;
                     }
-                    seen_in_input |= pending;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
@@ -6186,6 +6194,23 @@ mod tests {
         assert!(std::fs::read(repo.join("replacement"))
             .unwrap_or_default()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_screen_poll_only_returns_new_output() {
+        let (_tmp, daemon, id, pty) = heartbeat_session("cat");
+        daemon
+            .submit_line(&id, &pty, "hello", FeedbackPolicy::Skip)
+            .await
+            .unwrap();
+        let mut seq = 0;
+        assert!(pty
+            .screen_since(&mut seq)
+            .unwrap()
+            .contents()
+            .contains("hello"));
+        assert!(pty.screen_since(&mut seq).is_none());
+        daemon.kill_session(&pty.sref);
     }
 
     async fn process_exits(pid: u32) -> bool {

@@ -423,6 +423,7 @@ async fn settled(
     started: u64,
     bound: Duration,
 ) -> bool {
+    let mut seq = 0;
     tokio::time::timeout(bound, async {
         loop {
             if pty.was_killed() {
@@ -440,11 +441,12 @@ async fn settled(
             {
                 return true;
             }
-            let screen = pty.screen();
-            if screen.rows(0, screen.size().1).any(|row| {
-                row.trim_start()
-                    .strip_prefix(['❯', '›', '>'])
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            if pty.screen_since(&mut seq).is_some_and(|screen| {
+                screen.rows(0, screen.size().1).any(|row| {
+                    row.trim_start()
+                        .strip_prefix(['❯', '›', '>'])
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                })
             }) {
                 return true;
             }
