@@ -8848,6 +8848,69 @@ async fn wake_daemon_shutdown_waits_for_hup_immune_children() {
 }
 
 #[tokio::test]
+async fn wake_shutdown_signals_a_stalled_writer_and_a_spawning_agent() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let script = env.tmp.path().join("stall.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+if [ -f "$NEBULA_AGENT_ID.pid" ]; then
+    trap '' HUP
+    echo $$ > restarted.pid
+else
+    stty raw -echo
+    echo $$ > "$NEBULA_AGENT_ID.pid"
+    read -r line
+    echo $$ > writing.pid
+fi
+exec sleep 30
+"#,
+    );
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut control = connect(&env.sock()).await;
+    handshake(&mut control).await;
+    let wt = add_project_get_main_worktree(&mut control, &repo).await;
+    let writer = create_agent_get_id(&mut control, &wt.id, "writer", 2).await;
+    let lead = create_agent_get_id(&mut control, &wt.id, "lead", 3).await;
+    let writer_pid = read_pidfile(&repo.join(format!("{writer}.pid"))).await;
+    read_pidfile(&repo.join(format!("{lead}.pid"))).await;
+    let mut input = connect(&env.sock()).await;
+    handshake(&mut input).await;
+    let mut restart = connect(&env.sock()).await;
+    handshake(&mut restart).await;
+    let mut paste = vec![b'x'; 64 * 1024];
+    paste[0] = b'\n';
+    write_frame(
+        &mut input,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(writer),
+            data: paste,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_pidfile(&repo.join("writing.pid")).await, writer_pid);
+    write_frame(
+        &mut restart,
+        &ClientRequest::RestartAgent {
+            req_id: 4,
+            id: lead,
+        },
+    )
+    .await
+    .unwrap();
+    let new_pid = read_pidfile(&repo.join("restarted.pid")).await;
+
+    write_frame(&mut control, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon);
+    assert!(!pid_alive(writer_pid), "stalled writer survived shutdown");
+    assert!(!pid_alive(new_pid), "newly spawned child survived shutdown");
+}
+
+#[tokio::test]
 async fn wake_pass_rejects_a_status_reply_after_its_deadline() {
     let wake = WakeDaemon::start().await;
     let pid = wake.daemon.id().to_string();

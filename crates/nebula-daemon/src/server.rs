@@ -307,7 +307,9 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     reply(&out_tx, req_id, result.map(|_| None)).await;
                 }
                 ClientRequest::Input { session, data } => {
-                    if let Err(e) = daemon.client_input(&session, &data) {
+                    let daemon = daemon.clone();
+                    let written = tokio::task::spawn_blocking(move || daemon.client_input(&session, &data)).await?;
+                    if let Err(e) = written {
                         tracing::warn!(error = %e, "pty write failed");
                     }
                 }

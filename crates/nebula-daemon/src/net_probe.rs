@@ -59,13 +59,16 @@ mod tests {
     async fn any_one_reachable_address_is_enough() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let open = listener.local_addr().unwrap().to_string();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let refused = socket.local_addr().unwrap();
+        let closed = refused.to_string();
         let attempt = Duration::from_millis(500);
         assert_eq!(probe_any(&[closed.clone(), open], attempt).await, Ok(()));
         assert!(probe_any(&[closed], attempt).await.is_err());
+        assert_eq!(
+            std::net::TcpListener::bind(refused).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
     }
 }

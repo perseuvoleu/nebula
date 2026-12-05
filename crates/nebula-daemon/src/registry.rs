@@ -511,6 +511,16 @@ impl Daemon {
             self.apply_terminal_hook_event(&TerminalId(tid.to_string()), event, session_id);
             return;
         }
+        self.apply_agent_hook_if(agent_id, event, session_id, || true);
+    }
+
+    fn apply_agent_hook_if(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        event: HookEvent,
+        session_id: Option<String>,
+        is_current: impl FnOnce() -> bool,
+    ) {
         let (probe, turn) = match self.status_machines.lock().unwrap().get(agent_id) {
             Some(m) => (m.wants_command_probe(&event), m.turn()),
             None => (
@@ -520,6 +530,9 @@ impl Daemon {
         };
         let command_running = probe.then(|| self.agent_command_running(agent_id));
         let _delivery = self.status_delivery.lock().unwrap();
+        if !is_current() {
+            return;
+        }
         let submitted = matches!(event, HookEvent::UserPromptSubmit);
         enum Outcome {
             Effects(Vec<Effect>),
@@ -4230,12 +4243,7 @@ impl Daemon {
         if self.shutdown.is_cancelled() {
             bail!("daemon is shutting down");
         }
-        let session = PtySession::spawn(sref, spec)?;
-        if let SessionRef::Agent(id) = &session.sref {
-            if matches!(self.store.get_agent(id), Ok(Some(_))) {
-                self.apply_hook_event(id, HookEvent::PtySpawned, None);
-            }
-        }
+        let (session, events) = PtySession::spawn_watched(sref, spec)?;
         self.touch_session(&session.sref);
         let previous = self
             .sessions
@@ -4245,17 +4253,33 @@ impl Daemon {
         if let Some(previous) = previous {
             watchdogs.extend(previous.kill());
         }
-        self.watch_for_exit(session.clone());
+        drop(watchdogs);
+        if let SessionRef::Agent(id) = &session.sref {
+            if matches!(self.store.get_agent(id), Ok(Some(_))) {
+                self.apply_agent_hook_if(id, HookEvent::PtySpawned, None, || {
+                    self.current_pty(&session)
+                });
+            }
+        }
+        self.watch_for_exit(session.clone(), events);
         Ok(session)
     }
 
     /// Once the child dies: drop it from the registry, feed the status
     /// machine (agents), and tell subscribers the entity is no longer alive.
-    fn watch_for_exit(self: &Arc<Self>, session: Arc<PtySession>) {
+    fn watch_for_exit(
+        self: &Arc<Self>,
+        session: Arc<PtySession>,
+        mut rx: broadcast::Receiver<PtyEvent>,
+    ) {
         let daemon = self.clone();
-        let mut rx = session.events.subscribe();
         let sref = session.sref.clone();
         tokio::spawn(async move {
+            let progress = |id: &AgentId, busy| {
+                daemon.apply_agent_hook_if(id, HookEvent::Progress { busy }, None, || {
+                    daemon.current_pty(&session)
+                });
+            };
             loop {
                 match rx.recv().await {
                     Ok(PtyEvent::Exited { exit_code }) => {
@@ -4276,9 +4300,7 @@ impl Daemon {
                     // suppresses the idle notification because the user just
                     // pressed a key. See `pty::progress`.
                     Ok(PtyEvent::Progress { busy }) => match &sref {
-                        SessionRef::Agent(id) => {
-                            daemon.apply_hook_event(id, HookEvent::Progress { busy }, None);
-                        }
+                        SessionRef::Agent(id) => progress(id, busy),
                         // A shell tab running an agent CLI by hand: surface
                         // its busy/idle bit as a terminal upsert so the tab
                         // lights up like an agent's status dot.
@@ -4297,9 +4319,7 @@ impl Daemon {
                         // reconcile from its current reading rather than
                         // leaving the status stuck on a dropped edge.
                         match (&sref, session.progress_busy()) {
-                            (SessionRef::Agent(id), Some(busy)) => {
-                                daemon.apply_hook_event(id, HookEvent::Progress { busy }, None);
-                            }
+                            (SessionRef::Agent(id), Some(busy)) => progress(id, busy),
                             (SessionRef::Terminal(id), Some(_)) => {
                                 if let Ok(term) = daemon.terminal_entity(id) {
                                     daemon.broadcast(ServerEvent::EntityUpserted {

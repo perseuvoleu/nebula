@@ -130,6 +130,14 @@ pub struct SpawnSpec {
 impl PtySession {
     /// Spawn the child in a fresh PTY and start its reader thread + pump task.
     pub fn spawn(sref: SessionRef, spec: SpawnSpec) -> Result<Arc<Self>> {
+        Self::spawn_watched(sref, spec).map(|(session, _)| session)
+    }
+
+    /// Returns a receiver subscribed before the pump publishes its first event.
+    pub(crate) fn spawn_watched(
+        sref: SessionRef,
+        spec: SpawnSpec,
+    ) -> Result<(Arc<Self>, broadcast::Receiver<PtyEvent>)> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -162,7 +170,7 @@ impl PtySession {
         let reader = pair.master.try_clone_reader().context("clone pty reader")?;
         let writer = pair.master.take_writer().context("take pty writer")?;
 
-        let (events, _) = broadcast::channel(256);
+        let (events, receiver) = broadcast::channel(256);
         let session = Arc::new(Self {
             sref,
             submission: tokio::sync::Mutex::new(()),
@@ -184,7 +192,7 @@ impl PtySession {
         let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
         spawn_reader_thread(reader, child, tx);
         tokio::spawn(pump(session.clone(), rx));
-        Ok(session)
+        Ok((session, receiver))
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
