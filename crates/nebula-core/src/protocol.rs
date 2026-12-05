@@ -48,6 +48,15 @@ impl WriterClaim {
     }
 }
 
+/// Valid client request ids contain 1–128 printable, non-whitespace ASCII bytes.
+pub fn validate_client_request_id(id: &str) -> Result<&str, &'static str> {
+    if (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(id)
+    } else {
+        Err("client request id must be 1–128 printable ASCII bytes without whitespace")
+    }
+}
+
 /// `CreateAgent`'s fields are positional on the wire, so its optional tail
 /// is cut from the end only: every slot stays while a later one is set.
 #[allow(clippy::too_many_arguments)]

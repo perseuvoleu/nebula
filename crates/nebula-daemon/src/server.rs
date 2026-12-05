@@ -610,7 +610,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     role,
                     dispatch,
                     spawned_by_host,
-                    client_request_id: _,
+                    client_request_id,
                 } => {
                     reply(
                         &out_tx,
@@ -634,6 +634,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                                     dispatch,
                                     parent_host: spawned_by_host,
                                 },
+                                client_request_id.as_deref(),
                             )
                             .await
                             .map(Some),

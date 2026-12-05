@@ -841,16 +841,21 @@ impl Store {
     // ---- agents ----
 
     pub fn insert_agent(&self, a: &Agent) -> Result<()> {
-        self.insert_agent_with_auto_title(a, false)
+        self.insert_agent_for_spawn(a, false, None)
     }
 
     /// `auto_title` marks the row as awaiting one agent-driven title
     /// (`nebula rename` from inside the CLI). The flag is store-internal:
     /// clients never see it, they only observe the eventual rename.
-    pub fn insert_agent_with_auto_title(&self, a: &Agent, auto_title: bool) -> Result<()> {
+    pub fn insert_agent_for_spawn(
+        &self,
+        a: &Agent,
+        auto_title: bool,
+        client_request_id: Option<&str>,
+    ) -> Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO agents (id, worktree_id, name, status, archived, archived_at, pinned, kind, claude_session_id, sort_order, created_at, status_changed_at, model, effort, auto_title_pending, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO agents (id, worktree_id, name, status, archived, archived_at, pinned, kind, claude_session_id, sort_order, created_at, status_changed_at, model, effort, auto_title_pending, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id, client_request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 a.id.as_str(),
                 a.worktree_id.as_str(),
@@ -873,10 +878,27 @@ impl Store {
                 a.code_mode_off as i64,
                 a.card_id.as_ref().map(TodoId::as_str),
                 a.role.map(|r| r.as_str()),
-                a.dispatch_id.as_ref().map(DispatchId::as_str)
+                a.dispatch_id.as_ref().map(DispatchId::as_str),
+                client_request_id,
             ],
         )?;
         Ok(())
+    }
+
+    /// Finds the session created by this request in the project, including archived sessions.
+    pub fn agent_for_client_request(
+        &self,
+        project: &ProjectId,
+        request_id: &str,
+    ) -> Result<Option<AgentId>> {
+        Ok(rusqlite::OptionalExtension::optional(
+            self.conn.lock().unwrap().query_row(
+                "SELECT a.id FROM agents a JOIN worktrees w ON w.id = a.worktree_id
+                 WHERE w.project_id = ?1 AND a.client_request_id = ?2",
+                params![project.as_str(), request_id],
+                |r| r.get(0).map(AgentId),
+            ),
+        )?)
     }
 
     /// User rename: always applies, and retires any pending auto-title so a
@@ -2175,7 +2197,7 @@ mod tests {
         // Default-named session: pending until the agent titles it, and the
         // conditional rename fires exactly once.
         store
-            .insert_agent_with_auto_title(&agent("a1"), true)
+            .insert_agent_for_spawn(&agent("a1"), true, None)
             .unwrap();
         let id = AgentId("a1".into());
         assert!(store.agent_auto_title_pending(&id).unwrap());
@@ -2194,7 +2216,7 @@ mod tests {
         // A user rename retires the pending flag so a late agent attempt
         // can't clobber the user's choice.
         store
-            .insert_agent_with_auto_title(&agent("a2"), true)
+            .insert_agent_for_spawn(&agent("a2"), true, None)
             .unwrap();
         let id = AgentId("a2".into());
         store.rename_agent(&id, "my session").unwrap();
