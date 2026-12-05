@@ -184,6 +184,7 @@ pub struct CardLink {
 }
 
 pub struct Daemon {
+    pub heartbeat: crate::heartbeat::Heartbeat,
     /// Runtime handoff reservations and accepted prompt notifications.
     pub(crate) collect_owners: Mutex<HashSet<AgentId>>,
     pub(crate) collect_events: broadcast::Sender<crate::collect::CollectEvent>,
@@ -259,6 +260,7 @@ impl Daemon {
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(1024);
         Arc::new(Self {
+            heartbeat: Default::default(),
             collect_owners: Mutex::new(HashSet::new()),
             collect_events: broadcast::channel(1024).0,
             status_delivery: Mutex::new(()),

@@ -11,6 +11,7 @@ mod checkout_lock;
 mod collect;
 pub mod config;
 pub mod git;
+pub mod heartbeat;
 pub mod hooks;
 pub mod lifecycle;
 pub mod metrics;
