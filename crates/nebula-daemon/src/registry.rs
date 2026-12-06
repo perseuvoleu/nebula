@@ -214,7 +214,7 @@ pub(crate) enum FeedbackPolicy {
 pub(crate) enum Undelivered {
     #[error("action is no longer applicable")]
     Superseded,
-    #[error("text not written: {0:#}")]
+    #[error("text delivery failed: {0:#}")]
     Text(anyhow::Error),
     #[error("text written but submission unconfirmed: {0:#}")]
     Enter(anyhow::Error),
@@ -7131,6 +7131,57 @@ mod tests {
         daemon.kill_session(&pty.sref);
         assert!(matches!(kick, Err(Undelivered::Superseded)), "{kick:?}");
         assert_eq!(received, "wake\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_parent_with_a_full_pty_allows_other_status_changes() {
+        let (_tmp, daemon, parent, pty) = heartbeat_session(
+            "stty raw -echo; printf ready; dd bs=1 count=1 of=/dev/null 2>/dev/null; printf filled; kill -STOP $$; exec cat >/dev/null",
+        );
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let fill = tokio::task::spawn_blocking({
+            let pty = pty.clone();
+            move || pty.write_input(&vec![b'x'; 1024 * 1024])
+        });
+        screen_until(&pty, |s| s.contains("filled")).await;
+        let child = AgentId("child".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                name: "child".into(),
+                spawned_by: Some(parent.clone()),
+                ..daemon.agent_entity(&parent).unwrap()
+            })
+            .unwrap();
+        let other = AgentId("other".into());
+        seed_agent(&daemon, other.as_str(), "w", None);
+        daemon.apply_hook_event(&child, HookEvent::PermissionRequest, None);
+        let (send, received) = std::sync::mpsc::channel();
+        let observer = daemon.clone();
+        let status = std::thread::spawn(move || {
+            std::thread::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(300));
+            observer.apply_hook_event(&other, HookEvent::PermissionRequest, None);
+            let ServerEvent::Snapshot { agents, .. } = observer.snapshot().unwrap() else {
+                unreachable!()
+            };
+            let settled = [child, other].iter().all(|id| {
+                agents
+                    .iter()
+                    .any(|a| &a.id == id && a.status == AgentStatus::NeedsFeedback)
+            });
+            let _ = send.send(settled);
+        });
+        let result = received.recv_timeout(PARENT_WAKE_WINDOW + Duration::from_secs(2));
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pty.child_pid.unwrap() as i32),
+            nix::sys::signal::Signal::SIGCONT,
+        )
+        .unwrap();
+        status.join().unwrap();
+        daemon.kill_session(&pty.sref);
+        assert!(result.expect("stalled parent held up another session"));
+        assert!(fill.await.unwrap().is_err());
     }
 
     #[tokio::test]

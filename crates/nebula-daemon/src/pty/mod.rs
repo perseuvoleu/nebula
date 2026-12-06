@@ -7,12 +7,18 @@ pub mod ring;
 
 use anyhow::{Context, Result};
 use nebula_core::SessionRef;
+use nix::errno::Errno;
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use ring::ScrollbackRing;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 
+const INPUT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(100);
 const RING_CAPACITY: usize = 1024 * 1024;
 /// Flush coalesced output at this size…
 const COALESCE_BYTES: usize = 8 * 1024;
@@ -71,7 +77,8 @@ pub struct PtySession {
     pub(crate) last_client_input_at: std::sync::atomic::AtomicI64,
     /// Number of client Input frames received over this PTY's lifetime.
     pub(crate) client_input_count: std::sync::atomic::AtomicU64,
-    writer: Mutex<Box<dyn Write + Send>>,
+    io: Arc<File>,
+    writer: parking_lot::Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     /// Child pid: drives the SIGHUP → SIGKILL escalation (the child is its
@@ -155,6 +162,13 @@ impl PtySession {
             })
             .context("openpty")?;
 
+        let raw_fd = pair.master.as_raw_fd().context("missing PTY master fd")?;
+        // portable-pty owns the master and duplicates its open file description for the writer.
+        let fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+        let io = Arc::new(File::from(fd.try_clone_to_owned()?));
+        let flags = OFlag::from_bits_retain(fcntl(&io, FcntlArg::F_GETFL)?);
+        fcntl(&io, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
         cmd.cwd(&spec.cwd);
@@ -180,14 +194,14 @@ impl PtySession {
 
         let killer = child.clone_killer();
         let child_pid = child.process_id();
-        let reader = pair.master.try_clone_reader().context("clone pty reader")?;
         let writer = pair.master.take_writer().context("take pty writer")?;
 
         let (events, receiver) = broadcast::channel(256);
         let session = Arc::new(Self {
             sref,
             submission: tokio::sync::Mutex::new(()),
-            writer: Mutex::new(writer),
+            io: io.clone(),
+            writer: parking_lot::Mutex::new(writer),
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),
             child_pid,
@@ -204,15 +218,38 @@ impl PtySession {
         });
 
         let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
-        spawn_reader_thread(reader, child, spec.redactor, tx);
+        spawn_reader_thread(io, child, spec.redactor, tx);
         tokio::spawn(pump(session.clone(), rx));
         Ok((session, receiver))
     }
 
+    /// Write one input frame within the deadline, reporting how many bytes preceded a timeout.
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
-        let mut w = self.writer.lock().unwrap();
-        w.write_all(data)?;
-        w.flush()?;
+        let deadline = std::time::Instant::now() + INPUT_DEADLINE;
+        let mut writer = self
+            .writer
+            .try_lock_until(deadline)
+            .context("PTY writer busy")?;
+        let mut sent = 0;
+        while sent < data.len() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("PTY input timed out after {sent} of {} bytes", data.len());
+            }
+            match writer.write(&data[sent..]) {
+                Ok(0) => anyhow::bail!("PTY closed after {sent} of {} bytes", data.len()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let mut fd = [PollFd::new(self.io.as_fd(), PollFlags::POLLOUT)];
+                    match poll(&mut fd, PollTimeout::try_from(remaining)?) {
+                        Ok(_) | Err(Errno::EINTR) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e).context(format!("PTY input stopped after {sent} bytes")),
+            }
+        }
         Ok(())
     }
 
@@ -377,7 +414,7 @@ impl PtySession {
 /// the child to get the exit code. Redaction runs here so no unmasked byte
 /// reaches the pump, the ring or a client.
 fn spawn_reader_thread(
-    mut reader: Box<dyn Read + Send>,
+    reader: Arc<File>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     mut redactor: Option<redact::Redactor>,
     tx: mpsc::Sender<ReaderMsg>,
@@ -388,7 +425,15 @@ fn spawn_reader_thread(
         .spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
-                match reader.read(&mut buf) {
+                match (&*reader).read(&mut buf) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        let mut fd = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+                        match poll(&mut fd, PollTimeout::NONE) {
+                            Ok(_) | Err(Errno::EINTR) => continue,
+                            Err(_) => break,
+                        }
+                    }
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let data = match redactor.as_mut() {
