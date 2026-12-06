@@ -190,7 +190,11 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
             if i > 0 {
                 return format!("{line} … +{} more — {list}", remaining + 1);
             }
-            let end = name.floor_char_boundary(MAX_BYTES - fixed - '…'.len_utf8());
+            let available = MAX_BYTES.saturating_sub(fixed);
+            if available < '…'.len_utf8() {
+                return "[nebula] workers settled — nebula agent list --all".to_owned();
+            }
+            let end = name.floor_char_boundary(available - '…'.len_utf8());
             return format!("{line}\"{}…\" {status}{suffix}", &name[..end]);
         }
         line.push_str(&format!("{separator}\"{name}\" {status}"));
@@ -4999,6 +5003,14 @@ mod tests {
             two,
             r#"[nebula] 2 workers settled: "a" finished, "b" terminated — nebula agent read a"#
         );
+    }
+
+    #[test]
+    fn wake_with_an_oversized_project_still_has_a_usable_command() {
+        let project = "p".repeat(1000);
+        let line = wake_line(&[edge("child", AgentStatus::Finished, Some(&project))]);
+        assert!(line.len() <= 999);
+        assert!(line.ends_with("nebula agent list --all"));
     }
 
     #[test]
