@@ -7750,6 +7750,13 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
 
     let archived = cli(&["agent", "archive", "holder"]);
     assert!(archived.status.success(), "{archived:?}");
+    let dirty = cli(&["switch", "topic", "--from", "feat"]);
+    assert!(!dirty.status.success(), "{dirty:?}");
+    assert!(
+        String::from_utf8_lossy(&dirty.stderr).contains("uncommitted"),
+        "{dirty:?}"
+    );
+    assert!(git(&["branch", "--list", "topic"]).is_empty());
     git(&["restore", "README.md"]);
     let switched = cli(&["switch", "feat", "--stop-busy"]);
     assert!(switched.status.success(), "{switched:?}");

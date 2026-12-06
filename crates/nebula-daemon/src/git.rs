@@ -196,12 +196,6 @@ pub async fn branch_tip(repo: &Path, branch: &str) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
-/// Create a local branch at a commit without changing the working tree.
-pub async fn create_branch(repo: &Path, branch: &str, base: &str) -> Result<()> {
-    git(repo, &["branch", "--", branch, base]).await?;
-    Ok(())
-}
-
 /// `git checkout <branch>` inside a checkout. `-` (git's "previous
 /// branch") works too — the deleting-a-branch-row flow uses it when no
 /// recorded base survives.

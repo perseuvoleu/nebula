@@ -851,30 +851,36 @@ pub async fn switch(
             false,
         ),
         None => {
-            let req_id = 1u64;
-            let request = if local && !pre_existing {
-                ClientRequest::CheckoutPrimaryFrom {
-                    req_id,
-                    project: project.id.clone(),
-                    branch: branch.clone(),
-                    base: base.unwrap_or_else(|| "HEAD".into()),
-                    mover: mover.clone(),
-                    stop_busy,
-                }
+            let created_at = if local && !pre_existing {
+                Some(git_create_branch(
+                    &project.repo_path,
+                    &branch,
+                    base.as_deref(),
+                )?)
             } else {
-                ClientRequest::CheckoutPrimary {
+                None
+            };
+            let req_id = 1u64;
+            write_frame(
+                &mut conn.stream,
+                &ClientRequest::CheckoutPrimary {
                     req_id,
                     project: project.id.clone(),
                     branch: branch.clone(),
                     mover: mover.clone(),
                     stop_busy,
-                }
-            };
-            write_frame(&mut conn.stream, &request).await?;
+                },
+            )
+            .await?;
             let mut upserts = Vec::new();
-            await_ack(&mut conn, req_id, &mut upserts)
-                .await
-                .map_err(|e| with_busy_hint(e, RERUN_WITH_STOP_BUSY))?;
+            if let Err(err) = await_ack(&mut conn, req_id, &mut upserts).await {
+                // A lost reply may hide a switch that happened; only a refusal proves the branch unused.
+                if let Some(sha) = created_at.filter(|_| err.downcast_ref::<ReplyLost>().is_none())
+                {
+                    git_delete_branch_at(&project.repo_path, &branch, &sha);
+                }
+                return Err(with_busy_hint(err, RERUN_WITH_STOP_BUSY));
+            }
             (
                 Some(primary.path.display().to_string()),
                 local && !pre_existing,
@@ -943,6 +949,43 @@ fn git_branch_exists(repo: &std::path::Path, branch: &str) -> bool {
         .current_dir(repo)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// `git branch <name> [<base>]` in the repo — no base means the primary's
+/// HEAD, like git itself.
+fn git_create_branch(repo: &std::path::Path, branch: &str, base: Option<&str>) -> Result<String> {
+    let mut args = vec!["branch", branch];
+    args.extend(base);
+    let out = std::process::Command::new("git")
+        .args(&args)
+        .current_dir(repo)
+        .output()
+        .context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git branch {branch} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .current_dir(repo)
+        .output()
+        .context("running git")?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Deletes `branch` only while it still points at `sha`, so a branch someone
+/// else moved meanwhile survives.
+fn git_delete_branch_at(repo: &std::path::Path, branch: &str, sha: &str) {
+    let deleted = std::process::Command::new("git")
+        .args(["update-ref", "-d", &format!("refs/heads/{branch}"), sha])
+        .current_dir(repo)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !deleted {
+        eprintln!("left branch {branch} in place: it moved after this switch created it");
+    }
 }
 
 /// The branch checked out in the current directory; `None` when detached
