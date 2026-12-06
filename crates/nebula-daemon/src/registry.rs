@@ -1380,9 +1380,9 @@ impl Daemon {
         if let Some(pty) = self.session(session) {
             pty.client_input_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            pty.write_input(data)?;
             pty.last_client_input_at
                 .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
+            pty.write_input(data)?;
             crate::server::note_submitted(session, data);
         }
         Ok(())
