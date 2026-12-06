@@ -2258,7 +2258,7 @@ impl Daemon {
         if branch.trim().is_empty() || !git::branch_exists(&project.repo_path, branch).await {
             bail!("branch \"{branch}\" does not exist on this host; create or fetch it explicitly first");
         }
-        self.checkout_primary_locked(project_id, branch, None, false)
+        self.checkout_primary_locked(project_id, branch, None, false, None)
             .await?;
         let (_, worktrees, _, _) = self.store.load_tree()?;
         let primary = worktrees
@@ -2715,8 +2715,21 @@ impl Daemon {
         mover: Option<&SessionRef>,
         stop_busy: bool,
     ) -> Result<()> {
+        self.checkout_primary_from(project_id, branch, mover, stop_busy, None)
+            .await
+    }
+
+    /// Create a missing branch from `base` under the same guards as a primary checkout.
+    pub(crate) async fn checkout_primary_from(
+        self: &Arc<Self>,
+        project_id: &ProjectId,
+        branch: &str,
+        mover: Option<&SessionRef>,
+        stop_busy: bool,
+        base: Option<&str>,
+    ) -> Result<()> {
         let _ops = self.worktree_ops.lock().await;
-        self.checkout_primary_locked(project_id, branch, mover, stop_busy)
+        self.checkout_primary_locked(project_id, branch, mover, stop_busy, base)
             .await
     }
 
@@ -2727,6 +2740,7 @@ impl Daemon {
         branch: &str,
         mover: Option<&SessionRef>,
         stop_busy: bool,
+        base: Option<&str>,
     ) -> Result<()> {
         let branch = branch.trim();
         if branch.is_empty() {
@@ -2777,7 +2791,9 @@ impl Daemon {
                 bail!("only a session in the primary checkout may move itself with that checkout");
             }
         }
-        if !git::branch_exists(&project.repo_path, branch).await {
+        let missing = !git::branch_exists(&project.repo_path, branch).await;
+        let create_from = base.filter(|_| missing);
+        if missing && create_from.is_none() {
             // Not here yet — a branch pushed from another machine can be
             // fetched into place; one that was never pushed cannot.
             if let Err(e) = git::fetch_branch(&project.repo_path, branch).await {
@@ -2801,7 +2817,9 @@ impl Daemon {
             let files = if dirty == 1 { "file" } else { "files" };
             bail!("primary has {dirty} uncommitted {files} on \"{current}\"; commit them before switching to \"{branch}\"");
         }
-        if let Some(path) = git::untracked_blocking_checkout(&primary.path, branch).await? {
+        if let Some(path) =
+            git::untracked_blocking_checkout(&primary.path, create_from.unwrap_or(branch)).await?
+        {
             bail!("untracked \"{path}\" in primary would be overwritten by \"{branch}\"; move or commit it before switching");
         }
         let occupants = self.primary_occupants(&primary.id, mover)?;
@@ -2811,6 +2829,9 @@ impl Daemon {
                 "{BUSY_SESSIONS_REFUSAL} \"{current}\"; switching to \"{branch}\" stops {}",
                 stopping.join(", ")
             );
+        }
+        if let Some(base) = create_from {
+            git::create_branch(&project.repo_path, branch, base).await?;
         }
         let mut stops: Vec<Stop> = self
             .prewarmed_in(&primary.id)

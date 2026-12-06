@@ -851,21 +851,26 @@ pub async fn switch(
             false,
         ),
         None => {
-            if local && !pre_existing {
-                git_create_branch(&project.repo_path, &branch, base.as_deref())?;
-            }
             let req_id = 1u64;
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::CheckoutPrimary {
+            let request = if local && !pre_existing {
+                ClientRequest::CheckoutPrimaryFrom {
+                    req_id,
+                    project: project.id.clone(),
+                    branch: branch.clone(),
+                    base: base.unwrap_or_else(|| "HEAD".into()),
+                    mover: mover.clone(),
+                    stop_busy,
+                }
+            } else {
+                ClientRequest::CheckoutPrimary {
                     req_id,
                     project: project.id.clone(),
                     branch: branch.clone(),
                     mover: mover.clone(),
                     stop_busy,
-                },
-            )
-            .await?;
+                }
+            };
+            write_frame(&mut conn.stream, &request).await?;
             let mut upserts = Vec::new();
             await_ack(&mut conn, req_id, &mut upserts)
                 .await
@@ -938,25 +943,6 @@ fn git_branch_exists(repo: &std::path::Path, branch: &str) -> bool {
         .current_dir(repo)
         .output()
         .is_ok_and(|o| o.status.success())
-}
-
-/// `git branch <name> [<base>]` in the repo — no base means the primary's
-/// HEAD, like git itself.
-fn git_create_branch(repo: &std::path::Path, branch: &str, base: Option<&str>) -> Result<()> {
-    let mut args = vec!["branch", branch];
-    args.extend(base);
-    let out = std::process::Command::new("git")
-        .args(&args)
-        .current_dir(repo)
-        .output()
-        .context("running git")?;
-    if !out.status.success() {
-        bail!(
-            "git branch {branch} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 /// The branch checked out in the current directory; `None` when detached

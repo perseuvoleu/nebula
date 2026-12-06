@@ -599,6 +599,16 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                         .await;
                     });
                 }
+                ClientRequest::CheckoutPrimaryFrom { req_id, project, branch, base, mover, stop_busy } => {
+                    let daemon = daemon.clone();
+                    let out_tx = out_tx.clone();
+                    tokio::spawn(async move {
+                        let result = daemon
+                            .checkout_primary_from(&project, &branch, mover.as_ref(), stop_busy, Some(&base))
+                            .await;
+                        reply(&out_tx, req_id, result.map(|_| None)).await;
+                    });
+                }
                 ClientRequest::SetWorktreePinned { req_id, id, pinned } => {
                     reply(
                         &out_tx,

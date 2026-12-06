@@ -7698,6 +7698,8 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     git(&["branch", "feat"]);
+    git(&["commit", "--allow-empty", "-m", "second base"]);
+    let second_base = git(&["rev-parse", "main"]);
     let script = env.tmp.path().join("idle-agent");
     write_executable(&script, "#!/bin/sh\nexec sleep 60\n");
     let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
@@ -7738,12 +7740,24 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
         assert_eq!(git(&["branch", "--show-current"]), "main", "{args:?}");
     }
 
+    let refused = cli(&["switch", "topic", "--from", "feat"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("holder"),
+        "{refused:?}"
+    );
+    assert!(git(&["branch", "--list", "topic"]).is_empty());
+
     let archived = cli(&["agent", "archive", "holder"]);
     assert!(archived.status.success(), "{archived:?}");
     git(&["restore", "README.md"]);
     let switched = cli(&["switch", "feat", "--stop-busy"]);
     assert!(switched.status.success(), "{switched:?}");
     assert_eq!(git(&["branch", "--show-current"]), "feat");
+    let retry = cli(&["switch", "topic", "--from", "main"]);
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(git(&["branch", "--show-current"]), "topic");
+    assert_eq!(git(&["rev-parse", "HEAD"]), second_base);
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon.0);
 }

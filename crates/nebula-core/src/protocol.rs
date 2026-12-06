@@ -312,6 +312,15 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stop_busy: bool,
     },
+    /// Switch primary, creating a missing local branch from the requested base.
+    CheckoutPrimaryFrom {
+        req_id: u64,
+        project: ProjectId,
+        branch: String,
+        base: String,
+        mover: Option<SessionRef>,
+        stop_busy: bool,
+    },
     /// Pin/unpin the worktree in the worktrees list (pure metadata).
     SetWorktreePinned {
         req_id: u64,

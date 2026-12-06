@@ -131,8 +131,8 @@ enum Command {
         /// Project name (default: the project owning this shell or cwd).
         #[arg(long)]
         project: Option<String>,
-        /// Stop the agents and shells on the primary checkout instead of
-        /// refusing; warm agent PTYs are always stopped.
+        /// Stop other sessions on primary. Another session's writer claim still
+        /// blocks the switch. Warm agent PTYs are always stopped on a switch.
         #[arg(long)]
         stop_busy: bool,
     },
@@ -426,7 +426,8 @@ enum WorktreeCommand {
         project: Option<String>,
     },
     /// Deliberately switch primary. Refused while other sessions run there
-    /// (unless `--stop-busy`), primary has uncommitted changes, an untracked
+    /// (unless `--stop-busy`), another session holds the writer claim,
+    /// primary has uncommitted changes, an untracked
     /// file the branch would overwrite, or the branch already has a checkout;
     /// use that checkout instead.
     Checkout {
@@ -436,8 +437,8 @@ enum WorktreeCommand {
         /// calling session's project).
         #[arg(long)]
         project: Option<String>,
-        /// Stop the agents and shells on the primary checkout instead of
-        /// refusing; warm agent PTYs are always stopped.
+        /// Stop other sessions on primary. Another session's writer claim still
+        /// blocks the switch. Warm agent PTYs are always stopped on a switch.
         #[arg(long)]
         stop_busy: bool,
     },
