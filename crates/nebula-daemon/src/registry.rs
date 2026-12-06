@@ -7185,6 +7185,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dialog_opened_after_wake_eligibility_receives_no_wake_bytes() {
+        let (tmp, daemon, parent, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        seed_agent(&daemon, "child", "w", None);
+        daemon
+            .store
+            .set_agent_status(&AgentId("child".into()), AgentStatus::Finished)
+            .unwrap();
+        let now = tokio::time::Instant::now();
+        daemon.ready_session(&parent, &pty, now).await.unwrap();
+        daemon.apply_hook_event(&parent, HookEvent::PermissionRequest, None);
+        let wake = daemon.submit_wake(
+            &parent,
+            &pty,
+            vec![edge("child", AgentStatus::Finished, None)],
+            now,
+        );
+        tokio::pin!(wake);
+        let log = tmp.path().join("received");
+        let dialog_input = tokio::select! {
+            biased;
+            result = &mut wake => panic!("wake ended during feedback: {result:?}"),
+            bytes = async {
+                daemon.client_input(&pty.sref, b"!").unwrap();
+                received_until(&log, |b| b.contains(&b'!')).await
+            } => bytes,
+        };
+        assert_eq!(dialog_input, b"!");
+        daemon.apply_hook_event(&parent, HookEvent::UserPromptSubmit, None);
+        tokio::select! {
+            result = wake => panic!("wake ended before reaching the PTY: {result:?}"),
+            _ = received_until(&log, |b| b.ends_with(b"\r")) => {}
+        }
+        daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
     async fn a_wake_waiting_for_feedback_is_the_only_line_submitted() {
         let (tmp, daemon, id, pty) = heartbeat_session("cat > received");
         daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
