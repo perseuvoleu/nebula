@@ -48,6 +48,14 @@ expect "a missing file is not checked" 0 '' crates/demo/src/gone.rs
 expect "a denied lint outside the edited files blocks a clean result" 1 '^crates/demo/src/lint\.rs:2: .*outside the edited files.*clippy::eq_op' crates/demo/src/formatted.rs
 printf 'pub fn broken() -> u8 { "wrong" }\n' >"$repo/crates/demo/src/lint.rs"
 expect "a compiler error in a sibling names its location outside the edited files" 1 '^crates/demo/src/lint\.rs:1: .*outside the edited files.*E0308' crates/demo/src/formatted.rs
+mkdir "$tmp/failing-cargo"
+cat >"$tmp/failing-cargo/cargo" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' 'error: build failed' 'error: dependency manifest unreadable' '  caused by: permission denied' >&2
+exit 101
+STUB
+chmod +x "$tmp/failing-cargo/cargo"
+PATH="$tmp/failing-cargo:$PATH" expect "an unlocated failure reports the last cargo error" 2 'cargo clippy exited 101.*error: dependency manifest unreadable$' crates/demo/src/formatted.rs
 mkdir "$tmp/without-cargo"
 for tool in bash dirname rustfmt; do ln -s "$(command -v "$tool")" "$tmp/without-cargo/$tool"; done
 out=$(cd "$repo" && PATH="$tmp/without-cargo" .agents/lint/check crates/demo/src/formatted.rs 2>&1)
