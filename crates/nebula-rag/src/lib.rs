@@ -1,6 +1,6 @@
 //! Nebula RAG: durable, searchable knowledge for agents — notes, shared
 //! know-how and every app's markdown docs — in one SQLite database on the
-//! RAG host (findl). See docs/specs/rag.md.
+//! RAG host (leaseweb). See docs/specs/rag.md.
 
 #![allow(
     clippy::disallowed_methods,

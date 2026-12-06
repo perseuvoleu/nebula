@@ -22,6 +22,7 @@ futures = "0.3"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+libc = "0.2"
 # The Ghostty VT engine (feature `ghostty`, on by default) renders the
 # attached pane; vt100 + tui-term stay as the fallback and still back links,
 # selection and mouse modes. Needs zig 0.15.2 to build — see the Makefile.
@@ -36,3 +37,4 @@ ghostty = ["dep:libghostty-vt"]
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

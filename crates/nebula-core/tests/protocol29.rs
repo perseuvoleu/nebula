@@ -76,11 +76,122 @@ fn create_agent_keeps_its_spawner_without_a_writer_claim() {
         writer: nebula_core::WriterClaim::Off,
         spawned_by: Some(nebula_core::AgentId("lead".into())),
         code_mode_off: false,
+        card: None,
+        role: None,
+        dispatch: None,
+        spawned_by_host: None,
+        client_request_id: None,
     };
     let wire = rmp_serde::to_vec(&request).unwrap();
     let decoded: ClientRequest = rmp_serde::from_slice(&wire).unwrap();
     assert_eq!(
         serde_json::to_value(&decoded).unwrap(),
         serde_json::to_value(&request).unwrap()
+    );
+}
+
+#[test]
+fn create_agent_client_request_id_preserves_unkeyed_bytes_and_round_trips() {
+    let legacy = b"\x81\xabCreateAgent\x99\x07\xa1w\xc0\xa6worker\xa5codex\xc0\xc0\xc3\xc0";
+    let unkeyed: ClientRequest = rmp_serde::from_slice(legacy).unwrap();
+    assert_eq!(rmp_serde::to_vec(&unkeyed).unwrap(), legacy);
+    let mut keyed = serde_json::to_value(unkeyed).unwrap();
+    keyed["CreateAgent"]["client_request_id"] = "run-123".into();
+    let request: ClientRequest = serde_json::from_value(keyed).unwrap();
+    let bytes = rmp_serde::to_vec(&request).unwrap();
+    let decoded: ClientRequest = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap()["CreateAgent"]["client_request_id"],
+        "run-123"
+    );
+}
+
+#[test]
+fn find_client_request_round_trips() {
+    let json = serde_json::json!({"FindClientRequest": {"req_id": 7, "project": "p", "client_request_id": "run-123"}});
+    let request: ClientRequest = serde_json::from_value(json.clone()).unwrap();
+    let decoded: ClientRequest =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&request).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), json);
+}
+
+#[test]
+fn heartbeat_status_round_trips_on_its_own_request() {
+    let request = serde_json::json!({"GetHeartbeatStatus": {"req_id": 41}});
+    let decoded: ClientRequest = serde_json::from_value(request.clone()).unwrap();
+    let wire = rmp_serde::to_vec(&decoded).unwrap();
+    let decoded: ClientRequest = rmp_serde::from_slice(&wire).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+
+    let row = |state: serde_json::Value, action: serde_json::Value| {
+        serde_json::json!({
+            "path":"/r/.scratch/e/orchestration.md", "modified_ms":5, "effort":"e",
+            "project":"r", "project_id":"p", "queue":"open", "session":"lead",
+            "session_id":null, "state":state, "warnings":[], "idle_since_ms":null,
+            "children_running":0, "last_action":action
+        })
+    };
+    let reply = serde_json::json!({"HeartbeatStatus": {"req_id":41, "report":{
+        "checkpoints":[
+            row(serde_json::json!({"malformed":{"reason":"session not found"}}), serde_json::Value::Null),
+            row("idle".into(), serde_json::json!({"at_ms":9, "kind":"api_nudge",
+                "outcome":{"failed":{"reason":"pty gone"}}, "attempts":2})),
+        ],
+        "worker_actions":[{"session_id":"w", "session":"worker", "last_action": {
+            "at_ms":10, "kind":"api_nudge", "outcome":{"partial":{"reason":"unconfirmed"}}, "attempts":1}}],
+        "errors":[], "pass_count":1, "last_pass_ms":123,
+        "duration_ms":0, "last_trigger":"boot", "last_wake_ms":null,
+        "network_state":"unreachable", "network_wait_ms":null, "sleep_duration_ms":null,
+        "acting":true
+    }}});
+    let decoded: nebula_core::ServerEvent = serde_json::from_value(reply.clone()).unwrap();
+    let wire = rmp_serde::to_vec(&decoded).unwrap();
+    let decoded: nebula_core::ServerEvent = rmp_serde::from_slice(&wire).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+}
+
+#[test]
+fn heartbeat_frames_from_a_daemon_without_trailing_fields_decode() {
+    use nebula_core::heartbeat::{Checkpoint, HeartbeatReport};
+    let report: HeartbeatReport = rmp_serde::from_slice(&rmp_serde::to_vec(&(3u64, 7u64)).unwrap())
+        .expect("a shorter report keeps decoding");
+    assert_eq!((report.pass_count, report.last_pass_ms), (3, Some(7)));
+    let row: Checkpoint = rmp_serde::from_slice(&rmp_serde::to_vec(&("/x", 5u64)).unwrap())
+        .expect("a shorter checkpoint keeps decoding");
+    let row = serde_json::to_value(row).unwrap();
+    assert_eq!(
+        (&row["path"], &row["modified_ms"]),
+        (&"/x".into(), &5.into())
+    );
+}
+
+#[test]
+fn a_report_from_a_daemon_that_does_not_act_decodes_as_not_acting() {
+    use nebula_core::heartbeat::HeartbeatReport;
+    let current = rmp_serde::to_vec(&HeartbeatReport {
+        acting: true,
+        ..HeartbeatReport::default()
+    })
+    .unwrap();
+    let (fields, rest) = current.split_first().unwrap();
+    let (tail, observed) = rest.split_at(rest.len() - 2);
+    assert_eq!((*fields, observed), (0x9c, &[0x90, 0xc3][..]));
+    let ticket09 = [&[0x9a][..], tail].concat();
+    let report: HeartbeatReport = rmp_serde::from_slice(&ticket09).unwrap();
+    assert!(!report.acting);
+}
+
+#[test]
+fn hello_ok_keeps_its_wire_bytes() {
+    let wire = b"\x81\xa7HelloOk\x92\x1d\xcd\x30\x39";
+    let event = nebula_core::ServerEvent::HelloOk {
+        protocol_version: 29,
+        daemon_pid: 12345,
+    };
+    assert_eq!(rmp_serde::to_vec(&event).unwrap(), wire);
+    let decoded: nebula_core::ServerEvent = rmp_serde::from_slice(wire).unwrap();
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::json!({"HelloOk": {"protocol_version": 29, "daemon_pid": 12345}})
     );
 }

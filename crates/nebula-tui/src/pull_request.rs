@@ -1,6 +1,6 @@
 //! The pull request open on a worktree's branch, discovered with the
 //! GitHub CLI (`gh pr view`). The PR itself is never persisted — the row it
-//! feeds sits above the worktree's saved links and refreshes on its own, so
+//! feeds sits in the worktree's LINKS group and refreshes on its own, so
 //! a PR opened outside nebula shows up without anyone typing its URL. The
 //! one thing that outlives the process is how far the user has read into
 //! the conversation, which the daemon keeps (`pr_seen`) so the row can say
@@ -67,6 +67,19 @@ impl PullRequest {
         match marker {
             Some(mark) => self.activity.iter().filter(|at| at.as_str() > mark).count(),
             None => self.activity.len(),
+        }
+    }
+
+    /// [`Self::unseen`] against the marks stored per PR URL in `seen`.
+    pub fn unseen_comments(&self, seen: &std::collections::HashMap<String, String>) -> usize {
+        self.unseen(seen.get(&self.url).map(String::as_str))
+    }
+
+    /// Row text: `#42 title`, or `#42` for an untitled PR.
+    pub fn label(&self) -> String {
+        match self.title.is_empty() {
+            true => format!("#{}", self.number),
+            false => format!("#{} {}", self.number, self.title),
         }
     }
 }

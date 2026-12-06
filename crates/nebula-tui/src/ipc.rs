@@ -47,11 +47,14 @@ pub async fn connect_or_spawn() -> Result<Connection> {
 /// framing, no handshake — the peer speaks the protocol itself. It is what
 /// another nebula's relay runs over `ssh host nebula proxy` to reach this
 /// daemon; spawning the daemon when none is listening keeps a fresh host
-/// zero-setup. Exits when either side closes.
-pub async fn proxy() -> Result<()> {
+/// zero-setup. With `connect_only` (the board link) a missing daemon is
+/// an error, so a stopped board host takes no write. Exits when either
+/// side closes.
+pub async fn proxy(connect_only: bool) -> Result<()> {
     let sock = paths::socket_path();
     let mut stream = match try_connect(&sock).await {
         Ok(s) => s,
+        Err(e) if connect_only => return Err(e).context("no nebula daemon is running"),
         Err(_) => {
             spawn_daemon()?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -66,8 +69,12 @@ pub async fn proxy() -> Result<()> {
             }
         }
     };
-    let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    let _ = tokio::io::copy_bidirectional(&mut stdio, &mut stream).await;
+    let (mut from_daemon, mut to_daemon) = stream.split();
+    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    tokio::select! {
+        _ = tokio::io::copy(&mut stdin, &mut to_daemon) => {}
+        _ = tokio::io::copy(&mut from_daemon, &mut stdout) => {}
+    }
     Ok(())
 }
 
@@ -109,6 +116,17 @@ fn libc_setsid() -> i32 {
     unsafe { setsid() }
 }
 
+#[derive(Debug)]
+pub(crate) struct IncompatibleProtocol(pub u32);
+
+impl std::fmt::Display for IncompatibleProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "daemon speaks protocol v{}, this client v{PROTOCOL_VERSION} — run `nebula kill` and relaunch", self.0)
+    }
+}
+
+impl std::error::Error for IncompatibleProtocol {}
+
 pub(crate) async fn handshake(mut stream: UnixStream) -> Result<Connection> {
     write_frame(
         &mut stream,
@@ -121,10 +139,7 @@ pub(crate) async fn handshake(mut stream: UnixStream) -> Result<Connection> {
         Some(ServerEvent::HelloOk { daemon_pid, .. }) => Ok(Connection { stream, daemon_pid }),
         Some(ServerEvent::Incompatible {
             daemon_protocol_version,
-        }) => bail!(
-            "daemon speaks protocol v{daemon_protocol_version}, this client v{PROTOCOL_VERSION} — \
-             run `nebula kill` and relaunch"
-        ),
+        }) => Err(IncompatibleProtocol(daemon_protocol_version).into()),
         other => bail!("unexpected handshake reply: {other:?}"),
     }
 }
@@ -169,7 +184,7 @@ pub fn split_connection(conn: Connection) -> IpcChannels {
 /// NEBULA_AGENT_ID when it names a real agent session. Shell tabs export a
 /// `term:`-prefixed id (hook routing for hand-run CLIs) that no agent row
 /// matches — commands that resolve their own agent treat it as absent.
-fn env_agent_id() -> Option<String> {
+pub(crate) fn env_agent_id() -> Option<String> {
     std::env::var("NEBULA_AGENT_ID")
         .ok()
         .filter(|v| !v.is_empty() && !v.starts_with("term:"))
@@ -553,50 +568,6 @@ pub(crate) async fn subscribe_snapshot(
     Ok((projects, worktrees, agents))
 }
 
-/// Save a preview URL on its exact checkout so the TUI keeps it beside that
-/// checkout's sessions. Preview startup remains successful when no daemon runs.
-pub async fn pin_checkout_link(checkout: &Path, url: &str) -> Result<()> {
-    let sock = paths::socket_path();
-    let stream = try_connect(&sock)
-        .await
-        .context("no nebula daemon is running")?;
-    let mut conn = handshake(stream).await?;
-    write_frame(&mut conn.stream, &ClientRequest::Subscribe).await?;
-    let (worktrees, links) = loop {
-        match read_frame::<ServerEvent, _>(&mut conn.stream).await? {
-            Some(ServerEvent::Snapshot {
-                worktrees, links, ..
-            }) => break (worktrees, links),
-            Some(_) => continue,
-            None => bail!("daemon closed the connection before the snapshot"),
-        }
-    };
-    let checkout = std::fs::canonicalize(checkout)?;
-    let worktree = worktrees
-        .iter()
-        .find(|w| std::fs::canonicalize(&w.path).ok().as_ref() == Some(&checkout))
-        .context("preview checkout is not registered in nebula")?;
-    if links
-        .iter()
-        .any(|link| link.worktree_id == worktree.id && link.url == url)
-    {
-        return Ok(());
-    }
-    let req_id = 1;
-    write_frame(
-        &mut conn.stream,
-        &ClientRequest::CreateLink {
-            req_id,
-            worktree: worktree.id.clone(),
-            url: url.to_string(),
-        },
-    )
-    .await?;
-    let mut upserts = Vec::new();
-    await_ack(&mut conn, req_id, &mut upserts).await?;
-    Ok(())
-}
-
 async fn subscribe_snapshot_with_terminals(
     conn: &mut Connection,
 ) -> Result<(
@@ -686,29 +657,50 @@ pub(crate) fn resolve_project(
         .cloned()
 }
 
+/// The connection closed or timed out after a request went out and before
+/// its reply: the request may have taken effect.
+#[derive(Debug)]
+pub struct ReplyLost(pub &'static str);
+
+impl std::fmt::Display for ReplyLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ReplyLost {}
+
+pub(crate) const CLOSED: ReplyLost = ReplyLost("daemon closed the connection before replying");
+
+/// The next frame after a request went out. A wait past a minute, a
+/// closed connection and a failed or cut read are all [`ReplyLost`].
+pub(crate) async fn read_reply(conn: &mut Connection) -> Result<ServerEvent> {
+    let read = read_frame::<ServerEvent, _>(&mut conn.stream);
+    match tokio::time::timeout(Duration::from_secs(60), read).await {
+        Err(_) => Err(ReplyLost("timed out waiting for the daemon's reply").into()),
+        Ok(Err(why)) => Err(anyhow::Error::new(why)
+            .context(ReplyLost("the connection failed before the daemon replied"))),
+        Ok(Ok(None)) => Err(CLOSED.into()),
+        Ok(Ok(Some(event))) => Ok(event),
+    }
+}
+
 /// Await the Ack (or Error) for `req_id`, collecting entity upserts seen on
 /// the way; the daemon broadcasts the created row just before the Ack.
-async fn await_ack(
+pub(crate) async fn await_ack(
     conn: &mut Connection,
     req_id: u64,
     upserts: &mut Vec<nebula_core::Entity>,
 ) -> Result<Option<nebula_core::EntityId>> {
     loop {
-        let event = tokio::time::timeout(
-            Duration::from_secs(60),
-            read_frame::<ServerEvent, _>(&mut conn.stream),
-        )
-        .await
-        .context("timed out waiting for the daemon's reply")??;
-        match event {
-            Some(ServerEvent::Ack { req_id: r, created }) if r == req_id => return Ok(created),
-            Some(ServerEvent::Error {
+        match read_reply(conn).await? {
+            ServerEvent::Ack { req_id: r, created } if r == req_id => return Ok(created),
+            ServerEvent::Error {
                 req_id: Some(r),
                 message,
-            }) if r == req_id => bail!("{message}"),
-            Some(ServerEvent::EntityUpserted { entity }) => upserts.push(entity),
-            Some(_) => continue,
-            None => bail!("daemon closed the connection before replying"),
+            } if r == req_id => bail!("{message}"),
+            ServerEvent::EntityUpserted { entity } => upserts.push(entity),
+            _ => continue,
         }
     }
 }
@@ -744,7 +736,7 @@ pub async fn worktree_new(
 
 /// Ask the daemon for a worktree on `branch` (created from `base`, or the
 /// primary's HEAD) and return the checkout's path once its row lands.
-async fn create_worktree_path(
+pub(crate) async fn create_worktree_path(
     conn: &mut Connection,
     project: &nebula_core::ProjectId,
     branch: &str,
@@ -1430,6 +1422,8 @@ pub async fn agent_show(name: String, project_flag: Option<String>) -> Result<()
             "writer": a.writer,
             "code_mode_off": a.code_mode_off,
             "spawned_by": a.spawned_by,
+            "card": a.card_id,
+            "role": a.role,
             "alive": a.alive,
             // Native CLI session id (claude/codex/cursor/pi) the daemon stored for
             // resume; read-only consumers (the web gateway) map it to native history.
@@ -1745,6 +1739,20 @@ pub struct NewAgentOpts {
     pub writer_wait: Duration,
     /// `--no-code-mode`: claude spawns get `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`.
     pub code_mode_off: bool,
+    /// `--card REF`: the board card the session works on, checked on the
+    /// board before anything spawns.
+    pub card: Option<String>,
+    /// `--no-card`: the session joins no card, not even its spawner's.
+    pub no_card: bool,
+    pub role: Option<nebula_core::board::Role>,
+    /// The spawning session when `todo run` crossed an ssh hop to get here;
+    /// otherwise NEBULA_AGENT_ID on this host.
+    pub parent: Option<nebula_core::board::SessionAt>,
+    /// `--dispatch ID`: the `todo run` dispatch this spawn fulfils; the
+    /// owning daemon answers a repeat with the session it already started.
+    pub dispatch: Option<nebula_core::DispatchId>,
+    /// A caller-chosen id for replaying this spawn within its project.
+    pub client_request_id: Option<String>,
 }
 
 /// Session name when the caller passed no `--name`: derived from the
@@ -1768,9 +1776,15 @@ fn default_agent_name(prompt: Option<&str>, taken: &[String]) -> String {
 
 /// `nebula agent new`: spawn a session on the given worktree.
 pub async fn agent_new(opts: NewAgentOpts) -> Result<()> {
+    println!("{}", spawn_agent(opts).await?);
+    Ok(())
+}
+
+/// Spawns as `agent new` does and returns the JSON it prints.
+pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
     let kind = nebula_core::AgentKind::parse(&opts.kind).with_context(|| {
         format!(
-            "unknown agent kind {:?} (claude|codex|cursor|pi)",
+            "unknown agent kind {:?} (claude|codex|cursor|pi|antigravity)",
             opts.kind
         )
     })?;
@@ -1781,6 +1795,40 @@ pub async fn agent_new(opts: NewAgentOpts) -> Result<()> {
     let mut conn = handshake(stream).await?;
     let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
     let project = resolve_project(&projects, &worktrees, &agents, opts.project.as_deref())?;
+    if let Some(key) = &opts.client_request_id {
+        write_frame(
+            &mut conn.stream,
+            &ClientRequest::FindClientRequest {
+                req_id: 1,
+                project: project.id.clone(),
+                client_request_id: key.clone(),
+            },
+        )
+        .await?;
+        if let Some(nebula_core::EntityId::Agent(id)) =
+            await_ack(&mut conn, 1, &mut Vec::new()).await?
+        {
+            return spawn_receipt(&mut conn, id.to_string()).await;
+        }
+    }
+    if let Some(dispatch) = &opts.dispatch {
+        let executor = project
+            .host
+            .clone()
+            .unwrap_or_else(nebula_core::host::hostname);
+        crate::board_cli::check_executor(&mut conn, dispatch, &executor).await?;
+    }
+    let caller = (env_agent_id().is_some() || opts.card.is_some())
+        .then(|| crate::board_cli::Caller::resolve(&projects, &worktrees, &agents))
+        .transpose()?;
+    let card = match (opts.card.as_deref(), opts.no_card) {
+        (Some(text), _) => Some(crate::board_cli::check_card(&mut conn, text).await?),
+        (None, true) => None,
+        (None, false) => match caller.and_then(|spawner| spawner.card) {
+            Some(card) => crate::board_cli::inherited_card(&mut conn, card).await?,
+            None => None,
+        },
+    };
     if let Some(host) = &project.host {
         let cache = paths::log_dir().join("skills-check");
         if let Some(warning) =
@@ -1849,19 +1897,9 @@ pub async fn agent_new(opts: NewAgentOpts) -> Result<()> {
         default_agent_name(opts.prompt.as_deref(), &taken)
     });
     if opts.writer == nebula_core::WriterClaim::Forced
-        && !agents.iter().any(|a| {
-            a.writer
-                && !a.archived
-                && a.worktree_id == target.id
-                && (a.alive
-                    || matches!(
-                        a.status,
-                        nebula_core::AgentStatus::Running
-                            | nebula_core::AgentStatus::NeedsFeedback
-                            | nebula_core::AgentStatus::Finished
-                            | nebula_core::AgentStatus::Disconnected
-                    ))
-        })
+        && !agents
+            .iter()
+            .any(|a| a.worktree_id == target.id && nebula_core::holds_writer(a, a.alive))
     {
         eprintln!(
             "warning: --force-writer: no live writer on {}; it is only for a second writer the user approved",
@@ -1871,6 +1909,12 @@ pub async fn agent_new(opts: NewAgentOpts) -> Result<()> {
     // The owning daemon stays the judge of the writer mark: a refused claim
     // is retried until it is accepted or --writer-wait runs out, so the
     // protocol, the remote path and older daemons are unchanged.
+    let parent = opts.parent.clone().or_else(|| {
+        env_agent_id().map(|id| nebula_core::board::SessionAt {
+            host: nebula_core::host::hostname(),
+            id: AgentId(id),
+        })
+    });
     let wait_until = tokio::time::Instant::now() + opts.writer_wait;
     let mut req_id = 10u64;
     let mut announced = false;
@@ -1889,15 +1933,21 @@ pub async fn agent_new(opts: NewAgentOpts) -> Result<()> {
                 auto_title,
                 prompt: opts.prompt.clone(),
                 writer: opts.writer,
-                spawned_by: env_agent_id().map(AgentId),
+                spawned_by: parent.as_ref().map(|p| p.id.clone()),
                 code_mode_off: opts.code_mode_off,
+                card: card.clone(),
+                role: opts.role,
+                dispatch: opts.dispatch.clone(),
+                spawned_by_host: parent.as_ref().map(|p| p.host.clone()),
+                client_request_id: opts.client_request_id.clone(),
             },
         )
         .await?;
         let mut upserts = Vec::new();
         match await_ack(&mut conn, req_id, &mut upserts).await {
             Err(why)
-                if why.to_string().contains(nebula_core::WRITER_HELD_REFUSAL)
+                if nebula_core::board::Refusal::of(&why.to_string())
+                    == Some(nebula_core::board::Refusal::WriterHeld)
                     && tokio::time::Instant::now() < wait_until =>
             {
                 if !announced {
@@ -1921,17 +1971,44 @@ pub async fn agent_new(opts: NewAgentOpts) -> Result<()> {
         Some(nebula_core::EntityId::Agent(id)) => id.to_string(),
         _ => String::new(),
     };
-    println!(
-        "{}",
-        serde_json::json!({
-            "id": id,
-            "name": name,
-            "kind": opts.kind,
-            "project": project.name,
-            "worktree": target.branch,
-        })
-    );
-    Ok(())
+    if opts.dispatch.is_some() || opts.client_request_id.is_some() {
+        return spawn_receipt(&mut conn, id).await;
+    }
+    Ok(serde_json::json!({
+        "id": id,
+        "name": name,
+        "kind": opts.kind,
+        "project": project.name,
+        "worktree": target.branch,
+        "card": card,
+        "role": opts.role,
+    }))
+}
+
+async fn spawn_receipt(conn: &mut Connection, id: String) -> Result<serde_json::Value> {
+    let (projects, worktrees, agents) = subscribe_snapshot(conn).await?;
+    let unlisted = || format!("the daemon answered with session {id} but does not list it");
+    let agent = agents
+        .into_iter()
+        .find(|a| a.id.as_str() == id)
+        .with_context(unlisted)?;
+    let worktree = worktrees
+        .iter()
+        .find(|w| w.id == agent.worktree_id)
+        .with_context(unlisted)?;
+    let project = projects
+        .iter()
+        .find(|p| p.id == worktree.project_id)
+        .with_context(unlisted)?;
+    Ok(serde_json::json!({
+        "id": id,
+        "name": agent.name,
+        "kind": agent.kind.as_str(),
+        "project": project.name,
+        "worktree": worktree.branch,
+        "card": agent.card_id,
+        "role": agent.role,
+    }))
 }
 
 /// `nebula agent list [--project <name>] [--all] [--worktree <branch>]`:
@@ -1983,6 +2060,7 @@ pub async fn agent_list(
                 "name": a.name,
                 "kind": a.kind.as_str(),
                 "status": a.status.as_str(),
+                "status_changed_at": a.status_changed_at,
                 "project": project.name,
                 "worktree": worktree.branch,
                 "path": worktree.path.display().to_string(),
@@ -1991,6 +2069,8 @@ pub async fn agent_list(
                 "code_mode_off": a.code_mode_off,
                 "spawned_by": a.spawned_by,
                 "session_id": a.session_id,
+                "alive": a.alive,
+                "host": project.host,
             }))
         })
         .collect();
@@ -2199,401 +2279,6 @@ pub async fn agent_wait(
         .collect();
     println!("{}", serde_json::Value::Array(rows));
     Ok(end)
-}
-
-pub enum NotesOp {
-    List,
-    Add { text: String, worktree: bool },
-    Done { index: usize },
-}
-
-/// `nebula notes [list|add|done]` — the notes lists (project + current
-/// worktree) from the CLI, so agents can read and work the user's to-do
-/// list. Targets the caller's session (NEBULA_AGENT_ID) when run inside
-/// one, else whatever project/worktree owns the current directory.
-pub async fn run_notes(op: NotesOp) -> Result<()> {
-    use nebula_core::{Note, NoteOwner};
-    let sock = paths::socket_path();
-    let Ok(stream) = try_connect(&sock).await else {
-        bail!("no nebula daemon is running");
-    };
-    let mut conn = handshake(stream).await?;
-    write_frame(&mut conn.stream, &ClientRequest::Subscribe).await?;
-    let (projects, worktrees, agents, notes) = loop {
-        match read_frame::<ServerEvent, _>(&mut conn.stream).await? {
-            Some(ServerEvent::Snapshot {
-                projects,
-                worktrees,
-                agents,
-                notes,
-                ..
-            }) => break (projects, worktrees, agents, notes),
-            Some(_) => continue,
-            None => bail!("daemon closed the connection before the snapshot"),
-        }
-    };
-
-    // Whose notes: the session's worktree when inside one, else the deepest
-    // worktree (or failing that, the project) holding the cwd.
-    let by_agent = std::env::var("NEBULA_AGENT_ID")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .and_then(|id| agents.iter().find(|a| a.id.as_str() == id))
-        .and_then(|a| worktrees.iter().find(|w| w.id == a.worktree_id));
-    let worktree = by_agent.or_else(|| {
-        let cwd = std::env::current_dir().ok()?;
-        worktrees
-            .iter()
-            .filter(|w| cwd.starts_with(&w.path))
-            .max_by_key(|w| w.path.components().count())
-    });
-    let project = match worktree {
-        Some(w) => projects
-            .iter()
-            .find(|p| p.id == w.project_id)
-            .context("this worktree's project is gone from the daemon")?,
-        None => {
-            let cwd = std::env::current_dir().context("resolve current directory")?;
-            projects
-                .iter()
-                .find(|p| cwd.starts_with(&p.repo_path))
-                .context(
-                    "not inside a nebula agent session or a known project — \
-                     run from a project directory",
-                )?
-        }
-    };
-
-    // One numbered list: the project's notes, then the worktree's. Indices
-    // are what `done <n>` takes, recomputed per invocation.
-    let mut visible: Vec<&Note> = notes
-        .iter()
-        .filter(|n| n.owner == NoteOwner::Project(project.id.clone()))
-        .collect();
-    let project_count = visible.len();
-    if let Some(w) = worktree {
-        visible.extend(
-            notes
-                .iter()
-                .filter(|n| n.owner == NoteOwner::Worktree(w.id.clone())),
-        );
-    }
-
-    let req_id = 1u64;
-    match op {
-        NotesOp::List => {
-            if visible.is_empty() {
-                println!(
-                    "no notes for {} — add one with `nebula notes add <text>`",
-                    project.name
-                );
-                return Ok(());
-            }
-            for (i, n) in visible.iter().enumerate() {
-                if i == 0 && project_count > 0 {
-                    println!("{} — project notes", project.name);
-                }
-                if i == project_count {
-                    // Reachable only when a worktree was resolved.
-                    println!(
-                        "{}/{} — worktree notes",
-                        project.name,
-                        worktree.map(|w| w.branch.as_str()).unwrap_or("?")
-                    );
-                }
-                let mark = if n.done { "x" } else { " " };
-                println!("  {}. [{mark}] {}", i + 1, n.text);
-            }
-            Ok(())
-        }
-        NotesOp::Add {
-            text,
-            worktree: to_worktree,
-        } => {
-            let owner = if to_worktree {
-                let w = worktree.context(
-                    "--worktree needs a current worktree (run inside a session or a checkout)",
-                )?;
-                NoteOwner::Worktree(w.id.clone())
-            } else {
-                NoteOwner::Project(project.id.clone())
-            };
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::CreateNote {
-                    req_id,
-                    owner,
-                    text: text.clone(),
-                },
-            )
-            .await?;
-            await_ack(&mut conn, req_id, &mut Vec::new()).await?;
-            println!("note added: {text}");
-            Ok(())
-        }
-        NotesOp::Done { index } => {
-            let n = index
-                .checked_sub(1)
-                .and_then(|i| visible.get(i))
-                .with_context(|| {
-                    format!(
-                        "no note {index} — `nebula notes` lists {} note{}",
-                        visible.len(),
-                        if visible.len() == 1 { "" } else { "s" }
-                    )
-                })?;
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::SetNoteDone {
-                    req_id,
-                    id: n.id.clone(),
-                    done: true,
-                },
-            )
-            .await?;
-            await_ack(&mut conn, req_id, &mut Vec::new()).await?;
-            println!("note {index} done: {}", n.text);
-            Ok(())
-        }
-    }
-}
-
-pub enum TodoOp {
-    List,
-    Add { text: String, worktree: bool },
-    Done { index: usize },
-    Reopen { index: usize },
-    Show { index: usize },
-    NoteAdd { index: usize, text: String },
-    NoteDone { index: usize, note: usize },
-}
-
-/// `nebula todo [list|add|done|reopen|show|note|note-done]` — the todo
-/// lists (project + current worktree) from the CLI, so agents can read and
-/// work the user's task list, including each todo's own notes. Target
-/// resolution mirrors `nebula notes`: the caller's session
-/// (NEBULA_AGENT_ID) when run inside one, else whatever project/worktree
-/// owns the current directory.
-pub async fn run_todo(op: TodoOp) -> Result<()> {
-    use nebula_core::{Note, NoteOwner, Todo, TodoOwner};
-    let sock = paths::socket_path();
-    let Ok(stream) = try_connect(&sock).await else {
-        bail!("no nebula daemon is running");
-    };
-    let mut conn = handshake(stream).await?;
-    write_frame(&mut conn.stream, &ClientRequest::Subscribe).await?;
-    let (projects, worktrees, agents, notes, todos) = loop {
-        match read_frame::<ServerEvent, _>(&mut conn.stream).await? {
-            Some(ServerEvent::Snapshot {
-                projects,
-                worktrees,
-                agents,
-                notes,
-                todos,
-                ..
-            }) => break (projects, worktrees, agents, notes, todos),
-            Some(_) => continue,
-            None => bail!("daemon closed the connection before the snapshot"),
-        }
-    };
-
-    // Whose todos: the session's worktree when inside one, else the deepest
-    // worktree (or failing that, the project) holding the cwd.
-    let by_agent = std::env::var("NEBULA_AGENT_ID")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .and_then(|id| agents.iter().find(|a| a.id.as_str() == id))
-        .and_then(|a| worktrees.iter().find(|w| w.id == a.worktree_id));
-    let worktree = by_agent.or_else(|| {
-        let cwd = std::env::current_dir().ok()?;
-        worktrees
-            .iter()
-            .filter(|w| cwd.starts_with(&w.path))
-            .max_by_key(|w| w.path.components().count())
-    });
-    let project = match worktree {
-        Some(w) => projects
-            .iter()
-            .find(|p| p.id == w.project_id)
-            .context("this worktree's project is gone from the daemon")?,
-        None => {
-            let cwd = std::env::current_dir().context("resolve current directory")?;
-            projects
-                .iter()
-                .find(|p| cwd.starts_with(&p.repo_path))
-                .context(
-                    "not inside a nebula agent session or a known project — \
-                     run from a project directory",
-                )?
-        }
-    };
-
-    // One numbered list: the project's todos, then the worktree's. Indices
-    // are what done/reopen/show/note take, recomputed per invocation.
-    let mut visible: Vec<&Todo> = todos
-        .iter()
-        .filter(|t| t.owner == TodoOwner::Project(project.id.clone()))
-        .collect();
-    let project_count = visible.len();
-    if let Some(w) = worktree {
-        visible.extend(
-            todos
-                .iter()
-                .filter(|t| t.owner == TodoOwner::Worktree(w.id.clone())),
-        );
-    }
-    // A todo's child notes, in snapshot (per-owner list) order.
-    let notes_of = |todo: &Todo| -> Vec<&Note> {
-        notes
-            .iter()
-            .filter(|n| n.owner == NoteOwner::Todo(todo.id.clone()))
-            .collect()
-    };
-    let nth = |index: usize| -> Result<&&Todo> {
-        index
-            .checked_sub(1)
-            .and_then(|i| visible.get(i))
-            .with_context(|| {
-                format!(
-                    "no todo {index} — `nebula todo list` lists {} todo{}",
-                    visible.len(),
-                    if visible.len() == 1 { "" } else { "s" }
-                )
-            })
-    };
-
-    let req_id = 1u64;
-    match op {
-        TodoOp::List => {
-            if visible.is_empty() {
-                println!(
-                    "no todos for {} — add one with `nebula todo add <text>`",
-                    project.name
-                );
-                return Ok(());
-            }
-            for (i, t) in visible.iter().enumerate() {
-                if i == 0 && project_count > 0 {
-                    println!("{} — project todos", project.name);
-                }
-                if i == project_count {
-                    // Reachable only when a worktree was resolved.
-                    println!(
-                        "{}/{} — worktree todos",
-                        project.name,
-                        worktree.map(|w| w.branch.as_str()).unwrap_or("?")
-                    );
-                }
-                let mark = if t.done { "x" } else { " " };
-                let child = notes_of(t).len();
-                let suffix = match child {
-                    0 => String::new(),
-                    1 => "  (1 note)".to_string(),
-                    n => format!("  ({n} notes)"),
-                };
-                println!("  {}. [{mark}] {}{suffix}", i + 1, t.text);
-            }
-            Ok(())
-        }
-        TodoOp::Add {
-            text,
-            worktree: to_worktree,
-        } => {
-            let owner = if to_worktree {
-                let w = worktree.context(
-                    "--worktree needs a current worktree (run inside a session or a checkout)",
-                )?;
-                TodoOwner::Worktree(w.id.clone())
-            } else {
-                TodoOwner::Project(project.id.clone())
-            };
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::CreateTodo {
-                    req_id,
-                    owner,
-                    text: text.clone(),
-                },
-            )
-            .await?;
-            await_ack(&mut conn, req_id, &mut Vec::new()).await?;
-            println!("todo added: {text}");
-            Ok(())
-        }
-        TodoOp::Done { index } | TodoOp::Reopen { index } => {
-            let done = matches!(op, TodoOp::Done { .. });
-            let t = nth(index)?;
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::SetTodoDone {
-                    req_id,
-                    id: t.id.clone(),
-                    done,
-                },
-            )
-            .await?;
-            await_ack(&mut conn, req_id, &mut Vec::new()).await?;
-            println!(
-                "todo {index} {}: {}",
-                if done { "done" } else { "reopened" },
-                t.text
-            );
-            Ok(())
-        }
-        TodoOp::Show { index } => {
-            let t = nth(index)?;
-            let mark = if t.done { "x" } else { " " };
-            println!("{index}. [{mark}] {}", t.text);
-            let child = notes_of(t);
-            if child.is_empty() {
-                println!("   no notes — add one with `nebula todo note {index} <text>`");
-            } else {
-                for (i, n) in child.iter().enumerate() {
-                    let mark = if n.done { "x" } else { " " };
-                    println!("   {}. [{mark}] {}", i + 1, n.text);
-                }
-            }
-            Ok(())
-        }
-        TodoOp::NoteAdd { index, text } => {
-            let t = nth(index)?;
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::CreateNote {
-                    req_id,
-                    owner: NoteOwner::Todo(t.id.clone()),
-                    text: text.clone(),
-                },
-            )
-            .await?;
-            await_ack(&mut conn, req_id, &mut Vec::new()).await?;
-            println!("note added under todo {index}: {text}");
-            Ok(())
-        }
-        TodoOp::NoteDone { index, note } => {
-            let t = nth(index)?;
-            let child = notes_of(t);
-            let n = note.checked_sub(1).and_then(|i| child.get(i)).with_context(|| {
-                format!(
-                    "no note {note} under todo {index} — `nebula todo show {index}` lists {} note{}",
-                    child.len(),
-                    if child.len() == 1 { "" } else { "s" }
-                )
-            })?;
-            write_frame(
-                &mut conn.stream,
-                &ClientRequest::SetNoteDone {
-                    req_id,
-                    id: n.id.clone(),
-                    done: true,
-                },
-            )
-            .await?;
-            await_ack(&mut conn, req_id, &mut Vec::new()).await?;
-            println!("todo {index} note {note} done: {}", n.text);
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]

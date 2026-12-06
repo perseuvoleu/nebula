@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Deterministic stand-in for the `nebula` CLI at the gateway's external boundary.
 
-State lives in $FAKE_NEBULA_STATE: agents.json, worktrees.json, sends.log, behaviour and a Pi
-agent dir (`pi/`) with synthetic session files. Tests mutate these files to simulate the host.
+State lives in $FAKE_NEBULA_STATE: agents.json, worktrees.json, sends.log, behaviour, a Pi
+agent dir (`pi/`) with synthetic session files, and board.json (cards, their sessions,
+artifacts and log, decisions) seeded from the golden board fixtures. Tests mutate these files
+to simulate the host.
 """
+import fcntl
 import json
 import os
+import socket
 import sys
 import time
 import uuid
 from pathlib import Path
 
 STATE = Path(os.environ["FAKE_NEBULA_STATE"])
+DECISION_PAGE = 2
 
 
 def load(name):
@@ -19,7 +24,9 @@ def load(name):
 
 
 def save(name, data):
-    (STATE / name).write_text(json.dumps(data, indent=1))
+    temporary = STATE / f".{name}.{os.getpid()}"
+    temporary.write_text(json.dumps(data, indent=1))
+    os.replace(temporary, STATE / name)
 
 
 def arg(flag, args):
@@ -29,6 +36,10 @@ def arg(flag, args):
         if item.startswith(flag + "="):
             return item.split("=", 1)[1]
     return None
+
+
+def options(args):
+    return args[:args.index("--")] if "--" in args else args
 
 
 def positionals(args):
@@ -53,10 +64,133 @@ def append(agent, entry):
         handle.write(json.dumps(entry) + "\n")
 
 
+def scoped(card, args):
+    projects = [a.split("=", 1)[1] for a in args if a.startswith("--project=")]
+    if card["project"] is None:
+        return "--include-home" in args
+    return "--all" in args or card["project"] in projects
+
+
+def find_card(board, ref, args):
+    number = ref.lstrip("#").split("@")[0]
+    card = next((c for c in board["cards"] if c["id"] == ref or (number.isdigit() and c["number"] == int(number))), None)
+    return card if card and scoped(card, args) else None
+
+
+def waiting(board, cards):
+    return [{"host": s["host"], "id": s["id"], "name": s["name"], "card": c["id"], "status_changed_at": s["status_changed_at"]}
+            for c in cards for s in board["details"].get(c["id"], {}).get("sessions", []) if s["status"] == "needs_feedback"]
+
+
+def away(board, cards, args):
+    since = arg("--away-since", args)
+    if since is None:
+        return {"finished": [], "needs_you": [], "decisions": []}
+    after = lambda event: event["at"] > int(since)
+    ids = {c["id"] for c in cards}
+    names = {(s["host"], s["id"]): s["name"] for s in waiting(board, cards)}
+    return {"finished": [e["id"] for e in board["away"]["finished"] if after(e) and e["id"] in ids],
+            "needs_you": [{"host": e["host"], "id": e["id"], "name": names[e["host"], e["id"]], "card": e["card"],
+                           "status_changed_at": e["status_changed_at"]} for e in board["away"]["needs_you"]
+                          if after(e) and (e["host"], e["id"]) in names],
+            "decisions": [d["id"] for d in board["decisions"] if d["created_at"] > int(since) and scoped(d, args)]}
+
+
+def with_cleared(card, board):
+    done = {c["ref"] for c in board["cards"] if c["stage"] == "done" or c["archived"]}
+    return {**card, "cleared_blockers": [r for r in card["blocked_by"] if r in done]}
+
+
+def board_command(verb, args, board):
+    """One `todo`/`decision` verb against board.json; returns (exit code, output)."""
+    flags = lambda name: arg(name, options(args))
+    values = positionals(args)
+    args = options(args)
+    version = f"{board['board_id']}.{board['version']}"
+    if verb == ("todo", "board"):
+        if (STATE / "behaviour").exists() and (STATE / "behaviour").read_text().strip() == "fail":
+            return 3, "board host unreachable"
+        if flags("--since") == version:
+            return 0, {"version": version, "unchanged": True}
+        cards = [with_cleared(c, board) for c in board["cards"] if scoped(c, args) and not c["archived"]]
+        hosts = [{**h, "checkouts": [c for c in h["checkouts"] if scoped(c, args)]} for h in board["hosts"]]
+        return 0, {"version": version, "board": {"cards": cards, "hosts": hosts, "needs_you": waiting(board, cards),
+                                                   "away": away(board, cards, args)}, "next": None}
+    if verb == ("decision", "list"):
+        query = (flags("--query") or "").lower()
+        items = [d for d in board["decisions"] if scoped(d, args) and query in (d["title"] + d["content"]["body"]).lower()]
+        start = int(flags("--page").rsplit("@", 1)[1]) if flags("--page") else 0
+        end = start + DECISION_PAGE
+        return 0, {"items": items[start:end], "next": f"{version}@{end}" if end < len(items) else None}
+    if verb == ("decision", "add"):
+        card = find_card(board, flags("--card"), ["--all", "--include-home"]) if flags("--card") else None
+        decision = {"id": f"01JG{len(board['decisions']) + 100:022d}", "kind": "decision", "title": values[0],
+                    "card": flags("--card"), "project": card["project"] if card else flags("--project"), "session": None, "checkout": None,
+                    "content": {"body": flags("--why") or ""}, "meta": {}, "created_at": int(time.time() * 1000)}
+        board["decisions"].insert(0, decision)
+        return 0, decision
+    if verb == ("todo", "add"):
+        number = max((c["number"] for c in board["cards"]), default=0) + 1
+        card = {"id": flags("--id") or f"01JD{number:022d}", "number": number, "ref": f"#{number}",
+                "title": values[0], "stage": flags("--stage") or "backlog", "project": flags("--project"),
+                "proposed": "--propose" in args, "archived": False,
+                "created_by": {"host": "fake", "agent": None, "name": "web"}, "checkout": None, "blocked_by": [],
+                "cleared_blockers": [], "created_at": int(time.time() * 1000), "updated_at": int(time.time() * 1000)}
+        existing = next((c for c in board["cards"] if c["id"] == card["id"]), None)
+        if existing:
+            return 0, existing
+        board["cards"].append(card)
+        return 0, card
+    card = find_card(board, values[0] if values else "", ["--all", "--include-home"])
+    if card is None:
+        return 5, "no such card"
+    if verb == ("todo", "show"):
+        if not scoped(card, args):
+            return 5, "no such card"
+        detail = board["details"].get(card["id"], {"sessions": [], "artifacts": [], "log": []})
+        decisions = [d for d in board["decisions"] if d["card"] == card["id"]]
+        return 0, {**card, **detail, "artifacts": detail["artifacts"] + decisions}
+    if verb == ("todo", "move"):
+        if flags("--expect") not in (None, card["stage"]):
+            return 6, "card moved meanwhile"
+        card["stage"], card["updated_at"] = values[1], int(time.time() * 1000)
+    elif verb == ("todo", "edit"):
+        card["title"], card["project"] = flags("--title") or card["title"], flags("--project") or card["project"]
+    elif verb == ("todo", "note"):
+        board["details"].setdefault(card["id"], {"sessions": [], "artifacts": [], "log": []})["log"].append(
+            {"id": f"01JH{time.time_ns():022d}"[:26], "card": card["id"], "text": values[1],
+             "author": {"host": "fake", "agent": None, "name": "web"}, "created_at": int(time.time() * 1000)})
+    elif verb[1] in {"archive", "dismiss"}:
+        card["archived"] = True
+    elif verb == ("todo", "accept"):
+        card["proposed"] = False
+    elif verb[1] in {"block", "unblock"}:
+        by = find_card(board, flags("--by"), ["--all", "--include-home"])
+        if by is None or by["id"] == card["id"]:
+            return 6, "cannot block on that card"
+        card["blocked_by"] = [r for r in card["blocked_by"] if r != by["ref"]] + ([by["ref"]] if verb[1] == "block" else [])
+    elif verb == ("todo", "run"):
+        with open(STATE / "sends.log", "a") as handle:
+            handle.write(json.dumps({"run": card["ref"], **{k: flags(f"--{k}") for k in ("role", "kind", "host", "worktree")}}) + "\n")
+        card["stage"] = "doing"
+        return 0, {"dispatch": flags("--dispatch") or f"01JE{time.time_ns():022d}"[:26], "state": "started",
+                   "session": {"host": flags("--host"), "id": "01JF0000000000000000000002"}, "card": card["id"]}
+    elif verb == ("todo", "approve"):
+        session = next((s for s in board["details"].get(card["id"], {}).get("sessions", []) if s["id"] == flags("--session")), None)
+        if session is None or str(session["status_changed_at"]) != flags("--expected-status-at"):
+            return 6, "the session changed meanwhile"
+        with open(STATE / "sends.log", "a") as handle:
+            handle.write(json.dumps({"approve": session["id"], "card": card["ref"]}) + "\n")
+        return 0, {"dispatch": None, "state": "started", "session": {"host": session["host"], "id": session["id"]}, "card": card["id"]}
+    else:
+        return 2, f"unsupported fake board verb: {verb}"
+    return 0, card
+
+
 def main(argv):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     command = tuple(argv[:2])
-    project = arg("--project", argv)
+    project = arg("--project", options(argv))
     agents = load("agents.json")
     behaviour = (STATE / "behaviour").read_text().strip() if (STATE / "behaviour").exists() else "ok"
     if argv[0] == "-C":  # read-only git checks through the harness-only PATH shim
@@ -140,12 +274,19 @@ def main(argv):
                "worktree": tree["branch"], "path": tree["path"], "archived": False, "session_id": sid if kind == "pi" else None}
         agents.append(row)
         save("agents.json", agents)
+        if arg("--card", argv):
+            board = load("board.json")
+            card = find_card(board, arg("--card", argv), ["--all", "--include-home"])
+            board["details"].setdefault(card["id"], {"sessions": [], "artifacts": [], "log": []})["sessions"].append(
+                {"host": socket.gethostname().split(".")[0], "id": row["id"], "name": name, "role": "worker", "kind": kind,
+                 "status": "running", "status_changed_at": int(time.time() * 1000), "writer": False, "alive": True, "stale": False})
+            save("board.json", board)
         if kind == "pi":
             from test_pi_history import assistant, user, write_session
             write_session(STATE / "pi", tree["path"], sid,
                           [user("n1", None, prompt), assistant("n2", "n1", [{"type": "text", "text": "Am început sarcina."}])])
         with open(STATE / "sends.log", "a") as handle:
-            handle.write(json.dumps({"new": name, "kind": kind, "text": prompt}) + "\n")
+            handle.write(json.dumps({"new": name, "kind": kind, "text": prompt, "card": arg("--card", argv)}) + "\n")
         print(json.dumps({"ok": True}))
     elif command == ("worktree", "new") or argv[0] == "switch":
         name, base = positionals(argv)[-1], arg("--from", argv)
@@ -160,6 +301,25 @@ def main(argv):
             trees.append(row)
         save("worktrees.json", trees)
         print(json.dumps({**row, "created": True}))
+    elif argv[0] == "open":
+        if behaviour == "fail":
+            print("ssh: connect to host timed out", file=sys.stderr)
+            return 3
+        print(json.dumps({"landed": "tui", "tui_pid": 1, "id": arg("--session", argv), "name": "worker",
+                          "project": "nebula", "host": arg("--on", argv), "focused": True}))
+    elif argv[0] in {"todo", "decision"}:
+        with open(STATE / "board.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            board = load("board.json")
+            before = json.dumps(board)
+            code, output = board_command(command, argv[2:], board)
+            if json.dumps(board) != before:
+                board["version"] += 1
+                save("board.json", board)
+        if code:
+            print(output, file=sys.stderr)
+            return code
+        print(json.dumps(output))
     elif command == ("worktree", "list"):
         trees = [w for w in load("worktrees.json") if w["project"] == project]
         for tree in trees:

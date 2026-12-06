@@ -9,6 +9,7 @@ mod upgrade;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use nebula_core::board::{Role, Stage};
 
 #[derive(Parser)]
 #[command(
@@ -27,6 +28,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show orchestration checkpoints observed by the local daemon.
+    Status {
+        /// Print the complete cached report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage private previews on this host without contacting the daemon.
     Preview(preview::Args),
     /// Add a directory as a project, named after the repo's root directory
@@ -65,6 +72,14 @@ enum Command {
         /// macOS Automation permission for it.
         #[arg(long, requires = "session")]
         no_focus: bool,
+        /// Run this open on HOST over ssh (BatchMode) and print its object;
+        /// an unreachable HOST exits 3, a HOST with no TUI running 5. This
+        /// machine's own name opens here.
+        #[arg(long, value_name = "HOST", requires = "session")]
+        on: Option<String>,
+        /// Print the landed object as JSON (what --session prints anyway).
+        #[arg(long, requires = "session")]
+        json: bool,
     },
     /// Run the daemon process (normally auto-spawned by the TUI).
     Daemon {
@@ -133,18 +148,24 @@ enum Command {
         #[command(subcommand)]
         command: DiagramCommand,
     },
-    /// Read or edit the notes for the current project/worktree (agents can
-    /// too — inside a session the target is the session's own project).
-    Notes {
-        #[command(subcommand)]
-        command: Option<NotesCommand>,
-    },
-    /// Read or edit the todos for the current project/worktree — a task
-    /// list separate from notes, each todo holding its own notes (agents
-    /// can too — inside a session the target is the session's own project).
+    /// Cards on the board: add, move and work them (--json for agents).
+    /// A daemon without a `board` key refuses every card verb.
     Todo {
         #[command(subcommand)]
         command: Option<TodoCommand>,
+    },
+    /// Publish what a session produced (recap, e2e run, diagram, ticket,
+    /// prototype, link): copied into this daemon's data dir, so it outlives
+    /// the worktree, and linked to the caller's card, session and checkout.
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
+    /// Record why a choice was made, on the caller's card: an artifact of
+    /// kind decision that the board host also copies to RAG.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
     },
     /// Install an agent CLI's nebula status hooks into a checkout — what
     /// the daemon does before every spawn; run on the far host by a remote
@@ -162,8 +183,8 @@ enum Command {
         command: RemoteCommand,
     },
     /// Knowledge base for agents: notes, shared know-how and every app's
-    /// markdown docs, searched semantically. Lives on findl; elsewhere this
-    /// runs `ssh findl nebula rag …`.
+    /// markdown docs, searched semantically. Lives on leaseweb; elsewhere this
+    /// runs `ssh leaseweb nebula rag …`.
     Rag(nebula_rag::cli::RagArgs),
     /// Collect a settled remote checkout through origin, preserving both
     /// checkouts and all sessions. Prints JSON on success, dry-run, and refusal.
@@ -265,7 +286,11 @@ enum Command {
     /// Pipe stdin/stdout to this machine's daemon socket — what a remote
     /// nebula runs over ssh to reach the daemon here.
     #[command(hide = true)]
-    Proxy,
+    Proxy {
+        /// Fail when no daemon is running instead of starting one.
+        #[arg(long)]
+        connect_only: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -377,10 +402,11 @@ enum AgentCommand {
         /// calling session's project).
         #[arg(long)]
         project: Option<String>,
-        /// claude | codex | cursor | pi.
+        /// claude | codex | cursor | pi | antigravity.
         #[arg(long, default_value = "claude")]
         kind: String,
-        /// Model the CLI launches with (default: the CLI's own).
+        /// Model the CLI launches with (default: the CLI's own; antigravity:
+        /// gemini-4-neon-medium).
         #[arg(long)]
         model: Option<String>,
         /// Reasoning effort the CLI launches with (default: the CLI's own).
@@ -412,6 +438,26 @@ enum AgentCommand {
         /// use; other kinds ignore it.
         #[arg(long)]
         no_code_mode: bool,
+        /// The board card the session works on (#12, 12 or a ULID); a card
+        /// the board does not have refuses before anything spawns.
+        #[arg(long, value_name = "REF", conflicts_with = "no_card")]
+        card: Option<String>,
+        /// Link the session to no card.
+        #[arg(long)]
+        no_card: bool,
+        /// worker, review, fix, verify or research.
+        #[arg(long, value_parser = parse_role)]
+        role: Option<Role>,
+        /// The `todo run` dispatch this spawn fulfils; a repeat answers with
+        /// the session that dispatch already started.
+        #[arg(long, value_name = "ID")]
+        dispatch: Option<String>,
+        /// Spawn once per project and id. A retry prints the original session.
+        #[arg(long, value_name = "ID", value_parser = parse_client_request_id, allow_hyphen_values = true, conflicts_with = "dispatch")]
+        client_request_id: Option<String>,
+        /// Accepted for symmetry with the board verbs; the output is JSON anyway.
+        #[arg(long)]
+        json: bool,
     },
     /// Block until workers settle out of running (finished, needs_feedback,
     /// terminated…), then print the settled ones as JSON — `agent list`'s
@@ -608,56 +654,380 @@ enum DiagramCommand {
 }
 
 #[derive(Subcommand)]
-enum NotesCommand {
-    /// List the project's notes, then the current worktree's (the default).
-    List,
-    /// Add a note to the project's list (--worktree for the checkout's own).
+enum TodoCommand {
+    /// Add a card to the board (default project: the caller's own).
     Add {
+        /// The card's title; multiple words need no quotes.
+        #[arg(required = true, num_args = 1..)]
+        title: Vec<String>,
+        /// Project name.
+        #[arg(long, conflicts_with = "home")]
+        project: Option<String>,
+        /// A home card, in no project.
+        #[arg(long)]
+        home: bool,
+        #[arg(long, default_value = "backlog", value_parser = parse_stage)]
+        stage: Stage,
+        /// Propose it: it waits in the proposal tray until accepted.
+        #[arg(long)]
+        propose: bool,
+        /// The card's ULID, so a rerun of the same add creates nothing twice.
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a card's title or project.
+    Edit {
+        card: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "home")]
+        project: Option<String>,
+        /// Make it a home card.
+        #[arg(long)]
+        home: bool,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a card: backlog, next, doing, review or done. Exits 6 when
+    /// --expect is set and the card has left that stage.
+    Move {
+        card: String,
+        #[arg(value_parser = parse_stage)]
+        stage: Stage,
+        #[arg(long, value_parser = parse_stage)]
+        expect: Option<Stage>,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Archive a card; its number stays reserved.
+    Archive {
+        card: String,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Accept a proposed card onto the board.
+    Accept {
+        card: String,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dismiss a proposed card (archives it).
+    Dismiss {
+        card: String,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Append to a card's log, as the caller.
+    Note {
+        card: String,
         /// The note; multiple words need no quotes.
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
-        /// Add to the current worktree's list instead of the project's.
+        /// The note's ULID, so a rerun adds nothing twice.
         #[arg(long)]
-        worktree: bool,
+        id: Option<String>,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
     },
-    /// Check a note off, by its number in `nebula notes`.
-    Done { index: usize },
+    /// Mark a card blocked by another; self-blocks and cycles exit 6.
+    Block {
+        card: String,
+        #[arg(long)]
+        by: String,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a block.
+    Unblock {
+        card: String,
+        #[arg(long)]
+        by: String,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List cards (default: the caller's project, else every card).
+    List {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[arg(long, value_parser = parse_stage)]
+        stage: Option<Stage>,
+        /// Archived cards too.
+        #[arg(long)]
+        archived: bool,
+        /// Continue from a previous reply's `next`.
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One card with its sessions, artifacts and log. Exits 5 when no card
+    /// in scope has that ref.
+    Show {
+        card: String,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The board: cards, hosts and the away digest. With --since it answers
+    /// {"version","unchanged":true} when nothing changed.
+    Board {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// A `version` from an earlier reply.
+        #[arg(long)]
+        since: Option<String>,
+        /// Epoch ms of the viewer's last visit, for the away digest.
+        #[arg(long)]
+        away_since: Option<i64>,
+        /// Continue from a previous reply's `next`; exits 6 once the board
+        /// has changed since that page.
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a session on a card: refused (exit 6) for an archived, blocked
+    /// or home card, or when the checkout's writer is taken. A rerun with
+    /// the same --dispatch answers with the session it already started.
+    Run {
+        card: String,
+        #[arg(long, value_parser = parse_role)]
+        role: Role,
+        /// claude | codex | cursor | pi | antigravity.
+        #[arg(long, value_parser = parse_kind)]
+        kind: nebula_core::AgentKind,
+        /// The host to run on.
+        #[arg(long, default_value = "leaseweb")]
+        host: String,
+        /// `new` for a fresh worktree, or a branch.
+        #[arg(long)]
+        worktree: String,
+        /// The dispatch's ULID, so a rerun spawns nothing twice.
+        #[arg(long)]
+        dispatch: Option<String>,
+        /// Set on the hop to the target host, which then never forwards again.
+        #[arg(long, hide = true)]
+        forwarded: bool,
+        /// With --parent-id, the spawning session on the host that forwarded the run.
+        #[arg(long, hide = true, requires = "parent_id")]
+        parent_host: Option<String>,
+        #[arg(long, hide = true, requires = "parent_host")]
+        parent_id: Option<String>,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a card's waiting session with its approval key, only while its
+    /// status is still the one stamped --expected-status-at (else exit 6).
+    Approve {
+        card: String,
+        #[arg(long)]
+        session: String,
+        /// The session's status_changed_at, as `todo show` printed it.
+        #[arg(long)]
+        expected_status_at: i64,
+        #[command(flatten)]
+        scope: WriteScopeArgs,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
-enum TodoCommand {
-    /// List the project's todos, then the current worktree's (the default).
-    List,
-    /// Add a todo to the project's list (--worktree for the checkout's own).
+enum ArtifactCommand {
+    /// Publish a file, a directory or a URL. A directory of a recap,
+    /// diagram or prototype opens at its index.html; an e2e-run needs a
+    /// valid result.json naming only files it holds. Symlinks, special
+    /// files and trees over 64 MiB are refused, and nothing is stored.
     Add {
-        /// The todo; multiple words need no quotes.
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
-        /// Add to the current worktree's list instead of the project's.
+        /// A path, or an http(s) URL (published as kind link).
+        source: String,
+        /// recap, e2e-run, diagram, ticket or prototype (required for a path).
         #[arg(long)]
-        worktree: bool,
+        kind: Option<String>,
+        /// Default: the file or directory name, or the URL.
+        #[arg(long)]
+        title: Option<String>,
+        /// Link this card instead of the caller's (#12, 12 or a ULID).
+        #[arg(long, conflicts_with = "no_card")]
+        card: Option<String>,
+        /// Link no card, even inside a carded session.
+        #[arg(long)]
+        no_card: bool,
+        /// Its project when no card is linked (default: the caller's).
+        #[arg(long, conflicts_with = "card")]
+        project: Option<String>,
+        /// The artifact's ULID, so a rerun stores and publishes nothing twice.
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
-    /// Check a todo off, by its number in `nebula todo list`.
-    Done { index: usize },
-    /// Bring a checked-off todo back.
-    Reopen { index: usize },
-    /// One todo with its notes, by its number in `nebula todo list`.
-    Show { index: usize },
-    /// Add a note under a todo.
-    Note {
-        /// The todo's number in `nebula todo list`.
-        index: usize,
-        /// The note; multiple words need no quotes.
-        #[arg(required = true, num_args = 1..)]
-        text: Vec<String>,
+    /// List published artifacts (default: the caller's project, else all).
+    List {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Only this card's.
+        #[arg(long)]
+        card: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        /// Continue from a previous reply's `next`.
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
-    /// Check a todo's note off (numbers from `nebula todo show <n>`).
-    NoteDone {
-        /// The todo's number in `nebula todo list`.
-        index: usize,
-        /// The note's number in `nebula todo show <index>`.
-        note: usize,
+    /// One artifact, removed ones included (with removed_at). Exits 5 when
+    /// there is none.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
     },
+    /// Open it here, or print the command that opens it on the host that
+    /// stores it.
+    Open { id: String },
+    /// Hide it from lists; `show` still reports it, and the bytes stay.
+    Rm {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecisionCommand {
+    /// Record a decision, linked to the caller's card, session and checkout.
+    Add {
+        /// What was decided.
+        what: String,
+        /// Why.
+        #[arg(long)]
+        why: Option<String>,
+        /// Link this card instead of the caller's (#12, 12 or a ULID).
+        #[arg(long, conflicts_with = "project")]
+        card: Option<String>,
+        /// Record it on this project with no card.
+        #[arg(long)]
+        project: Option<String>,
+        /// Record it in no project and on no card, wherever it runs.
+        #[arg(long, conflicts_with_all = ["card", "project"])]
+        home: bool,
+        /// The decision's ULID, so a rerun records nothing twice.
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List decisions (default: the caller's project, else all).
+    List {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Only those whose what or why holds this text.
+        #[arg(long)]
+        query: Option<String>,
+        /// Continue from a previous reply's `next`.
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One decision, with meta.rag_note once RAG holds it. Exits 5 when
+    /// there is none.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct ScopeArgs {
+    /// Only these projects (repeat for more).
+    #[arg(long)]
+    project: Vec<String>,
+    /// Every project.
+    #[arg(long, conflicts_with = "project")]
+    all: bool,
+    /// Home cards (no project) too.
+    #[arg(long)]
+    include_home: bool,
+}
+
+impl From<ScopeArgs> for nebula_tui::board_cli::ScopeFlags {
+    fn from(args: ScopeArgs) -> Self {
+        Self {
+            projects: args.project,
+            all: args.all,
+            include_home: args.include_home,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct WriteScopeArgs {
+    /// Refuse (exit 5) a card outside this project; repeat for more, `*`
+    /// for every project. Unlike --project, it never moves a card.
+    #[arg(long = "scope", value_name = "PROJECT")]
+    scope: Vec<String>,
+    /// Home cards (no project) are in scope too.
+    #[arg(long)]
+    include_home: bool,
+}
+
+impl From<WriteScopeArgs> for nebula_tui::board_cli::ScopeFlags {
+    fn from(args: WriteScopeArgs) -> Self {
+        Self {
+            all: args.scope.iter().any(|p| p == "*"),
+            projects: args.scope.into_iter().filter(|p| p != "*").collect(),
+            include_home: args.include_home,
+        }
+    }
+}
+
+fn parse_stage(text: &str) -> Result<Stage, String> {
+    Stage::parse(text)
+        .ok_or_else(|| format!("{text:?} is not a stage (backlog, next, doing, review, done)"))
+}
+
+fn parse_kind(text: &str) -> Result<nebula_core::AgentKind, String> {
+    nebula_core::AgentKind::parse(text).ok_or_else(|| {
+        let kinds: Vec<&str> = nebula_core::AgentKind::ALL
+            .iter()
+            .map(|k| k.as_str())
+            .collect();
+        format!("{text:?} is not an agent kind ({})", kinds.join(", "))
+    })
+}
+
+fn parse_client_request_id(text: &str) -> Result<String, &'static str> {
+    nebula_core::validate_client_request_id(text).map(str::to_owned)
+}
+
+fn parse_role(text: &str) -> Result<Role, String> {
+    Role::parse(text)
+        .ok_or_else(|| format!("{text:?} is not a role (worker, review, fix, verify, research)"))
 }
 
 #[derive(Subcommand)]
@@ -688,7 +1058,7 @@ enum RemoteCommand {
 
 #[derive(Subcommand)]
 enum HooksCommand {
-    /// Install `kind`'s hooks (claude, codex, cursor, pi) for `dir`.
+    /// Install `kind`'s hooks (claude, codex, cursor, pi, antigravity) for `dir`.
     Install {
         kind: String,
         /// The checkout the CLI will run in (default: the current directory).
@@ -715,6 +1085,7 @@ fn main() -> Result<()> {
     nebula_core::build_id::set(env!("NEBULA_BUILD_ID"));
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Status { json }) => nebula_tui::run_heartbeat_status(json),
         Some(Command::Preview(args)) => preview::run(args),
         Some(Command::Daemon { foreground }) => {
             init_daemon_logging(foreground)?;
@@ -738,9 +1109,21 @@ fn main() -> Result<()> {
             session: Some(reference),
             project,
             no_focus,
+            on,
             ..
         }) => {
             use std::io::IsTerminal;
+            if let Some(host) = &on {
+                nebula_tui::session_open::check_host(host)?;
+            }
+            if let Some(host) = on.filter(|h| !nebula_core::host::names_this_machine(h)) {
+                let code =
+                    nebula_tui::run_open_on_host(&host, &reference, project.as_deref(), !no_focus)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             let Some(id) = nebula_tui::run_open_session(reference, project, !no_focus)? else {
                 return Ok(());
             };
@@ -830,6 +1213,12 @@ fn main() -> Result<()> {
                 writer_wait,
                 force_writer,
                 no_code_mode,
+                card,
+                no_card,
+                role,
+                dispatch,
+                client_request_id,
+                ..
             } => nebula_tui::run_agent_new(nebula_tui::NewAgentOpts {
                 worktree,
                 project,
@@ -845,6 +1234,15 @@ fn main() -> Result<()> {
                 },
                 writer_wait: std::time::Duration::from_secs(writer_wait),
                 code_mode_off: no_code_mode,
+                card,
+                no_card,
+                role,
+                dispatch: dispatch
+                    .as_deref()
+                    .map(nebula_tui::board_cli::dispatch_id)
+                    .transpose()?,
+                client_request_id,
+                parent: None,
             }),
             AgentCommand::Wait {
                 names,
@@ -913,36 +1311,305 @@ fn main() -> Result<()> {
                 DiagramCommand::Decisions { slug, json } => DiagramOp::Decisions { slug, json },
             })
         }
-        Some(Command::Notes { command }) => {
-            use nebula_tui::NotesOp;
-            let op = match command {
-                None | Some(NotesCommand::List) => NotesOp::List,
-                Some(NotesCommand::Add { text, worktree }) => NotesOp::Add {
-                    text: text.join(" "),
-                    worktree,
-                },
-                Some(NotesCommand::Done { index }) => NotesOp::Done { index },
-            };
-            nebula_tui::run_notes(op)
-        }
         Some(Command::Todo { command }) => {
-            use nebula_tui::TodoOp;
-            let op = match command {
-                None | Some(TodoCommand::List) => TodoOp::List,
-                Some(TodoCommand::Add { text, worktree }) => TodoOp::Add {
-                    text: text.join(" "),
+            use nebula_tui::board_cli::TodoVerb;
+            let (verb, json) = match command {
+                None => (
+                    TodoVerb::List {
+                        scope: Default::default(),
+                        stage: None,
+                        archived: false,
+                        page: None,
+                    },
+                    false,
+                ),
+                Some(TodoCommand::Add {
+                    title,
+                    project,
+                    home,
+                    stage,
+                    propose,
+                    id,
+                    json,
+                }) => (
+                    TodoVerb::Add {
+                        title: title.join(" "),
+                        project,
+                        home,
+                        stage,
+                        propose,
+                        id,
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Edit {
+                    card,
+                    title,
+                    project,
+                    home,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Edit {
+                        card,
+                        title,
+                        project,
+                        home,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Move {
+                    card,
+                    stage,
+                    expect,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Move {
+                        card,
+                        stage,
+                        expect,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Archive { card, scope, json }) => (
+                    TodoVerb::Archive {
+                        card,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Accept { card, scope, json }) => (
+                    TodoVerb::Accept {
+                        card,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Dismiss { card, scope, json }) => (
+                    TodoVerb::Dismiss {
+                        card,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Note {
+                    card,
+                    text,
+                    id,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Note {
+                        card,
+                        text: text.join(" "),
+                        id,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Block {
+                    card,
+                    by,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Block {
+                        card,
+                        by,
+                        on: true,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Unblock {
+                    card,
+                    by,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Block {
+                        card,
+                        by,
+                        on: false,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::List {
+                    scope,
+                    stage,
+                    archived,
+                    page,
+                    json,
+                }) => (
+                    TodoVerb::List {
+                        scope: scope.into(),
+                        stage,
+                        archived,
+                        page,
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Run {
+                    card,
+                    role,
+                    kind,
+                    host,
                     worktree,
-                },
-                Some(TodoCommand::Done { index }) => TodoOp::Done { index },
-                Some(TodoCommand::Reopen { index }) => TodoOp::Reopen { index },
-                Some(TodoCommand::Show { index }) => TodoOp::Show { index },
-                Some(TodoCommand::Note { index, text }) => TodoOp::NoteAdd {
-                    index,
-                    text: text.join(" "),
-                },
-                Some(TodoCommand::NoteDone { index, note }) => TodoOp::NoteDone { index, note },
+                    dispatch,
+                    forwarded,
+                    parent_host,
+                    parent_id,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Run {
+                        card,
+                        role,
+                        kind,
+                        host,
+                        worktree,
+                        dispatch,
+                        scope: scope.into(),
+                        forwarded,
+                        parent: parent_host.zip(parent_id).map(|(host, id)| {
+                            nebula_core::board::SessionAt {
+                                host,
+                                id: nebula_core::AgentId(id),
+                            }
+                        }),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Approve {
+                    card,
+                    session,
+                    expected_status_at,
+                    scope,
+                    json,
+                }) => (
+                    TodoVerb::Approve {
+                        card,
+                        session,
+                        expected_status_at,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Show { card, scope, json }) => (
+                    TodoVerb::Show {
+                        card,
+                        scope: scope.into(),
+                    },
+                    json,
+                ),
+                Some(TodoCommand::Board {
+                    scope,
+                    since,
+                    away_since,
+                    page,
+                    json,
+                }) => (
+                    TodoVerb::Board {
+                        scope: scope.into(),
+                        since,
+                        away_since,
+                        page,
+                    },
+                    json,
+                ),
             };
-            nebula_tui::run_todo(op)
+            nebula_tui::run_board(verb, json)
+        }
+        Some(Command::Artifact { command }) => {
+            use nebula_tui::artifact_cli::{AddArgs, ArtifactVerb, CardChoice};
+            let (verb, json) = match command {
+                ArtifactCommand::Add {
+                    source,
+                    kind,
+                    title,
+                    card,
+                    no_card,
+                    project,
+                    id,
+                    json,
+                } => (
+                    ArtifactVerb::Add(AddArgs {
+                        source,
+                        kind,
+                        title,
+                        project,
+                        id,
+                        card: match (card, no_card) {
+                            (Some(card), _) => CardChoice::Card(card),
+                            (None, true) => CardChoice::None,
+                            (None, false) => CardChoice::Caller,
+                        },
+                    }),
+                    json,
+                ),
+                ArtifactCommand::List {
+                    scope,
+                    card,
+                    kind,
+                    page,
+                    json,
+                } => (
+                    ArtifactVerb::List {
+                        scope: scope.into(),
+                        card,
+                        kind,
+                        page,
+                    },
+                    json,
+                ),
+                ArtifactCommand::Show { id, json } => (ArtifactVerb::Show { id }, json),
+                ArtifactCommand::Open { id } => (ArtifactVerb::Open { id }, false),
+                ArtifactCommand::Rm { id, json } => (ArtifactVerb::Rm { id }, json),
+            };
+            nebula_tui::run_artifact(verb, json)
+        }
+        Some(Command::Decision { command }) => {
+            use nebula_tui::decision_cli::DecisionVerb;
+            let (verb, json) = match command {
+                DecisionCommand::Add {
+                    what,
+                    why,
+                    card,
+                    project,
+                    home,
+                    id,
+                    json,
+                } => (
+                    DecisionVerb::Add {
+                        what,
+                        why,
+                        card,
+                        project,
+                        home,
+                        id,
+                    },
+                    json,
+                ),
+                DecisionCommand::List {
+                    scope,
+                    query,
+                    page,
+                    json,
+                } => (
+                    DecisionVerb::List {
+                        scope: scope.into(),
+                        query,
+                        page,
+                    },
+                    json,
+                ),
+                DecisionCommand::Show { id, json } => (DecisionVerb::Show { id }, json),
+            };
+            nebula_tui::run_decision(verb, json)
         }
         Some(Command::Kill) => nebula_tui::run_kill(),
         Some(Command::Rename { title, force }) => nebula_tui::run_rename(title.join(" "), force),
@@ -1017,7 +1684,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Ssh { host, path }) => ssh::run_ssh(&host, path.as_deref()),
         Some(Command::Upgrade { force }) => upgrade::run_upgrade(force),
-        Some(Command::Proxy) => nebula_tui::run_proxy(),
+        Some(Command::Proxy { connect_only }) => nebula_tui::run_proxy(connect_only),
         Some(Command::StaleDaemonNote) => {
             if nebula_daemon::lifecycle::daemon_is_stale() {
                 println!("note: the running daemon was built from older code.");
@@ -1036,6 +1703,9 @@ fn main() -> Result<()> {
         },
         Some(Command::RawAttach { name }) => nebula_tui::run_raw_attach(&name),
         None => match cli.dir {
+            Some(dir) if dir == "notes" => anyhow::bail!(
+                "`nebula notes` was removed: notes are board cards now (`nebula todo`); add a directory named notes as `nebula ./notes`"
+            ),
             Some(dir) => nebula_tui::run_add_project(dir),
             None => run_tui_and_handoff(None),
         },

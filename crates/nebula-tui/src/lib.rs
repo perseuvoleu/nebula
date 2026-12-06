@@ -4,11 +4,14 @@
 )]
 
 pub mod app;
+pub mod artifact_cli;
+pub mod board_cli;
 pub mod branch_name;
 pub mod branches;
 pub mod collect_cli;
 pub mod completion;
 pub mod config;
+pub mod decision_cli;
 pub mod diagram_cli;
 pub mod diagrams;
 pub mod event_loop;
@@ -18,6 +21,7 @@ pub mod fuzzy;
 pub mod ghostty_pane;
 pub mod git_diff;
 pub mod grep_search;
+mod heartbeat_status;
 pub mod hosts;
 mod html_viewer;
 pub mod ipc;
@@ -42,6 +46,8 @@ pub mod transcript;
 pub mod tree_browser;
 pub mod ui;
 pub mod vim_term;
+
+pub use heartbeat_status::run_heartbeat_status;
 
 use anyhow::Result;
 
@@ -98,6 +104,89 @@ pub fn run_open_session(
     Ok(None)
 }
 
+/// `nebula open --session --on HOST`: the same open run on HOST over ssh,
+/// its object passed through. The exit code to leave with: 3 when HOST is
+/// unreachable, 5 when HOST has no TUI running, 1 with an upgrade hint
+/// when HOST's nebula rejects the command line, else the remote command's.
+pub fn run_open_on_host(
+    host: &str,
+    reference: &str,
+    project: Option<&str>,
+    focus: bool,
+) -> Result<i32> {
+    use anyhow::Context;
+    use std::io::Write;
+    let out = std::process::Command::new("ssh")
+        .args(session_open::open_on_argv(host, reference, project, focus)?)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("run ssh")?;
+    // ssh's own failures (connect, auth) exit 255; nebula never does.
+    if out.status.code() == Some(255) {
+        eprintln!(
+            "nebula: host {host} is unreachable: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Ok(3);
+    }
+    std::io::stdout().write_all(&out.stdout)?;
+    std::io::stdout().flush()?;
+    std::io::stderr().write_all(&out.stderr)?;
+    Ok(match out.status.code() {
+        Some(3) => 5,
+        Some(2) => {
+            eprintln!("nebula: upgrade nebula on {host}: its `nebula open` predates --session");
+            1
+        }
+        code => code.unwrap_or(1),
+    })
+}
+
+/// What ssh's own last `ssh:` line starts with when it failed before the
+/// remote command could start; other stderr lines may come from the far side.
+const SSH_NOT_CONNECTED: [&str; 2] = ["ssh: connect to host", "ssh: Could not resolve hostname"];
+
+/// As [`run_open_on_host`], for a command with effects: exit 3 only when ssh
+/// failed before the command could start, else 4 with `rerun` named, as
+/// the command may have run.
+pub(crate) fn run_effect_on_host(host: &str, argv: Vec<String>, rerun: &str) -> Result<i32> {
+    use anyhow::Context;
+    use nebula_core::board::Refusal;
+    use std::io::Write;
+    let out = std::process::Command::new("ssh")
+        .args(&argv)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("run ssh")?;
+    if matches!(out.status.code(), Some(255) | None) {
+        let why = String::from_utf8_lossy(&out.stderr);
+        let ssh_said = why.lines().rev().find(|l| l.starts_with("ssh:"));
+        let why = match out.status.code() {
+            Some(_) => why.trim().to_string(),
+            None => format!("{} {}", out.status, why.trim()),
+        };
+        let why = why.trim();
+        if out.status.code().is_some()
+            && ssh_said.is_some_and(|l| SSH_NOT_CONNECTED.iter().any(|m| l.starts_with(m)))
+        {
+            eprintln!(
+                "nebula: {}",
+                Refusal::Unreachable.message(format!("host {host} is unreachable: {why}"))
+            );
+            return Ok(3);
+        }
+        eprintln!(
+            "nebula: {} {rerun}",
+            Refusal::OutcomeUnknown.message(format!("ssh to {host} broke off: {why}"))
+        );
+        return Ok(4);
+    }
+    std::io::stdout().write_all(&out.stdout)?;
+    std::io::stdout().flush()?;
+    std::io::stderr().write_all(&out.stderr)?;
+    Ok(out.status.code().unwrap_or(1))
+}
+
 /// Phase-2 throwaway raw-mode client (`nebula _raw-attach`).
 pub fn run_raw_attach(name: &str) -> Result<()> {
     runtime()?.block_on(raw_attach::run(name))
@@ -120,19 +209,21 @@ pub fn run_add_project(path: String) -> Result<()> {
     runtime()?.block_on(ipc::add_project(path))
 }
 
-pub use ipc::{NewAgentOpts, NotesOp, TodoOp, WorkspaceOp};
+pub use ipc::{NewAgentOpts, WorkspaceOp};
 
-/// `nebula notes [list|add|done]` — project/worktree notes from the CLI,
-/// agents included (see `ipc::run_notes`).
-pub fn run_notes(op: NotesOp) -> Result<()> {
-    runtime()?.block_on(ipc::run_notes(op))
+/// `nebula todo` card verbs on the board (see `board_cli::run`).
+pub fn run_board(verb: board_cli::TodoVerb, json: bool) -> Result<()> {
+    board_cli::exit_on_refusal(runtime()?.block_on(board_cli::run(verb, json)))
 }
 
-/// `nebula todo [list|add|done|reopen|show|note|note-done]` —
-/// project/worktree todos and their child notes from the CLI, agents
-/// included (see `ipc::run_todo`).
-pub fn run_todo(op: TodoOp) -> Result<()> {
-    runtime()?.block_on(ipc::run_todo(op))
+/// `nebula artifact`: exits 5 for an unknown artifact or card.
+pub fn run_artifact(verb: artifact_cli::ArtifactVerb, json: bool) -> Result<()> {
+    board_cli::exit_on_refusal(runtime()?.block_on(artifact_cli::run(verb, json)))
+}
+
+/// `nebula decision`: exits 5 for an unknown decision or card.
+pub fn run_decision(verb: decision_cli::DecisionVerb, json: bool) -> Result<()> {
+    board_cli::exit_on_refusal(runtime()?.block_on(decision_cli::run(verb, json)))
 }
 
 /// `nebula worktree new` — agent-facing orchestration verb.
@@ -194,22 +285,20 @@ pub fn run_switch(
 /// is the checkout's writer and `--writer` was passed without `--force-writer`.
 pub fn run_agent_new(opts: NewAgentOpts) -> Result<()> {
     match runtime()?.block_on(ipc::agent_new(opts)) {
-        Err(why) if why.to_string().contains(nebula_core::WRITER_HELD_REFUSAL) => {
+        Err(why)
+            if nebula_core::board::Refusal::of(&why.to_string())
+                == Some(nebula_core::board::Refusal::WriterHeld) =>
+        {
             eprintln!("{why:#}");
             std::process::exit(2);
         }
-        done => done,
+        done => board_cli::exit_on_refusal(done),
     }
 }
 
 /// `nebula worktree list` — JSON map of the checkouts and who lives on them.
 pub fn run_worktree_list(project: Option<String>, all: bool) -> Result<()> {
     runtime()?.block_on(ipc::worktree_list(project, all))
-}
-
-/// Best-effort preview bookmark used after a successful host-local promotion.
-pub fn pin_checkout_link(checkout: &std::path::Path, url: &str) -> Result<()> {
-    runtime()?.block_on(ipc::pin_checkout_link(checkout, url))
 }
 
 /// `nebula agent list` — the delegating session's JSON view of its workers.
@@ -229,8 +318,11 @@ pub fn run_sync(opts: sync_cli::SyncOpts) -> Result<()> {
 pub use sync_cli::{Direction as SyncDirection, SyncOpts};
 
 /// `nebula proxy` — stdin/stdout ↔ the local daemon socket (see `ipc::proxy`).
-pub fn run_proxy() -> Result<()> {
-    runtime()?.block_on(ipc::proxy())
+pub fn run_proxy(connect_only: bool) -> Result<()> {
+    let rt = runtime()?;
+    let done = rt.block_on(ipc::proxy(connect_only));
+    rt.shutdown_background();
+    done
 }
 
 /// `nebula diagram …` — the checkout's `.scratch/diagrams/` folder: create,

@@ -3,34 +3,22 @@ import { api, describeError } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Markdown } from "./Markdown";
 
-const KEYS = [["Up", "↑"], ["Down", "↓"], ["Left", "←"], ["Right", "→"], ["Enter", "⏎"], ["Escape", "Esc"], ["Tab", "Tab"]] as const;
-
 /** Display retained terminal output as readable Markdown or an exact raw snapshot.
  *  `children` (messages sent from this browser) scroll with the output, so phones get one view. */
-export function TerminalView({ project, session, children, revealKey = 0 }: {
+export function TerminalView({ project, session, children, revealKey = 0, onOutput }: {
   project: string; session: string; children?: ReactNode;
+  /** Called with the retained output whenever it changes; `widened` when this read only reached further back. */
+  onOutput?: (output: string, widened: boolean) => void;
   /** Changes when a message is sent, so the reader lands on it under the latest output. */
   revealKey?: number;
 }) {
   const [output, setOutput] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [keyState, setKeyState] = useState<string | null>(null);
-  const [keyError, setKeyError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
-  const keyBusy = useRef(false);
-  const sendKey = async (key: string) => {
-    if (keyBusy.current) return;
-    keyBusy.current = true; setSending(true); setKeyError(null); setKeyState(`Se trimite ${key}…`);
-    try {
-      await api("key", {}, { project, id: session, key });
-      setKeyState(`${key}: livrat către PTY`);
-    } catch (failure) { setKeyState(null); setKeyError(describeError(failure)); }
-    finally { keyBusy.current = false; setSending(false); }
-  };
   const [limit, setLimit] = useState(250);
   const [hasMore, setHasMore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const loadedLimit = useRef(250);
+  const lastFetchWidened = useRef(false);
   const [reading, setReading] = useState(true);
   const scroller = useRef<HTMLDivElement>(null);
   const positions = useRef<{ reading: number | null; raw: number | null }>({ reading: null, raw: null });
@@ -66,6 +54,7 @@ export function TerminalView({ project, session, children, revealKey = 0 }: {
         const follow = element ? distance - element.clientHeight < 80 : true;
         const expanding = limit > loadedLimit.current;
         loadedLimit.current = limit;
+        lastFetchWidened.current = expanding;
         setOutput(data.output); setHasMore(data.hasMore); setError(null); setLoadingOlder(false);
         if (element) requestAnimationFrame(() => {
           if (abort.signal.aborted) return;
@@ -82,6 +71,13 @@ export function TerminalView({ project, session, children, revealKey = 0 }: {
     return () => { abort.abort(); if (timer) clearTimeout(timer); };
   }, [project, session, limit]);
 
+  const lastOutput = useRef<string | null>(null);
+  useEffect(() => {
+    if (output === null || output === lastOutput.current) return;
+    onOutput?.(output, lastFetchWidened.current);
+    lastOutput.current = output;
+  }, [output, onOutput]);
+
   useEffect(() => {
     const element = scroller.current;
     if (revealKey && element) requestAnimationFrame(() => { element.scrollTop = element.scrollHeight; });
@@ -89,28 +85,22 @@ export function TerminalView({ project, session, children, revealKey = 0 }: {
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Output de terminal">
-      <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
-        <div className="flex shrink-0 gap-1" role="group" aria-label="Afișare output">
-          <Button type="button" variant="ghost" size="sm" className="min-h-9" aria-pressed={reading} onClick={() => changeView(true)}>Lectură</Button>
-          <Button type="button" variant="ghost" size="sm" className="min-h-9" aria-pressed={!reading} onClick={() => changeView(false)}>Terminal brut</Button>
-        </div>
-        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Taste terminal">
-          {KEYS.map(([key, glyph]) =>
-            <Button key={key} type="button" variant="outline" size="sm" className="min-h-9 min-w-9 px-2" aria-label={key} title={key} disabled={sending} onClick={() => void sendKey(key)}>{glyph}</Button>)}
-          {keyState && <p role="status" className="px-1 text-xs text-muted-foreground">{keyState}</p>}
-          {keyError && <p role="alert" className="px-1 text-xs">{keyError}</p>}
+      <div className="flex shrink-0 flex-wrap items-center gap-1 border-b bg-bg0 px-2 py-1">
+        <div className="flex shrink-0 gap-0.5 rounded-sm border bg-bg1 p-0.5" role="group" aria-label="Afișare output">
+          <Button type="button" variant="ghost" size="sm" className="min-h-8 aria-pressed:bg-bg3 aria-pressed:text-foreground" aria-pressed={reading} onClick={() => changeView(true)}>Lectură</Button>
+          <Button type="button" variant="ghost" size="sm" className="min-h-8 aria-pressed:bg-bg3 aria-pressed:text-foreground" aria-pressed={!reading} onClick={() => changeView(false)}>Terminal brut</Button>
         </div>
       </div>
       {error && <p role="alert" className="shrink-0 px-4 py-1 text-xs">{error}</p>}
       <div ref={scroller} aria-label="Conținut terminal" tabIndex={0} aria-live="off" onScroll={event => { if (event.currentTarget.scrollTop < 80) more(); }}
-        className="min-h-0 min-w-0 flex-1 overflow-auto bg-black px-3 py-2 text-foreground">
+        className="min-h-0 min-w-0 flex-1 overflow-auto bg-term px-3 py-2 text-foreground">
         <div className="mb-2 flex justify-center text-xs text-muted-foreground">
           {hasMore ? <Button type="button" size="xs" variant="ghost" disabled={loadingOlder} onClick={more}>
             {loadingOlder ? "Se încarcă…" : "Output mai vechi"}
           </Button> : <span title="Doar scrollback-ul păstrat de daemon; nu reconstruim mesaje din text">Istoric păstrat de terminal</span>}
         </div>
         {reading ? <Markdown text={output ?? "Se încarcă outputul…"} /> :
-          <pre className="font-mono text-[12.5px] leading-[1.45] whitespace-pre-wrap break-words">{output ?? "Se încarcă outputul…"}</pre>}
+          <pre className="font-mono text-ui leading-[1.45] whitespace-pre-wrap break-words">{output ?? "Se încarcă outputul…"}</pre>}
         {children}
       </div>
     </section>

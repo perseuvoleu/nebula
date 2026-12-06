@@ -21,6 +21,14 @@ vt100 is still fed every byte in parallel, because links, selection,
 mouse modes and pane sizing read `vt100::Screen`. Porting those (plus
 `daemon/pty/render.rs`) is what it takes to drop vt100 and tui-term entirely.
 
+## What runs where
+
+A question about running sessions covers every project and every machine:
+`nebula agent list --all` for this machine (without `--all` it lists only the caller's project),
+then `nebula remote <host> sessions` for each host in the remote-projects Hosts table. Status
+`finished` means the turn ended and the session still waits for input; `alive` says whether its
+process runs.
+
 ## Skills
 
 They live in `.agents/skills/`, the project directory Codex and Pi read; `.claude/skills/` holds a relative link to each, because Claude reads only that directory. A new skill follows the same shape. Open one only when its trigger matches:

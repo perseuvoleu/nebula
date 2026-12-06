@@ -1,4 +1,4 @@
-//! `nebula rag …`. On the RAG host (findl) it opens `rag.db` directly;
+//! `nebula rag …`. On the RAG host (leaseweb) it opens `rag.db` directly;
 //! anywhere else it re-runs itself as `ssh <host> nebula rag …`, the same
 //! BatchMode hop `nebula remote` uses — the SSH key is the auth.
 
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Default RAG host; `NEBULA_RAG_HOST` overrides.
-pub const DEFAULT_HOST: &str = "findl";
+pub const DEFAULT_HOST: &str = "leaseweb";
 /// Files and URLs larger than this are refused.
 const MAX_DOC_BYTES: usize = 1 << 20;
 

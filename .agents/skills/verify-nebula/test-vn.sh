@@ -12,7 +12,7 @@ check() {
   if "$@"; then echo "ok   $what"; else echo "FAIL $what"; failures=$((failures + 1)); fi
 }
 cleanup() {
-  for s in "/tmp/nvt-$$" "/tmp/nvt-$$-reuse" "/tmp/nvt-$$-rebuilt" "/tmp/nvt-$$-hung" "/tmp/nvt-$$-other" "/tmp/nvt-$$-frozen" "/tmp/nvt-$$-seed"; do
+  for s in "/tmp/nvt-$$" "/tmp/nvt-$$-reuse" "/tmp/nvt-$$-rebuilt" "/tmp/nvt-$$-hung" "/tmp/nvt-$$-other" "/tmp/nvt-$$-frozen" "/tmp/nvt-$$-seed" "/tmp/nvt-$$-rag"; do
     NV_STATE=$s "$vn" down >/dev/null 2>&1
   done
 }
@@ -50,6 +50,41 @@ check "a second down is a no-op" "$vn" down
 if [ -n "$user_pid" ]; then
   check "the user's daemon still runs" kill -0 "$user_pid"
 fi
+
+daemon_env() {
+  if [ -r "/proc/$1/environ" ]; then tr '\0' ' ' <"/proc/$1/environ"; else ps -E -ww -p "$1" -o command=; fi
+}
+rag_disarmed() {
+  local env
+  env=" $(daemon_env "$(cat "$NV_STATE/daemon.pid")") "
+  [[ $env == *" NEBULA_RAG_LOCAL=0 "* && $env =~ \ NEBULA_RAG_HOST=[^\ ]+\.invalid\  ]]
+}
+export NV_STATE="/tmp/nvt-$$-rag"
+stubs=$(mktemp -d)
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/ssh.log"\nexit 255\n' "$stubs" >"$stubs/ssh"
+chmod +x "$stubs/ssh"
+env -u NEBULA_RAG_LOCAL PATH="$stubs:$PATH" NEBULA_RAG_HOST=live-rag.example NEBULA_RAG_ENV="$stubs/no-rag.env" \
+  NEBULA_RAG_COPY_MS=200 "$vn" up >/dev/null
+echo '{"board": "local", "auto_archive_after": "off"}' >"$NV_STATE/data/config.json"
+check "the daemon runs with a dead RAG host whatever the caller set" rag_disarmed
+"$vn" nebula decision add --project repo "Keep the RAG out of vn" >/dev/null
+for _ in $(seq 100); do [ -s "$stubs/ssh.log" ] && break; sleep 0.1; done
+check "a recorded decision is copied toward the RAG" test -s "$stubs/ssh.log"
+check "no ssh call of that copy names a live host" sh -c "! grep -v -- ' -- [^ ]*\.invalid ' '$stubs/ssh.log'"
+"$vn" down >/dev/null
+rm -rf "$stubs"
+vn_rag_host() { [[ " $(daemon_env "$(cat "$NV_STATE/daemon.pid")") " == *" NEBULA_RAG_HOST=vn-rag.invalid "* ]]; }
+older=$(mktemp -d)
+sed -e '/^  NEBULA_RAG_/d' -e "s|^checkout=.*|checkout=$(cd "$here/../../.." && pwd -P)|" "$vn" >"$older/vn"
+chmod +x "$older/vn"
+NEBULA_RAG_LOCAL=0 NEBULA_RAG_HOST=rag.invalid "$older/vn" up >/dev/null
+older_pid=$(cat "$NV_STATE/daemon.pid")
+check "up restarts a daemon an older vn started without its RAG env" sh -c "'$vn' up | grep -q 'vn: up at'"
+check "the older vn's daemon is gone" sh -c "! kill -0 $older_pid 2>/dev/null"
+check "the restarted daemon carries vn's RAG host" vn_rag_host
+"$vn" down >/dev/null
+rm -rf "$older"
+export NV_STATE="/tmp/nvt-$$"
 
 mkdir -p "$NV_STATE.real" && ln -s "$NV_STATE.real" "$NV_STATE"
 check "up refuses a linked state dir" sh -c "! '$vn' up >'$NV_EVIDENCE/up-link.txt' 2>&1 && grep -q 'is a link' '$NV_EVIDENCE/up-link.txt'"
@@ -136,21 +171,31 @@ check "a failed up stops the daemon it started" sh -c "! pgrep -f '$NV_BIN' >/de
 check "a failed up removes its state dir" test ! -e "$NV_STATE"
 "$vn" up >/dev/null 2>&1 &
 up_pid=$!
-for _ in $(seq 50); do pgrep -f "$NV_BIN" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do [ -s "$NV_STATE/daemon.pid" ] && break; sleep 0.1; done
+hung_pid=$(cat "$NV_STATE/daemon.pid")
+check "the interrupted startup reached daemon launch" test -n "$hung_pid"
 kill -TERM "$up_pid"
 wait "$up_pid"
 check "an interrupted up stops the daemon it started" sh -c "! pgrep -f '$NV_BIN' >/dev/null"
 check "an interrupted up removes its state dir" test ! -e "$NV_STATE"
-pkill -f "$NV_BIN"
+if [ -n "$hung_pid" ] && [ "$(cat "$NV_STATE/daemon.pid" 2>/dev/null)" = "$hung_pid" ]; then
+  kill -KILL "$hung_pid" 2>/dev/null
+fi
 rm -f "$NV_BIN"
 unset NV_BIN
 
 fixtures=$(mktemp -d)
 fixture=$fixtures/nebula.db
-perl -0777 -ne '/const MIGRATIONS: &\[&str\] = &\[(.*?)\n\];/s or die "no MIGRATIONS";
-  my $block = $1; $block =~ s{^\s*//.*$}{}mg; my @m = $block =~ /"([^"]*)"/g;
-  print "$_;\n" for @m; print "PRAGMA user_version = ", scalar(@m), ";\n"' \
-  "$here/../../../crates/nebula-daemon/src/store.rs" | sqlite3 "$fixtures/schema.db"
+schema_db() {
+  UPTO=${2:-} perl -0777 -ne '/const MIGRATIONS: &\[&str\] = &\[(.*?)\n\];/s or die "no MIGRATIONS";
+    my $block = $1; $block =~ s{^\s*//.*$}{}mg; my @m = $block =~ /"([^"]*)"/g;
+    splice @m, $ENV{UPTO} if $ENV{UPTO};
+    print "CREATE TEMP TABLE migration_env (host TEXT NOT NULL, user TEXT NOT NULL);\n",
+      "INSERT INTO temp.migration_env VALUES (\x27fixture\x27, \x27fixture\x27);\n";
+    print "$_;\n" for @m; print "PRAGMA user_version = ", scalar(@m), ";\n"' \
+    "$here/../../../crates/nebula-daemon/src/store.rs" | sqlite3 "$1"
+}
+schema_db "$fixtures/schema.db"
 cp "$fixtures/schema.db" "$fixture"
 sqlite3 "$fixture" "PRAGMA journal_mode = WAL" >/dev/null
 sqlite3 "$fixture" ".dbconfig no_ckpt_on_close on" "
@@ -165,7 +210,7 @@ sqlite3 "$fixture" ".dbconfig no_ckpt_on_close on" "
     ('a-ask', 'w-feat', 'Asker', 'needs_feedback', 0, 'sid-ask', 1),
     ('a-old', 'w-main', 'Shelved', 'finished', 1, 'sid-old', 1);
   INSERT INTO terminals (id, worktree_id, name, created_at, status) VALUES ('t-1', 'w-feat', 'shell', 1, 'running');
-  INSERT INTO links (id, worktree_id, url, created_at) VALUES ('l-1', 'w-feat', 'https://example.invalid/pr?token=real', 1);" >/dev/null
+  INSERT INTO artifacts (id, kind, title, url, project, created_at) VALUES ('l-1', 'link', 'pr', 'https://example.invalid/pr?token=real', 'alpha', 1);" >/dev/null
 cp "$fixture" "$fixtures/main-only.db"
 check "the fixture's rows live only in its WAL" test "$(sqlite3 "$fixtures/main-only.db" "SELECT count(*) FROM agents")" = 0
 fixture_sum=$(shasum -a 256 "$fixture")
@@ -190,8 +235,17 @@ check "the linked worktree is a scratch checkout of its branch" \
 check "sessions keep name and archived flag, lose resume ids and live statuses" \
   test "$(q "SELECT group_concat(name || ' ' || status || ' ' || archived || ' ' || ifnull(claude_session_id, '-'), ', ') FROM (SELECT * FROM agents ORDER BY name)")" \
   = "Asker disconnected 0 -, Runner disconnected 0 -, Shelved finished 1 -"
-check "copied links are dropped" test "$(q "SELECT count(*) FROM links")" = 0
+check "copied link artifacts are dropped" test "$(q "SELECT count(*) FROM artifacts WHERE kind = 'link'")" = 0
 check "down removes the seeded instance" "$vn" down
+
+schema_db "$fixtures/v28.db" 28
+sqlite3 "$fixtures/v28.db" "
+  INSERT INTO projects (id, name, repo_path, created_at, workspace_id) VALUES ('p-alpha', 'alpha', '/nonexistent/real/alpha', 1, 'default');
+  INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w-main', 'p-alpha', '/nonexistent/real/alpha', 'trunk', 1, 1);
+  INSERT INTO links (id, worktree_id, url, created_at) VALUES ('l-1', 'w-main', 'https://example.invalid/pr?token=real', 1);"
+check "up --seed starts an instance from a v28 db" "$vn" up --seed "$fixtures/v28.db"
+check "copied links are dropped" test "$(q "SELECT count(*) FROM artifacts WHERE kind = 'link'")" = 0
+check "down removes the v28 seeded instance" "$vn" down
 
 seed_refused() {
   ! "$vn" up --seed "$1" >/dev/null 2>&1 && test ! -e "$NV_STATE"

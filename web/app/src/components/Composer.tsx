@@ -93,7 +93,7 @@ export function Composer({ project, draft, onDraft, onSend, disabled, busy, plac
 
   return (
     <form
-      className={`border-t border-border bg-background px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] ${dragging ? "bg-muted ring-2 ring-inset ring-ring/60" : ""}`}
+      className={`border-t bg-bg0 px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] ${dragging ? "bg-bg1 ring-2 ring-inset ring-ring/60" : ""}`}
       onSubmit={(event) => { event.preventDefault(); void submit(); }}
       onDragOver={(event) => { if (hasFiles(event) && !disabled) { event.preventDefault(); setDragging(true); } }}
       onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
@@ -113,7 +113,7 @@ export function Composer({ project, draft, onDraft, onSend, disabled, busy, plac
           ))}
         </ul>
       )}
-      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
+      {error && <p role="alert" className="mb-2 text-xs text-err">{error}</p>}
       <div className="flex items-end gap-2">
         <input ref={picker} type="file" accept="image/*" multiple hidden aria-label="Alege imagini"
           onChange={(event) => { addFiles(event.target.files ?? []); event.target.value = ""; }} />
@@ -135,7 +135,7 @@ export function Composer({ project, draft, onDraft, onSend, disabled, busy, plac
           placeholder={placeholder ?? (touch ? "Scrie un mesaj…" : "Scrie un mesaj… (Enter trimite, Shift+Enter rând nou)")}
           enterKeyHint={touch ? "enter" : "send"}
           autoCapitalize="sentences"
-          className="field-sizing-content max-h-40 min-h-11 w-full flex-1 resize-none rounded-xl border border-input bg-white px-3.5 py-2.5 text-base leading-relaxed text-black outline-none placeholder:text-neutral-500 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60 disabled:opacity-60"
+          className="field field-sizing-content max-h-40 min-h-11 w-full flex-1 resize-none rounded-md bg-bg1 px-3.5 py-2.5 text-base leading-relaxed"
         />
         <Button type="submit" size="icon-lg" aria-label="Trimite" aria-busy={uploading} disabled={!canSend} className="size-11 shrink-0 rounded-full">
           <ArrowUpIcon aria-hidden className="size-5" />

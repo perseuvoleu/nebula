@@ -3,10 +3,11 @@
 //! connection pool.
 
 use anyhow::{Context, Result};
+use nebula_core::board::Role;
+use nebula_core::DispatchId;
 use nebula_core::{
-    Agent, AgentId, AgentKind, AgentStatus, Link, LinkId, Note, NoteId, NoteOwner, PrSeen, Project,
-    ProjectId, TerminalId, TerminalTab, Todo, TodoId, TodoOwner, Workspace, WorkspaceId, Worktree,
-    WorktreeId, DEFAULT_WORKSPACE_ID,
+    Agent, AgentId, AgentKind, AgentStatus, PrSeen, Project, ProjectId, TerminalId, TerminalTab,
+    TodoId, Workspace, WorkspaceId, Worktree, WorktreeId, DEFAULT_WORKSPACE_ID,
 };
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
@@ -288,7 +289,170 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE agents ADD COLUMN code_mode_off INTEGER NOT NULL DEFAULT 0;
     ",
-    // 29: a checkout is host + absolute path, so the same path on two
+    // 29: the board. Legacy rows convert in place (todos keep their ids, notes
+    // become cards or a card's log, links become link artifacts), then the
+    // legacy owner columns and the links table go. Every write to a board
+    // table bumps board_meta.version through a trigger, so no write path can
+    // forget the poll counter.
+    "
+    CREATE TABLE todos_new (
+      id               TEXT PRIMARY KEY,
+      number           INTEGER NOT NULL UNIQUE,
+      title            TEXT NOT NULL,
+      stage            TEXT NOT NULL CHECK (stage IN ('backlog', 'next', 'doing', 'review', 'done')),
+      project          TEXT,
+      checkout         TEXT,
+      created_by       TEXT NOT NULL,
+      proposed         INTEGER NOT NULL DEFAULT 0,
+      sort_order       INTEGER NOT NULL DEFAULT 0,
+      created_at       INTEGER NOT NULL,
+      stage_changed_at INTEGER,
+      archived_at      INTEGER
+    );
+    CREATE TEMP VIEW legacy_checkouts AS
+      SELECT w.id, p.name AS project,
+             json_object('host', COALESCE(p.host, e.host), 'branch', w.branch, 'path', w.path,
+                         'worktree', CASE WHEN w.is_main THEN json('false') ELSE json('true') END) AS checkout
+      FROM worktrees w JOIN projects p ON p.id = w.project_id, temp.migration_env e;
+    CREATE TEMP VIEW legacy_author AS
+      SELECT json_object('host', host, 'agent', NULL, 'name', user) AS author FROM temp.migration_env;
+    INSERT INTO todos_new (id, number, title, stage, project, checkout, created_by, sort_order, created_at, stage_changed_at)
+      SELECT c.id, ROW_NUMBER() OVER (ORDER BY c.created_at, c.id), c.text, c.stage,
+             COALESCE(p.name, w.project), w.checkout, a.author, c.sort_order, c.created_at, c.created_at
+      FROM (
+        SELECT id, project_id, worktree_id, text, CASE WHEN done THEN 'done' ELSE 'backlog' END AS stage, sort_order, created_at FROM todos
+        UNION ALL
+        SELECT id, project_id, worktree_id, text, 'backlog', sort_order, created_at FROM notes WHERE todo_id IS NULL
+      ) c
+      LEFT JOIN projects p ON p.id = c.project_id
+      LEFT JOIN legacy_checkouts w ON w.id = c.worktree_id, legacy_author a;
+    CREATE TABLE notes_new (
+      id         TEXT PRIMARY KEY,
+      todo_id    TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+      text       TEXT NOT NULL,
+      author     TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO notes_new (id, todo_id, text, author, sort_order, created_at)
+      SELECT n.id, n.todo_id, n.text, a.author, n.sort_order, n.created_at
+      FROM notes n, legacy_author a WHERE n.todo_id IS NOT NULL;
+    CREATE TABLE artifacts (
+      id           TEXT PRIMARY KEY,
+      kind         TEXT NOT NULL,
+      title        TEXT NOT NULL,
+      storage_host TEXT,
+      entry        TEXT,
+      url          TEXT,
+      body         TEXT,
+      card_id      TEXT REFERENCES todos(id) ON DELETE SET NULL,
+      project      TEXT,
+      session      TEXT,
+      checkout     TEXT,
+      meta         TEXT NOT NULL DEFAULT '{}',
+      created_at   INTEGER NOT NULL,
+      removed_at   INTEGER,
+      CHECK ((storage_host IS NULL) = (entry IS NULL)),
+      CHECK ((entry IS NOT NULL) + (url IS NOT NULL) + (body IS NOT NULL) = 1)
+    );
+    INSERT INTO artifacts (id, kind, title, url, project, checkout, created_at)
+      SELECT l.id, 'link', l.url, l.url, w.project, w.checkout, l.created_at
+      FROM links l LEFT JOIN legacy_checkouts w ON w.id = l.worktree_id;
+    DROP VIEW legacy_checkouts;
+    DROP VIEW legacy_author;
+    DROP TABLE links;
+    DROP TABLE notes;
+    DROP TABLE todos;
+    ALTER TABLE notes_new RENAME TO notes;
+    ALTER TABLE todos_new RENAME TO todos;
+    ALTER TABLE agents ADD COLUMN card_id TEXT;
+    ALTER TABLE agents ADD COLUMN role TEXT;
+    ALTER TABLE agents ADD COLUMN dispatch_id TEXT;
+    CREATE TABLE card_blocks (
+      card_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+      by_id   TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+      PRIMARY KEY (card_id, by_id),
+      CHECK (card_id <> by_id)
+    );
+    CREATE TABLE board_sessions (
+      agent_id          TEXT PRIMARY KEY,
+      host              TEXT NOT NULL,
+      card_id           TEXT NOT NULL,
+      role              TEXT CHECK (role IN ('worker', 'review', 'fix', 'verify', 'research')),
+      kind              TEXT NOT NULL,
+      name              TEXT NOT NULL,
+      parent            TEXT,
+      status            TEXT NOT NULL,
+      status_changed_at INTEGER NOT NULL DEFAULT 0,
+      writer            INTEGER NOT NULL DEFAULT 0,
+      alive             INTEGER NOT NULL DEFAULT 0,
+      archived          INTEGER NOT NULL DEFAULT 0,
+      branch            TEXT,
+      dispatch_id       TEXT,
+      reported_at       INTEGER NOT NULL
+    );
+    CREATE TABLE board_hosts (
+      host         TEXT PRIMARY KEY,
+      writers      INTEGER NOT NULL DEFAULT 0,
+      writer_slots INTEGER,
+      checkouts    TEXT NOT NULL DEFAULT '[]',
+      reported_at  INTEGER NOT NULL
+    );
+    CREATE TABLE dispatches (
+      id         TEXT PRIMARY KEY,
+      card_id    TEXT NOT NULL,
+      host       TEXT NOT NULL,
+      role       TEXT NOT NULL CHECK (role IN ('worker', 'review', 'fix', 'verify', 'research')),
+      kind       TEXT NOT NULL,
+      worktree   TEXT NOT NULL,
+      state      TEXT NOT NULL CHECK (state IN ('pending', 'started', 'failed')),
+      agent_id   TEXT,
+      error      TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE board_meta (
+      id       INTEGER PRIMARY KEY CHECK (id = 1),
+      board_id TEXT NOT NULL,
+      version  INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO board_meta (id, board_id) VALUES (1, lower(hex(randomblob(16))));
+    CREATE TRIGGER todos_board_insert AFTER INSERT ON todos BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER todos_board_update AFTER UPDATE ON todos BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER todos_board_delete AFTER DELETE ON todos BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER notes_board_insert AFTER INSERT ON notes BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER notes_board_update AFTER UPDATE ON notes BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER notes_board_delete AFTER DELETE ON notes BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER card_blocks_board_insert AFTER INSERT ON card_blocks BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER card_blocks_board_update AFTER UPDATE ON card_blocks BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER card_blocks_board_delete AFTER DELETE ON card_blocks BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER artifacts_board_insert AFTER INSERT ON artifacts BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER artifacts_board_update AFTER UPDATE ON artifacts BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER artifacts_board_delete AFTER DELETE ON artifacts BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER board_sessions_board_insert AFTER INSERT ON board_sessions BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER board_sessions_board_update AFTER UPDATE ON board_sessions BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER board_sessions_board_delete AFTER DELETE ON board_sessions BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER board_hosts_board_insert AFTER INSERT ON board_hosts BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER board_hosts_board_update AFTER UPDATE ON board_hosts BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER board_hosts_board_delete AFTER DELETE ON board_hosts BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER dispatches_board_insert AFTER INSERT ON dispatches BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER dispatches_board_update AFTER UPDATE ON dispatches BEGIN UPDATE board_meta SET version = version + 1; END;
+    CREATE TRIGGER dispatches_board_delete AFTER DELETE ON dispatches BEGIN UPDATE board_meta SET version = version + 1; END;
+    ",
+    // 30: what a host report needs beyond the agent row: the host of the
+    // session that spawned an agent on another host, and per board session
+    // its created time and the project and checkout kind it runs in.
+    "
+    ALTER TABLE agents ADD COLUMN spawned_by_host TEXT;
+    ALTER TABLE board_sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE board_sessions ADD COLUMN project TEXT;
+    ALTER TABLE board_sessions ADD COLUMN worktree INTEGER NOT NULL DEFAULT 0;
+    ",
+    // 31: the project a dispatch was admitted into, so a rerun spawns there.
+    "
+    ALTER TABLE dispatches ADD COLUMN project TEXT;
+    ",
+    "ALTER TABLE agents ADD COLUMN client_request_id TEXT;",
+    // 33: a checkout is host + absolute path, so the same path on two
     // hosts (or here and on a host) is two projects.
     "
     DROP INDEX projects_workspace_repo;
@@ -311,6 +475,8 @@ pub struct Store {
 }
 
 pub type TreeRows = (Vec<Project>, Vec<Worktree>, Vec<Agent>, Vec<TerminalTab>);
+
+pub(crate) type ChildRevisions = std::collections::BTreeMap<AgentId, (i64, AgentStatus, bool)>;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -355,6 +521,18 @@ impl Store {
         // migration error the connection is abandoned with Store::open's
         // failure, so the early return never leaks a live FK-off handle.)
         conn.pragma_update(None, "foreign_keys", "OFF")?;
+        // Migration 29 converts legacy rows into cards and artifacts whose
+        // author and checkout name this host and user, values SQL cannot read.
+        conn.execute_batch(
+            "CREATE TEMP TABLE migration_env (host TEXT NOT NULL, user TEXT NOT NULL)",
+        )?;
+        conn.execute(
+            "INSERT INTO temp.migration_env (host, user) VALUES (?1, ?2)",
+            params![
+                nebula_core::host::hostname(),
+                std::env::var("USER").unwrap_or_else(|_| "user".into())
+            ],
+        )?;
         for (i, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             conn.execute_batch(&format!(
                 "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
@@ -362,8 +540,62 @@ impl Store {
             ))
             .with_context(|| format!("migration {}", i + 1))?;
         }
+        conn.execute_batch("DROP TABLE temp.migration_env")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Migration 29 is static SQL, so it can only mint a hex board id;
+        // the board cursor wants a ULID like every other id.
+        conn.execute(
+            "UPDATE board_meta SET board_id = ?1 WHERE length(board_id) <> 26",
+            params![ulid::Ulid::generate().to_string()],
+        )?;
         Ok(())
+    }
+
+    /// One board op as one immediate transaction: its reads see a single
+    /// version and its writes bump it together.
+    pub fn board_transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// A board card's number and title, read without a transaction, so a
+    /// held write lock never hides it.
+    pub fn board_card_title(&self, card: &TodoId) -> Result<Option<(i64, String)>> {
+        Ok(rusqlite::OptionalExtension::optional(
+            self.conn.lock().unwrap().query_row(
+                "SELECT number, title FROM todos WHERE id = ?1 AND stage IS NOT NULL",
+                params![card.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ),
+        )?)
+    }
+
+    /// The host of the session that spawned `id` on another host.
+    pub fn set_spawned_by_host(&self, id: &AgentId, host: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE agents SET spawned_by_host = ?2 WHERE id = ?1",
+            params![id.as_str(), host],
+        )?;
+        Ok(())
+    }
+
+    /// Per agent, when it was created and the host of the session that
+    /// spawned it, when that host is another one.
+    pub fn agent_origins(
+        &self,
+    ) -> Result<std::collections::HashMap<AgentId, (i64, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, created_at, spawned_by_host FROM agents")?;
+        let rows = stmt
+            .query_map([], |r| Ok((AgentId(r.get(0)?), (r.get(1)?, r.get(2)?))))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     // ---- workspaces ----
@@ -617,16 +849,21 @@ impl Store {
     // ---- agents ----
 
     pub fn insert_agent(&self, a: &Agent) -> Result<()> {
-        self.insert_agent_with_auto_title(a, false)
+        self.insert_agent_for_spawn(a, false, None)
     }
 
     /// `auto_title` marks the row as awaiting one agent-driven title
     /// (`nebula rename` from inside the CLI). The flag is store-internal:
     /// clients never see it, they only observe the eventual rename.
-    pub fn insert_agent_with_auto_title(&self, a: &Agent, auto_title: bool) -> Result<()> {
+    pub fn insert_agent_for_spawn(
+        &self,
+        a: &Agent,
+        auto_title: bool,
+        client_request_id: Option<&str>,
+    ) -> Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO agents (id, worktree_id, name, status, archived, archived_at, pinned, kind, claude_session_id, sort_order, created_at, status_changed_at, model, effort, auto_title_pending, branch, writer, spawned_by, code_mode_off)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            "INSERT INTO agents (id, worktree_id, name, status, archived, archived_at, pinned, kind, claude_session_id, sort_order, created_at, status_changed_at, model, effort, auto_title_pending, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id, client_request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 a.id.as_str(),
                 a.worktree_id.as_str(),
@@ -646,10 +883,30 @@ impl Store {
                 a.branch,
                 a.writer as i64,
                 a.spawned_by.as_ref().map(AgentId::as_str),
-                a.code_mode_off as i64
+                a.code_mode_off as i64,
+                a.card_id.as_ref().map(TodoId::as_str),
+                a.role.map(|r| r.as_str()),
+                a.dispatch_id.as_ref().map(DispatchId::as_str),
+                client_request_id,
             ],
         )?;
         Ok(())
+    }
+
+    /// Finds the session created by this request in the project, including archived sessions.
+    pub fn agent_for_client_request(
+        &self,
+        project: &ProjectId,
+        request_id: &str,
+    ) -> Result<Option<AgentId>> {
+        Ok(rusqlite::OptionalExtension::optional(
+            self.conn.lock().unwrap().query_row(
+                "SELECT a.id FROM agents a JOIN worktrees w ON w.id = a.worktree_id
+                 WHERE w.project_id = ?1 AND a.client_request_id = ?2",
+                params![project.as_str(), request_id],
+                |r| r.get(0).map(AgentId),
+            ),
+        )?)
     }
 
     /// User rename: always applies, and retires any pending auto-title so a
@@ -841,48 +1098,6 @@ impl Store {
         Ok(())
     }
 
-    // ---- notes ----
-
-    /// (project_id, worktree_id, todo_id) column values for an owner —
-    /// exactly one is Some, mirroring the table's CHECK.
-    fn note_owner_cols(owner: &NoteOwner) -> (Option<&str>, Option<&str>, Option<&str>) {
-        match owner {
-            NoteOwner::Project(id) => (Some(id.as_str()), None, None),
-            NoteOwner::Worktree(id) => (None, Some(id.as_str()), None),
-            NoteOwner::Todo(id) => (None, None, Some(id.as_str())),
-        }
-    }
-
-    /// Owner from a row's (project_id, worktree_id, todo_id) triple.
-    fn note_owner_from(
-        project_id: Option<String>,
-        worktree_id: Option<String>,
-        todo_id: Option<String>,
-    ) -> NoteOwner {
-        match (project_id, worktree_id, todo_id) {
-            (Some(p), _, _) => NoteOwner::Project(ProjectId(p)),
-            (None, Some(w), _) => NoteOwner::Worktree(WorktreeId(w)),
-            (None, None, Some(t)) => NoteOwner::Todo(TodoId(t)),
-            // Unreachable per the CHECK constraint.
-            (None, None, None) => NoteOwner::Worktree(WorktreeId(String::new())),
-        }
-    }
-
-    /// Undone notes visible from an agent's seat: its worktree's list plus
-    /// the owning project's. Drives the hook-side "this project has open
-    /// notes" context injection; unknown agents count as zero. Todo-owned
-    /// notes don't count — they surface through the todos instruction.
-    pub fn open_note_count_for_agent(&self, id: &AgentId) -> Result<usize> {
-        let count: i64 = self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM notes n, agents a, worktrees w
-             WHERE a.id = ?1 AND w.id = a.worktree_id AND n.done = 0
-               AND (n.worktree_id = w.id OR n.project_id = w.project_id)",
-            params![id.as_str()],
-            |r| r.get(0),
-        )?;
-        Ok(count as usize)
-    }
-
     /// Unarchived sibling sessions on the agent's worktree that have run
     /// (any status but `fresh` — a fresh session has produced no changes
     /// yet). Drives the hook-side shared-checkout pointer: foreign
@@ -945,281 +1160,6 @@ impl Store {
             }
         }
         Ok(twin)
-    }
-
-    pub fn insert_note(&self, t: &Note) -> Result<()> {
-        let (project_id, worktree_id, todo_id) = Self::note_owner_cols(&t.owner);
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO notes (id, project_id, worktree_id, todo_id, text, done, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                t.id.as_str(),
-                project_id,
-                worktree_id,
-                todo_id,
-                t.text,
-                t.done as i64,
-                t.sort_order,
-                now_ms()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Sort slot for a new note: after everything else in its owner's list.
-    pub fn next_note_sort_order(&self, owner: &NoteOwner) -> Result<i64> {
-        let (project_id, worktree_id, todo_id) = Self::note_owner_cols(owner);
-        Ok(self.conn.lock().unwrap().query_row(
-            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM notes WHERE project_id IS ?1 AND worktree_id IS ?2 AND todo_id IS ?3",
-            params![project_id, worktree_id, todo_id],
-            |r| r.get(0),
-        )?)
-    }
-
-    pub fn set_note_text(&self, id: &NoteId, text: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE notes SET text = ?2 WHERE id = ?1",
-            params![id.as_str(), text],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_note_done(&self, id: &NoteId, done: bool) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE notes SET done = ?2 WHERE id = ?1",
-            params![id.as_str(), done as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_note(&self, id: &NoteId) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM notes WHERE id = ?1", params![id.as_str()])?;
-        Ok(())
-    }
-
-    pub fn get_note(&self, id: &NoteId) -> Result<Option<Note>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, worktree_id, todo_id, text, done, sort_order FROM notes WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| Note {
-            id: NoteId(r.get::<_, String>(0).unwrap()),
-            owner: Self::note_owner_from(r.get(1).unwrap(), r.get(2).unwrap(), r.get(3).unwrap()),
-            text: r.get(4).unwrap(),
-            done: r.get::<_, i64>(5).unwrap() != 0,
-            sort_order: r.get(6).unwrap(),
-        }))
-    }
-
-    /// Every note, in per-owner list order.
-    pub fn load_notes(&self) -> Result<Vec<Note>> {
-        let conn = self.conn.lock().unwrap();
-        let notes = conn
-            .prepare("SELECT id, project_id, worktree_id, todo_id, text, done, sort_order FROM notes ORDER BY COALESCE(project_id, worktree_id, todo_id), sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(Note {
-                    id: NoteId(r.get(0)?),
-                    owner: Self::note_owner_from(r.get(1)?, r.get(2)?, r.get(3)?),
-                    text: r.get(4)?,
-                    done: r.get::<_, i64>(5)? != 0,
-                    sort_order: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(notes)
-    }
-
-    // ---- todos ----
-
-    /// (project_id, worktree_id) column values for an owner — exactly one
-    /// is Some, mirroring the table's CHECK.
-    fn todo_owner_cols(owner: &TodoOwner) -> (Option<&str>, Option<&str>) {
-        match owner {
-            TodoOwner::Project(id) => (Some(id.as_str()), None),
-            TodoOwner::Worktree(id) => (None, Some(id.as_str())),
-        }
-    }
-
-    /// Owner from a row's (project_id, worktree_id) pair.
-    fn todo_owner_from(project_id: Option<String>, worktree_id: Option<String>) -> TodoOwner {
-        match (project_id, worktree_id) {
-            (Some(p), _) => TodoOwner::Project(ProjectId(p)),
-            (None, Some(w)) => TodoOwner::Worktree(WorktreeId(w)),
-            // Unreachable per the CHECK constraint.
-            (None, None) => TodoOwner::Worktree(WorktreeId(String::new())),
-        }
-    }
-
-    /// Undone todos visible from an agent's seat: its worktree's list plus
-    /// the owning project's. Drives the hook-side "this project has open
-    /// todos" context injection; unknown agents count as zero.
-    pub fn open_todo_count_for_agent(&self, id: &AgentId) -> Result<usize> {
-        let count: i64 = self.conn.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM todos t, agents a, worktrees w
-             WHERE a.id = ?1 AND w.id = a.worktree_id AND t.done = 0
-               AND (t.worktree_id = w.id OR t.project_id = w.project_id)",
-            params![id.as_str()],
-            |r| r.get(0),
-        )?;
-        Ok(count as usize)
-    }
-
-    pub fn insert_todo(&self, t: &Todo) -> Result<()> {
-        let (project_id, worktree_id) = Self::todo_owner_cols(&t.owner);
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO todos (id, project_id, worktree_id, text, done, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                t.id.as_str(),
-                project_id,
-                worktree_id,
-                t.text,
-                t.done as i64,
-                t.sort_order,
-                now_ms()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Sort slot for a new todo: after everything else in its owner's list.
-    pub fn next_todo_sort_order(&self, owner: &TodoOwner) -> Result<i64> {
-        let (project_id, worktree_id) = Self::todo_owner_cols(owner);
-        Ok(self.conn.lock().unwrap().query_row(
-            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM todos WHERE project_id IS ?1 AND worktree_id IS ?2",
-            params![project_id, worktree_id],
-            |r| r.get(0),
-        )?)
-    }
-
-    pub fn set_todo_text(&self, id: &TodoId, text: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE todos SET text = ?2 WHERE id = ?1",
-            params![id.as_str(), text],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_todo_done(&self, id: &TodoId, done: bool) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE todos SET done = ?2 WHERE id = ?1",
-            params![id.as_str(), done as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_todo(&self, id: &TodoId) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM todos WHERE id = ?1", params![id.as_str()])?;
-        Ok(())
-    }
-
-    pub fn get_todo(&self, id: &TodoId) -> Result<Option<Todo>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, worktree_id, text, done, sort_order FROM todos WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| Todo {
-            id: TodoId(r.get::<_, String>(0).unwrap()),
-            owner: Self::todo_owner_from(r.get(1).unwrap(), r.get(2).unwrap()),
-            text: r.get(3).unwrap(),
-            done: r.get::<_, i64>(4).unwrap() != 0,
-            sort_order: r.get(5).unwrap(),
-        }))
-    }
-
-    /// Every todo, in per-owner list order.
-    pub fn load_todos(&self) -> Result<Vec<Todo>> {
-        let conn = self.conn.lock().unwrap();
-        let todos = conn
-            .prepare("SELECT id, project_id, worktree_id, text, done, sort_order FROM todos ORDER BY COALESCE(project_id, worktree_id), sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(Todo {
-                    id: TodoId(r.get(0)?),
-                    owner: Self::todo_owner_from(r.get(1)?, r.get(2)?),
-                    text: r.get(3)?,
-                    done: r.get::<_, i64>(4)? != 0,
-                    sort_order: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(todos)
-    }
-
-    // ---- links ----
-
-    pub fn insert_link(&self, l: &Link) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO links (id, worktree_id, url, sort_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                l.id.as_str(),
-                l.worktree_id.as_str(),
-                l.url,
-                l.sort_order,
-                now_ms()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// Sort slot for a new link: after everything else on its worktree.
-    pub fn next_link_sort_order(&self, worktree_id: &WorktreeId) -> Result<i64> {
-        Ok(self.conn.lock().unwrap().query_row(
-            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM links WHERE worktree_id = ?1",
-            params![worktree_id.as_str()],
-            |r| r.get(0),
-        )?)
-    }
-
-    pub fn set_link_url(&self, id: &LinkId, url: &str) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE links SET url = ?2 WHERE id = ?1",
-            params![id.as_str(), url],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_link(&self, id: &LinkId) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM links WHERE id = ?1", params![id.as_str()])?;
-        Ok(())
-    }
-
-    pub fn get_link(&self, id: &LinkId) -> Result<Option<Link>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT id, worktree_id, url, sort_order FROM links WHERE id = ?1")?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| Link {
-            id: LinkId(r.get::<_, String>(0).unwrap()),
-            worktree_id: WorktreeId(r.get::<_, String>(1).unwrap()),
-            url: r.get(2).unwrap(),
-            sort_order: r.get(3).unwrap(),
-        }))
-    }
-
-    /// Every link, in per-worktree list order.
-    pub fn load_links(&self) -> Result<Vec<Link>> {
-        let conn = self.conn.lock().unwrap();
-        let links = conn
-            .prepare("SELECT id, worktree_id, url, sort_order FROM links ORDER BY worktree_id, sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(Link {
-                    id: LinkId(r.get(0)?),
-                    worktree_id: WorktreeId(r.get(1)?),
-                    url: r.get(2)?,
-                    sort_order: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(links)
     }
 
     // ---- pull-request read marks ----
@@ -1301,10 +1241,24 @@ impl Store {
             .map(|row| PathBuf::from(row.get::<_, String>(0).unwrap())))
     }
 
+    /// Revisions and eligibility of the lead's current children.
+    pub(crate) fn child_revisions(&self, parent: &AgentId) -> Result<ChildRevisions> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, status_changed_at, status, archived FROM agents WHERE spawned_by = ?1",
+        )?;
+        let rows = stmt.query_map([parent.as_str()], |row| {
+            let status =
+                AgentStatus::parse(&row.get::<_, String>(2)?).unwrap_or(AgentStatus::Fresh);
+            Ok((AgentId(row.get(0)?), (row.get(1)?, status, row.get(3)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn get_agent(&self, id: &AgentId) -> Result<Option<Agent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off FROM agents WHERE id = ?1",
+            "SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id FROM agents WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id.as_str()])?;
         Ok(rows.next()?.map(|r| Agent {
@@ -1326,6 +1280,12 @@ impl Store {
             branch: r.get(13).unwrap(),
             writer: r.get::<_, i64>(14).unwrap() != 0,
             spawned_by: r.get::<_, Option<String>>(15).unwrap().map(AgentId),
+            card_id: r.get::<_, Option<String>>(17).unwrap().map(TodoId),
+            role: r
+                .get::<_, Option<String>>(18)
+                .unwrap()
+                .and_then(|r| Role::parse(&r)),
+            dispatch_id: r.get::<_, Option<String>>(19).unwrap().map(DispatchId),
             code_mode_off: r.get::<_, i64>(16).unwrap() != 0,
         }))
     }
@@ -1423,7 +1383,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let agents = conn
-            .prepare("SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off FROM agents ORDER BY sort_order, created_at")?
+            .prepare("SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id FROM agents ORDER BY sort_order, created_at")?
             .query_map([], |r| {
                 Ok(Agent {
                     id: AgentId(r.get(0)?),
@@ -1443,6 +1403,9 @@ impl Store {
                     branch: r.get(13)?,
                     writer: r.get::<_, i64>(14)? != 0,
                     spawned_by: r.get::<_, Option<String>>(15)?.map(AgentId),
+                    card_id: r.get::<_, Option<String>>(17)?.map(TodoId),
+                    role: r.get::<_, Option<String>>(18)?.and_then(|r| Role::parse(&r)),
+                    dispatch_id: r.get::<_, Option<String>>(19)?.map(DispatchId),
                     code_mode_off: r.get::<_, i64>(16)? != 0,
                 })
             })?
@@ -1537,6 +1500,9 @@ mod tests {
             branch: None,
             spawned_by: Some(AgentId("lead".into())),
             writer: true,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         };
         store.insert_agent(&agent).unwrap();
@@ -1558,6 +1524,9 @@ mod tests {
             branch: None,
             spawned_by: None,
             writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         };
         store.insert_agent(&codex_agent).unwrap();
@@ -1579,6 +1548,9 @@ mod tests {
             branch: None,
             spawned_by: None,
             writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         };
         store.insert_agent(&cursor_agent).unwrap();
@@ -1600,328 +1572,6 @@ mod tests {
         assert_eq!(agents[1].kind, AgentKind::Codex);
         assert_eq!(agents[1].model, None);
         assert_eq!(agents[2].kind, AgentKind::Cursor);
-    }
-
-    #[test]
-    fn note_crud_roundtrip_and_cascade() {
-        let store = Store::open_in_memory().unwrap();
-        let project = Project {
-            workspace_id: Default::default(),
-            id: ProjectId::generate(),
-            name: "demo".into(),
-            repo_path: "/tmp/demo".into(),
-            sort_order: 0,
-            divider_after: false,
-            divider_label: None,
-            divider_before: false,
-            divider_before_label: None,
-            host: None,
-        };
-        store.insert_project(&project).unwrap();
-        let worktree = Worktree {
-            id: WorktreeId::generate(),
-            project_id: project.id.clone(),
-            path: "/tmp/demo".into(),
-            branch: "main".into(),
-            is_main: true,
-            created_from: None,
-            pinned: false,
-            for_branch: false,
-            sort_order: 0,
-        };
-        store.insert_worktree(&worktree).unwrap();
-
-        let wt_owner = NoteOwner::Worktree(worktree.id.clone());
-        let note = Note {
-            id: NoteId::generate(),
-            owner: wt_owner.clone(),
-            text: "write tests".into(),
-            done: false,
-            sort_order: store.next_note_sort_order(&wt_owner).unwrap(),
-        };
-        store.insert_note(&note).unwrap();
-        assert_eq!(store.next_note_sort_order(&wt_owner).unwrap(), 1);
-
-        // Project-scoped notes are their own list: separate sort space.
-        let p_owner = NoteOwner::Project(project.id.clone());
-        assert_eq!(store.next_note_sort_order(&p_owner).unwrap(), 0);
-        let project_note = Note {
-            id: NoteId::generate(),
-            owner: p_owner.clone(),
-            text: "high level plan".into(),
-            done: false,
-            sort_order: 0,
-        };
-        store.insert_note(&project_note).unwrap();
-        let read = store.get_note(&project_note.id).unwrap().unwrap();
-        assert_eq!(read.owner, p_owner);
-
-        store.set_note_text(&note.id, "write MORE tests").unwrap();
-        store.set_note_done(&note.id, true).unwrap();
-        let read = store.get_note(&note.id).unwrap().unwrap();
-        assert_eq!(read.text, "write MORE tests");
-        assert!(read.done);
-        assert_eq!(read.owner, wt_owner);
-        assert_eq!(store.load_notes().unwrap().len(), 2);
-
-        store.delete_note(&note.id).unwrap();
-        assert!(store.get_note(&note.id).unwrap().is_none());
-
-        // Deleting the project cascades to its own notes AND (via the
-        // worktree) its worktrees' notes.
-        store.insert_note(&note).unwrap();
-        store.delete_project(&project.id).unwrap();
-        assert!(store.load_notes().unwrap().is_empty());
-    }
-
-    #[test]
-    fn todo_crud_roundtrip_and_child_note_cascade() {
-        let store = Store::open_in_memory().unwrap();
-        let project = Project {
-            workspace_id: Default::default(),
-            id: ProjectId::generate(),
-            name: "demo".into(),
-            repo_path: "/tmp/demo".into(),
-            sort_order: 0,
-            divider_after: false,
-            divider_label: None,
-            divider_before: false,
-            divider_before_label: None,
-            host: None,
-        };
-        store.insert_project(&project).unwrap();
-        let worktree = Worktree {
-            id: WorktreeId::generate(),
-            project_id: project.id.clone(),
-            path: "/tmp/demo".into(),
-            branch: "main".into(),
-            is_main: true,
-            created_from: None,
-            pinned: false,
-            for_branch: false,
-            sort_order: 0,
-        };
-        store.insert_worktree(&worktree).unwrap();
-
-        let wt_owner = TodoOwner::Worktree(worktree.id.clone());
-        let todo = Todo {
-            id: TodoId::generate(),
-            owner: wt_owner.clone(),
-            text: "ship the feature".into(),
-            done: false,
-            sort_order: store.next_todo_sort_order(&wt_owner).unwrap(),
-        };
-        store.insert_todo(&todo).unwrap();
-        assert_eq!(store.next_todo_sort_order(&wt_owner).unwrap(), 1);
-
-        // Project-scoped todos are their own list: separate sort space.
-        let p_owner = TodoOwner::Project(project.id.clone());
-        assert_eq!(store.next_todo_sort_order(&p_owner).unwrap(), 0);
-        let project_todo = Todo {
-            id: TodoId::generate(),
-            owner: p_owner.clone(),
-            text: "plan the quarter".into(),
-            done: false,
-            sort_order: 0,
-        };
-        store.insert_todo(&project_todo).unwrap();
-        let read = store.get_todo(&project_todo.id).unwrap().unwrap();
-        assert_eq!(read.owner, p_owner);
-
-        store
-            .set_todo_text(&todo.id, "ship the WHOLE feature")
-            .unwrap();
-        store.set_todo_done(&todo.id, true).unwrap();
-        let read = store.get_todo(&todo.id).unwrap().unwrap();
-        assert_eq!(read.text, "ship the WHOLE feature");
-        assert!(read.done);
-        assert_eq!(read.owner, wt_owner);
-        assert_eq!(store.load_todos().unwrap().len(), 2);
-
-        // Child notes hang off the todo; they are their own list, separate
-        // from the project's/worktree's standalone notes.
-        let child_owner = NoteOwner::Todo(todo.id.clone());
-        assert_eq!(store.next_note_sort_order(&child_owner).unwrap(), 0);
-        let child = Note {
-            id: NoteId::generate(),
-            owner: child_owner.clone(),
-            text: "remembered detail".into(),
-            done: false,
-            sort_order: 0,
-        };
-        store.insert_note(&child).unwrap();
-        let standalone = Note {
-            id: NoteId::generate(),
-            owner: NoteOwner::Worktree(worktree.id.clone()),
-            text: "unrelated note".into(),
-            done: false,
-            sort_order: 0,
-        };
-        store.insert_note(&standalone).unwrap();
-        let read = store.get_note(&child.id).unwrap().unwrap();
-        assert_eq!(read.owner, child_owner);
-
-        // Deleting the todo cascades to its child notes only — standalone
-        // notes stay.
-        store.delete_todo(&todo.id).unwrap();
-        assert!(store.get_todo(&todo.id).unwrap().is_none());
-        assert!(store.get_note(&child.id).unwrap().is_none());
-        assert!(store.get_note(&standalone.id).unwrap().is_some());
-
-        // Deleting the project cascades to its own todos AND (via the
-        // worktree) its worktrees' todos, child notes included.
-        store.insert_todo(&todo).unwrap();
-        store.insert_note(&child).unwrap();
-        store.delete_project(&project.id).unwrap();
-        assert!(store.load_todos().unwrap().is_empty());
-        assert!(store.load_notes().unwrap().is_empty());
-    }
-
-    /// Open-todo visibility from an agent's seat mirrors the notes rule:
-    /// its worktree's undone todos plus the project's; done todos, other
-    /// worktrees' todos and unknown agents count 0.
-    #[test]
-    fn open_todo_count_for_agent_counts_project_and_worktree() {
-        let store = Store::open_in_memory().unwrap();
-        let project = Project {
-            workspace_id: Default::default(),
-            id: ProjectId::generate(),
-            name: "demo".into(),
-            repo_path: "/tmp/demo".into(),
-            sort_order: 0,
-            divider_after: false,
-            divider_label: None,
-            divider_before: false,
-            divider_before_label: None,
-            host: None,
-        };
-        store.insert_project(&project).unwrap();
-        let wt = |id: &str, path: &str| Worktree {
-            id: WorktreeId(id.into()),
-            project_id: project.id.clone(),
-            path: path.into(),
-            branch: id.into(),
-            is_main: false,
-            created_from: None,
-            pinned: false,
-            for_branch: false,
-            sort_order: 0,
-        };
-        store.insert_worktree(&wt("w1", "/tmp/demo")).unwrap();
-        store.insert_worktree(&wt("w2", "/tmp/demo-b")).unwrap();
-        store
-            .insert_agent(&Agent {
-                id: AgentId("a1".into()),
-                worktree_id: WorktreeId("w1".into()),
-                name: "agent-1".into(),
-                status: AgentStatus::Fresh,
-                archived: false,
-                archived_at: 0,
-                pinned: false,
-                kind: AgentKind::Claude,
-                model: None,
-                effort: None,
-                session_id: None,
-                sort_order: 0,
-                status_changed_at: 0,
-                alive: false,
-                branch: None,
-                spawned_by: None,
-                writer: false,
-                code_mode_off: false,
-            })
-            .unwrap();
-
-        let a1 = AgentId("a1".into());
-        assert_eq!(store.open_todo_count_for_agent(&a1).unwrap(), 0);
-        let todo = |owner: TodoOwner, done: bool| Todo {
-            id: TodoId::generate(),
-            owner,
-            text: "t".into(),
-            done,
-            sort_order: 0,
-        };
-        store
-            .insert_todo(&todo(TodoOwner::Project(project.id.clone()), false))
-            .unwrap();
-        store
-            .insert_todo(&todo(TodoOwner::Worktree(WorktreeId("w1".into())), false))
-            .unwrap();
-        store
-            .insert_todo(&todo(TodoOwner::Worktree(WorktreeId("w1".into())), true))
-            .unwrap();
-        store
-            .insert_todo(&todo(TodoOwner::Worktree(WorktreeId("w2".into())), false))
-            .unwrap();
-        assert_eq!(store.open_todo_count_for_agent(&a1).unwrap(), 2);
-        assert_eq!(
-            store
-                .open_todo_count_for_agent(&AgentId("ghost".into()))
-                .unwrap(),
-            0
-        );
-    }
-
-    /// Real upgrade path: a v19 database picks up migration 20's todos
-    /// table and the notes rebuild without losing any existing notes — and
-    /// the rebuilt table takes todo-owned child notes.
-    #[test]
-    fn migration_20_preserves_notes_and_adds_todos() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig20-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(19).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, name, repo_path, sort_order, created_at) VALUES ('p1', 'p', '/tmp/p', 0, 0);
-                 INSERT INTO worktrees (id, project_id, path, branch, is_main, sort_order, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0, 0);
-                 INSERT INTO notes (id, project_id, text, done, sort_order, created_at) VALUES ('n1', 'p1', 'project note', 0, 0, 0);
-                 INSERT INTO notes (id, worktree_id, text, done, sort_order, created_at) VALUES ('n2', 'w1', 'worktree note', 1, 2, 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
-        let notes = store.load_notes().unwrap();
-        assert_eq!(notes.len(), 2, "existing notes survive the rebuild");
-        assert_eq!(notes[0].owner, NoteOwner::Project(ProjectId("p1".into())));
-        assert_eq!(notes[0].text, "project note");
-        assert_eq!(notes[1].owner, NoteOwner::Worktree(WorktreeId("w1".into())));
-        assert!(notes[1].done);
-        assert_eq!(notes[1].sort_order, 2);
-
-        // The new table is live: a todo with a child note round-trips.
-        let todo = Todo {
-            id: TodoId::generate(),
-            owner: TodoOwner::Project(ProjectId("p1".into())),
-            text: "fresh todo".into(),
-            done: false,
-            sort_order: 0,
-        };
-        store.insert_todo(&todo).unwrap();
-        store
-            .insert_note(&Note {
-                id: NoteId::generate(),
-                owner: NoteOwner::Todo(todo.id.clone()),
-                text: "child".into(),
-                done: false,
-                sort_order: 0,
-            })
-            .unwrap();
-        assert_eq!(store.load_todos().unwrap().len(), 1);
-        assert_eq!(store.load_notes().unwrap().len(), 3);
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     /// Read marks are keyed by PR URL and outlive the worktree they were
@@ -1948,101 +1598,6 @@ mod tests {
         // An empty marker is a real answer: opened, nobody had posted yet.
         store.mark_pr_seen(url, "").unwrap();
         assert_eq!(store.load_pr_seen().unwrap()[0].marker, "");
-    }
-
-    #[test]
-    fn link_crud_roundtrip_and_cascade() {
-        let store = Store::open_in_memory().unwrap();
-        let project = Project {
-            workspace_id: Default::default(),
-            id: ProjectId::generate(),
-            name: "demo".into(),
-            repo_path: "/tmp/demo".into(),
-            sort_order: 0,
-            divider_after: false,
-            divider_label: None,
-            divider_before: false,
-            divider_before_label: None,
-            host: None,
-        };
-        store.insert_project(&project).unwrap();
-        let worktree = Worktree {
-            id: WorktreeId::generate(),
-            project_id: project.id.clone(),
-            path: "/tmp/demo".into(),
-            branch: "main".into(),
-            is_main: true,
-            created_from: None,
-            pinned: false,
-            for_branch: false,
-            sort_order: 0,
-        };
-        store.insert_worktree(&worktree).unwrap();
-
-        assert_eq!(store.next_link_sort_order(&worktree.id).unwrap(), 0);
-        let link = Link {
-            id: LinkId::generate(),
-            worktree_id: worktree.id.clone(),
-            url: "https://github.com/o/r/pull/7".into(),
-            sort_order: store.next_link_sort_order(&worktree.id).unwrap(),
-        };
-        store.insert_link(&link).unwrap();
-        assert_eq!(store.next_link_sort_order(&worktree.id).unwrap(), 1);
-
-        store
-            .set_link_url(&link.id, "https://example.dev/spec")
-            .unwrap();
-        let read = store.get_link(&link.id).unwrap().unwrap();
-        assert_eq!(read.url, "https://example.dev/spec");
-        assert_eq!(read.worktree_id, worktree.id);
-        assert_eq!(store.load_links().unwrap().len(), 1);
-
-        store.delete_link(&link.id).unwrap();
-        assert!(store.get_link(&link.id).unwrap().is_none());
-
-        // Links hang off the worktree: deleting the project cascades
-        // through it, same as notes.
-        store.insert_link(&link).unwrap();
-        store.delete_project(&project.id).unwrap();
-        assert!(store.load_links().unwrap().is_empty());
-    }
-
-    /// Real upgrade path: a v9 database (notes still worktree-only) picks
-    /// up migration 10's table rebuild without losing any notes.
-    #[test]
-    fn migration_10_preserves_existing_worktree_notes() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig10-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(9).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, name, repo_path, sort_order, created_at) VALUES ('p1', 'p', '/tmp/p', 0, 0);
-                 INSERT INTO worktrees (id, project_id, path, branch, is_main, sort_order, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0, 0);
-                 INSERT INTO todos (id, worktree_id, text, done, sort_order, created_at) VALUES ('t1', 'w1', 'old note', 1, 3, 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
-        let notes = store.load_notes().unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].owner, NoteOwner::Worktree(WorktreeId("w1".into())));
-        assert_eq!(notes[0].text, "old note");
-        assert!(notes[0].done);
-        assert_eq!(notes[0].sort_order, 3);
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     /// Real upgrade path: a v12 database (pre-workspaces) gains the
@@ -2141,17 +1696,22 @@ mod tests {
         }
     }
 
-    /// Real upgrade path: a v28 database with an anchor on findl takes the
+    /// Real upgrade path: a v32 database with an anchor on findl takes the
     /// same path on another host, while host + path stays unique.
     #[test]
-    fn migration_29_scopes_repo_uniqueness_to_host() {
+    fn migration_33_scopes_repo_uniqueness_to_host() {
         let path =
-            std::env::temp_dir().join(format!("nebula-mig29-test-{}.db", std::process::id()));
+            std::env::temp_dir().join(format!("nebula-mig33-test-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(28).enumerate() {
+            conn.execute_batch(
+                "CREATE TEMP TABLE migration_env (host TEXT, user TEXT);
+                 INSERT INTO migration_env VALUES ('local', 'user');",
+            )
+            .unwrap();
+            for (i, migration) in MIGRATIONS.iter().take(32).enumerate() {
                 conn.execute_batch(&format!(
                     "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
                     i + 1
@@ -2177,6 +1737,283 @@ mod tests {
         p.host = None;
         assert!(store.insert_project(&p).is_err());
         assert_eq!(store.load_tree().unwrap().0.len(), 3);
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn migrate_v31_preserves_agents_without_a_client_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TABLE migration_env (host TEXT, user TEXT);
+                 INSERT INTO migration_env VALUES ('local', 'user');",
+            )
+            .unwrap();
+            for migration in MIGRATIONS.iter().take(31) {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 31;
+                 INSERT INTO projects (id, workspace_id, name, repo_path, created_at) VALUES ('p', 'default', 'project', '/repo', 0);
+                 INSERT INTO worktrees (id, project_id, path, branch, created_at) VALUES ('w', 'p', '/repo', 'main', 0);
+                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a', 'w', 'legacy', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let row: (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, client_request_id FROM agents WHERE id = 'a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("legacy".into(), None));
+    }
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Migration 29 leaves the board schema: the board tables and columns,
+    /// no legacy owner columns or links table, and every write to a board
+    /// table bumps board_meta.version.
+    #[test]
+    fn migrate_v28_opens_as_v29() {
+        let path =
+            std::env::temp_dir().join(format!("nebula-mig29-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for (i, migration) in MIGRATIONS.iter().take(28).enumerate() {
+                conn.execute_batch(&format!(
+                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
+                    i + 1
+                ))
+                .unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
+                 INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
+                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'legacy', 0);
+                 INSERT INTO notes (id, project_id, text, created_at) VALUES ('n1', 'p1', 'Lift utilities done', 0);
+                 INSERT INTO todos (id, project_id, text, created_at) VALUES ('t1', 'p1', 'ship it', 0);
+                 INSERT INTO todos (id, worktree_id, text, created_at) VALUES ('t2', 'w1', 'review it', 0);
+                 INSERT INTO notes (id, todo_id, text, created_at) VALUES ('n2', 't1', 'child', 0);
+                 INSERT INTO links (id, worktree_id, url, created_at) VALUES ('l1', 'w1', 'https://vela.possu.dev', 0);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert!(store.get_agent(&AgentId("a1".into())).unwrap().is_some());
+
+        let conn = store.conn.lock().unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 33);
+        let expected: &[(&str, &[&str])] = &[
+            (
+                "agents",
+                &["card_id", "role", "dispatch_id", "spawned_by_host"],
+            ),
+            (
+                "todos",
+                &[
+                    "number",
+                    "title",
+                    "stage",
+                    "project",
+                    "checkout",
+                    "created_by",
+                    "proposed",
+                    "stage_changed_at",
+                    "archived_at",
+                ],
+            ),
+            ("notes", &["author", "todo_id"]),
+            ("card_blocks", &["card_id", "by_id"]),
+            (
+                "artifacts",
+                &[
+                    "id",
+                    "kind",
+                    "title",
+                    "storage_host",
+                    "entry",
+                    "url",
+                    "body",
+                    "card_id",
+                    "project",
+                    "session",
+                    "checkout",
+                    "meta",
+                    "created_at",
+                    "removed_at",
+                ],
+            ),
+            (
+                "board_sessions",
+                &[
+                    "agent_id",
+                    "host",
+                    "card_id",
+                    "role",
+                    "kind",
+                    "name",
+                    "parent",
+                    "status",
+                    "status_changed_at",
+                    "writer",
+                    "alive",
+                    "archived",
+                    "branch",
+                    "dispatch_id",
+                    "reported_at",
+                    "created_at",
+                    "project",
+                    "worktree",
+                ],
+            ),
+            (
+                "board_hosts",
+                &[
+                    "host",
+                    "writers",
+                    "writer_slots",
+                    "checkouts",
+                    "reported_at",
+                ],
+            ),
+            (
+                "dispatches",
+                &[
+                    "id",
+                    "card_id",
+                    "host",
+                    "role",
+                    "kind",
+                    "worktree",
+                    "state",
+                    "agent_id",
+                    "error",
+                    "created_at",
+                ],
+            ),
+            ("board_meta", &["board_id", "version"]),
+        ];
+        for (table, wanted) in expected {
+            let have = columns(&conn, table);
+            for column in *wanted {
+                assert!(
+                    have.iter().any(|c| c == column),
+                    "{table}.{column}: {have:?}"
+                );
+            }
+        }
+        for (table, gone) in [
+            ("todos", ["project_id", "worktree_id"]),
+            ("notes", ["project_id", "worktree_id"]),
+        ] {
+            let have = columns(&conn, table);
+            assert!(
+                gone.iter().all(|c| !have.iter().any(|h| h == c)),
+                "{table}: {have:?}"
+            );
+        }
+        assert!(
+            columns(&conn, "links").is_empty(),
+            "the links table is gone"
+        );
+
+        let board_version = || -> i64 {
+            conn.query_row("SELECT version FROM board_meta", [], |r| r.get(0))
+                .unwrap()
+        };
+        let board_id: String = conn
+            .query_row("SELECT board_id FROM board_meta", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            ulid::Ulid::from_string(&board_id).is_ok(),
+            "board_id {board_id} is not a ULID"
+        );
+        let writes: &[(&str, [&str; 3])] = &[
+            ("todos", [
+                "INSERT INTO todos (id, number, title, stage, created_by, created_at) VALUES ('t9', 9, 'x', 'backlog', '{}', 0)",
+                "UPDATE todos SET stage = 'next' WHERE id = 't9'",
+                "DELETE FROM todos WHERE id = 't9'",
+            ]),
+            ("notes", [
+                "INSERT INTO notes (id, todo_id, text, author, created_at) VALUES ('n9', 't1', 'x', '{}', 0)",
+                "UPDATE notes SET author = '{}' WHERE id = 'n9'",
+                "DELETE FROM notes WHERE id = 'n9'",
+            ]),
+            ("card_blocks", [
+                "INSERT INTO card_blocks (card_id, by_id) VALUES ('t1', 't2')",
+                "UPDATE card_blocks SET card_id = 't2', by_id = 't1'",
+                "DELETE FROM card_blocks",
+            ]),
+            ("artifacts", [
+                "INSERT INTO artifacts (id, kind, title, url, created_at) VALUES ('a9', 'link', 'x', 'https://x', 0)",
+                "UPDATE artifacts SET title = 'y' WHERE id = 'a9'",
+                "DELETE FROM artifacts WHERE id = 'a9'",
+            ]),
+            ("board_sessions", [
+                "INSERT INTO board_sessions (agent_id, host, card_id, kind, name, status, reported_at) VALUES ('s9', 'h', 't1', 'codex', 'w', 'running', 0)",
+                "UPDATE board_sessions SET status = 'finished' WHERE agent_id = 's9'",
+                "DELETE FROM board_sessions WHERE agent_id = 's9'",
+            ]),
+            ("board_hosts", [
+                "INSERT INTO board_hosts (host, reported_at) VALUES ('h', 0)",
+                "UPDATE board_hosts SET writers = 1 WHERE host = 'h'",
+                "DELETE FROM board_hosts WHERE host = 'h'",
+            ]),
+            ("dispatches", [
+                "INSERT INTO dispatches (id, card_id, host, role, kind, worktree, state, created_at) VALUES ('d9', 't1', 'h', 'worker', 'codex', 'new', 'pending', 0)",
+                "UPDATE dispatches SET state = 'started' WHERE id = 'd9'",
+                "DELETE FROM dispatches WHERE id = 'd9'",
+            ]),
+        ];
+        for (table, statements) in writes {
+            for sql in statements {
+                let before = board_version();
+                conn.execute(sql, []).unwrap();
+                assert_eq!(board_version(), before + 1, "{table}: {sql}");
+            }
+        }
+        for card in [
+            "INSERT INTO todos (id, created_at, number, title, stage, created_by) VALUES ('c1', 0, 11, 'home card', 'backlog', '{}')",
+            "INSERT INTO todos (id, created_at, number, title, stage, project, created_by) VALUES ('c2', 0, 12, 'remote card', 'next', 'vela', '{}')",
+        ] {
+            conn.execute(card, [])
+                .unwrap_or_else(|e| panic!("{card}: {e}"));
+        }
+        for refused in [
+            "INSERT INTO todos (id, number, title, created_by, created_at) VALUES ('t8', 8, 'x', '{}', 0)",
+            "INSERT INTO todos (id, number, title, stage, created_by, created_at) VALUES ('t8', 11, 'x', 'backlog', '{}', 0)",
+            "INSERT INTO notes (id, text, author, created_at) VALUES ('n8', 'x', '{}', 0)",
+            "INSERT INTO artifacts (id, kind, title, url, body, created_at) VALUES ('a8', 'link', 'x', 'https://x', 'b', 0)",
+            "INSERT INTO artifacts (id, kind, title, storage_host, created_at) VALUES ('a8', 'recap', 'x', 'h', 0)",
+            "INSERT INTO artifacts (id, kind, title, created_at) VALUES ('a8', 'recap', 'x', 0)",
+            "INSERT INTO card_blocks (card_id, by_id) VALUES ('t1', 't1')",
+            "UPDATE todos SET stage = 'later' WHERE id = 't1'",
+        ] {
+            assert!(conn.execute(refused, []).is_err(), "{refused}");
+        }
+        drop(conn);
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
@@ -2420,13 +2257,16 @@ mod tests {
             branch: None,
             spawned_by: None,
             writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         };
 
         // Default-named session: pending until the agent titles it, and the
         // conditional rename fires exactly once.
         store
-            .insert_agent_with_auto_title(&agent("a1"), true)
+            .insert_agent_for_spawn(&agent("a1"), true, None)
             .unwrap();
         let id = AgentId("a1".into());
         assert!(store.agent_auto_title_pending(&id).unwrap());
@@ -2445,7 +2285,7 @@ mod tests {
         // A user rename retires the pending flag so a late agent attempt
         // can't clobber the user's choice.
         store
-            .insert_agent_with_auto_title(&agent("a2"), true)
+            .insert_agent_for_spawn(&agent("a2"), true, None)
             .unwrap();
         let id = AgentId("a2".into());
         store.rename_agent(&id, "my session").unwrap();
@@ -2462,34 +2302,6 @@ mod tests {
         assert!(!store
             .agent_auto_title_pending(&AgentId("ghost".into()))
             .unwrap());
-
-        // Open-note visibility from an agent's seat: its worktree's undone
-        // notes plus the project's; done notes and unknown agents count 0.
-        let a1 = AgentId("a1".into());
-        assert_eq!(store.open_note_count_for_agent(&a1).unwrap(), 0);
-        let note = |owner: NoteOwner, done: bool| Note {
-            id: NoteId::generate(),
-            owner,
-            text: "n".into(),
-            done,
-            sort_order: 0,
-        };
-        store
-            .insert_note(&note(NoteOwner::Project(project.id.clone()), false))
-            .unwrap();
-        store
-            .insert_note(&note(NoteOwner::Worktree(wt.id.clone()), false))
-            .unwrap();
-        store
-            .insert_note(&note(NoteOwner::Worktree(wt.id.clone()), true))
-            .unwrap();
-        assert_eq!(store.open_note_count_for_agent(&a1).unwrap(), 2);
-        assert_eq!(
-            store
-                .open_note_count_for_agent(&AgentId("ghost".into()))
-                .unwrap(),
-            0
-        );
     }
 
     #[test]
@@ -2666,6 +2478,9 @@ mod tests {
                     branch: None,
                     spawned_by: None,
                     writer: false,
+                    card_id: None,
+                    role: None,
+                    dispatch_id: None,
                     code_mode_off: false,
                 })
                 .unwrap();

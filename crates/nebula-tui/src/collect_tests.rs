@@ -175,6 +175,9 @@ impl Fixture {
             branch: Some("feature".into()),
             spawned_by: None,
             writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         });
     }
@@ -245,6 +248,35 @@ async fn collect_refuses_a_parked_live_local_writer_even_when_its_checkout_chang
             .as_deref()
             .is_some_and(|s| s.contains("local") && s.contains("sessions")),
         "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn collect_refuses_a_local_writer() {
+    let mut f = Fixture::new();
+    f.owner(AgentStatus::Finished);
+    let mut writer = f.snapshot.agents.pop().unwrap();
+    writer.id = AgentId("local-writer".into());
+    writer.name = "Writer".into();
+    writer.worktree_id = WorktreeId("local-root".into());
+    writer.branch = Some("main".into());
+    writer.writer = true;
+    f.snapshot.agents.push(writer);
+    let o = f.options(Mode::Branch);
+    for alive in [true, false] {
+        f.snapshot.agents[0].alive = alive;
+        let refused = f.run(&o).await;
+        assert!(
+            refused
+                .refusal
+                .as_deref()
+                .is_some_and(|s| s.contains("\"Writer\" is the writer")),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        git(&f.local, &["branch", "--show-current"]).unwrap(),
+        "main"
     );
 }
 

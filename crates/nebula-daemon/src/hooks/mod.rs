@@ -1,6 +1,6 @@
 //! Agent-CLI hook receiver: a loopback-only HTTP endpoint the shell hook
 //! one-liners POST to (`/api/hooks/claude`, `/api/hooks/codex`, and
-//! `/api/hooks/cursor`). Codex mirrors Claude's hook events and payload
+//! `/api/hooks/cursor`, `/api/hooks/antigravity`). Codex mirrors Claude's hook events and payload
 //! shape; cursor speaks its own dialect, but its installer translates event
 //! names into the `hookEvent` query param and the payload fields are aliased
 //! here (`conversation_id`, `subagent_id`, `workspace_roots`), so one
@@ -15,7 +15,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
-use nebula_core::AgentId;
+use nebula_core::{AgentId, AgentKind};
 use serde::Deserialize;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
@@ -32,33 +32,19 @@ request, unquoted (example: nebula rename Fix Login Redirect). If it reports \
 the session is already titled, accept that and move on. Then continue with \
 the request. Don't mention the rename to the user.";
 
-/// Open-notes pointer, injected on every prompt while the agent's project
-/// or worktree has undone notes. Tells the agent the notes CLI exists —
-/// nothing more; reading or acting on them stays the agent's call.
-pub fn notes_instruction(open: usize) -> String {
+/// Card pointer, injected on every prompt while the session works on a board
+/// card. `card` is the card's ref, or its id when this host's board does
+/// not hold it; the title comes only from the local board.
+pub fn card_instruction(card: &str, title: Option<&str>) -> String {
+    let named = match title {
+        Some(title) => format!("card {card} \"{title}\""),
+        None => format!("card {card}"),
+    };
     format!(
-        "[nebula] This project has {open} open note{} — the user's running \
-         to-do list. Read them with `nebula notes`; `nebula notes add <text>` \
-         adds one, `nebula notes done <n>` checks one off (do that when your \
-         work completes one). Bring one up only when it's relevant to the \
-         user's request.",
-        if open == 1 { "" } else { "s" }
-    )
-}
-
-/// Open-todos pointer, injected on every prompt while the agent's project
-/// or worktree has undone todos. Same contract as the notes pointer: it
-/// only tells the agent the CLI exists; acting on a todo stays its call.
-pub fn todos_instruction(open: usize) -> String {
-    format!(
-        "[nebula] This project has {open} open todo{} — the user's task \
-         list, separate from notes. `nebula todo list` reads them, `nebula \
-         todo show <n>` includes a todo's own notes, `nebula todo done <n>` \
-         checks one off (do that when your work completes it; `reopen <n>` \
-         undoes), `nebula todo add <text>` adds one, and `nebula todo note \
-         <n> <text>` records progress under one. Bring one up only when \
-         it's relevant to the user's request.",
-        if open == 1 { "" } else { "s" }
+        "[nebula] This session works on {named}. `nebula todo show '{card}'` \
+         reads it with its sessions and log, and `nebula todo note '{card}' <text>` \
+         adds to its log. Sessions you start with `nebula agent new` join it \
+         unless you pass --no-card or --card."
     )
 }
 
@@ -123,6 +109,26 @@ pub fn context_injection(parts: &[String]) -> String {
     .to_string()
 }
 
+/// The same instructions in agy's dialect: a PreInvocation hook's stdout
+/// injects steps, and a system message is the step the model reads.
+pub fn inject_steps(parts: &[String]) -> String {
+    serde_json::json!({
+        "injectSteps": [{ "systemMessage": { "systemMessage": parts.join("\n\n") } }]
+    })
+    .to_string()
+}
+
+/// A SessionStart hook's context, in the claude/codex dialect.
+pub fn session_start_injection(context: &str) -> String {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": context,
+        }
+    })
+    .to_string()
+}
+
 pub fn auto_title_injection() -> String {
     context_injection(&[AUTO_TITLE_INSTRUCTION.to_string()])
 }
@@ -162,8 +168,17 @@ pub struct HookPayload {
     pub hook_event_name: Option<String>,
     pub session_id: Option<String>,
     /// Cursor names the resumable chat id `conversation_id` (== its
-    /// `session_id`, but only the alias is guaranteed on every event).
+    /// `session_id`, but only the alias is guaranteed on every event);
+    /// agy spells it `conversationId`.
+    #[serde(alias = "conversationId")]
     pub conversation_id: Option<String>,
+    /// agy's model-call counter within a turn; only call 0 is the prompt.
+    #[serde(alias = "invocationNum")]
+    pub invocation_num: Option<u64>,
+    /// agy's Stop also fires while background work it started still runs;
+    /// only a fully idle Stop ends the turn.
+    #[serde(alias = "fullyIdle")]
+    pub fully_idle: Option<bool>,
     pub notification_type: Option<String>,
     pub tool_name: Option<String>,
     pub agent_id: Option<String>,
@@ -257,6 +272,7 @@ pub async fn start_hook_server(
         // UserPromptSubmit POST and re-injects it as a custom context
         // message, so it takes the injectable route like claude/codex.
         .route("/api/hooks/pi", post(receive_injectable_hook))
+        .route("/api/hooks/antigravity", post(receive_antigravity_hook))
         .with_state(state);
 
     tokio::spawn(async move {
@@ -284,7 +300,25 @@ async fn receive_injectable_hook(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    receive_hook(true, state, query, headers, body).await
+    receive_hook(Some(context_injection), None, state, query, headers, body).await
+}
+
+/// agy route: injectable like claude/codex, in agy's injectSteps envelope.
+async fn receive_antigravity_hook(
+    State(state): State<Arc<HookServerState>>,
+    Query(query): Query<HookQuery>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, String) {
+    receive_hook(
+        Some(inject_steps),
+        Some(AgentKind::Antigravity),
+        state,
+        query,
+        headers,
+        body,
+    )
+    .await
 }
 
 /// Cursor route: every hook command answers cursor with its own gating JSON
@@ -295,11 +329,15 @@ async fn receive_plain_hook(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    receive_hook(false, state, query, headers, body).await
+    receive_hook(None, None, state, query, headers, body).await
 }
 
+/// `kind`: the only agent kind this route may update. A CLI started inside
+/// another agent's PTY inherits that agent's id, so its hooks would
+/// otherwise rewrite the parent's status and resumable session id.
 async fn receive_hook(
-    inject_capable: bool,
+    inject: Option<fn(&[String]) -> String>,
+    kind: Option<AgentKind>,
     state: Arc<HookServerState>,
     query: HookQuery,
     headers: HeaderMap,
@@ -307,7 +345,11 @@ async fn receive_hook(
 ) -> (StatusCode, String) {
     // On this path the response body reaches the model's context, so every
     // outcome (auth failure included) must answer with empty-or-instruction.
-    let injectable = inject_capable && query.hook_event == "UserPromptSubmit";
+    let injectable = inject.is_some()
+        && matches!(
+            query.hook_event.as_str(),
+            "UserPromptSubmit" | "SessionStart"
+        );
     let quiet_or = |status: StatusCode, diag: &str| {
         let body = if injectable {
             String::new()
@@ -334,10 +376,23 @@ async fn receive_hook(
     if query.hook_event == "UserPromptSubmit" && payload.source.as_deref() == Some("poll_event") {
         return (StatusCode::OK, String::new());
     }
+    if query.hook_event == "UserPromptSubmit" && payload.invocation_num.is_some_and(|n| n > 0) {
+        return (StatusCode::OK, String::new());
+    }
+    if query.hook_event == "Stop" && payload.fully_idle == Some(false) {
+        return (StatusCode::OK, String::new());
+    }
+    let agent_id = AgentId(query.agent_id.clone());
+    if let Some(kind) = kind {
+        if let Ok(Some(agent)) = state.store.get_agent(&agent_id) {
+            if agent.kind != kind {
+                return (StatusCode::OK, String::new());
+            }
+        }
+    }
     let Some(event) = parse_event(&query.hook_event, &payload) else {
         return quiet_or(StatusCode::OK, r#"{"ok": false}"#);
     };
-    let agent_id = AgentId(query.agent_id.clone());
     tracing::debug!(agent = %agent_id, event = ?event, "hook received");
     // A subagent's tool traffic reports the payload's cwd too, but that is
     // the Task's position, not the session's — an isolated subagent working
@@ -354,9 +409,17 @@ async fn receive_hook(
         })
         .await;
 
-    if injectable {
-        // Titling instruction while the session is untitled, the notes and
-        // todos pointers while the project/worktree has undone entries, the
+    if injectable && query.hook_event == "SessionStart" {
+        let body = match crate::board_report::card_pointer(&state.store, &agent_id) {
+            Ok(Some((card, title))) => {
+                session_start_injection(&card_instruction(&card, title.as_deref()))
+            }
+            _ => String::new(),
+        };
+        return (StatusCode::OK, body);
+    }
+    if let Some(inject) = inject.filter(|_| injectable) {
+        // Titling instruction while the session is untitled, the
         // shared-checkout pointer while sibling sessions have run on the
         // same worktree, and the twin pointer while the project has a
         // checkout on a host. Unknown ids (prewarm, stale env) and store
@@ -369,19 +432,9 @@ async fn receive_hook(
         {
             parts.push(AUTO_TITLE_INSTRUCTION.to_string());
         }
-        let open = state
-            .store
-            .open_note_count_for_agent(&agent_id)
-            .unwrap_or(0);
-        if open > 0 {
-            parts.push(notes_instruction(open));
-        }
-        let open_todos = state
-            .store
-            .open_todo_count_for_agent(&agent_id)
-            .unwrap_or(0);
-        if open_todos > 0 {
-            parts.push(todos_instruction(open_todos));
+        if let Ok(Some((card, title))) = crate::board_report::card_pointer(&state.store, &agent_id)
+        {
+            parts.push(card_instruction(&card, title.as_deref()));
         }
         let siblings = state
             .store
@@ -396,7 +449,7 @@ async fn receive_hook(
         let body = if parts.is_empty() {
             String::new()
         } else {
-            context_injection(&parts)
+            inject(&parts)
         };
         return (StatusCode::OK, body);
     }
@@ -434,7 +487,11 @@ mod tests {
     }
 
     fn seeded_store() -> Arc<Store> {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+        seed(Store::open_in_memory().unwrap())
+    }
+
+    fn seed(store: Store) -> Arc<Store> {
+        let store = Arc::new(store);
         store
             .insert_project(&Project {
                 workspace_id: Default::default(),
@@ -480,13 +537,33 @@ mod tests {
             branch: None,
             spawned_by: None,
             writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         };
         store
-            .insert_agent_with_auto_title(&agent("pending"), true)
+            .insert_agent_for_spawn(&agent("pending"), true, None)
             .unwrap();
         store.insert_agent(&agent("titled")).unwrap();
         store
+            .insert_agent_for_spawn(
+                &Agent {
+                    kind: AgentKind::Antigravity,
+                    ..agent("agy")
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        store
+    }
+
+    async fn recv_soon(rx: &mut tokio::sync::mpsc::Receiver<HookDelivery>) -> HookDelivery {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a hook delivery")
+            .unwrap()
     }
 
     #[tokio::test]
@@ -578,6 +655,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_payloads_drive_a_turn_and_carry_injected_steps() {
+        use crate::status::{AgentStatusMachine, Effect};
+        let store = seeded_store();
+        let (env, mut rx) = start_hook_server(store.clone()).await.unwrap();
+        let post = |event: &'static str, body: &'static str| {
+            let token = env.token.clone();
+            async move {
+                http_post(
+                    env.port,
+                    &format!("/api/hooks/antigravity?agentId=agy&hookEvent={event}"),
+                    &token,
+                    body,
+                )
+                .await
+            }
+        };
+        let conversation = "f10f4382-10cb-4663-abfc-d3bfc069a0cf";
+
+        post(
+            "SessionStart",
+            include_str!("fixtures/agy_session_start.json"),
+        )
+        .await;
+        let (status, body) = post(
+            "UserPromptSubmit",
+            include_str!("fixtures/agy_pre_invocation_first.json"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["injectSteps"][0]["systemMessage"]["systemMessage"],
+            AUTO_TITLE_INSTRUCTION
+        );
+        let (status, body) = post(
+            "UserPromptSubmit",
+            include_str!("fixtures/agy_pre_invocation_later.json"),
+        )
+        .await;
+        assert_eq!((status, body.as_str()), (200, ""));
+        post("Stop", include_str!("fixtures/agy_stop.json")).await;
+
+        let mut machine =
+            AgentStatusMachine::for_kind(AgentStatus::Fresh, None, AgentKind::Antigravity);
+        let mut effects = Vec::new();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            let d = rx.recv().await.unwrap();
+            assert_eq!(d.session_id.as_deref(), Some(conversation));
+            assert_eq!(d.cwd.as_deref(), Some("/work/repo"));
+            events.push(d.event.clone());
+            effects.extend(machine.handle(
+                d.event,
+                d.session_id.as_deref(),
+                std::time::Instant::now(),
+            ));
+        }
+        assert_eq!(
+            events,
+            vec![
+                HookEvent::SessionStart { source: None },
+                HookEvent::UserPromptSubmit,
+                HookEvent::Stop
+            ]
+        );
+        assert_eq!(
+            effects,
+            vec![
+                Effect::SaveSessionId(conversation.into()),
+                Effect::SetStatus(AgentStatus::Running),
+                Effect::SetStatus(AgentStatus::Finished),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_run_inside_another_kinds_session_leaves_that_session_alone() {
+        let store = seeded_store();
+        let (env, mut rx) = start_hook_server(store.clone()).await.unwrap();
+        let agy = |event: &'static str, body: &'static str| {
+            let token = env.token.clone();
+            async move {
+                http_post(
+                    env.port,
+                    &format!("/api/hooks/antigravity?agentId=pending&hookEvent={event}"),
+                    &token,
+                    body,
+                )
+                .await
+            }
+        };
+
+        agy(
+            "SessionStart",
+            include_str!("fixtures/agy_session_start.json"),
+        )
+        .await;
+        let (status, body) = agy(
+            "UserPromptSubmit",
+            include_str!("fixtures/agy_pre_invocation_first.json"),
+        )
+        .await;
+        assert_eq!((status, body.as_str()), (200, ""));
+        agy("Stop", include_str!("fixtures/agy_stop.json")).await;
+        http_post(
+            env.port,
+            "/api/hooks/claude?agentId=pending&hookEvent=Stop",
+            &env.token,
+            r#"{"session_id":"claude-own"}"#,
+        )
+        .await;
+
+        let first = recv_soon(&mut rx).await;
+        assert_eq!(
+            (first.event, first.session_id.as_deref()),
+            (HookEvent::Stop, Some("claude-own")),
+            "a nested agy's hook reached the claude row"
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_stop_with_background_work_running_does_not_end_the_turn() {
+        let store = seeded_store();
+        let (env, mut rx) = start_hook_server(store.clone()).await.unwrap();
+        let busy_stop = include_str!("fixtures/agy_stop.json")
+            .replace(r#""fullyIdle": true"#, r#""fullyIdle": false"#);
+        assert_ne!(busy_stop, include_str!("fixtures/agy_stop.json"));
+        for (event, body) in [
+            ("Stop", busy_stop.as_str()),
+            ("Stop", include_str!("fixtures/agy_stop.json")),
+        ] {
+            http_post(
+                env.port,
+                &format!("/api/hooks/antigravity?agentId=agy&hookEvent={event}"),
+                &env.token,
+                body,
+            )
+            .await;
+        }
+
+        assert_eq!(recv_soon(&mut rx).await.event, HookEvent::Stop);
+        assert!(
+            rx.try_recv().is_err(),
+            "the Stop with background work still running was delivered"
+        );
+    }
+
+    #[tokio::test]
     async fn code_mode_poll_event_prompt_is_answered_empty_and_not_delivered() {
         let store = seeded_store();
         let (env, mut rx) = start_hook_server(store.clone()).await.unwrap();
@@ -610,84 +835,6 @@ mod tests {
         .await;
         assert_eq!(body, auto_title_injection());
         assert_eq!(rx.recv().await.unwrap().event, HookEvent::UserPromptSubmit);
-    }
-
-    /// The todos pointer rides UserPromptSubmit while the agent's project
-    /// or worktree has undone todos — and composes with the notes pointer
-    /// when both lists are open. Todo-owned child notes never count as
-    /// standalone notes.
-    #[tokio::test]
-    async fn user_prompt_submit_injects_todos_instruction_while_open() {
-        use nebula_core::{Note, NoteId, NoteOwner, Todo, TodoId, TodoOwner};
-        let store = seeded_store();
-        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
-        let payload = r#"{"session_id":"s1"}"#;
-
-        // Two open todos (project + worktree) and one done one.
-        let todo = |owner: TodoOwner, done: bool| Todo {
-            id: TodoId::generate(),
-            owner,
-            text: "t".into(),
-            done,
-            sort_order: 0,
-        };
-        store
-            .insert_todo(&todo(TodoOwner::Project(ProjectId("p1".into())), false))
-            .unwrap();
-        let open_wt = todo(TodoOwner::Worktree(WorktreeId("w1".into())), false);
-        store.insert_todo(&open_wt).unwrap();
-        store
-            .insert_todo(&todo(TodoOwner::Worktree(WorktreeId("w1".into())), true))
-            .unwrap();
-        // A child note under a todo is todo-scoped: it must NOT wake the
-        // standalone-notes pointer.
-        store
-            .insert_note(&Note {
-                id: NoteId::generate(),
-                owner: NoteOwner::Todo(open_wt.id.clone()),
-                text: "child".into(),
-                done: false,
-                sort_order: 0,
-            })
-            .unwrap();
-
-        let (status, body) = http_post(
-            env.port,
-            "/api/hooks/claude?agentId=titled&hookEvent=UserPromptSubmit",
-            &env.token,
-            payload,
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(body, context_injection(&[todos_instruction(2)]));
-        assert!(body.contains("2 open todos"), "count: {body}");
-        assert!(body.contains("nebula todo list"), "cli pointer: {body}");
-        assert!(
-            !body.contains("nebula notes"),
-            "todo child notes must not trigger the notes pointer: {body}"
-        );
-
-        // With a standalone note open too, the pointers compose.
-        store
-            .insert_note(&Note {
-                id: NoteId::generate(),
-                owner: NoteOwner::Project(ProjectId("p1".into())),
-                text: "standalone".into(),
-                done: false,
-                sort_order: 0,
-            })
-            .unwrap();
-        let (_, body) = http_post(
-            env.port,
-            "/api/hooks/claude?agentId=titled&hookEvent=UserPromptSubmit",
-            &env.token,
-            payload,
-        )
-        .await;
-        assert_eq!(
-            body,
-            context_injection(&[notes_instruction(1), todos_instruction(2)])
-        );
     }
 
     /// The shared-checkout pointer rides UserPromptSubmit while another
@@ -727,6 +874,116 @@ mod tests {
             .unwrap();
         let (_, body) = post(env.port, env.token.clone()).await;
         assert_eq!(body, "");
+    }
+
+    fn add_card(store: &Store, title: &str) -> nebula_core::board::Card {
+        use nebula_core::board::{Author, BoardOp, BoardResult, CardDraft, Stage};
+        let draft = CardDraft {
+            id: nebula_core::TodoId::generate(),
+            title: title.into(),
+            project: Some("p".into()),
+            stage: Stage::Backlog,
+            proposed: false,
+            created_by: Author {
+                host: "here".into(),
+                agent: None,
+                name: "user".into(),
+            },
+            checkout: None,
+        };
+        let Ok(BoardResult::Card(card)) =
+            crate::board::serve(store, &Default::default(), BoardOp::AddCard(draft))
+        else {
+            panic!("the local board added no card");
+        };
+        card
+    }
+
+    fn insert_carded(store: &Store, id: &str, card: &nebula_core::TodoId) {
+        let titled = store.get_agent(&AgentId("titled".into())).unwrap().unwrap();
+        store
+            .insert_agent(&Agent {
+                id: AgentId(id.into()),
+                card_id: Some(card.clone()),
+                ..titled
+            })
+            .unwrap();
+    }
+
+    async fn hook(env: &HookEnv, agent: &str, event: &str) -> String {
+        http_post(
+            env.port,
+            &format!("/api/hooks/claude?agentId={agent}&hookEvent={event}"),
+            &env.token,
+            r#"{"session_id":"s1"}"#,
+        )
+        .await
+        .1
+    }
+
+    #[tokio::test]
+    async fn hook_card_pointer() {
+        let store = seeded_store();
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+        let card = add_card(&store, "Keep verification results");
+        let far_card = nebula_core::TodoId::generate();
+        insert_carded(&store, "carded", &card.id);
+        insert_carded(&store, "far", &far_card);
+
+        let carded = hook(&env, "carded", "UserPromptSubmit").await;
+        assert!(carded.contains("nebula todo show '#1'"), "{carded}");
+        assert!(carded.contains("nebula todo note '#1'"), "{carded}");
+        assert!(carded.contains("Keep verification results"), "{carded}");
+        let far = hook(&env, "far", "UserPromptSubmit").await;
+        assert!(
+            far.contains(&format!("nebula todo show '{far_card}'")),
+            "{far}"
+        );
+        assert!(
+            far.contains(&format!("nebula todo note '{far_card}'")),
+            "{far}"
+        );
+        assert_eq!(
+            hook(&env, "titled", "UserPromptSubmit").await,
+            "",
+            "an uncarded session gets no pointer"
+        );
+
+        let started: serde_json::Value =
+            serde_json::from_str(&hook(&env, "carded", "SessionStart").await).unwrap();
+        assert_eq!(
+            started["hookSpecificOutput"]["hookEventName"],
+            "SessionStart"
+        );
+        let context = started["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.contains("card #1 \"Keep verification results\""),
+            "{context}"
+        );
+        assert!(context.contains("nebula todo show '#1'"), "{context}");
+        assert_eq!(
+            hook(&env, "titled", "SessionStart").await,
+            "",
+            "an uncarded session starts with no pointer"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_card_pointer_reads_past_a_held_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nebula.db");
+        let store = seed(Store::open(&path).unwrap());
+        let card = add_card(&store, "Keep verification results");
+        insert_carded(&store, "carded", &card.id);
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let carded = hook(&env, "carded", "UserPromptSubmit").await;
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(carded.contains("nebula todo show '#1'"), "{carded}");
     }
 
     #[test]
@@ -822,6 +1079,9 @@ mod tests {
             branch: None,
             spawned_by: None,
             writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
             code_mode_off: false,
         };
         store

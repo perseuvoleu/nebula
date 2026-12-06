@@ -1,4 +1,5 @@
-use crate::ids::{AgentId, LinkId, NoteId, ProjectId, TerminalId, TodoId, WorkspaceId, WorktreeId};
+use crate::board::Role;
+use crate::ids::{AgentId, DispatchId, ProjectId, TerminalId, TodoId, WorkspaceId, WorktreeId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -53,16 +54,18 @@ pub enum AgentKind {
     Codex,
     Cursor,
     Pi,
+    Antigravity,
 }
 
 impl AgentKind {
     /// Every kind, for callers that must cover all of them (menus, the
     /// boot-time CLI probe warm) and should fail to compile if one is added.
-    pub const ALL: [AgentKind; 4] = [
+    pub const ALL: [AgentKind; 5] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Cursor,
         AgentKind::Pi,
+        AgentKind::Antigravity,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -71,6 +74,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Cursor => "cursor",
             AgentKind::Pi => "pi",
+            AgentKind::Antigravity => "antigravity",
         }
     }
 
@@ -80,18 +84,31 @@ impl AgentKind {
             "codex" => AgentKind::Codex,
             "cursor" => AgentKind::Cursor,
             "pi" => AgentKind::Pi,
+            "antigravity" => AgentKind::Antigravity,
             _ => return None,
         })
     }
 
-    /// Binary the kind launches. Differs from `as_str` only for Cursor,
-    /// whose agent CLI ships as `cursor-agent` (`cursor` opens the editor).
+    /// Binary the kind launches. Differs from `as_str` for Cursor, whose
+    /// agent CLI ships as `cursor-agent` (`cursor` opens the editor), and
+    /// for Antigravity, whose CLI is `agy`.
     pub fn cli_program(&self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Cursor => "cursor-agent",
             AgentKind::Pi => "pi",
+            AgentKind::Antigravity => "agy",
+        }
+    }
+
+    /// The model a session of this kind runs when none was chosen. Only
+    /// agy gets one: its model ids carry the effort, and nebula pins a
+    /// known-good pick instead of whatever agy last used.
+    pub fn default_model(&self) -> Option<&'static str> {
+        match self {
+            AgentKind::Antigravity => Some("gemini-4-neon-medium"),
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Cursor | AgentKind::Pi => None,
         }
     }
 }
@@ -205,6 +222,15 @@ pub struct Agent {
     /// the session lives.
     #[serde(default)]
     pub writer: bool,
+    /// The board card this session works on; the card itself lives on the
+    /// board host, so there is no local foreign key.
+    #[serde(default)]
+    pub card_id: Option<TodoId>,
+    #[serde(default)]
+    pub role: Option<Role>,
+    /// The `todo run` dispatch that spawned this session.
+    #[serde(default)]
+    pub dispatch_id: Option<DispatchId>,
     /// Spawned with `agent new --no-code-mode`: every spawn of this claude
     /// session gets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`, since a Code
     /// Mode conversation resumes only with Code Mode on. Skipped when false,
@@ -242,63 +268,6 @@ pub struct TerminalTab {
     pub branch: Option<String>,
 }
 
-/// Who a note list hangs off: a project (high-level notes spanning its
-/// worktrees), one worktree (notes for that checkout), or one todo (the
-/// notes recorded under that task). The lists are separate — a project's
-/// notes never mix into its worktrees', and a todo's notes show only in
-/// that todo's detail.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum NoteOwner {
-    Project(ProjectId),
-    Worktree(WorktreeId),
-    Todo(TodoId),
-}
-
-/// One note.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Note {
-    pub id: NoteId,
-    pub owner: NoteOwner,
-    pub text: String,
-    pub done: bool,
-    pub sort_order: i64,
-}
-
-/// Who a todo list hangs off — the same project/worktree split as
-/// standalone notes, and the two scopes stay separate lists. (Unlike
-/// `NoteOwner` there is no third variant: todos don't nest.)
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TodoOwner {
-    Project(ProjectId),
-    Worktree(WorktreeId),
-}
-
-/// One todo — a first-class task, separate from notes. Its child notes are
-/// plain `Note` rows whose owner is `NoteOwner::Todo(id)`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Todo {
-    pub id: TodoId,
-    pub owner: TodoOwner,
-    pub text: String,
-    pub done: bool,
-    pub sort_order: i64,
-}
-
-/// A URL pinned to a worktree — the pull request, the ticket, the design
-/// doc for whatever that checkout is for. Nebula never fetches these; they
-/// are bookmarks the user opens in a browser from the Sessions panel. The
-/// open pull request shown above them is discovered from git, not stored
-/// here (see the TUI's `PullRequest`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Link {
-    pub id: LinkId,
-    pub worktree_id: WorktreeId,
-    /// Always http(s) — normalized on the way in, so opening one can never
-    /// hand the OS a scheme the user didn't intend.
-    pub url: String,
-    pub sort_order: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Entity {
     Workspace(Workspace),
@@ -306,9 +275,6 @@ pub enum Entity {
     Worktree(Worktree),
     Agent(Agent),
     Terminal(TerminalTab),
-    Note(Note),
-    Link(Link),
-    Todo(Todo),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -318,7 +284,4 @@ pub enum EntityId {
     Worktree(WorktreeId),
     Agent(AgentId),
     Terminal(TerminalId),
-    Note(NoteId),
-    Link(LinkId),
-    Todo(TodoId),
 }

@@ -73,8 +73,10 @@ test("phone: follow-output only near the bottom, jump-to-latest otherwise; keybo
   const log = page.getByRole("log");
   await expect(log.locator("pre code", { hasText: "def verify" })).toBeVisible();
   const scroller = log.locator("> div").first();
-  // Reading an earlier answer: scroll to the top, then a new message arrives.
-  await scroller.evaluate((el) => { el.scrollTop = 0; });
+  // Reading an earlier answer: scroll to the top the way a reader does, then a new message arrives.
+  await scroller.hover();
+  await page.mouse.wheel(0, -5000);
+  await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(0);
   await page.waitForTimeout(300);
   appendEntry("pi-1", assistantText("Mesaj nou în timp ce citeai mai sus."));
   await expect(page.getByRole("button", { name: "Sari la ultimul mesaj" })).toBeVisible({ timeout: 15_000 });
@@ -92,6 +94,30 @@ test("phone: follow-output only near the bottom, jump-to-latest otherwise; keybo
   await expect(page.getByLabel("Mesaj către agent")).toHaveValue("linia unu\nlinia doi");
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "Trimite" })).toBeFocused();
+});
+
+test.describe("touch", () => {
+  test.use({ hasTouch: true });
+
+  test("phone: a swipe up holds the reading position when new output arrives, and jump-to-latest reveals it", async ({ page }) => {
+    await page.setViewportSize(VIEWPORTS["phone-390"]);
+    await login(page, "/p/alpha/s/pi-1");
+    const log = page.getByRole("log");
+    await expect(log.locator("pre code", { hasText: "def verify" })).toBeVisible();
+    const scroller = log.locator("> div").first();
+    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+    const box = (await scroller.boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.synthesizeScrollGesture", { x: box.x + box.width / 2, y: box.y + box.height / 2, yDistance: 4000, speed: 4000, gestureSourceType: "touch" });
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(0);
+    await page.waitForTimeout(300);
+    appendEntry("pi-1", assistantText("Mesaj nou după swipe."));
+    await expect(page.getByRole("button", { name: "Sari la ultimul mesaj" })).toBeVisible({ timeout: 15_000 });
+    expect(await scroller.evaluate((el) => el.scrollTop)).toBeLessThan(80);
+    await page.getByRole("button", { name: "Sari la ultimul mesaj" }).tap();
+    await expect(log.getByText("Mesaj nou după swipe.")).toBeInViewport();
+    await expect(page.getByRole("button", { name: "Sari la ultimul mesaj" })).toHaveCount(0);
+  });
 });
 
 test("desktop: Enter sends, Shift+Enter inserts a newline, sidebar stays beside the conversation", async ({ page }) => {

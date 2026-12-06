@@ -89,7 +89,7 @@ test.describe("sending", () => {
     }, [...png]);
     const attached = page.getByRole("list", { name: "Imagini atașate" }).getByRole("img");
     await expect(attached).toHaveCount(4);
-    await page.screenshot({ path: process.env.E2E_SHOT ?? "/dev/null" });
+    if (process.env.E2E_SHOT) await page.screenshot({ path: process.env.E2E_SHOT });
     await page.getByRole("button", { name: "Elimină doi.png" }).click();
     await expect(attached).toHaveCount(3);
     await page.getByLabel("Mesaj către agent").fill("Uite capturile");

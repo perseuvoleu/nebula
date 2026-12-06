@@ -17,13 +17,14 @@ export const test = base.extend({
   },
 });
 
-export async function login(page: Page, url = "/") {
+export async function login(page: Page, url = "/code") {
   await page.goto(url);
   await page.getByLabel("Token de acces").fill(TOKEN);
   await page.getByRole("button", { name: "Conectare" }).click();
   await expect(page.getByLabel("Token de acces")).toHaveCount(0);
   if (/\/s\//.test(url)) await expect(page.getByLabel("Mesaj către agent")).toBeVisible();
-  else await expect(page.getByRole("combobox", { name: "Proiect", exact: true })).toBeVisible();
+  else if (/^\/(code|p\/|\?view=all)/.test(url)) await expect(page.getByRole("combobox", { name: "Proiect", exact: true })).toBeVisible();
+  else if (!url.startsWith("/board")) await expect(page.getByRole("navigation", { name: "Taburi" })).toBeVisible();
 }
 
 export function readAgents(): Array<Record<string, unknown> & { id: string; name: string; status: string; path: string; session_id: string | null }> {
@@ -72,6 +73,35 @@ export async function noHorizontalOverflow(page: Page) {
   }));
   expect(overflow.doc, "document must not scroll horizontally").toBeLessThanOrEqual(0);
   expect(overflow.body, "body must not scroll horizontally").toBeLessThanOrEqual(0);
+}
+
+type BoardHost = { host: string; writers: number; writer_slots: number | null; checkouts: unknown[]; needs_you: number; stale: boolean };
+
+export type BoardState = { version: number; cards: Record<string, unknown>[]; decisions: Record<string, unknown>[]; hosts: BoardHost[];
+  away: { finished: { id: unknown; at: number }[]; needs_you: Record<string, unknown>[] };
+  details: Record<string, { sessions: Record<string, unknown>[]; artifacts: Record<string, unknown>[]; log: unknown[] }> };
+
+function readBoardState(): BoardState {
+  return JSON.parse(fs.readFileSync(path.join(STATE, "board.json"), "utf8"));
+}
+
+/** Change the fake host's board the way a daemon write does: one version bump per change. */
+export function changeBoard(change: (board: BoardState) => void): void {
+  const board = readBoardState();
+  change(board);
+  board.version += 1;
+  const temporary = path.join(STATE, ".board.json.helper");
+  fs.writeFileSync(temporary, JSON.stringify(board));
+  fs.renameSync(temporary, path.join(STATE, "board.json"));
+}
+
+/** Store an artifact's files where the gateway serves them (NEBULA_WEB_ARTIFACTS/<id>/). */
+export function storeArtifact(id: string, files: Record<string, string | Buffer>): void {
+  for (const [name, bytes] of Object.entries(files)) {
+    const file = path.join(STATE, "artifacts", id, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+  }
 }
 
 export async function shot(page: Page, name: string) {

@@ -1,14 +1,16 @@
+use crate::board::{ArtifactContent, BoardOp, BoardResult, Role};
 use crate::entities::{
-    Agent, AgentKind, AgentStatus, Entity, EntityId, Link, Note, NoteOwner, Project, TerminalTab,
-    Todo, TodoOwner, Workspace, Worktree,
+    Agent, AgentKind, AgentStatus, Entity, EntityId, Project, TerminalTab, Workspace, Worktree,
 };
-use crate::ids::{AgentId, LinkId, NoteId, ProjectId, TerminalId, TodoId, WorkspaceId, WorktreeId};
+use crate::ids::{
+    AgentId, ArtifactId, DispatchId, ProjectId, TerminalId, TodoId, WorkspaceId, WorktreeId,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Bump on any breaking change to these enums. The daemon refuses mismatched
 /// clients; the client then offers a kill-and-restart of the old daemon.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// Max IPC frame size (length prefix sanity bound).
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -46,8 +48,33 @@ impl WriterClaim {
     }
 }
 
+/// Valid client request ids contain 1–128 printable, non-whitespace ASCII bytes.
+pub fn validate_client_request_id(id: &str) -> Result<&str, &'static str> {
+    if (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(id)
+    } else {
+        Err("client request id must be 1–128 printable ASCII bytes without whitespace")
+    }
+}
+
+/// True for an unarchived writer whose turn can still run: a live PTY, or a
+/// status a resume picks up again. A daemon restart sweeps a mid-turn holder
+/// to disconnected, which still holds.
+pub fn holds_writer(agent: &Agent, alive: bool) -> bool {
+    agent.writer
+        && !agent.archived
+        && (alive
+            || matches!(
+                agent.status,
+                AgentStatus::Running
+                    | AgentStatus::NeedsFeedback
+                    | AgentStatus::Finished
+                    | AgentStatus::Disconnected
+            ))
+}
+
 /// `CreateAgent`'s fields are positional on the wire, so its optional tail
-/// is cut from the end only: `writer` stays while a later field follows it.
+/// is cut from the end only: every slot stays while a later one is set.
 #[allow(clippy::too_many_arguments)]
 fn create_agent_wire<S: serde::Serializer>(
     req_id: &u64,
@@ -62,15 +89,25 @@ fn create_agent_wire<S: serde::Serializer>(
     writer: &WriterClaim,
     spawned_by: &Option<AgentId>,
     code_mode_off: &bool,
+    card: &Option<TodoId>,
+    role: &Option<Role>,
+    dispatch: &Option<DispatchId>,
+    spawned_by_host: &Option<String>,
+    client_request_id: &Option<String>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct;
-    let tail = match (writer.is_off(), spawned_by.is_some(), *code_mode_off) {
-        (_, _, true) => 3,
-        (_, true, false) => 2,
-        (false, false, false) => 1,
-        (true, false, false) => 0,
-    };
+    let set = [
+        !writer.is_off(),
+        spawned_by.is_some(),
+        *code_mode_off,
+        card.is_some(),
+        role.is_some(),
+        dispatch.is_some(),
+        spawned_by_host.is_some(),
+        client_request_id.is_some(),
+    ];
+    let tail = set.iter().rposition(|s| *s).map_or(0, |last| last + 1);
     let mut fields = serializer.serialize_struct("CreateAgent", 9 + tail)?;
     fields.serialize_field("req_id", req_id)?;
     fields.serialize_field("worktree", worktree)?;
@@ -89,6 +126,21 @@ fn create_agent_wire<S: serde::Serializer>(
     }
     if tail > 2 {
         fields.serialize_field("code_mode_off", code_mode_off)?;
+    }
+    if tail > 3 {
+        fields.serialize_field("card", card)?;
+    }
+    if tail > 4 {
+        fields.serialize_field("role", role)?;
+    }
+    if tail > 5 {
+        fields.serialize_field("dispatch", dispatch)?;
+    }
+    if tail > 6 {
+        fields.serialize_field("spawned_by_host", spawned_by_host)?;
+    }
+    if tail > 7 {
+        fields.serialize_field("client_request_id", client_request_id)?;
     }
     fields.end()
 }
@@ -212,6 +264,12 @@ pub enum ClientRequest {
         project: ProjectId,
         branch: String,
     },
+    /// Acks with the session a keyed `CreateAgent` already started in the project, or none.
+    FindClientRequest {
+        req_id: u64,
+        project: ProjectId,
+        client_request_id: String,
+    },
     /// Conservative web removal: no sessions, clean and merged; the branch
     /// goes only when its base contains it.
     CheckWorktreeRemoval {
@@ -293,6 +351,21 @@ pub enum ClientRequest {
         /// `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`.
         #[serde(default)]
         code_mode_off: bool,
+        /// The board card the session works on: `--card`, else the spawner's.
+        #[serde(default)]
+        card: Option<TodoId>,
+        #[serde(default)]
+        role: Option<Role>,
+        /// The `todo run` dispatch this spawn fulfils.
+        #[serde(default)]
+        dispatch: Option<DispatchId>,
+        /// The host `spawned_by` runs on, so a host that spawns for
+        /// another one records the parent's host, not its own.
+        #[serde(default)]
+        spawned_by_host: Option<String>,
+        /// Caller-chosen id for replaying a spawn in the same project.
+        #[serde(default)]
+        client_request_id: Option<String>,
     },
     /// Fire-and-forget: pre-spawn an agent CLI for this (worktree, kind) so
     /// the next CreateAgent adopts an already-booted session. Sent the
@@ -376,65 +449,6 @@ pub enum ClientRequest {
         expected_branch: Option<String>,
         name: Option<String>,
     },
-    CreateNote {
-        req_id: u64,
-        owner: NoteOwner,
-        text: String,
-    },
-    /// Rewrite a note's text.
-    UpdateNote {
-        req_id: u64,
-        id: NoteId,
-        text: String,
-    },
-    SetNoteDone {
-        req_id: u64,
-        id: NoteId,
-        done: bool,
-    },
-    DeleteNote {
-        req_id: u64,
-        id: NoteId,
-    },
-    CreateTodo {
-        req_id: u64,
-        owner: TodoOwner,
-        text: String,
-    },
-    /// Rewrite a todo's text.
-    UpdateTodo {
-        req_id: u64,
-        id: TodoId,
-        text: String,
-    },
-    SetTodoDone {
-        req_id: u64,
-        id: TodoId,
-        done: bool,
-    },
-    /// Delete a todo; its child notes go with it (DB cascade).
-    DeleteTodo {
-        req_id: u64,
-        id: TodoId,
-    },
-    /// Pin a URL to a worktree. `url` is normalized daemon-side (a bare
-    /// `github.com/...` gains an https:// scheme) and refused if it can't be
-    /// made into an http(s) URL.
-    CreateLink {
-        req_id: u64,
-        worktree: WorktreeId,
-        url: String,
-    },
-    /// Rewrite a link's URL (same normalization as CreateLink).
-    UpdateLink {
-        req_id: u64,
-        id: LinkId,
-        url: String,
-    },
-    DeleteLink {
-        req_id: u64,
-        id: LinkId,
-    },
     RenameTerminal {
         req_id: u64,
         id: TerminalId,
@@ -455,6 +469,11 @@ pub enum ClientRequest {
     MarkPrSeen {
         url: String,
         marker: String,
+    },
+
+    /// Read the latest completed local checkpoint scan.
+    GetHeartbeatStatus {
+        req_id: u64,
     },
 
     /// One point-in-time memory reading — the daemon plus every live
@@ -506,6 +525,50 @@ pub enum ClientRequest {
         prompt: String,
         /// Maximum wait, in milliseconds; timeout leaves all sessions intact.
         timeout_ms: u64,
+    },
+
+    /// Every card, note, artifact and host-report operation; the daemon
+    /// sends it to its configured board host. Answered by `BoardReply` or Error.
+    Board {
+        req_id: u64,
+        op: BoardOp,
+    },
+
+    /// Copies the absolute `source` (a file or a directory) into this
+    /// daemon's artifact store under `id`; never forwarded, since the
+    /// bytes stay on the host that holds them. Answered by `ArtifactStored`
+    /// or Error, with nothing stored.
+    StoreArtifact {
+        req_id: u64,
+        id: ArtifactId,
+        kind: String,
+        source: PathBuf,
+    },
+
+    /// Sends the approval key only while the session's status still carries
+    /// `expected_status_at`, so an approval never answers a newer question.
+    /// Answered by Ack, or Error (`not found:`, `conflict:`) with nothing sent.
+    ApproveSession {
+        req_id: u64,
+        id: AgentId,
+        expected_status_at: i64,
+    },
+
+    /// Removes the tree `StoreArtifact` created under `id`, after the board
+    /// definitely refused its row; refused when this daemon's board holds a
+    /// row for `id`. Answered by Ack or Error.
+    DiscardArtifact {
+        req_id: u64,
+        id: ArtifactId,
+    },
+
+    /// The absolute path of `entry` in this daemon's stored copy of `id`,
+    /// refused unless it is a file inside that tree. Answered by
+    /// `ArtifactLocated` or Error.
+    LocateArtifact {
+        req_id: u64,
+        id: ArtifactId,
+        entry: String,
     },
 
     Shutdown,
@@ -572,9 +635,6 @@ pub enum ServerEvent {
         worktrees: Vec<Worktree>,
         agents: Vec<Agent>,
         terminals: Vec<TerminalTab>,
-        notes: Vec<Note>,
-        todos: Vec<Todo>,
-        links: Vec<Link>,
         /// How far the user has read into each pull request they've opened.
         pr_seen: Vec<PrSeen>,
         ui_state: Option<String>,
@@ -641,6 +701,12 @@ pub enum ServerEvent {
         flags: u8,
     },
 
+    /// The cached local checkpoint scan, correlated to its reader.
+    HeartbeatStatus {
+        req_id: u64,
+        report: crate::heartbeat::HeartbeatReport,
+    },
+
     /// Reply to `ClientRequest::GetMetrics`.
     Metrics {
         req_id: u64,
@@ -655,5 +721,24 @@ pub enum ServerEvent {
         cols: u16,
         rows: u16,
         text: String,
+    },
+
+    /// Reply to `ClientRequest::Board`.
+    BoardReply {
+        req_id: u64,
+        result: BoardResult,
+    },
+
+    /// Reply to `ClientRequest::StoreArtifact`: the stored copy, to publish.
+    /// `created` is false when the same tree was already stored under the id.
+    ArtifactStored {
+        req_id: u64,
+        content: ArtifactContent,
+        created: bool,
+    },
+
+    ArtifactLocated {
+        req_id: u64,
+        path: PathBuf,
     },
 }

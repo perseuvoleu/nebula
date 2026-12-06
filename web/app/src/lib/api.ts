@@ -13,6 +13,17 @@ function safeRead(): string {
   }
 }
 
+const cleared = new Set<() => void>();
+let generation = 0;
+
+/** Changes whenever the signed-in session ends; work started under an older value must not write anything. */
+export const authGeneration = (): number => generation;
+
+/** Runs on logout and on a rejected token, for state that must not outlive the signed-in session. */
+export function onTokenCleared(fn: () => void): void {
+  cleared.add(fn);
+}
+
 export function getToken(): string {
   return token;
 }
@@ -24,6 +35,10 @@ export function setToken(value: string): void {
     else sessionStorage.removeItem(TOKEN_KEY);
   } catch {
     // Session storage unavailable: keep the token in memory for this page only.
+  }
+  if (!value) {
+    generation += 1;
+    cleared.forEach((fn) => fn());
   }
   listeners.forEach((fn) => fn());
 }
@@ -37,10 +52,12 @@ export class ApiError extends Error {
   status: number;
   /** True when the request may have reached the gateway (timeout/network after send). */
   uncertain: boolean;
-  constructor(message: string, status: number, uncertain = false) {
+  data: Record<string, unknown>;
+  constructor(message: string, status: number, uncertain = false, data: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
     this.uncertain = uncertain;
+    this.data = data;
   }
 }
 
@@ -104,7 +121,7 @@ export async function api<T>(
     if (options.token === undefined && requestToken === token) setToken("");
     throw new ApiError("Token respins. Autentifică-te din nou.", 401);
   }
-  if (!response.ok) throw new ApiError(typeof data.error === "string" ? data.error : "Cererea a eșuat", response.status);
+  if (!response.ok) throw new ApiError(typeof data.error === "string" ? data.error : "Cererea a eșuat", response.status, false, data);
   return data as T;
 }
 

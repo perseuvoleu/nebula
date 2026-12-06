@@ -2,7 +2,7 @@
 //! attach/forward plumbing.
 
 use crate::pty::PtyEvent;
-use crate::registry::Daemon;
+use crate::registry::{CardLink, Daemon};
 use anyhow::Result;
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::{ClientRequest, ServerEvent, SessionRef, PROTOCOL_VERSION};
@@ -32,6 +32,23 @@ pub async fn accept_loop(daemon: Arc<Daemon>, listener: UnixListener) {
             },
         }
     }
+}
+
+fn answer_blocking(
+    out_tx: mpsc::Sender<ServerEvent>,
+    req_id: u64,
+    work: impl FnOnce() -> Result<ServerEvent> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let answered = tokio::task::spawn_blocking(work)
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("request panicked: {e}")));
+        let event = answered.unwrap_or_else(|e| ServerEvent::Error {
+            req_id: Some(req_id),
+            message: format!("{e:#}"),
+        });
+        let _ = out_tx.send(event).await;
+    });
 }
 
 async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
@@ -81,6 +98,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
     // Per-connection attach state: forward-task handles keyed by session.
     let mut attached: HashMap<SessionRef, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut handshaken = false;
+    let mut reporting: Option<String> = None;
 
     let result: Result<()> = tokio::select! {
         _ = closed.cancelled() => Ok(()),
@@ -114,6 +132,43 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                         .await;
                     break;
                 }
+                ClientRequest::Board { req_id, op } => {
+                    let board = tokio::task::spawn_blocking(|| crate::config::Config::load().board)
+                        .await
+                        .unwrap_or_default();
+                    if let Some(link) = daemon.board_link.for_board(board.as_deref(), &daemon.shutdown) {
+                        let client = relay_client.clone();
+                        tokio::spawn(async move { link.forward(req_id, op, &client).await });
+                        continue;
+                    }
+                    let mut refreshed = false;
+                    if let (Some(_), nebula_core::board::BoardOp::Report(report), None) = (&board, &op, &reporting) {
+                        refreshed = daemon.host_links.opened(&report.host);
+                        reporting = Some(report.host.clone());
+                    }
+                    let daemon = daemon.clone();
+                    let out_tx = out_tx.clone();
+                    tokio::spawn(async move {
+                        let served = tokio::task::spawn_blocking(move || {
+                            match board {
+                                None => Err(anyhow::anyhow!("no board configured")),
+                                Some(_) if refreshed => crate::board::bump_now(&daemon.store)
+                                    .and_then(|()| crate::board::serve(&daemon.store, &daemon.host_links, op)),
+                                Some(_) => crate::board::serve(&daemon.store, &daemon.host_links, op),
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("board op panicked: {e}")));
+                        let event = match served {
+                            Ok(result) => ServerEvent::BoardReply { req_id, result },
+                            Err(e) => ServerEvent::Error {
+                                req_id: Some(req_id),
+                                message: format!("{e:#}"),
+                            },
+                        };
+                        let _ = out_tx.send(event).await;
+                    });
+                }
                 // A request naming something mirrored from a remote host
                 // belongs to that host's daemon; the relay carries it there
                 // and brings the reply (or the PTY stream) back on out_tx.
@@ -134,9 +189,6 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                         worktrees: vec![],
                         agents: vec![],
                         terminals: vec![],
-                        notes: vec![],
-                        todos: vec![],
-                        links: vec![],
                         pr_seen: vec![],
                         ui_state: None,
                     });
@@ -250,19 +302,15 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     let result = daemon.validate_agent_project(&id, &project).and_then(|_| {
                         daemon.session(&session)
                             .ok_or_else(|| anyhow::anyhow!("Session has no live PTY"))
-                            .and_then(|s| s.write_input_whole(&data))
+                            .and_then(|s| write_acknowledged(&s, &session, &data))
                     });
-                    if result.is_ok() {
-                        note_submitted(&session, &data);
-                    }
                     reply(&out_tx, req_id, result.map(|_| None)).await;
                 }
                 ClientRequest::Input { session, data } => {
-                    if let Some(s) = daemon.session(&session) {
-                        match s.write_input(&data) {
-                            Ok(()) => note_submitted(&session, &data),
-                            Err(e) => tracing::warn!(error = %e, "pty write failed"),
-                        }
+                    let daemon = daemon.clone();
+                    let written = tokio::task::spawn_blocking(move || daemon.client_input(&session, &data)).await?;
+                    if let Err(e) = written {
+                        tracing::warn!(error = %e, "pty write failed");
                     }
                 }
                 ClientRequest::Resize {
@@ -284,6 +332,39 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 }
                 ClientRequest::MarkPrSeen { url, marker } => {
                     let _ = daemon.store.mark_pr_seen(&url, &marker);
+                }
+                ClientRequest::StoreArtifact {
+                    req_id,
+                    id,
+                    kind,
+                    source,
+                } => answer_blocking(out_tx.clone(), req_id, move || {
+                    crate::artifacts::store(&id, &kind, &source).map(|(content, created)| {
+                        ServerEvent::ArtifactStored {
+                            req_id,
+                            content,
+                            created,
+                        }
+                    })
+                }),
+                ClientRequest::LocateArtifact { req_id, id, entry } => {
+                    answer_blocking(out_tx.clone(), req_id, move || {
+                        crate::artifacts::locate(&id, &entry)
+                            .map(|path| ServerEvent::ArtifactLocated { req_id, path })
+                    })
+                }
+                ClientRequest::DiscardArtifact { req_id, id } => {
+                    let daemon = daemon.clone();
+                    answer_blocking(out_tx.clone(), req_id, move || {
+                        crate::artifacts::discard(&daemon.store, &id).map(|()| ServerEvent::Ack {
+                            req_id,
+                            created: None,
+                        })
+                    })
+                }
+                ClientRequest::GetHeartbeatStatus { req_id } => {
+                    let report = daemon.heartbeat.report();
+                    let _ = out_tx.send(ServerEvent::HeartbeatStatus { req_id, report }).await;
                 }
                 ClientRequest::GetMetrics { req_id } => {
                     // A machine-wide `ps` sweep takes tens of ms; keep it off
@@ -453,6 +534,17 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     )
                     .await;
                 }
+                ClientRequest::FindClientRequest {
+                    req_id,
+                    project,
+                    client_request_id,
+                } => {
+                    let found = nebula_core::validate_client_request_id(&client_request_id)
+                        .map_err(anyhow::Error::msg)
+                        .and_then(|id| daemon.store.agent_for_client_request(&project, id));
+                    reply(&out_tx, req_id, found.map(|id| id.map(nebula_core::EntityId::Agent)))
+                        .await;
+                }
                 ClientRequest::CheckWorktreeRemoval { req_id, id, branch, path, delete, report } => {
                     let daemon = daemon.clone();
                     let out_tx = out_tx.clone();
@@ -528,6 +620,11 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     writer,
                     spawned_by,
                     code_mode_off,
+                    card,
+                    role,
+                    dispatch,
+                    spawned_by_host,
+                    client_request_id,
                 } => {
                     reply(
                         &out_tx,
@@ -545,6 +642,13 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                                 writer,
                                 spawned_by,
                                 code_mode_off,
+                                CardLink {
+                                    card,
+                                    role,
+                                    dispatch,
+                                    parent_host: spawned_by_host,
+                                },
+                                client_request_id.as_deref(),
                             )
                             .await
                             .map(Some),
@@ -638,76 +742,6 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     )
                     .await;
                 }
-                ClientRequest::CreateNote {
-                    req_id,
-                    owner,
-                    text,
-                } => {
-                    reply(&out_tx, req_id, daemon.create_note(&owner, &text).map(Some)).await;
-                }
-                ClientRequest::UpdateNote { req_id, id, text } => {
-                    reply(
-                        &out_tx,
-                        req_id,
-                        daemon.update_note(&id, &text).map(|_| None),
-                    )
-                    .await;
-                }
-                ClientRequest::SetNoteDone { req_id, id, done } => {
-                    reply(
-                        &out_tx,
-                        req_id,
-                        daemon.set_note_done(&id, done).map(|_| None),
-                    )
-                    .await;
-                }
-                ClientRequest::DeleteNote { req_id, id } => {
-                    reply(&out_tx, req_id, daemon.delete_note(&id).map(|_| None)).await;
-                }
-                ClientRequest::CreateTodo {
-                    req_id,
-                    owner,
-                    text,
-                } => {
-                    reply(&out_tx, req_id, daemon.create_todo(&owner, &text).map(Some)).await;
-                }
-                ClientRequest::UpdateTodo { req_id, id, text } => {
-                    reply(
-                        &out_tx,
-                        req_id,
-                        daemon.update_todo(&id, &text).map(|_| None),
-                    )
-                    .await;
-                }
-                ClientRequest::SetTodoDone { req_id, id, done } => {
-                    reply(
-                        &out_tx,
-                        req_id,
-                        daemon.set_todo_done(&id, done).map(|_| None),
-                    )
-                    .await;
-                }
-                ClientRequest::DeleteTodo { req_id, id } => {
-                    reply(&out_tx, req_id, daemon.delete_todo(&id).map(|_| None)).await;
-                }
-                ClientRequest::CreateLink {
-                    req_id,
-                    worktree,
-                    url,
-                } => {
-                    reply(
-                        &out_tx,
-                        req_id,
-                        daemon.create_link(&worktree, &url).map(Some),
-                    )
-                    .await;
-                }
-                ClientRequest::UpdateLink { req_id, id, url } => {
-                    reply(&out_tx, req_id, daemon.update_link(&id, &url).map(|_| None)).await;
-                }
-                ClientRequest::DeleteLink { req_id, id } => {
-                    reply(&out_tx, req_id, daemon.delete_link(&id).map(|_| None)).await;
-                }
                 ClientRequest::RenameTerminal { req_id, id, name } => {
                     reply(
                         &out_tx,
@@ -719,11 +753,26 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 ClientRequest::CloseTerminal { req_id, id } => {
                     reply(&out_tx, req_id, daemon.close_terminal(&id).map(|_| None)).await;
                 }
+                ClientRequest::ApproveSession {
+                    req_id,
+                    id,
+                    expected_status_at,
+                } => {
+                    reply(
+                        &out_tx,
+                        req_id,
+                        daemon.approve(&id, expected_status_at).map(|_| None),
+                    )
+                    .await;
+                }
             }
         }
         Ok(())
         } => result,
     };
+    if let Some(host) = reporting {
+        daemon.host_links.closed(&host, daemon.store.clone());
+    }
 
     for (sref, h) in attached.drain() {
         h.abort();
@@ -885,13 +934,23 @@ fn stale_screen_text(saved: &str, lines: Option<usize>) -> String {
     text
 }
 
+pub(crate) fn write_acknowledged(
+    pty: &crate::pty::PtySession,
+    session: &SessionRef,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    pty.write_input_whole(data)?;
+    note_submitted(session, data);
+    Ok(())
+}
+
 /// A bare Enter reaching an agent's PTY submits a message, or queues it
 /// behind a running tool call. Marking it in the agent's inbox lets the
 /// session's own `nebula agent wait` return early instead of sitting on the
 /// message. Only a frame that is exactly Enter counts — legacy `\r` or the
 /// kitty `CSI 13 u` — so a pasted newline (still draft text) and the text
 /// frame of `agent send` (its Enter follows as its own frame) do not.
-fn note_submitted(session: &SessionRef, data: &[u8]) {
+pub(crate) fn note_submitted(session: &SessionRef, data: &[u8]) {
     use std::io::Write;
     let SessionRef::Agent(id) = session else {
         return;

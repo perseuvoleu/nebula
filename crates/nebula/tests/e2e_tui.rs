@@ -243,6 +243,9 @@ fn launch(
     // reverse/bold attrs wait_for_selected relies on.
     cmd.env_remove("NO_COLOR");
     cmd.env_remove("FORCE_COLOR");
+    for k in LIVE_SESSION_ENV {
+        cmd.env_remove(k);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -298,7 +301,7 @@ impl Drop for TuiHarness {
     fn drop(&mut self) {
         let _ = self.child.kill();
         // Stop the auto-spawned daemon and clean the short-lived dirs.
-        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        let _ = nebula_cmd()
             .arg("kill")
             .env("NEBULA_RUNTIME_DIR", &self.runtime_dir)
             .env("NEBULA_DATA_DIR", &self.data_dir)
@@ -729,7 +732,7 @@ fn tui_remote_preview_deadline_attaches_when_the_reply_never_arrives() {
                                     "divider_after":false, "divider_before":false, "host":"findl"}],
                                 "worktrees": [{"id":"w", "project_id":"p", "path":"/remote", "branch":"main", "is_main":true, "sort_order":0}],
                                 "agents": [{"id":"a", "worktree_id":"w", "name":"remote-agent", "status":"finished", "archived":false, "sort_order":0, "alive":true}],
-                                "terminals":[], "notes":[], "todos":[], "links":[], "pr_seen":[],
+                                "terminals":[], "pr_seen":[],
                                 "ui_state":"{\"project\":\"p\",\"worktree\":\"w\",\"session_agent\":\"a\"}"
                             }})).unwrap();
                             write_frame(&mut stream, &snapshot).await.unwrap();
@@ -781,8 +784,7 @@ fn tui_help_modal_grouped_keymap() {
     tui.wait_for_text("no projects yet");
 
     // The grouped two-column keymap: every section header on screen at
-    // once, including the note hotkey (the old single list clipped its
-    // tail on short terminals).
+    // once (the old single list clipped its tail on short terminals).
     tui.send(b"?");
     tui.wait_for_text("NAVIGATE & SEARCH");
     tui.wait_for_text("PROJECTS");
@@ -790,145 +792,35 @@ fn tui_help_modal_grouped_keymap() {
     tui.wait_for_text("SESSIONS");
     tui.wait_for_text("TERMINAL & MOUSE");
     tui.wait_for_text("GENERAL");
-    tui.wait_for_text("notes for the worktree");
-    tui.wait_for_text("project-level notes");
 
     tui.send(&[0x1b]); // Esc closes
     tui.wait_for_gone("NAVIGATE & SEARCH");
 }
 
+/// Notes, todos and saved links are retired: their old keys open nothing in
+/// any panel, so `?` right after them still reaches the help overlay.
 #[test]
-fn tui_note_modal_crud_and_badge() {
+fn tui_retired_note_todo_and_link_shortcuts_do_nothing() {
     let mut tui = TuiHarness::spawn();
-    let repo = tui.make_repo("note-proj");
-
+    let repo = tui.make_repo("retired-proj");
     tui.wait_for_text("no projects yet");
-    add_project(&mut tui, &repo, "note-proj");
-    // The root worktree row must exist before e has a list to open.
+    add_project(&mut tui, &repo, "retired-proj");
     tui.wait_for_text("⌂ primary");
 
-    // ---- Projects focus: t opens the PROJECT's own list (no branch in
-    // the title — the trailing space keeps it from matching ".../main") ----
-    tui.send(b"e");
-    tui.wait_for_text("Notes — note-proj ");
-    tui.wait_for_text("no notes yet");
-    tui.send(b"e"); // start the add input
-    tui.type_str("project level plan");
-    tui.send(b"\r");
-    tui.wait_for_text("☐ project level plan");
-    tui.send(b" "); // done — the project badge reads ✓1
-    tui.wait_for_text("✓ project level plan");
-    tui.send(&[0x1b]); // Esc closes
-    tui.wait_for_gone("Notes — note-proj ");
-    tui.wait_for_text("✓1"); // project-row badge
-
-    // ---- Worktrees focus: t opens the WORKTREE's list — a separate,
-    // still-empty set of notes ----
-    tui.send(b"\r"); // Projects → Worktrees
-    tui.wait_for_text(FOOTER_WORKTREES);
-    tui.send(b"e");
-    tui.wait_for_text("Notes — note-proj/main");
-    tui.wait_for_text("no notes yet");
-
-    // ---- create ----
-    tui.send(b"e"); // start the add input
-    tui.type_str("ship the feature");
-    tui.send(b"\r");
-    tui.wait_for_text("☐ ship the feature");
-    tui.wait_for_text("(1 open)");
-    tui.send(b"a"); // a second note, via the alternate add key
-    tui.type_str("write docs");
-    tui.send(b"\r");
-    tui.wait_for_text("☐ write docs");
-    tui.wait_for_text("(2 open)");
-
-    // ---- update: the cursor sits on the just-created note ----
-    tui.send(b"\r"); // edit "write docs" (prefilled)
-    tui.type_str(" tomorrow");
-    tui.send(b"\r");
-    tui.wait_for_text("☐ write docs tomorrow");
-
-    // ---- toggle done ----
-    tui.send(b" ");
-    tui.wait_for_text("✓ write docs tomorrow");
-    tui.wait_for_text("(1 open)");
-
-    // ---- the worktree row badge shows the open count ----
-    tui.send(&[0x1b]); // Esc closes the modal
-    tui.wait_for_gone("Notes — note-proj/main");
-    tui.wait_for_text("✎1");
-
-    // ---- delete: k up to the open note, d removes it ----
-    tui.send(b"e");
-    tui.wait_for_text("Notes — note-proj/main");
-    tui.send(b"k");
-    tui.wait_for_selected("☐ ship the feature");
-    tui.send(b"d");
-    tui.wait_for_gone("ship the feature");
-    tui.wait_for_text("(all 1 done)");
-
-    // ---- deleting the last worktree note empties only THIS list ----
-    tui.send(b"d");
-    tui.wait_for_text("no notes yet");
-    tui.send(&[0x1b]);
-    tui.wait_for_gone("Notes — note-proj/main");
-
-    // ---- the project's own note survived untouched ----
-    tui.send(b"\x1b[D"); // ← back to Projects focus
-    tui.wait_for_text(FOOTER_PROJECTS);
-    tui.send(b"e");
-    tui.wait_for_text("Notes — note-proj ");
-    tui.wait_for_text("✓ project level plan");
-    tui.send(&[0x1b]);
-    tui.wait_for_gone("Notes — note-proj ");
-}
-
-/// Links live in the Sessions panel's own LINKS group: `L` adds one from
-/// any panel, `r` edits it, Enter would open it, `d` removes it. The
-/// pull-request row is not exercised here — the test repo has no remote,
-/// so `gh` (installed or not) reports no PR.
-#[test]
-fn tui_link_crud_in_sessions_panel() {
-    let mut tui = TuiHarness::spawn();
-    let repo = tui.make_repo("link-proj");
-
-    tui.wait_for_text("no projects yet");
-    add_project(&mut tui, &repo, "link-proj");
-    // The root worktree row must exist before a link has an owner.
-    tui.wait_for_text("⌂ primary");
-
-    // ---- create: l prompts, the URL lands in a LINKS group ----
-    tui.send(b"l");
-    tui.wait_for_text("Add link");
-    tui.type_str("https://example.dev/spec");
-    tui.send(b"\r");
-    // The tab shows the URL without the scheme, and the cursor followed
-    // the new row (the selected tab renders the full label).
-    tui.wait_for_selected("example.dev/spec");
-
-    // ---- update: r prefills the URL, so typing appends to it ----
-    tui.send(b"r");
-    tui.wait_for_text("Edit link");
-    tui.type_str("/v2");
-    tui.send(b"\r");
-    tui.wait_for_text("example.dev/spec/v2");
-
-    // ---- a second link: both list under the one header ----
-    tui.send(b"l");
-    tui.wait_for_text("Add link");
-    // Typed without a scheme — the daemon normalizes it to https://.
-    // Short on purpose: the Sessions panel truncates long rows.
-    tui.type_str("docs.dev/design");
-    tui.send(b"\r");
-    tui.wait_for_text("docs.dev/design");
-
-    // ---- delete: d confirms, y removes the row ----
-    tui.send(b"d");
-    tui.wait_for_text("Delete link");
-    tui.send(b"y");
-    tui.wait_for_sessions_row_gone("docs.dev/design");
-    // The other link is untouched (unselected tabs truncate the label).
-    tui.wait_for_text("example.dev/s");
+    for panel in ["projects", "worktrees", "sessions"] {
+        tui.send(b"eEl?");
+        tui.wait_for_text("NAVIGATE & SEARCH");
+        let screen = tui.screen_text();
+        for overlay in ["Notes —", "Todos —", "Add link"] {
+            assert!(
+                !screen.contains(overlay),
+                "{overlay:?} opened in the {panel} panel:\n{screen}"
+            );
+        }
+        tui.send(&[0x1b]);
+        tui.wait_for_gone("NAVIGATE & SEARCH");
+        tui.send(b"\r");
+    }
 }
 
 /// The pull request nebula finds on the branch leads the LINKS group. A
@@ -960,22 +852,15 @@ fn tui_pull_request_row_leads_the_links_group() {
     // is row 0, so it is selected and carries its full label).
     tui.wait_for_text("#7 Attach links");
 
-    // It is not a stored row: d says so instead of opening a confirm.
+    // It is not a stored row: d and r say so instead of opening a dialog.
     tui.send(b"\r"); // Projects → Worktrees
     tui.wait_for_text(FOOTER_WORKTREES);
     tui.send(b"\r"); // Worktrees → Sessions
     tui.wait_for_selected("#7 Attach links");
     tui.send(b"d");
     tui.wait_for_text("can't be deleted");
-
-    // A link the user adds lands under it.
-    tui.send(b"l");
-    tui.wait_for_text("Add link");
-    tui.type_str("example.dev/spec");
-    tui.send(b"\r");
-    tui.wait_for_selected("example.dev/spec");
-    // The PR tab is unselected now: truncated label, still leading.
-    tui.wait_for_text("#7 Attach li");
+    tui.send(b"r");
+    tui.wait_for_text("can't be renamed");
 }
 
 #[test]
@@ -1073,7 +958,7 @@ fn tui_reconnects_after_the_daemon_is_killed() {
     let repo = tui.make_repo("proj");
     add_project(&mut tui, &repo, "proj");
 
-    let ok = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let ok = nebula_cmd()
         .arg("kill")
         .env("NEBULA_RUNTIME_DIR", &tui.runtime_dir)
         .env("NEBULA_DATA_DIR", &tui.data_dir)
@@ -1113,8 +998,25 @@ fn tui_reloads_in_place_from_the_palette() {
     tui.wait_for_text("NAVIGATE & SEARCH");
 }
 
+/// Session identity a test run inherits when started from inside a live
+/// nebula session; the isolated TUI, its daemon and CLI calls must not carry it.
+const LIVE_SESSION_ENV: [&str; 4] = [
+    "NEBULA_AGENT_ID",
+    "NEBULA_API_URL",
+    "NEBULA_API_TOKEN",
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
+];
+
+fn nebula_cmd() -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+    for k in LIVE_SESSION_ENV {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 fn nebula_cli(tui: &TuiHarness, args: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    nebula_cmd()
         .args(args)
         .env("NEBULA_RUNTIME_DIR", &tui.runtime_dir)
         .env("NEBULA_DATA_DIR", &tui.data_dir)
@@ -1203,11 +1105,11 @@ fn open_session_attaches_it_in_the_running_tui() {
     tui.wait_for_text(FOOTER_SESSIONS);
     tui.send(b"|");
     tui.wait_for_text("Terminal (shell)");
-    tui.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\r");
+    tui.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
     tui.wait_for_gone("Terminal (shell)");
     tui.wait_for_text(FOOTER_TERMINAL_LOCKED);
-    tui.type_str("echo split-$((6*7))\r");
-    tui.wait_for_text("split-42");
+    tui.type_str("echo split-$((6*7))-[$NEBULA_AGENT_ID]\r");
+    tui.wait_for_text("split-42-[term:");
     let reopen = nebula_cli(&tui, &["open", "--session", &ids[1], "--no-focus"]);
     assert_eq!(reopen.status.code(), Some(0), "{reopen:?}");
     assert_typing_reaches(&mut tui, "t1b", &ids[1]);
@@ -1272,6 +1174,212 @@ fn open_session_attaches_it_in_the_running_tui() {
     tui.wait_for_selected("second");
     tui.wait_for_text(FOOTER_TERMINAL_LOCKED);
     assert_typing_reaches(&mut tui, "t3", &ids[1]);
+}
+
+/// A HOME whose `~/.local/bin` holds `nebula` (`remote`, else this build)
+/// and a stub ssh that records its argv one word per line in `ssh-argv`,
+/// then joins the words after the host with spaces and runs them as ssh
+/// would. It exits 255 like an unreachable host with SSH_STUB_UNREACHABLE
+/// set, and runs nothing with SSH_STUB_DRY set.
+fn ssh_stub_home(remote: Option<&str>) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    match remote {
+        Some(script) => {
+            std::fs::write(bin.join("nebula"), script).unwrap();
+            std::fs::set_permissions(bin.join("nebula"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        None => {
+            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nebula"), bin.join("nebula")).unwrap()
+        }
+    }
+    std::fs::write(
+        bin.join("ssh"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n[ -n \"$SSH_STUB_UNREACHABLE\" ] && {{ echo 'ssh: connect to host laptop-b: Connection refused' >&2; exit 255; }}\n[ -n \"$SSH_STUB_DRY\" ] && exit 0\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\nexec /bin/sh -c \"$*\"\n",
+            home.path().join("ssh-argv").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    home
+}
+
+fn open_on(
+    home: &Path,
+    runtime_dir: &Path,
+    data_dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    nebula_cmd()
+        .arg("open")
+        .args(args)
+        .env("NEBULA_RUNTIME_DIR", runtime_dir)
+        .env("NEBULA_DATA_DIR", data_dir)
+        .env("HOME", home)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                home.join(".local/bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .envs(env.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// The words the stub ssh was asked to run on HOST, after its PATH prefix.
+fn remote_words(home: &Path, host: &str) -> Vec<String> {
+    let argv = std::fs::read_to_string(home.join("ssh-argv")).unwrap_or_default();
+    let lines: Vec<&str> = argv.lines().collect();
+    assert!(lines.contains(&"BatchMode=yes"), "ssh argv: {argv:?}");
+    let at = lines
+        .iter()
+        .position(|l| *l == host)
+        .unwrap_or_else(|| panic!("no {host} in ssh argv: {argv:?}"));
+    lines[at + 2..].iter().map(|l| l.to_string()).collect()
+}
+
+/// `--on HOST` runs the open on HOST over ssh: a stub ssh (the relay tests'
+/// PATH override) runs the remote command line on this machine, where the
+/// remote `~/.local/bin/nebula` is this build talking to the same TUI.
+#[test]
+fn open_on_host_returns_landed_focused() {
+    let mut tui = TuiHarness::spawn();
+    let repo = tui.make_repo("alpha proj");
+    add_project(&mut tui, &repo, "alpha proj");
+    let new = nebula_cli(
+        &tui,
+        &[
+            "agent",
+            "new",
+            "--project",
+            "alpha proj",
+            "--worktree",
+            "main",
+            "--name",
+            "far away",
+        ],
+    );
+    assert!(new.status.success(), "{new:?}");
+    let id = serde_json::from_slice::<serde_json::Value>(&new.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tui.wait_for_text("far away");
+
+    let home = ssh_stub_home(None);
+    let (rt, data) = (tui.runtime_dir.clone(), tui.data_dir.clone());
+    let session = ["--session", "far away", "--project", "alpha proj"];
+
+    let bad = open_on(
+        home.path(),
+        &rt,
+        &data,
+        &[&session[..], &["--on", "bad host@localhost", "--no-focus"]].concat(),
+        &[],
+    );
+    assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+    assert!(
+        bad.stdout.is_empty(),
+        "an invalid host never lands: {bad:?}"
+    );
+
+    let default = open_on(
+        home.path(),
+        &rt,
+        &data,
+        &[&session[..], &["--on", "laptop-b"]].concat(),
+        &[("SSH_STUB_DRY", "1")],
+    );
+    assert_eq!(default.status.code(), Some(0), "{default:?}");
+    assert_eq!(
+        remote_words(home.path(), "laptop-b"),
+        [
+            "'nebula'",
+            "'open'",
+            "'--session=far away'",
+            "'--project=alpha proj'"
+        ]
+    );
+
+    let out = open_on(
+        home.path(),
+        &rt,
+        &data,
+        &[&session[..], &["--on", "laptop-b", "--no-focus", "--json"]].concat(),
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        remote_words(home.path(), "laptop-b"),
+        [
+            "'nebula'",
+            "'open'",
+            "'--session=far away'",
+            "'--project=alpha proj'",
+            "'--no-focus'"
+        ]
+    );
+    let landed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        landed,
+        serde_json::json!({
+            "landed": "tui",
+            "tui_pid": tui.child.process_id().unwrap(),
+            "id": id,
+            "name": "far away",
+            "project": "alpha proj",
+            "host": null,
+            "focused": false,
+        })
+    );
+    tui.wait_for_selected("far away");
+    assert_typing_reaches(&mut tui, "on1", &id);
+}
+
+/// A caller of `open --on` tells apart an unreachable HOST (3), a HOST with
+/// no TUI running (5) and a HOST whose nebula predates `open --session`
+/// (1, with an upgrade hint instead of clap's 2).
+#[test]
+fn open_on_host_exit_codes_name_the_failure() {
+    let dirs = tempfile::tempdir().unwrap();
+    let (rt, data) = (dirs.path().join("rt"), dirs.path().join("data"));
+    let args = ["--session", "far", "--on", "laptop-b", "--no-focus"];
+
+    let up = ssh_stub_home(None);
+    let unreachable = open_on(
+        up.path(),
+        &rt,
+        &data,
+        &args,
+        &[("SSH_STUB_UNREACHABLE", "1")],
+    );
+    assert_eq!(unreachable.status.code(), Some(3), "{unreachable:?}");
+    assert!(unreachable.stdout.is_empty(), "{unreachable:?}");
+
+    let no_tui = ssh_stub_home(Some(
+        "#!/bin/sh\necho 'nebula: no nebula TUI is running' >&2\nexit 3\n",
+    ));
+    let out = open_on(no_tui.path(), &rt, &data, &args, &[]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+
+    let old = ssh_stub_home(Some(
+        "#!/bin/sh\necho \"error: unexpected argument '--session' found\" >&2\nexit 2\n",
+    ));
+    let out = open_on(old.path(), &rt, &data, &args, &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("upgrade"),
+        "{out:?}"
+    );
 }
 
 /// An attach the daemon cannot complete (the agent CLI vanished, so the

@@ -25,6 +25,17 @@ const LIVE_SESSION_ENV: [&str; 4] = [
     "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
 ];
 
+/// The nebula binary with the caller's live-session identity removed, so a
+/// call reaches the test daemon as a fresh caller; a test that means to act
+/// as a session sets NEBULA_AGENT_ID itself.
+fn nebula_cmd() -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+    for k in LIVE_SESSION_ENV {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
 /// A test daemon that is killed when dropped, so a test that panics before
 /// its Shutdown cannot leave the daemon (and the fds it inherited) behind.
 struct DaemonChild(std::process::Child);
@@ -75,7 +86,7 @@ impl TestEnv {
     }
 
     fn spawn_daemon_with(&self, agent_cmd: &str, envs: &[(&str, &str)]) -> DaemonChild {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(["daemon", "--foreground"])
             .env("NEBULA_RUNTIME_DIR", &self.runtime_dir)
             .env("NEBULA_DATA_DIR", self.tmp.path().join("data"))
@@ -90,9 +101,6 @@ impl TestEnv {
                     .unwrap(),
             )
             .stderr(std::process::Stdio::null());
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -103,7 +111,7 @@ impl TestEnv {
     /// real login-shell path, and `$SHELL` set to `shell`. Lets a test decide
     /// what the daemon can find on PATH.
     fn spawn_daemon_with_shell(&self, shell: &Path) -> DaemonChild {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(["daemon", "--foreground"])
             .env("NEBULA_RUNTIME_DIR", &self.runtime_dir)
             .env("NEBULA_DATA_DIR", self.tmp.path().join("data"))
@@ -113,9 +121,6 @@ impl TestEnv {
             .env_remove("NEBULA_AGENT_CMD")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         DaemonChild(cmd.spawn().unwrap())
     }
 
@@ -412,6 +417,11 @@ async fn full_crud_attach_and_restart_persistence() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -806,6 +816,11 @@ async fn hook_post_from_agent_pty_drives_status() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -1186,7 +1201,7 @@ async fn agent_wait_cli_blocks_until_worker_settles() {
     .await;
 
     let wait_cmd = |timeout: &str| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args([
             "agent",
             "wait",
@@ -1395,6 +1410,233 @@ async fn agent_wait_returns_early_when_the_caller_gets_a_message() {
     wait_for_exit(&mut daemon);
 }
 
+fn spawn_wake_child(
+    env: &TestEnv,
+    lead: &nebula_core::AgentId,
+    name: &str,
+) -> nebula_core::AgentId {
+    let output = agent_cli(
+        env,
+        &[
+            "new",
+            "--worktree",
+            "main",
+            "--name",
+            name,
+            "--project",
+            "repo",
+        ],
+        Some(lead),
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let created: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_value(created["id"].clone()).unwrap()
+}
+
+async fn record_lead_lines(c: &mut UnixStream, lead: &nebula_core::AgentId, path: &Path) {
+    attach_agent(c, lead).await;
+    write_frame(
+        c,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(lead.clone()),
+            data: format!(
+                "while IFS= read -r line; do printf '%s\\n' \"$line\"; done > '{}'\n",
+                path.display()
+            )
+            .into_bytes(),
+        },
+    )
+    .await
+    .unwrap();
+    poll_until(Duration::from_secs(5), async || path.exists().then_some(()))
+        .await
+        .expect("lead did not start its line reader");
+}
+
+#[tokio::test]
+async fn settled_child_submits_a_line_and_interrupts_the_leads_wait() {
+    use nebula_core::AgentStatus::{Finished, Running};
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    let pending = spawn_wake_child(&env, &lead, "pending");
+    let child = spawn_wake_child(&env, &lead, "child");
+    for id in [&pending, &child] {
+        attach_agent(&mut c, id).await;
+        emit_progress(&mut c, id, "3", Running).await;
+    }
+
+    let (gate, real) = install_socket_gate(&env);
+    let waiting = agent_cli(
+        &env,
+        &["wait", "pending", "--timeout", "6", "--project", "repo"],
+        Some(&lead),
+    )
+    .spawn()
+    .unwrap();
+    client_subscribed(gate, real).await;
+    emit_progress(&mut c, &child, "0", Finished).await;
+    let out = tokio::task::spawn_blocking(move || waiting.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(
+        consumed_lines(&lines, 1).await,
+        format!("[nebula] worker \"child\" finished — nebula agent read {child}\n")
+    );
+}
+
+async fn consumed_lines(path: &Path, count: usize) -> String {
+    poll_until(Duration::from_secs(8), async || {
+        let text = std::fs::read_to_string(path).ok()?;
+        (text.matches('\n').count() >= count).then_some(text)
+    })
+    .await
+    .expect("lead did not consume the expected wake")
+}
+
+#[tokio::test]
+async fn sibling_edges_share_a_wake_and_a_later_turn_gets_another() {
+    use nebula_core::AgentStatus::{Finished, Running, Terminated};
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    let a = spawn_wake_child(&env, &lead, "one");
+    let b = spawn_wake_child(&env, &lead, "two");
+    for id in [&a, &b] {
+        attach_agent(&mut c, id).await;
+        emit_progress(&mut c, id, "3", Running).await;
+    }
+    emit_progress(&mut c, &a, "0", Finished).await;
+    write_frame(
+        &mut c,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(b.clone()),
+            data: b"exit 1\n".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e|
+        matches!(e, ServerEvent::StatusChanged { agent, status: Terminated, .. } if agent == &b)
+    )
+    })
+    .await;
+    let batch = format!("[nebula] 2 workers settled: \"one\" finished, \"two\" terminated — nebula agent read {a}\n");
+    assert_eq!(consumed_lines(&lines, 1).await, batch);
+    emit_progress(&mut c, &a, "3", Running).await;
+    emit_progress(&mut c, &a, "0", Finished).await;
+    assert_eq!(
+        consumed_lines(&lines, 2).await,
+        format!("{batch}[nebula] worker \"one\" finished — nebula agent read {a}\n")
+    );
+}
+
+#[tokio::test]
+async fn wakes_wait_for_feedback_and_skip_archived_sessions() {
+    use nebula_core::AgentStatus::{Finished, NeedsFeedback, Running};
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let other = create_agent_get_id(&mut c, &worktree.id, "other", 3).await;
+    let lines = env.tmp.path().join("consumed");
+    let other_lines = env.tmp.path().join("other-lines");
+    let env_file = env.tmp.path().join("agent.env");
+    attach_agent(&mut c, &lead).await;
+    write_frame(
+        &mut c,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(lead.clone()),
+            data: format!(
+                "stty -icanon -echo; env > '{}'; exec cat > '{}'\n",
+                env_file.display(),
+                lines.display()
+            )
+            .into_bytes(),
+        },
+    )
+    .await
+    .unwrap();
+    let vars = read_env_file(&env_file).await;
+    let port = vars["NEBULA_API_URL"]
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let hook = async |id: &nebula_core::AgentId, event: &str| {
+        let path = format!("/api/hooks/claude?agentId={id}&hookEvent={event}");
+        assert_eq!(
+            hook_post(port, &path, &vars["NEBULA_API_TOKEN"]).await.0,
+            200
+        );
+    };
+    record_lead_lines(&mut c, &other, &other_lines).await;
+    let child = spawn_wake_child(&env, &lead, "question");
+    let discarded = spawn_wake_child(&env, &lead, "discarded");
+    let timer = spawn_wake_child(&env, &other, "timer");
+    for id in [&child, &discarded, &timer] {
+        attach_agent(&mut c, id).await;
+        emit_progress(&mut c, id, "3", Running).await;
+    }
+    hook(&lead, "PermissionRequest").await;
+    hook(&child, "PermissionRequest").await;
+    read_events_until(&mut c, Duration::from_secs(5), |evs| evs.iter().any(|e|
+        matches!(e, ServerEvent::StatusChanged { agent, status: NeedsFeedback, .. } if agent == &child)
+    )).await;
+    emit_progress(&mut c, &discarded, "0", Finished).await;
+    let archive = |name| {
+        let out = agent_cli(&env, &["archive", name, "--project", "repo"], None)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    archive("discarded");
+    emit_progress(&mut c, &timer, "0", Finished).await;
+    let timer_line = consumed_lines(&other_lines, 1).await;
+    assert!(
+        std::fs::read(&lines).unwrap().is_empty(),
+        "wake typed into a permission dialog"
+    );
+    emit_progress(&mut c, &timer, "3", Running).await;
+    emit_progress(&mut c, &timer, "0", Finished).await;
+    archive("other");
+    hook(&lead, "UserPromptSubmit").await;
+    assert_eq!(
+        consumed_lines(&lines, 1).await,
+        format!("[nebula] worker \"question\" needs_feedback — nebula agent read {child}\n")
+    );
+    hook(&child, "UserPromptSubmit").await;
+    read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e|
+        matches!(e, ServerEvent::StatusChanged { agent, status: Running, .. } if agent == &child)
+    )
+    })
+    .await;
+    emit_progress(&mut c, &child, "0", Finished).await;
+    consumed_lines(&lines, 2).await;
+    assert_eq!(std::fs::read_to_string(other_lines).unwrap(), timer_line);
+}
+
 /// A message that lands while `agent wait` is still connecting counts: the
 /// wait's daemon connection is held at a gate (before handshake and
 /// snapshot), the message is sent, and the released wait must exit 3.
@@ -1593,6 +1835,165 @@ async fn agent_wait_on_a_host_returns_early_for_a_relayed_send() {
     wait_for_exit(&mut host_daemon);
 }
 
+struct RemoteChild {
+    _daemons: [DaemonChild; 2],
+    h: UnixStream,
+    c: UnixStream,
+    env: TestEnv,
+    _host_env: TestEnv,
+    lead: nebula_core::AgentId,
+    child: nebula_core::AgentId,
+    lines: PathBuf,
+    relay_down: PathBuf,
+    relay_pid: PathBuf,
+}
+
+async fn local_lead_with_a_child_on_a_host() -> RemoteChild {
+    let host_env = TestEnv::new();
+    let host_repo = host_env.make_repo();
+    let host_daemon = host_env.spawn_daemon();
+    let mut h = connect(&host_env.sock()).await;
+    handshake(&mut h).await;
+    add_project_get_main_worktree(&mut h, &host_repo).await;
+
+    let env = TestEnv::new();
+    let relay_down = env.tmp.path().join("relay-down");
+    let relay_pid = env.tmp.path().join("relay-pid");
+    let proxy = format!(
+        "[ -e '{}' ] && exit 1; echo $$ > '{}'; exec env NEBULA_RUNTIME_DIR='{}' NEBULA_DATA_DIR='{}' '{}' proxy",
+        relay_down.display(),
+        relay_pid.display(),
+        host_env.runtime_dir.display(),
+        host_env.tmp.path().join("data").display(),
+        env!("CARGO_BIN_EXE_nebula")
+    );
+    let daemon = env.spawn_daemon_with("/bin/sh", &[("NEBULA_RELAY_CMD", proxy.as_str())]);
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &env.make_repo()).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    write_frame(
+        &mut c,
+        &ClientRequest::AddProject {
+            req_id: 3,
+            path: host_repo,
+            name: None,
+            create_missing: false,
+            host: Some("testhost".into()),
+        },
+    )
+    .await
+    .unwrap();
+    read_events_until(&mut c, Duration::from_secs(15), |evs| {
+        evs.iter().any(|e| {
+            matches!(e, ServerEvent::EntityUpserted { entity: Entity::Worktree(w) }
+                if w.is_main && w.id != worktree.id)
+        })
+    })
+    .await;
+    let spawned = agent_cli(
+        &env,
+        &[
+            "new",
+            "--worktree",
+            "main",
+            "--name",
+            "child",
+            "--project",
+            "repo@testhost",
+        ],
+        Some(&lead),
+    )
+    .output()
+    .unwrap();
+    assert!(spawned.status.success(), "{spawned:?}");
+    let created: serde_json::Value = serde_json::from_slice(&spawned.stdout).unwrap();
+    let child: nebula_core::AgentId = serde_json::from_value(created["id"].clone()).unwrap();
+    attach_agent(&mut h, &child).await;
+    RemoteChild {
+        _daemons: [daemon, host_daemon],
+        h,
+        c,
+        env,
+        _host_env: host_env,
+        lead,
+        child,
+        lines,
+        relay_down,
+        relay_pid,
+    }
+}
+
+/// A lead on the laptop that spawned a worker on a host hears about it
+/// settling there through the viewer daemon's relay, with a read command
+/// that reaches the host.
+#[tokio::test]
+async fn a_child_settling_on_a_host_wakes_its_local_parent() {
+    use nebula_core::AgentStatus::{Finished, Running};
+    let mut s = local_lead_with_a_child_on_a_host().await;
+    emit_progress(&mut s.h, &s.child, "3", Running).await;
+    emit_progress(&mut s.h, &s.child, "0", Finished).await;
+    assert_eq!(
+        consumed_lines(&s.lines, 1).await,
+        format!(
+            "[nebula] worker \"child\" finished — nebula agent read {} --project repo@testhost\n",
+            s.child
+        )
+    );
+    let read = agent_cli(
+        &s.env,
+        &["read", s.child.as_str(), "--project", "repo@testhost"],
+        Some(&s.lead),
+    )
+    .output()
+    .unwrap();
+    assert!(read.status.success(), "{read:?}");
+}
+
+/// A settle the viewer missed while its relay was down arrives only inside
+/// the reconnect snapshot: it is state, not a new edge, so the lead gets
+/// no line for it, and the next live settle still wakes it once.
+#[tokio::test]
+async fn a_relay_reconnect_does_not_replay_a_settled_child_as_a_wake() {
+    use nebula_core::AgentStatus::{Finished, Running};
+    let mut s = local_lead_with_a_child_on_a_host().await;
+    std::fs::write(&s.relay_down, "").unwrap();
+    let pid = std::fs::read_to_string(&s.relay_pid).unwrap();
+    let killed = std::process::Command::new("kill")
+        .arg(pid.trim())
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    emit_progress(&mut s.h, &s.child, "3", Running).await;
+    emit_progress(&mut s.h, &s.child, "0", Finished).await;
+    std::fs::remove_file(&s.relay_down).unwrap();
+    let child = s.child.clone();
+    read_events_until(&mut s.c, Duration::from_secs(20), |evs| {
+        evs.iter().any(|e| {
+            matches!(e, ServerEvent::EntityUpserted { entity: Entity::Agent(a) }
+                if a.id == child && a.status == Finished)
+        })
+    })
+    .await;
+    let replayed = poll_until(Duration::from_secs(3), async || {
+        let text = std::fs::read_to_string(&s.lines).unwrap();
+        (!text.is_empty()).then_some(text)
+    })
+    .await;
+    assert_eq!(replayed, None, "a snapshot settle must not wake the lead");
+
+    emit_progress(&mut s.h, &child, "3", Running).await;
+    emit_progress(&mut s.h, &child, "0", Finished).await;
+    assert_eq!(
+        consumed_lines(&s.lines, 1).await,
+        format!(
+            "[nebula] worker \"child\" finished — nebula agent read {child} --project repo@testhost\n"
+        )
+    );
+}
+
 struct LeadAndWorker {
     daemon: DaemonChild,
     c: UnixStream,
@@ -1763,15 +2164,12 @@ fn agent_cli(
     args: &[&str],
     caller: Option<&nebula_core::AgentId>,
 ) -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+    let mut cmd = nebula_cmd();
     cmd.arg("agent")
         .args(args)
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for k in LIVE_SESSION_ENV {
-        cmd.env_remove(k);
-    }
     if let Some(id) = caller {
         cmd.env("NEBULA_AGENT_ID", id.as_str());
     }
@@ -1875,6 +2273,11 @@ async fn hook_cwd_rehomes_agent_to_other_worktree() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -2041,6 +2444,11 @@ async fn move_agent_respawns_live_session_in_target_worktree() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -2227,6 +2635,11 @@ async fn codex_hooks_install_and_drive_status() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -2575,7 +2988,7 @@ async fn upgrade_shuts_down_idle_daemon_but_spares_live_sessions() {
     let script = env.tmp.path().join("stub-install.sh");
     std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
     let run_upgrade = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(["upgrade", "--force"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
@@ -2875,6 +3288,11 @@ async fn prewarmed_session_is_adopted_by_create_agent() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3023,6 +3441,11 @@ async fn dead_prewarm_falls_back_to_cold_spawn() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3098,6 +3521,11 @@ async fn create_agent_refuses_when_the_cli_is_not_installed() {
                 writer: WriterClaim::Off,
                 spawned_by: None,
                 code_mode_off: false,
+                card: None,
+                role: None,
+                dispatch: None,
+                spawned_by_host: None,
+                client_request_id: None,
             },
         )
         .await
@@ -3194,6 +3622,11 @@ async fn create_agent_succeeds_when_the_cli_is_on_the_login_shell_path() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3267,6 +3700,11 @@ async fn read_events_until_a_later_sweep(
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3293,6 +3731,17 @@ async fn create_agent_get_id(
     name: &str,
     req_id: u64,
 ) -> nebula_core::AgentId {
+    create_heartbeat_agent(c, worktree, name, req_id, AgentKind::Claude, None).await
+}
+
+async fn create_heartbeat_agent(
+    c: &mut UnixStream,
+    worktree: &nebula_core::WorktreeId,
+    name: &str,
+    req_id: u64,
+    kind: AgentKind,
+    spawned_by: Option<nebula_core::AgentId>,
+) -> nebula_core::AgentId {
     write_frame(
         c,
         &ClientRequest::CreateAgent {
@@ -3300,14 +3749,19 @@ async fn create_agent_get_id(
             req_id,
             worktree: worktree.clone(),
             name: name.into(),
-            kind: AgentKind::Claude,
+            kind,
             model: None,
             effort: None,
             auto_title: false,
             prompt: None,
             writer: WriterClaim::Off,
-            spawned_by: None,
+            spawned_by,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3495,6 +3949,11 @@ async fn archive_sigkills_an_agent_that_ignores_sighup() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3660,6 +4119,11 @@ async fn idle_sessions_reap_unwatched_but_spare_busy_and_attached() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3719,6 +4183,11 @@ async fn idle_sessions_reap_unwatched_but_spare_busy_and_attached() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -3877,6 +4346,11 @@ async fn idle_reaper_kills_unattached_sibling_on_viewed_worktree() {
                 writer: WriterClaim::Off,
                 spawned_by: None,
                 code_mode_off: false,
+                card: None,
+                role: None,
+                dispatch: None,
+                spawned_by_host: None,
+                client_request_id: None,
             },
         )
         .await
@@ -4127,7 +4601,7 @@ async fn read_session_serves_the_last_screen_of_a_reaped_agent() {
             .is_some_and(|l| l.contains("not running")),
         "saved screen is marked stale: {text:?}"
     );
-    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let cli = nebula_cmd()
         .args(["agent", "read", "--project", "repo", "--", "worker"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .output()
@@ -4480,6 +4954,11 @@ async fn auto_title_instruction_and_rename_flow() {
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -4516,7 +4995,7 @@ async fn auto_title_instruction_and_rename_flow() {
     assert_eq!(body, nebula_daemon::hooks::auto_title_injection());
 
     // The model obeys — `nebula rename` runs with the session's env.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let out = nebula_cmd()
         .args(["rename", "Fix", "Login", "Redirect"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .env("NEBULA_AGENT_ID", &agent_id.0)
@@ -4538,7 +5017,7 @@ async fn auto_title_instruction_and_rename_flow() {
     assert_eq!((status, body.as_str()), (200, ""));
 
     // A repeat attempt is declined as a settled answer (exit 0), not a fault.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let out = nebula_cmd()
         .args(["rename", "Another", "Title"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .env("NEBULA_AGENT_ID", &agent_id.0)
@@ -4566,7 +5045,7 @@ async fn worktree_delete_cli_removes_checkout_and_row() {
     let _main = add_project_get_main_worktree(&mut c, &repo).await;
 
     let run_cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .output()
@@ -4638,7 +5117,7 @@ async fn worktree_new_seeds_node_modules_when_lockfile_matches() {
     handshake(&mut c).await;
     let _main = add_project_get_main_worktree(&mut c, &repo).await;
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let out = nebula_cmd()
         .args(["worktree", "new", "seeded", "--project", "repo"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .output()
@@ -4675,7 +5154,7 @@ async fn worktree_new_skips_node_modules_when_lockfile_differs() {
     handshake(&mut c).await;
     let _main = add_project_get_main_worktree(&mut c, &repo).await;
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let out = nebula_cmd()
         .args(["worktree", "new", "mismatch", "--project", "repo"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .output()
@@ -4710,7 +5189,7 @@ async fn worktree_new_skips_node_modules_when_seeding_is_disabled() {
     handshake(&mut c).await;
     let _main = add_project_get_main_worktree(&mut c, &repo).await;
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let out = nebula_cmd()
         .args(["worktree", "new", "disabled", "--project", "repo"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .output()
@@ -5165,7 +5644,7 @@ async fn cli_add_project() {
     .await;
 
     let run_cli = |args: &[&str], cwd: &Path| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .current_dir(cwd)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
@@ -5499,7 +5978,7 @@ async fn branch_sessions_keep_independent_execution_directories() {
     })
     .await;
     let new_agent = |branch: &str, name: &str| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        let out = nebula_cmd()
             .args([
                 "agent",
                 "new",
@@ -5512,7 +5991,6 @@ async fn branch_sessions_keep_independent_execution_directories() {
             ])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
-            .env_remove("NEBULA_AGENT_ID")
             .current_dir(&repo)
             .output()
             .unwrap();
@@ -5525,11 +6003,10 @@ async fn branch_sessions_keep_independent_execution_directories() {
         SessionRef::Agent(nebula_core::AgentId(json["id"].as_str().unwrap().into()))
     };
     // Independent directories require explicit worktree intent.
-    let explicit = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let explicit = nebula_cmd()
         .args(["switch", "main", "--worktree", "--project", "isolation"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
-        .env_remove("NEBULA_AGENT_ID")
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -5750,12 +6227,11 @@ async fn branch_primary_cli_switch_and_agent_destinations() {
         "{evs:?}"
     );
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .args(["--project", "primary-policy"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
-            .env_remove("NEBULA_AGENT_ID")
             .current_dir(&repo)
             .output()
             .unwrap()
@@ -5868,7 +6344,7 @@ async fn branch_primary_cli_switch_and_agent_destinations() {
     };
     let linked_tab = linked_tab.clone();
     for target in ["busy-target", "main"] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        let out = nebula_cmd()
             .args([
                 "worktree",
                 "checkout",
@@ -6110,7 +6586,7 @@ async fn branch_primary_cli_switch_and_agent_destinations() {
     )
     .await
     .unwrap();
-    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let failed = nebula_cmd()
         .args(["switch", "feature", "--project", "primary-policy"])
         .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
         .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
@@ -6143,7 +6619,7 @@ async fn branch_primary_cli_switch_and_agent_destinations() {
         repo.to_str().unwrap()
     );
     for target in ["busy-target", "agent-branch"] {
-        let moved = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        let moved = nebula_cmd()
             .args([
                 "worktree",
                 "checkout",
@@ -6283,6 +6759,11 @@ async fn a_parked_agent_resumes_its_conversation_once_primary_is_back_on_its_bra
             writer: WriterClaim::Off,
             spawned_by: None,
             code_mode_off: false,
+            card: None,
+            role: None,
+            dispatch: None,
+            spawned_by_host: None,
+            client_request_id: None,
         },
     )
     .await
@@ -6664,7 +7145,7 @@ async fn mobile_keys_and_id_deletion_use_the_exact_pty() {
     let main = add_project_get_main_worktree(&mut c, &repo).await;
     let id = create_agent_get_id(&mut c, &main.id, "fixture", 90).await;
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .output()
@@ -6760,7 +7241,7 @@ async fn mobile_safe_removal_preserves_dirty_unmerged_occupied_and_protected_che
     handshake(&mut c).await;
     let main = add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .output()
@@ -6918,7 +7399,7 @@ async fn mobile_safe_removal_preserves_dirty_unmerged_occupied_and_protected_che
 
 /// Use literal peer versions so a simultaneous client/server constant change cannot mask a mismatch.
 #[tokio::test]
-async fn protocol31_handshake_accepts_repeated_probes_and_rejects_protocol30() {
+async fn protocol33_handshake_accepts_repeated_probes_and_rejects_protocol32() {
     let env = TestEnv::new();
     let _daemon = env.spawn_daemon();
     let mut c = connect(&env.sock()).await;
@@ -6926,7 +7407,7 @@ async fn protocol31_handshake_accepts_repeated_probes_and_rejects_protocol30() {
         write_frame(
             &mut c,
             &ClientRequest::Hello {
-                protocol_version: 31,
+                protocol_version: 33,
             },
         )
         .await
@@ -6940,7 +7421,7 @@ async fn protocol31_handshake_accepts_repeated_probes_and_rejects_protocol30() {
             matches!(
                 reply,
                 Some(ServerEvent::HelloOk {
-                    protocol_version: 31,
+                    protocol_version: 33,
                     ..
                 })
             ),
@@ -6951,7 +7432,7 @@ async fn protocol31_handshake_accepts_repeated_probes_and_rejects_protocol30() {
     write_frame(
         &mut old,
         &ClientRequest::Hello {
-            protocol_version: 30,
+            protocol_version: 32,
         },
     )
     .await
@@ -6967,7 +7448,7 @@ async fn protocol31_handshake_accepts_repeated_probes_and_rejects_protocol30() {
         matches!(
             reply,
             Some(ServerEvent::Incompatible {
-                daemon_protocol_version: 31
+                daemon_protocol_version: 33
             })
         ),
         "{reply:?}"
@@ -7029,7 +7510,7 @@ async fn agent_send_delivers_a_long_line_as_one_bracketed_paste() {
         ("two\nlines", "\x1b[200~two\nlines\x1b[201~\r".to_string()),
         (long.as_str(), format!("\x1b[200~{long}\x1b[201~\r")),
     ] {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        let result = nebula_cmd()
             .args([
                 "agent",
                 "send",
@@ -7076,7 +7557,7 @@ async fn agent_send_refuses_paste_sized_text_and_sends_a_file_as_a_one_line_poin
     .await;
     assert!(ready.exists());
     let send = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(["agent", "send", "--project", "repo"])
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
@@ -7135,7 +7616,7 @@ async fn agent_new_writer_exits_2_naming_the_live_holder_unless_forced() {
     handshake(&mut c).await;
     add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .args(["--project", "repo"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
@@ -7202,6 +7683,71 @@ async fn agent_new_writer_exits_2_naming_the_live_holder_unless_forced() {
     wait_for_exit(&mut daemon.0);
 }
 
+#[tokio::test]
+async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["branch", "feat"]);
+    let script = env.tmp.path().join("idle-agent");
+    write_executable(&script, "#!/bin/sh\nexec sleep 60\n");
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    add_project_get_main_worktree(&mut c, &repo).await;
+    let cli = |args: &[&str]| {
+        nebula_cmd()
+            .args(args)
+            .args(["--project", "repo"])
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap()
+    };
+    let holder = cli(&[
+        "agent",
+        "new",
+        "--worktree",
+        "main",
+        "--name",
+        "holder",
+        "--writer",
+    ]);
+    assert!(holder.status.success(), "{holder:?}");
+
+    std::fs::write(repo.join("README.md"), "writer edits").unwrap();
+    for args in [
+        &["switch", "feat"][..],
+        &["switch", "feat", "--stop-busy"],
+        &["worktree", "checkout", "feat"],
+    ] {
+        let out = cli(args);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("\"holder\" is the writer on main"),
+            "{args:?}: {out:?}"
+        );
+        assert_eq!(git(&["branch", "--show-current"]), "main", "{args:?}");
+    }
+
+    let archived = cli(&["agent", "archive", "holder"]);
+    assert!(archived.status.success(), "{archived:?}");
+    git(&["restore", "README.md"]);
+    let switched = cli(&["switch", "feat", "--stop-busy"]);
+    assert!(switched.status.success(), "{switched:?}");
+    assert_eq!(git(&["branch", "--show-current"]), "feat");
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon.0);
+}
+
 /// A second `agent new --writer` waits for the holder's PTY to end, then
 /// spawns as the writer; the id it prints names the session wherever a
 /// session name does.
@@ -7216,13 +7762,10 @@ async fn agent_new_writer_waits_for_the_holder_then_spawns_and_its_id_resolves()
     handshake(&mut c).await;
     add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str]| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(args)
             .args(["--project", "repo"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir);
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         cmd.output().unwrap()
     };
     let spawn = |name: &str| {
@@ -7293,13 +7836,10 @@ async fn agent_new_no_code_mode_forces_code_mode_off_on_every_spawn() {
     handshake(&mut c).await;
     add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str]| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(args)
             .args(["--project", "repo"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir);
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{args:?}: {out:?}");
         out
@@ -7367,11 +7907,10 @@ async fn agent_new_records_the_session_that_spawned_it() {
     handshake(&mut c).await;
     add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str], agent_id: Option<&str>| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(args)
             .args(["--project", "repo"])
-            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
-            .env_remove("NEBULA_AGENT_ID");
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir);
         if let Some(id) = agent_id {
             cmd.env("NEBULA_AGENT_ID", id);
         }
@@ -7464,7 +8003,7 @@ async fn agent_new_writer_on_a_host_applies_the_rule_there() {
     };
     let in_sync = checker_bin("in-sync", "#!/bin/sh\necho 'differ: 0'\n");
     let cli_with = |args: &[&str], checker: &Path, data: &str| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .args(["--project", "repo@testhost"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
@@ -7585,7 +8124,7 @@ async fn agent_new_writer_against_a_protocol29_daemon_stops_at_the_handshake() {
     });
     let runtime_dir = env.runtime_dir.clone();
     let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(["agent", "new", "--worktree", "main", "--writer"])
             .env("NEBULA_RUNTIME_DIR", runtime_dir)
             .output()
@@ -7621,7 +8160,7 @@ async fn agent_send_refuses_a_long_message_the_tty_would_drop() {
     .await;
     assert!(ready.exists());
 
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+    let result = nebula_cmd()
         .args([
             "agent",
             "send",
@@ -7752,7 +8291,7 @@ async fn safe_removal_takes_archived_sessions_only_with_the_flag_and_never_live_
     handshake(&mut c).await;
     add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .output()
@@ -7832,7 +8371,7 @@ async fn prune_drops_ghost_rows_but_never_one_with_a_live_session() {
     handshake(&mut c).await;
     add_project_get_main_worktree(&mut c, &repo).await;
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .args(args)
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .output()
@@ -7932,10 +8471,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 fn version_build_id() -> String {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = nebula_cmd().arg("--version").output().unwrap();
     let line = String::from_utf8(out.stdout).unwrap();
     let id = line.trim().rsplit_once('(').unwrap().1;
     id.strip_suffix(')').unwrap().to_string()
@@ -7954,10 +8490,7 @@ async fn version_and_daemon_report_the_git_build() {
         .output()
         .unwrap();
     let sha = String::from_utf8(head.stdout).unwrap().trim().to_string();
-    let version = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let version = nebula_cmd().arg("--version").output().unwrap();
     let version = String::from_utf8(version.stdout).unwrap();
     let prefix = format!("nebula {} ({sha}", env!("CARGO_PKG_VERSION"));
     let suffix = version
@@ -7968,7 +8501,7 @@ async fn version_and_daemon_report_the_git_build() {
 
     let env = TestEnv::new();
     let daemon_build = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        nebula_cmd()
             .arg("_daemon-build")
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
@@ -8052,7 +8585,7 @@ async fn remote_status_reports_binary_and_skills_drift() {
         )
     };
     let status = || {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"))
+        let out = nebula_cmd()
             .args(["remote", "fixture-host", "status"])
             .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
             .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
@@ -8096,4 +8629,795 @@ async fn remote_status_reports_binary_and_skills_drift() {
     assert!(out.contains("skills: in sync\n"), "{out}");
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon.0);
+}
+
+/// Mobile lists receive persistent lifecycle activity, never the time of a list request.
+#[tokio::test]
+async fn agent_list_exposes_persistent_status_activity() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let mut daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let agent_id = create_agent_get_id(&mut c, &worktree.id, "activity", 2).await;
+    let session = SessionRef::Agent(agent_id.clone());
+    write_frame(
+        &mut c,
+        &ClientRequest::Attach {
+            session: session.clone(),
+            from_seq: None,
+            cols: 120,
+            rows: 30,
+        },
+    )
+    .await
+    .unwrap();
+    let mut observations = Vec::new();
+    for (progress, expected) in [
+        ("3", nebula_core::AgentStatus::Running),
+        ("0", nebula_core::AgentStatus::Finished),
+    ] {
+        write_frame(
+            &mut c,
+            &ClientRequest::Input {
+                session: session.clone(),
+                data: format!("printf '\\033]9;4;{progress};\\007'\n").into_bytes(),
+            },
+        )
+        .await
+        .unwrap();
+        let events = read_events_until(&mut c, Duration::from_secs(10), |events| {
+            events.iter().any(|event| {
+                matches!(event, ServerEvent::StatusChanged { agent, status, .. }
+                if *agent == agent_id && *status == expected)
+            })
+        })
+        .await;
+        let stamp = events
+            .iter()
+            .find_map(|event| match event {
+                ServerEvent::StatusChanged {
+                    agent,
+                    status,
+                    changed_at,
+                } if *agent == agent_id && *status == expected => Some(*changed_at),
+                _ => None,
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let output = nebula_cmd()
+                .args(["agent", "list", "--project", "repo"])
+                .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+                .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+                .output()
+                .unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            observations.push((stamp, rows[0]["status_changed_at"].as_i64()));
+        }
+    }
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+    assert!(
+        observations
+            .iter()
+            .all(|(stamp, listed)| *stamp > 0 && *listed == Some(*stamp)),
+        "each poll must expose the exact persisted status event timestamp: {observations:?}"
+    );
+    assert!(
+        observations[2].0 > observations[0].0,
+        "completion must advance activity"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_status_observes_registered_checkouts_without_triggering_a_pass() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let linked = env.tmp.path().join("elsewhere");
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["worktree", "add", "-b", "topic"])
+        .arg(&linked)
+        .status()
+        .unwrap()
+        .success());
+    let seed = |root: &Path, effort: &str, header: &str| {
+        let dir = root.join(".scratch").join(effort);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("orchestration.md"), header).unwrap();
+    };
+    seed(&repo, "live", "Queue: open\nSession: lead");
+    seed(&linked, "invalid", "Queue: open\nHost: local");
+    seed(&linked, "closed", "Queue: done");
+    seed(env.tmp.path(), "outside", "Queue: done");
+    let fixture = env.tmp.path().join("working");
+    std::fs::write(&fixture, "say • Working (12s)\nsay ›\nwait\n").unwrap();
+    let replay = format!(
+        "{}/tests/replay/agent {}",
+        env!("CARGO_MANIFEST_DIR"),
+        fixture.display()
+    );
+    let mut daemon = env.spawn_daemon_with(&replay, &[("NEBULA_HEARTBEAT_MS", "1000")]);
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    let lead = create_agent_get_id(&mut conn, &wt.id, "lead", 2).await;
+    attach_agent(&mut conn, &lead).await;
+    let status = |args: &[&str]| {
+        let out = nebula_cmd()
+            .arg("status")
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = || serde_json::from_str::<serde_json::Value>(&status(&["--json"])).unwrap();
+    let report = poll_until(Duration::from_secs(8), async || {
+        let data = json();
+        data["checkpoints"]
+            .as_array()?
+            .iter()
+            .any(|c| c["state"] == "busy")
+            .then_some(data)
+    })
+    .await
+    .expect("periodic pass never observed working lead");
+    let rows = report["checkpoints"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|c| c["project"] == "repo"));
+    let row = |name| rows.iter().find(|c| c["effort"] == name).unwrap();
+    assert_eq!(row("live")["session_id"], lead.as_str());
+    assert!(row("invalid")["state"]["malformed"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Host:"));
+    assert_eq!(row("closed")["state"], "done");
+    assert_eq!(report["last_trigger"], "interval");
+    assert_eq!(report["acting"], true, "{report}");
+
+    write_frame(&mut conn, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon);
+    let _quiet = env.spawn_daemon_with(&replay, &[("NEBULA_HEARTBEAT_MS", "3600000")]);
+    connect(&env.sock()).await;
+    let report = poll_until(Duration::from_secs(8), async || {
+        let data = json();
+        (data["pass_count"] == 1).then_some(data)
+    })
+    .await
+    .expect("boot pass never completed");
+    assert_eq!(report["last_trigger"], "boot");
+    for _ in 0..3 {
+        assert_eq!(json()["pass_count"], 1, "a read ran a pass");
+    }
+    let last_pass = report["last_pass_ms"].as_u64().unwrap() / 1000;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    assert!(!unsafe { libc::localtime_r(&(last_pass as libc::time_t), &mut tm) }.is_null());
+    let clock = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    let text = status(&[]);
+    for field in [
+        "repo/live",
+        "Host:",
+        "invalid/orchestration.md",
+        &format!("last pass {clock} ("),
+    ] {
+        assert!(text.contains(field), "{field}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn wake_daemon_shutdown_waits_for_hup_immune_children() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let script = env.tmp.path().join("stubborn.sh");
+    write_executable(
+        &script,
+        "#!/bin/sh\ntrap '' HUP\necho $$ > \"$NEBULA_AGENT_ID.pid\"\nexec sleep 30\n",
+    );
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let worktree = add_project_get_main_worktree(&mut conn, &repo).await;
+    let live = create_agent_get_id(&mut conn, &worktree.id, "live", 2).await;
+    let stopping = create_agent_get_id(&mut conn, &worktree.id, "stopping", 3).await;
+    let live_pid = read_pidfile(&repo.join(format!("{live}.pid"))).await;
+    let stopping_pid = read_pidfile(&repo.join(format!("{stopping}.pid"))).await;
+    archive_agent(&mut conn, &stopping, 4).await;
+
+    write_frame(&mut conn, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon);
+    let survivors: Vec<_> = [live_pid, stopping_pid]
+        .into_iter()
+        .filter(|&pid| pid_alive(pid))
+        .collect();
+    for pid in &survivors {
+        std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+    }
+    assert!(
+        survivors.is_empty(),
+        "PTY children survived daemon shutdown: {survivors:?}"
+    );
+}
+
+#[tokio::test]
+async fn wake_shutdown_signals_a_stalled_writer_and_a_spawning_agent() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let script = env.tmp.path().join("stall.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+if [ -f "$NEBULA_AGENT_ID.pid" ]; then
+    trap '' HUP
+    echo $$ > restarted.pid
+else
+    stty raw -echo
+    echo $$ > "$NEBULA_AGENT_ID.pid"
+    read -r line
+    echo $$ > writing.pid
+fi
+exec sleep 30
+"#,
+    );
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut control = connect(&env.sock()).await;
+    handshake(&mut control).await;
+    let wt = add_project_get_main_worktree(&mut control, &repo).await;
+    let writer = create_agent_get_id(&mut control, &wt.id, "writer", 2).await;
+    let lead = create_agent_get_id(&mut control, &wt.id, "lead", 3).await;
+    let writer_pid = read_pidfile(&repo.join(format!("{writer}.pid"))).await;
+    read_pidfile(&repo.join(format!("{lead}.pid"))).await;
+    let mut input = connect(&env.sock()).await;
+    handshake(&mut input).await;
+    let mut restart = connect(&env.sock()).await;
+    handshake(&mut restart).await;
+    let mut paste = vec![b'x'; 64 * 1024];
+    paste[0] = b'\n';
+    write_frame(
+        &mut input,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(writer),
+            data: paste,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_pidfile(&repo.join("writing.pid")).await, writer_pid);
+    write_frame(
+        &mut restart,
+        &ClientRequest::RestartAgent {
+            req_id: 4,
+            id: lead,
+        },
+    )
+    .await
+    .unwrap();
+    let new_pid = read_pidfile(&repo.join("restarted.pid")).await;
+
+    write_frame(&mut control, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon);
+    assert!(!pid_alive(writer_pid), "stalled writer survived shutdown");
+    assert!(!pid_alive(new_pid), "newly spawned child survived shutdown");
+}
+
+#[tokio::test]
+async fn wake_pass_rejects_a_status_reply_after_its_deadline() {
+    let wake = WakeDaemon::start().await;
+    let pid = wake.daemon.id().to_string();
+    assert!(std::process::Command::new("kill")
+        .args(["-STOP", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let mut resume = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"sleep 1 && kill -CONT "$1""#, "resume", &pid])
+        .spawn()
+        .unwrap();
+    let reply = wake.wake_pass(1, Duration::from_millis(100)).await;
+    assert!(resume.wait().unwrap().success());
+    assert!(
+        reply.is_none(),
+        "accepted a stalled status reply: {reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn wake_runs_heartbeat_when_the_network_returns() {
+    check_wake_heartbeat(true).await;
+}
+
+#[tokio::test]
+async fn wake_runs_heartbeat_after_the_network_budget_expires() {
+    check_wake_heartbeat(false).await;
+}
+
+const WAKE_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
+struct WakeDaemon {
+    env: TestEnv,
+    socket: Option<tokio::net::TcpSocket>,
+    gap: PathBuf,
+    daemon: DaemonChild,
+}
+
+impl WakeDaemon {
+    async fn start() -> Self {
+        let env = TestEnv::new();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        let gap = env.tmp.path().join("sleep-ms");
+        std::fs::write(&gap, "0").unwrap();
+        let daemon = env.spawn_daemon_with(
+            "/bin/sh",
+            &[
+                ("NEBULA_TEST_WAKE_GAP_FILE", gap.to_str().unwrap()),
+                ("NEBULA_WAKE_PROBE_ADDR", &addr),
+                ("NEBULA_HEARTBEAT_MS", "3600000"),
+            ],
+        );
+        let mut conn = connect(&env.sock()).await;
+        handshake(&mut conn).await;
+        let wake = Self {
+            env,
+            socket: Some(socket),
+            gap,
+            daemon,
+        };
+        poll_until(Duration::from_secs(5), async || {
+            (wake.json().await["last_trigger"] == "boot").then_some(())
+        })
+        .await
+        .expect("boot heartbeat");
+        wake
+    }
+
+    async fn status(&self, args: &[&str]) -> String {
+        let out = tokio::process::Command::from(nebula_cmd())
+            .arg("status")
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &self.env.runtime_dir)
+            .env("NEBULA_DATA_DIR", self.env.tmp.path().join("data"))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn network_returns(&mut self, backlog: u32) -> tokio::net::TcpListener {
+        self.socket.take().unwrap().listen(backlog).unwrap()
+    }
+
+    async fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.status(&["--json"]).await).unwrap()
+    }
+
+    fn sleep_for(&self, total_ms: u64) {
+        std::fs::write(&self.gap, total_ms.to_string()).unwrap();
+    }
+
+    async fn assert_no_pass_for(&self, window: Duration) {
+        let early = poll_until(window, async || {
+            let data = self.json().await;
+            (data["pass_count"] != 1 || !data["last_wake_ms"].is_null()).then_some(data)
+        })
+        .await;
+        assert!(
+            early.is_none(),
+            "status changed before the wake pass: {early:?}"
+        );
+    }
+
+    async fn wake_pass(&self, pass_count: u64, within: Duration) -> Option<serde_json::Value> {
+        poll_until(within, async || {
+            let data = self.json().await;
+            (data["pass_count"] == pass_count).then_some(data)
+        })
+        .await
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn assert_slept(report: &serde_json::Value, ms: u64) {
+    let slept = report["sleep_duration_ms"].as_u64().unwrap();
+    assert!(slept.abs_diff(ms) < 100, "slept {slept} ms, injected {ms}");
+}
+
+async fn check_wake_heartbeat(network_returns: bool) {
+    let mut wake = WakeDaemon::start().await;
+    let before_wake = unix_ms();
+    wake.sleep_for(300_000);
+    wake.assert_no_pass_for(Duration::from_millis(250)).await;
+    let report = if network_returns {
+        let listener = wake.network_returns(1);
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("daemon did not connect")
+            .unwrap();
+        wake.wake_pass(2, WAKE_PROBE_BUDGET / 2)
+            .await
+            .expect("wake heartbeat right after the probe connected")
+    } else {
+        wake.wake_pass(2, 2 * WAKE_PROBE_BUDGET)
+            .await
+            .expect("wake heartbeat after the probe budget")
+    };
+    let after_wake = unix_ms();
+    assert_eq!(report["last_trigger"], "wake");
+    let state = if network_returns {
+        "reachable"
+    } else {
+        "unreachable"
+    };
+    assert_eq!(report["network_state"], state);
+    let waited = report["network_wait_ms"].as_u64().unwrap();
+    let budget = WAKE_PROBE_BUDGET.as_millis() as u64;
+    assert_eq!(
+        waited >= budget,
+        !network_returns,
+        "waited {waited} ms against a {budget} ms budget"
+    );
+    let woke = report["last_wake_ms"].as_u64().expect("last wake");
+    assert!(
+        (before_wake..=after_wake).contains(&woke),
+        "last wake {woke} outside {before_wake}..={after_wake}"
+    );
+    assert_slept(&report, 300_000);
+    let text = wake.status(&[]).await;
+    assert!(
+        text.contains(&format!("network {state}")) && text.contains("slept"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn wake_reports_a_sleep_that_began_during_the_probe() {
+    let mut wake = WakeDaemon::start().await;
+    wake.sleep_for(300_000);
+    wake.assert_no_pass_for(Duration::from_millis(1500)).await;
+    wake.sleep_for(900_000);
+    let listener = wake.network_returns(4);
+    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("daemon did not connect")
+        .unwrap();
+    let first = wake
+        .wake_pass(2, WAKE_PROBE_BUDGET)
+        .await
+        .expect("first wake heartbeat");
+    assert_slept(&first, 300_000);
+    let second = wake
+        .wake_pass(3, WAKE_PROBE_BUDGET)
+        .await
+        .expect("wake heartbeat for the sleep during the probe");
+    assert_eq!(second["last_trigger"], "wake");
+    assert_slept(&second, 600_000);
+    assert!(second["last_wake_ms"].as_u64() > first["last_wake_ms"].as_u64());
+}
+
+fn heartbeat_report(env: &TestEnv) -> serde_json::Value {
+    let out = nebula_cmd()
+        .args(["status", "--json"])
+        .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+        .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn open_queue(repo: &Path, effort: &str, session: &str) {
+    let dir = repo.join(".scratch").join(effort);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("orchestration.md"),
+        format!("Queue: open\nSession: {session}\n"),
+    )
+    .unwrap();
+}
+
+async fn heartbeat_passes(env: &TestEnv, n: u64) {
+    let start = heartbeat_report(env)["pass_count"].as_u64().unwrap();
+    poll_until(Duration::from_secs(10), async || {
+        (heartbeat_report(env)["pass_count"].as_u64()? >= start + n).then_some(())
+    })
+    .await
+    .expect("heartbeat passes stalled");
+}
+
+fn lines_with(log: &Path, needle: &str) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(needle))
+        .count()
+}
+
+#[tokio::test]
+async fn heartbeat_continues_an_idle_lead_once_and_restarts_a_dead_one() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "quiet", "idle-lead");
+    open_queue(&repo, "quiet-also", "idle-lead");
+    open_queue(&repo, "crashed", "dead-lead");
+    let fixture = env.tmp.path().join("lead");
+    std::fs::write(&fixture, "hook Stop\nsay ❯\nwait\n").unwrap();
+    let first_run = env.tmp.path().join("first-run-done");
+    let agent = env.tmp.path().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n[ -e {mark} ] || {{ printf '\\033]9;4;3;\\007'; sleep 1; touch {mark}; exit 1; }}\nexec {dir}/tests/replay/agent {fixture}\n",
+            mark = first_run.display(),
+            dir = env!("CARGO_MANIFEST_DIR"),
+            fixture = fixture.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let inputs = env.tmp.path().join("inputs");
+    let _daemon = env.spawn_daemon_with(
+        agent.to_str().unwrap(),
+        &[
+            ("NEBULA_HEARTBEAT_MS", "300"),
+            ("NEBULA_HEARTBEAT_IDLE_SECONDS", "1"),
+            ("NEBULA_HEARTBEAT_RESTART_WAIT", "10"),
+            ("NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS", "0"),
+            ("REPLAY_INPUT_LOG", inputs.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    create_agent_get_id(&mut conn, &wt.id, "dead-lead", 2).await;
+    poll_until(Duration::from_secs(5), async || {
+        first_run.exists().then_some(())
+    })
+    .await
+    .expect("dead lead never ran");
+    create_agent_get_id(&mut conn, &wt.id, "idle-lead", 3).await;
+    let prompt = |effort: &str| {
+        let path = repo
+            .join(".scratch")
+            .join(effort)
+            .join("orchestration.md")
+            .canonicalize()
+            .unwrap();
+        format!("[heartbeat] Your turn ended while the queue is still open. Read {} and continue from its latest entry. End only on Queue: done or Queue: blocked with the reason written down.", path.display())
+    };
+    poll_until(Duration::from_secs(20), async || {
+        (lines_with(&inputs, &prompt("quiet")) > 0 && lines_with(&inputs, &prompt("crashed")) > 0)
+            .then_some(())
+    })
+    .await
+    .unwrap_or_else(|| {
+        panic!(
+            "both leads were not prompted: {:?}",
+            std::fs::read_to_string(&inputs)
+        )
+    });
+    heartbeat_passes(&env, 5).await;
+    let log = std::fs::read_to_string(&inputs).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
+    assert_eq!(
+        log.lines().filter(|l| *l == prompt("quiet")).count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        log.lines().filter(|l| *l == prompt("crashed")).count(),
+        1,
+        "{log}"
+    );
+    let report = heartbeat_report(&env);
+    let action = |effort: &str| {
+        let row = report["checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["effort"] == effort)
+            .unwrap()
+            .clone();
+        (
+            row["last_action"]["kind"].clone(),
+            row["last_action"]["outcome"].clone(),
+        )
+    };
+    assert_eq!(
+        action("quiet"),
+        ("continue".into(), "sent".into()),
+        "{report}"
+    );
+    assert_eq!(
+        action("crashed"),
+        ("restart".into(), "sent".into()),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_reports_a_swallowed_enter_without_submitting_again() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "recovery", "codex-lead");
+    let script = env.tmp.path().join("composer.py");
+    std::fs::write(
+        &script,
+        r#"import os, pathlib, select, sys, time, tty
+log = pathlib.Path(os.environ["REPLAY_INPUT_LOG"])
+if not log.exists():
+    os.write(1, b"\x1b]9;4;3;\x07")
+    time.sleep(1)
+    log.touch()
+    sys.exit(0)
+tty.setraw(0)
+os.write(1, b"Loading workspace...")
+if select.select([0], [], [], 1.5)[0]:
+    log.write_text("input arrived during startup")
+os.write(1, "\r\n› ".encode())
+line = bytearray()
+while True:
+    byte = os.read(0, 1)
+    if byte == b"\r":
+        with log.open("a") as out:
+            out.write(line.decode() + "\n")
+        os.write(1, b" [draft]\r\n? for shortcuts")
+    else:
+        line.extend(byte)
+        os.write(1, byte)
+"#,
+    )
+    .unwrap();
+    let log = env.tmp.path().join("submitted");
+    let replay = format!("python3 {}", script.display());
+    let _daemon = env.spawn_daemon_with(
+        &replay,
+        &[
+            ("NEBULA_HEARTBEAT_MS", "200"),
+            ("NEBULA_HEARTBEAT_REVIVE_GRACE_SECONDS", "0"),
+            ("REPLAY_INPUT_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    create_heartbeat_agent(&mut conn, &wt.id, "codex-lead", 2, AgentKind::Codex, None).await;
+    let report = poll_until(Duration::from_secs(22), async || {
+        let report = heartbeat_report(&env);
+        (report["checkpoints"][0]["last_action"]["kind"] == "restart").then_some(report)
+    })
+    .await
+    .expect("restart did not complete");
+    assert_eq!(
+        report["checkpoints"][0]["last_action"]["outcome"],
+        serde_json::json!({"partial": {"reason": "unconfirmed"}}),
+        "{report}"
+    );
+    let action_at = report["checkpoints"][0]["last_action"]["at_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(report["duration_ms"].as_u64().unwrap() >= 5_000, "{report}");
+    assert!(
+        report["last_pass_ms"].as_u64().unwrap() >= action_at + 5_000,
+        "{report}"
+    );
+    let submitted = std::fs::read_to_string(log).unwrap();
+    assert!(
+        submitted.starts_with("[heartbeat]") && submitted.ends_with('\n'),
+        "{submitted:?}"
+    );
+    assert_eq!(submitted.matches("[heartbeat]").count(), 1);
+}
+
+#[tokio::test]
+async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    open_queue(&repo, "flaky", "lead");
+    let fixture = env.tmp.path().join("lead");
+    std::fs::write(
+        &fixture,
+        "say API Error: Connection error.\nwait\nsay • Working (1s)\nwait\n",
+    )
+    .unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let inputs = env.tmp.path().join("inputs");
+    let replay = format!(
+        "{}/tests/replay/agent {}",
+        env!("CARGO_MANIFEST_DIR"),
+        fixture.display()
+    );
+    let _daemon = env.spawn_daemon_with(
+        &replay,
+        &[
+            ("NEBULA_HEARTBEAT_MS", "300"),
+            ("NEBULA_HEARTBEAT_API_BACKOFF_SECONDS", "0,0,0,0"),
+            ("NEBULA_HEARTBEAT_PROBE_ADDR", &addr.to_string()),
+            ("REPLAY_INPUT_LOG", inputs.to_str().unwrap()),
+        ],
+    );
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    let lead = create_agent_get_id(&mut conn, &wt.id, "lead", 2).await;
+    let refused = poll_until(Duration::from_secs(10), async || {
+        let report = heartbeat_report(&env);
+        let row = report["checkpoints"][0].clone();
+        (row["state"] == "api_error"
+            && row["last_action"]["kind"] == "api_nudge"
+            && row["last_action"]["outcome"]["failed"]["reason"].is_string())
+        .then_some(row)
+    })
+    .await;
+    assert!(
+        refused.is_some(),
+        "probe gate never refused: {}",
+        heartbeat_report(&env)
+    );
+    assert_eq!(lines_with(&inputs, "[heartbeat]"), 0);
+    let _provider = std::net::TcpListener::bind(addr).unwrap();
+    let nudge = "[heartbeat] The last turn ended on a connection/API error. Continue from where you stopped.";
+    poll_until(Duration::from_secs(10), async || {
+        (lines_with(&inputs, nudge) > 0).then_some(())
+    })
+    .await
+    .expect("no nudge after the provider came up");
+    heartbeat_passes(&env, 5).await;
+    assert_eq!(lines_with(&inputs, "[heartbeat]"), 1);
+    let report = heartbeat_report(&env);
+    assert_eq!(report["checkpoints"][0]["state"], "busy", "{report}");
+    std::fs::write(&fixture, "say API Error: unavailable\nwait\n").unwrap();
+    let worker = create_heartbeat_agent(
+        &mut conn,
+        &wt.id,
+        "worker",
+        3,
+        AgentKind::Claude,
+        Some(lead),
+    )
+    .await;
+    heartbeat_passes(&env, 8).await;
+    assert_eq!(lines_with(&inputs, nudge), 5);
+    let report = heartbeat_report(&env);
+    let action = &report["worker_actions"][0];
+    assert_eq!(action["session_id"], worker.as_str(), "{report}");
+    assert_eq!(action["last_action"]["kind"], "api_nudge");
+    assert_eq!(action["last_action"]["outcome"], "sent");
+    assert_eq!(action["last_action"]["attempts"], 4);
 }

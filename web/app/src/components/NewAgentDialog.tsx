@@ -71,23 +71,23 @@ export function NewAgentDialog({ project, initialWorktree, open, onOpenChange, o
           <label className="flex flex-col gap-1.5 text-sm">
             <span className="font-medium">Checkout</span>
             <select aria-label="Checkout" value={worktree} onChange={(e) => setWorktree(e.target.value)} required disabled={!trees}
-              className="h-11 rounded-lg border border-input bg-card px-3 text-base outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60">
+              className="h-11 field px-3 text-base">
               {!trees && <option value="">Se încarcă…</option>}
               {trees?.map((w) => <option key={w.path} value={w.path}>{w.branch}{w.is_main ? " (principal)" : ""} · {w.sessions.length} sesiuni</option>)}
             </select>
             {selected && <span className="truncate font-mono text-xs text-muted-foreground">{selected.path}</span>}
           </label>
           {existing.length > 0 && (
-            <p role="status" className="rounded-lg border border-border px-3 py-2 text-sm">
+            <p role="status" className="rounded-sm border border-line-warn bg-tint-warn px-2.5 py-2 text-xs text-warn">
               Pe acest checkout lucrează deja: {existing.map((s) => `${s.name} (${kindLabel(s.kind)}, ${statusLabel(s.status)})`).join(", ")}.
               Evită doi agenți care scriu pe același branch.
             </p>
           )}
           <fieldset className="flex flex-col gap-1.5 text-sm">
             <legend className="mb-1.5 font-medium">Agent</legend>
-            <div className="grid grid-cols-4 gap-1 rounded-lg border border-border p-1">
+            <div className="grid grid-cols-4 gap-1">
               {KINDS.map((k) => (
-                <label key={k} className={`flex h-9 cursor-pointer items-center justify-center rounded-md text-sm ${kind === k ? "bg-primary font-medium text-primary-foreground" : "hover:bg-muted"}`}>
+                <label key={k} className={`flex h-9 cursor-pointer items-center justify-center rounded-sm border text-meta ${kind === k ? "border-primary bg-sel2 font-semibold text-foreground" : "bg-bg0 text-muted-foreground hover:border-edge-hover hover:text-foreground"}`}>
                   <input type="radio" name="kind" value={k} checked={kind === k} onChange={() => setKind(k)} className="sr-only" />
                   {kindLabel(k)}
                 </label>
@@ -98,7 +98,7 @@ export function NewAgentDialog({ project, initialWorktree, open, onOpenChange, o
             <span className="font-medium">Prima sarcină</span>
             <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} required maxLength={MAX_MESSAGE} rows={4}
               placeholder="Ce vrei să facă agentul?"
-              className="field-sizing-content max-h-60 min-h-24 rounded-lg border border-input bg-card px-3 py-2 text-base outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/60" />
+              className="field-sizing-content max-h-60 min-h-24 field px-3 py-2 text-base" />
           </label>
           {error && <p role="alert" className="text-sm">{error}</p>}
           <DialogFooter>
