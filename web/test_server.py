@@ -1,3 +1,4 @@
+import base64
 import http.client
 import json
 import sqlite3
@@ -14,6 +15,7 @@ from test_pi_history import SID_A, SID_B, assistant, user, write_session
 
 TOKEN = "test-token-" * 5
 NOTIFY_TOKEN = "notify-token-" * 4
+PNG = b"\x89PNG\r\n\x1a\n"
 ROWS = [{"id": "one", "name": "An agent", "kind": "pi", "status": "finished", "archived": False,
          "worktree": "main", "path": "/srv/project"}]
 TREES = [{"path": "/srv/project", "branch": "main", "is_main": True, "sessions": []}]
@@ -41,6 +43,19 @@ class GatewayTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_upload_stores_images_privately_and_rejects_other_files(self):
+        self.gateway.uploads = Path(self.tmp.name) / "uploads"
+        saved = Path(self.gateway.post("/api/upload", {"project": "project", "data": base64.b64encode(PNG + b"x").decode()})["path"])
+        self.assertEqual((saved.parent, saved.suffix, saved.read_bytes()), (self.gateway.uploads, ".png", PNG + b"x"))
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        for data in [base64.b64encode(b"#!/bin/sh").decode(), "not base64!", None, base64.b64encode(b"RIFF0000WAVE").decode()]:
+            with self.assertRaises(Problem) as caught:
+                self.gateway.post("/api/upload", {"project": "project", "data": data})
+            self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(Problem):
+            self.gateway.post("/api/upload", {"project": "other", "data": base64.b64encode(PNG).decode()})
+        self.assertEqual(len(list(self.gateway.uploads.iterdir())), 1)
 
     def test_static_files_survive_build_directory_replacement(self):
         root = make_static(Path(self.tmp.name) / "replaceable")
@@ -384,7 +399,8 @@ class HTTPTests(unittest.TestCase):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         cls.port = cls.server.server_port
         cls.origin = f"http://127.0.0.1:{cls.port}"
-        cls.server.gateway = Gateway(TOKEN, cls.origin, ["project"], static=StaticFiles(make_static(cls.tmp.name)))
+        cls.server.gateway = Gateway(TOKEN, cls.origin, ["project"], static=StaticFiles(make_static(cls.tmp.name)),
+                                     uploads_dir=Path(cls.tmp.name) / "uploads")
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -440,6 +456,12 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("/api/send", "POST", "x" * 100001, self.auth())[0], 413)
         headers = self.auth(); headers["Content-Type"] = "text/plain"
         self.assertEqual(self.request("/api/send", "POST", "{}", headers)[0], 415)
+
+    def test_upload_takes_an_image_larger_than_a_message(self):
+        image = base64.b64encode(PNG + b"\0" * 500_000).decode()
+        status, _, body = self.request("/api/upload", "POST", json.dumps({"project": "project", "data": image}), self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(Path(json.loads(body)["path"]).read_bytes()[:8], PNG)
 
     def test_output_is_json_not_html(self):
         with patch.object(self.server.gateway, "run", side_effect=[ROWS, "<script>alert(1)</script>"]):

@@ -1678,7 +1678,8 @@ impl Daemon {
         Ok(())
     }
 
-    /// Unlike legacy delete, never stops user sessions or deletes a branch.
+    /// Unlike legacy delete, never stops user sessions; the branch goes only
+    /// when its base contains it.
     /// Every criterion is evaluated and reported; removal needs all to pass.
     // Checkout lifecycle operations take worktree_ops before exclusive execution.
     // Create/move/reparent/prewarm hold shared execution so no session can arrive
@@ -1720,10 +1721,7 @@ impl Daemon {
         let mut report = RemovalReport::default();
         report.push(
             "checkout",
-            git::Verdict::Pass(format!(
-                "{} on {branch}; the branch is kept",
-                w.path.display()
-            )),
+            git::Verdict::Pass(format!("{} on {branch}", w.path.display())),
         );
         report.push("files", git::removal_files(&project.repo_path, path).await?);
         match git::merge_baseline(&project.repo_path, w.created_from.as_deref()).await {
@@ -1736,7 +1734,20 @@ impl Daemon {
         let (_, _, agents, terminals) = self.store.load_tree()?;
         let (verdict, leftovers) = self.removal_sessions(id, &agents, &terminals, with_archived);
         report.push("sessions", verdict);
-        if delete && report.refusals.is_empty() {
+        let settle = |delete| {
+            git::settle_branch(
+                &project.repo_path,
+                branch,
+                w.created_from.as_deref(),
+                path,
+                delete,
+            )
+        };
+        let outcome = if !report.refusals.is_empty() {
+            "kept — the checkout stays".to_owned()
+        } else if !delete {
+            settle(false).await
+        } else {
             git::safe_remove_worktree(&project.repo_path, &w.path, true).await?;
             self.delete_sessions(&leftovers)?;
             self.kill_prewarmed_in(std::slice::from_ref(id));
@@ -1744,7 +1755,9 @@ impl Daemon {
             self.broadcast(ServerEvent::EntityRemoved {
                 id: EntityId::Worktree(id.clone()),
             });
-        }
+            settle(true).await
+        };
+        report.lines.push(format!("branch: {outcome}"));
         Ok(report)
     }
 
@@ -1889,6 +1902,20 @@ impl Daemon {
                     branch = %worktree.branch, error = %e,
                     "checkout removed but the branch survived"
                 );
+            }
+        } else {
+            let outcome = git::settle_branch(
+                &project.repo_path,
+                &worktree.branch,
+                worktree.created_from.as_deref(),
+                &worktree.path,
+                true,
+            )
+            .await;
+            if outcome.starts_with("kept — deleting it failed") {
+                tracing::warn!(branch = %worktree.branch, outcome, "checkout removed");
+            } else {
+                tracing::info!(branch = %worktree.branch, outcome, "checkout removed");
             }
         }
         Ok(())
@@ -6771,6 +6798,371 @@ exec sleep 60
         );
     }
 
+    async fn merged_branch_fixture(root: &Path) -> (Arc<Daemon>, PathBuf, WorktreeId, PathBuf) {
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-b", "main"]);
+        git_in(&repo, &["commit", "--allow-empty", "-q", "-m", "init"]);
+        let daemon = test_daemon();
+        let EntityId::Project(project) =
+            daemon.add_project(&repo, None, false, None).await.unwrap()
+        else {
+            panic!()
+        };
+        let EntityId::Worktree(id) = daemon
+            .create_worktree(&project, "feat", None)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let path = daemon.store.get_worktree(&id).unwrap().unwrap().path;
+        std::fs::write(path.join("f.txt"), "feat work").unwrap();
+        git_in(&path, &["add", "f.txt"]);
+        git_in(&path, &["commit", "-q", "-m", "feat work"]);
+        (daemon, repo, id, path)
+    }
+
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn branch_line(report: &RemovalReport) -> &str {
+        report
+            .lines
+            .iter()
+            .find(|l| l.starts_with("branch: "))
+            .unwrap_or_else(|| panic!("no branch line in {:?}", report.lines))
+    }
+
+    #[tokio::test]
+    async fn safe_removal_deletes_a_branch_its_base_contains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        git_in(&repo, &["config", "branch.feat.merge", "refs/heads/old"]);
+
+        let report = daemon
+            .check_worktree_removal(&id, "feat", &path, true, false)
+            .await
+            .unwrap();
+
+        assert!(report.refusals.is_empty(), "{:?}", report.lines);
+        assert!(!path.exists(), "the checkout is removed");
+        assert!(
+            !branch_exists(&repo, "feat"),
+            "the merged branch is deleted"
+        );
+        git_in(&repo, &["branch", "feat"]);
+        assert!(
+            !std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "--get", "branch.feat.merge"])
+                .status()
+                .unwrap()
+                .success(),
+            "a recreated feat inherits no upstream"
+        );
+        assert!(
+            branch_line(&report).starts_with("branch: deleted"),
+            "{:?}",
+            report.lines
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_a_squash_merged_branch_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--squash", "feat"]);
+        git_in(&repo, &["commit", "-q", "-m", "squashed feat"]);
+
+        let report = daemon
+            .check_worktree_removal(&id, "feat", &path, true, false)
+            .await
+            .unwrap();
+
+        assert!(report.refusals.is_empty(), "{:?}", report.lines);
+        assert!(!path.exists(), "the squash-merged checkout is removed");
+        assert!(branch_exists(&repo, "feat"), "its commits stay reachable");
+        let line = branch_line(&report);
+        assert!(
+            line.starts_with("branch: kept") && line.contains("not an ancestor of main"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_removal_check_reports_the_branch_outcome_and_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+
+        let report = daemon
+            .check_worktree_removal(&id, "feat", &path, false, false)
+            .await
+            .unwrap();
+
+        assert!(report.refusals.is_empty(), "{:?}", report.lines);
+        assert!(path.exists(), "--check keeps the checkout");
+        assert!(branch_exists(&repo, "feat"), "--check keeps the branch");
+        assert!(
+            branch_line(&report).starts_with("branch: would be deleted"),
+            "{:?}",
+            report.lines
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_delete_drops_a_merged_branch_and_keeps_an_unmerged_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, merged, _) = merged_branch_fixture(&root).await;
+        let project = daemon
+            .store
+            .get_worktree(&merged)
+            .unwrap()
+            .unwrap()
+            .project_id;
+        let EntityId::Worktree(unmerged) = daemon
+            .create_worktree(&project, "unmerged", None)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let unmerged_path = daemon.store.get_worktree(&unmerged).unwrap().unwrap().path;
+        git_in(
+            &unmerged_path,
+            &["commit", "--allow-empty", "-q", "-m", "only here"],
+        );
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+
+        daemon.delete_worktree(&merged, false).await.unwrap();
+        daemon.delete_worktree(&unmerged, false).await.unwrap();
+
+        assert!(
+            !branch_exists(&repo, "feat"),
+            "an ancestor of its base is deleted"
+        );
+        assert!(
+            branch_exists(&repo, "unmerged"),
+            "unmerged commits keep their branch"
+        );
+    }
+
+    async fn assert_safe_removal_keeps_feat(
+        daemon: &Arc<Daemon>,
+        id: &WorktreeId,
+        path: &Path,
+        repo: &Path,
+        why: &str,
+    ) {
+        let report = daemon
+            .check_worktree_removal(id, "feat", path, true, false)
+            .await
+            .unwrap();
+
+        assert!(report.refusals.is_empty(), "{:?}", report.lines);
+        assert!(!path.exists(), "the checkout is removed");
+        assert_eq!(branch_line(&report), format!("branch: kept — {why}"));
+        assert!(branch_exists(repo, "feat"), "the branch survives");
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_a_branch_checked_out_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        let other = root.join("other");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-f",
+                other.to_str().unwrap(),
+                "feat",
+            ],
+        );
+
+        let why = format!("still checked out at {}", other.display());
+        assert_safe_removal_keeps_feat(&daemon, &id, &path, &repo, &why).await;
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_the_branch_named_as_the_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        git_in(&repo, &["config", "nebula.base", "feat"]);
+
+        assert_safe_removal_keeps_feat(&daemon, &id, &path, &repo, "feat is the base").await;
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_a_branch_its_base_only_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["branch", "-m", "main", "trunk"]);
+        git_in(
+            &repo,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/feat"],
+        );
+        git_in(&repo, &["config", "nebula.base", "alias"]);
+
+        assert_safe_removal_keeps_feat(&daemon, &id, &path, &repo, "the base alias is feat itself")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_a_branch_only_a_remote_tracking_ref_contains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["branch", "-m", "main", "trunk"]);
+        git_in(
+            &repo,
+            &[
+                "update-ref",
+                "refs/remotes/origin/parent",
+                "refs/heads/feat",
+            ],
+        );
+        git_in(&repo, &["config", "nebula.base", "origin/parent"]);
+
+        assert_safe_removal_keeps_feat(
+            &daemon,
+            &id,
+            &path,
+            &repo,
+            "origin/parent is not a local branch or a remote default branch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn safe_removal_check_refuses_a_locked_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        git_in(&repo, &["worktree", "lock", path.to_str().unwrap()]);
+
+        let err = daemon
+            .check_worktree_removal(&id, "feat", &path, false, false)
+            .await
+            .expect_err("--check refuses what the real run refuses");
+
+        assert!(err.to_string().contains("locked"), "{err}");
+        assert!(path.exists() && branch_exists(&repo, "feat"));
+    }
+
+    #[tokio::test]
+    async fn worktree_delete_keeps_a_symbolic_ref_branch_and_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        git_in(
+            &repo,
+            &["symbolic-ref", "refs/heads/feat", "refs/heads/main"],
+        );
+
+        daemon.delete_worktree(&id, false).await.unwrap();
+
+        assert!(!path.exists(), "the checkout is removed");
+        assert!(branch_exists(&repo, "main"), "the symref target survives");
+        assert!(branch_exists(&repo, "feat"), "the symref survives");
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_a_branch_only_another_tracker_of_its_base_contains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["branch", "-m", "main", "trunk"]);
+        git_in(&repo, &["cherry-pick", "feat"]);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/parent", "HEAD"]);
+        git_in(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        git_in(&repo, &["config", "remote.origin.url", "/nonexistent"]);
+        git_in(
+            &repo,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git_in(&repo, &["branch", "parent", "trunk"]);
+        git_in(&repo, &["branch", "aaa", "feat"]);
+        for tracker in ["aaa", "parent"] {
+            git_in(
+                &repo,
+                &["config", &format!("branch.{tracker}.remote"), "origin"],
+            );
+            git_in(
+                &repo,
+                &[
+                    "config",
+                    &format!("branch.{tracker}.merge"),
+                    "refs/heads/parent",
+                ],
+            );
+        }
+        git_in(&repo, &["config", "nebula.base", "parent"]);
+
+        assert_safe_removal_keeps_feat(
+            &daemon,
+            &id,
+            &path,
+            &repo,
+            "origin/parent is not a local branch or a remote default branch",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn safe_removal_keeps_a_branch_a_remote_head_outside_its_remote_contains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["branch", "-m", "main", "trunk"]);
+        git_in(&repo, &["update-ref", "refs/stash", "refs/heads/feat"]);
+        git_in(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/stash"],
+        );
+
+        assert_safe_removal_keeps_feat(
+            &daemon,
+            &id,
+            &path,
+            &repo,
+            "refs/stash is not a local branch or a remote default branch",
+        )
+        .await;
+    }
+
     /// The replay is scoped to the synced project and skips archived rows.
     #[test]
     fn cwd_replay_skips_other_projects_and_archived_agents() {
@@ -6901,6 +7293,44 @@ exec sleep 60
             .await
             .unwrap_err();
         assert!(err.to_string().contains("host checkout is unavailable"));
+    }
+
+    /// A checkout is host + absolute path: the same path on two hosts is
+    /// two projects, while the same host and path twice is still a duplicate.
+    #[tokio::test]
+    async fn remote_projects_on_different_hosts_may_share_a_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(
+            Arc::new(Store::open(&tmp.path().join("state.sqlite")).unwrap()),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+        );
+        let path = Path::new("/home/andrei/vela-hub-fork");
+        for host in ["findl.nebula-test.invalid", "leaseweb.nebula-test.invalid"] {
+            daemon
+                .add_project(path, None, false, Some(host.into()))
+                .await
+                .unwrap_or_else(|e| panic!("add {host}:{}: {e:#}", path.display()));
+        }
+        assert!(daemon
+            .add_project(path, None, false, Some("findl.nebula-test.invalid".into()))
+            .await
+            .is_err());
+        let (projects, ..) = daemon.store.load_tree().unwrap();
+        let mut listed: Vec<_> = projects
+            .iter()
+            .map(|p| (p.host.as_deref(), p.repo_path.as_path()))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                (Some("findl.nebula-test.invalid"), path),
+                (Some("leaseweb.nebula-test.invalid"), path),
+            ]
+        );
     }
 
     #[tokio::test]

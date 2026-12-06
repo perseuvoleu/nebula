@@ -5,7 +5,9 @@ user-invocable: true
 ---
 
 A project with a **twin** (the same-named project anchored on findl — see the remote-projects
-skill) can be worked on from either machine. **Single-machine work is the default: create and
+skill) can be worked on from either machine. Everything said here about findl applies to
+`leaseweb` too, the server that replaces findl when findl stops on 2027-01-02 (`@leaseweb`
+instead of `@findl`). **Single-machine work is the default: create and
 use a checkout only where the task runs.** A twin is available infrastructure, not a requirement
 to mirror every branch/worktree. The twin prompt line is ownership context, not a sync request.
 

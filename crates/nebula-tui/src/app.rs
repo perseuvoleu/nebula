@@ -76,6 +76,9 @@ pub enum HitTarget {
     /// The `▾ n` chip at the right of the PROJECTS header; a click opens
     /// the hidden-projects dropdown.
     HiddenProjects,
+    /// The local-model switch in the PROJECTS header; a click turns the
+    /// model on or off in oMLX.
+    LocalModel,
     /// Panel background (registered after rows, so rows win).
     PanelBg(Focus),
     TerminalPane,
@@ -84,6 +87,32 @@ pub enum HitTarget {
     /// Draggable vertical boundary between panels, left to right:
     /// 0 = projects|worktrees, 1 = worktrees|terminal.
     Splitter(usize),
+    /// A tab of the top view bar.
+    ViewTab(ViewTab),
+    /// A row of the RAG view's note list.
+    RagNote(usize),
+}
+
+/// Top-level views, in tab-bar order. Not persisted: every launch opens on
+/// `Code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewTab {
+    #[default]
+    Code,
+    Rag,
+    Decisions,
+}
+
+impl ViewTab {
+    pub const ALL: [ViewTab; 3] = [ViewTab::Code, ViewTab::Rag, ViewTab::Decisions];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewTab::Code => "CODE",
+            ViewTab::Rag => "RAG",
+            ViewTab::Decisions => "DECISIONS",
+        }
+    }
 }
 
 /// Default widths of the Projects / Worktrees panels (sessions render as
@@ -143,6 +172,16 @@ pub enum MenuAction {
         worktree: WorktreeId,
         kind: AgentKind,
     },
+    /// ⌘T row for a named model from Pi's registry: the same instant tab as
+    /// `QuickAgentOfKind`, spawned with this provider-qualified model.
+    QuickAgentWithModel {
+        worktree: WorktreeId,
+        kind: AgentKind,
+        model: String,
+    },
+    /// Header switch's one-time choice: the Pi model (`provider/id`) it
+    /// drives, saved as `local_model`.
+    PickLocalModel(String),
     /// ⌘D picker row: create an agent of this kind — configured default
     /// model/effort, generated name, auto-title — and mount it in the
     /// split's right pane. No name prompt: the split is a "work now" pane.
@@ -3032,6 +3071,14 @@ pub struct App {
     pub active_only: bool,
     /// Sidebars collapsed (z) — terminal takes the full width.
     pub collapsed: bool,
+    pub view_tab: ViewTab,
+    /// RAG notes per project, read off-loop when the RAG tab shows it.
+    pub rag: HashMap<ProjectId, crate::rag_view::RagList>,
+    pub rag_inflight: HashSet<ProjectId>,
+    /// Selected row of the RAG view's note list.
+    pub rag_sel: usize,
+    /// Where off-loop RAG reads answer; None under test (tests seed `rag`).
+    pub rag_tx: Option<tokio::sync::mpsc::UnboundedSender<(ProjectId, crate::rag_view::RagList)>>,
     pub next_req_id: u64,
     pub pending: HashMap<u64, PendingIntent>,
     /// Session created by us, awaiting its upsert to fix the selection.
@@ -3157,6 +3204,8 @@ pub struct App {
     /// Where off-loop branch listings and `git branch` ops send their
     /// answers; the main loop installs it (None under test = run sync).
     pub branch_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::event_loop::BranchEvent>>,
+    /// The PROJECTS header's local-model switch.
+    pub local_model: crate::local_model::Switch,
     /// What `gh pr view` last said about each worktree's branch: `Some(pr)`
     /// when one exists, `None` when the lookup came back empty (no PR, no
     /// `gh`, no remote). A missing key means "not looked up yet". An empty
@@ -3270,6 +3319,11 @@ impl App {
             hide_empty: false,
             active_only: false,
             collapsed: false,
+            view_tab: ViewTab::Code,
+            rag: HashMap::new(),
+            rag_inflight: HashSet::new(),
+            rag_sel: 0,
+            rag_tx: None,
             next_req_id: 1,
             pending: HashMap::new(),
             select_when_seen: None,
@@ -3314,6 +3368,7 @@ impl App {
             seen_branch_lists: HashMap::new(),
             branch_inflight: false,
             branch_tx: None,
+            local_model: Default::default(),
             pull_requests: HashMap::new(),
             pr_seen: HashMap::new(),
             pr_inflight: std::collections::HashSet::new(),

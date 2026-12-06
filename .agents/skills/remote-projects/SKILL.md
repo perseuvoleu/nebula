@@ -1,6 +1,6 @@
 ---
 name: remote-projects
-description: "Working on a remote host (findl, the other laptop, or any ssh destination) through nebula: adding a remote checkout, starting sessions there from the local TUI or CLI, what the pink @host badge means, how the relay keeps sessions alive on the host with the laptop closed, `nebula remote <host>` for status/sync/upgrade/restart. Trigger: \"remote\", \"pe server\", \"findl\", \"@findl\", `nebula remote`, a session or checkout that lives on another machine, or remote rows missing/stale."
+description: "Working on a remote host (leaseweb, findl, the other laptop, or any ssh destination) through nebula: adding a remote checkout, starting sessions there from the local TUI or CLI, what the pink @host badge means, how the relay keeps sessions alive on the host with the laptop closed, `nebula remote <host>` for status/sync/upgrade/restart. Trigger: \"remote\", \"pe server\", \"leaseweb\", \"@leaseweb\", \"findl\", \"@findl\", `nebula remote`, a session or checkout that lives on another machine, or remote rows missing/stale."
 user-invocable: true
 ---
 
@@ -50,26 +50,28 @@ checkout; transfer needed recipes as ignored files, not commits or recipe-only m
 Tell delegated remote workers the same rule. The runbook covers safe untracking and
 preserving each host's copy when synchronizing a cleanup commit.
 
-## Hosts: three machines on one tailnet
+## Hosts: four machines on one tailnet
 
-Nebula hosts are exactly these three, joined by Tailscale (tailnet `perseuvoleu.github`). Each
+Nebula hosts are exactly these four, joined by Tailscale (tailnet `perseuvoleu.github`). Each
 ssh alias resolves to the tailnet IP, so nothing here needs a public port:
 
 | ssh alias | machine | user, checkouts | role |
 |---|---|---|---|
-| `findl` | Debian server, always on | `andrei`, `~/<repo>` | unattended and long work; survives every laptop lid |
+| `leaseweb` | Ubuntu 24.04 server (Leaseweb VPS 5, 16 vCPU / 62 GB), always on | `andrei`, `~/<repo>` | findl's successor for unattended and long work; nebula built from main with `rag` |
+| `findl` | Debian server, always on until its cancellation on 2027-01-02 | `andrei`, `~/<repo>` | unattended and long work; survives every laptop lid; remove this row on 2027-01-02 |
 | `apples-macbook-pro` | second laptop, macOS | `andrei`, `~/Desktop/<repo>` | extra laptop capacity; asleep when its lid is closed |
 | `gaitanarus-macbook-pro` | first laptop, macOS | `perseu`, `~/Projects/<repo>` | the host the second laptop adds to see this one's sessions |
 
-The machine you run on is the one whose `hostname` matches; the other two are your remote hosts.
+The machine you run on is the one whose `hostname` matches; the others are your remote hosts.
 Other hosts in `~/.ssh/config` (vela, hetzner, …) are production or client machines: nebula stays
-off them unless the user names one for that purpose. Findl's public port 22 is closed; if
-Tailscale breaks there, the way back in is the provider's web console.
+off them unless the user names one for that purpose. The servers' public port 22 is closed; if
+Tailscale breaks there, the way back in is the provider's web console (netcup SCP for findl, the
+Leaseweb portal for leaseweb).
 
 A project that should also run on another host is **cloned there under the same directory name as
 the local checkout** (so the rows merge into one), then anchored from the local side with
-`nebula add <alias>:<path>`. On findl it gets its own read-write deploy key
-(`gh repo deploy-key add … --allow-write`; one key per repo, aliased in findl's `~/.ssh/config`);
+`nebula add <alias>:<path>`. On each server (findl, leaseweb) it gets its own read-write deploy key
+(`gh repo deploy-key add … --allow-write`; one key per repo, aliased in that server's `~/.ssh/config`);
 the two laptops already hold the user's own GitHub access. `nebula remote <alias> status` lists
 what each host has anchored.
 

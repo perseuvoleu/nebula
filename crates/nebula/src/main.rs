@@ -310,8 +310,10 @@ enum WorktreeCommand {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Remove only a clean, merged, session-free worktree by ID. Keeps its
-    /// branch. Prints a verdict per criterion: files (ignored links, env
+    /// Remove only a clean, merged, session-free worktree by ID. Deletes its
+    /// branch only when the branch tip is an ancestor of the base; a squash-
+    /// or patch-id-merged branch is kept. Prints a verdict per criterion:
+    /// files (ignored links, env
     /// copies and setup output such as node_modules/dist pass; other
     /// ignored files are user data), base (created_from, else git config
     /// `nebula.base`, else the remote default branch, else main/master;

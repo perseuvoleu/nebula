@@ -1028,7 +1028,7 @@ async fn await_report(conn: &mut Connection, req_id: u64) -> Result<()> {
     }
 }
 
-/// Check or remove a clean, merged, session-free checkout by stable ID; retain its branch.
+/// Check or remove a clean, merged, session-free checkout by stable ID.
 pub async fn worktree_delete_safe(
     id: String,
     branch: String,
@@ -1062,7 +1062,7 @@ pub async fn worktree_delete_safe(
     await_report(&mut conn, 1).await?;
     match check {
         true => println!("verdict: safe to remove (--check: nothing changed)"),
-        false => println!("removed {}; branch {branch} kept", path.display()),
+        false => println!("removed {}", path.display()),
     }
     Ok(())
 }

@@ -34,9 +34,11 @@ ASSET_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css
                ".json": "application/json", ".woff2": "font/woff2", ".woff": "font/woff", ".txt": "text/plain",
                ".map": "application/json"}
 IDENTITY_TTL = 5.0
+MAX_IMAGE_B64 = 14_000_000  # 10 MB of image bytes once base64-encoded
+IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg"), (b"GIF87a", "gif"), (b"GIF89a", "gif"), (b"RIFF", "webp"))
 TRANSIENT = {502, 503, 504}  # gateway/CLI trouble: reported as an error, not as a capability
 PUSH_STATES = {"finished", "needs_feedback"}
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "
        "worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
@@ -226,7 +228,7 @@ class StaticFiles:
 
 
 class Gateway:
-    def __init__(self, token, origin, projects, binary="nebula", static=None, pi_agent_dir=None, db_path=None, *, preview_binary=None, push=None, notify_token=None):
+    def __init__(self, token, origin, projects, binary="nebula", static=None, pi_agent_dir=None, db_path=None, *, preview_binary=None, push=None, notify_token=None, uploads_dir=None):
         if len(token) < 8:
             raise ValueError("NEBULA_WEB_TOKEN must contain at least 8 characters")
         if notify_token and notify_token == token:
@@ -256,6 +258,7 @@ class Gateway:
         self.checkout_lock = threading.Lock()
         self.push = push
         self.notify_token = notify_token
+        self.uploads = Path(uploads_dir) if uploads_dir else Path.home() / ".local/share/nebula/web-uploads"
 
     def run(self, *args, json_output=True, binary=None):
         if not self.slots.acquire(blocking=False):
@@ -475,6 +478,26 @@ class Gateway:
         finally:
             self.checkout_lock.release()
 
+    def save_image(self, data):
+        """Stores one pasted image where the gateway's agents can read it; the sent message carries its path."""
+        if not isinstance(data, str) or len(data) > MAX_IMAGE_B64:
+            raise Problem(400, "Imaginea trebuie să aibă cel mult 10 MB")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError:
+            raise Problem(400, "Imagine invalidă")
+        ext = next((ext for magic, ext in IMAGE_MAGIC if raw.startswith(magic)), None)
+        if ext == "webp" and raw[8:12] != b"WEBP":
+            ext = None
+        if ext is None:
+            raise Problem(400, "Acceptăm doar PNG, JPEG, GIF sau WebP")
+        self.uploads.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = self.uploads / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(4)}.{ext}"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(raw)
+        return str(target)
+
     def post(self, path, body):
         if path == "/api/notify":
             title, text, tag = body.get("title"), body.get("body"), body.get("tag", "nebula-notify")
@@ -520,6 +543,8 @@ class Gateway:
             row = self.session_row(project, body.get("id"), by_name=False)
             self.run("agent", "key", "--project", project, "--", row["id"], key)
             return {"ok": True}
+        if path == "/api/upload":
+            return {"path": self.save_image(body.get("data"))}
         text = body.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 16000 or "\0" in text:
             raise Problem(400, "Message must contain 1–16000 characters without NUL")
@@ -626,7 +651,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get("Content-Type") != "application/json":
                     raise Problem(415, "Expected application/json")
                 raw_length = self.headers.get("Content-Length", "")
-                if not re.fullmatch(r"[0-9]{1,6}", raw_length) or not 0 < int(raw_length) <= 100000:
+                limit = MAX_IMAGE_B64 + 1000 if path == "/api/upload" else 100000
+                if not re.fullmatch(r"[0-9]{1,8}", raw_length) or not 0 < int(raw_length) <= limit:
                     raise Problem(413, "Invalid request size")
                 try:
                     body = json.loads(self.rfile.read(int(raw_length)))
@@ -661,6 +687,7 @@ def main():
                       os.environ.get("NEBULA_WEB_BINARY", "nebula"),
                       db_path=os.environ.get("NEBULA_WEB_DB") or None,
                       preview_binary=os.environ.get("NEBULA_WEB_PREVIEW_BINARY"), push=push,
+                      uploads_dir=os.environ.get("NEBULA_WEB_UPLOADS") or None,
                       notify_token=os.environ.get("NEBULA_WEB_NOTIFY_TOKEN"))
     if not gateway.static.files.get("/index.html"):
         raise SystemExit(f"No built app in {gateway.static.root}; run `pnpm --dir web/app build` first")

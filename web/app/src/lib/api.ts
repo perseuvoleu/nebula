@@ -108,6 +108,18 @@ export async function api<T>(
   return data as T;
 }
 
+/** Uploads one image to the gateway host and returns the path an agent there can read. */
+export async function uploadImage(project: string, file: File): Promise<string> {
+  const data = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
+    reader.onerror = () => reject(new ApiError("Nu am putut citi imaginea", 0));
+    reader.readAsDataURL(file);
+  });
+  const result = await api<{ path: string }>("upload", {}, { project, data }, { timeoutMs: 120000 });
+  return result.path;
+}
+
 export function attemptId(): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);

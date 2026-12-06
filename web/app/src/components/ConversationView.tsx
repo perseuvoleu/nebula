@@ -214,7 +214,7 @@ export function ConversationView({ project, previewUrl, row, state, controller, 
       {state.phase !== "loading" && state.phase !== "error" && (
         <>
           <ConnectionLine state={state} />
-          <Composer draft={draft} onDraft={onDraft} onSend={(text) => void send(text)} busy={sending}
+          <Composer project={project} draft={draft} onDraft={onDraft} onSend={(text) => void send(text)} busy={sending}
             disabled={!state.capabilities?.send || state.connection === "offline"} autoFocus={!showBack} />
         </>
       )}

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { expect } from "@playwright/test";
 import { test, appendEntry, assistantText, login, sends, setBehaviour, setStatus } from "./helpers";
 
@@ -64,6 +65,42 @@ test.describe("sending", () => {
     await failed.getByRole("button", { name: "Renunță" }).click();
     await expect(failed).toHaveCount(0);
     await expect(composer).toHaveValue("Va eșua");
+  });
+
+  test("several picked, pasted and dropped images upload and reach the agent as readable paths", async ({ page }) => {
+    await login(page, "/p/alpha/s/pi-1");
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+    const before = sends().length;
+    await page.getByLabel("Alege imagini").setInputFiles([
+      { name: "unu.png", mimeType: "image/png", buffer: png },
+      { name: "doi.png", mimeType: "image/png", buffer: png },
+    ]);
+    const dropped = await page.evaluateHandle((bytes) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(bytes)], "trei.png", { type: "image/png" }));
+      return transfer;
+    }, [...png]);
+    await page.dispatchEvent("form[aria-label='Trimite un mesaj agentului']", "dragover", { dataTransfer: dropped });
+    await page.dispatchEvent("form[aria-label='Trimite un mesaj agentului']", "drop", { dataTransfer: dropped });
+    await page.getByLabel("Mesaj către agent").evaluate((area, bytes) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(bytes)], "patru.png", { type: "image/png" }));
+      area.dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
+    }, [...png]);
+    const attached = page.getByRole("list", { name: "Imagini atașate" }).getByRole("img");
+    await expect(attached).toHaveCount(4);
+    await page.screenshot({ path: process.env.E2E_SHOT ?? "/dev/null" });
+    await page.getByRole("button", { name: "Elimină doi.png" }).click();
+    await expect(attached).toHaveCount(3);
+    await page.getByLabel("Mesaj către agent").fill("Uite capturile");
+    await page.getByRole("button", { name: "Trimite" }).click();
+    await expect.poll(() => sends().length).toBe(before + 1);
+    const text = sends().at(-1)!.text;
+    const paths = [...text.matchAll(/\[Imagine atașată: (.+)\]/g)].map((m) => m[1]);
+    expect(text.startsWith("Uite capturile\n")).toBe(true);
+    expect(paths).toHaveLength(3);
+    for (const file of paths) expect(fs.readFileSync(file).equals(png)).toBe(true);
+    await expect(attached).toHaveCount(0);
   });
 
   test("drafts are kept per session across switches", async ({ page }) => {

@@ -33,7 +33,7 @@ export function DeleteCheckoutButton({ project, tree, onDeleted }: {
     <Dialog open={target !== null} onOpenChange={open => { if (!open && !busy.current) setTarget(null); }}>
       <DialogContent>
         <DialogHeader><DialogTitle>Elimină worktree</DialogTitle>
-          <DialogDescription>Se elimină doar directorul checkout-ului și înregistrarea Nebula. Branch-ul se păstrează. Nu se opresc sesiuni automat.</DialogDescription>
+          <DialogDescription>Se elimină directorul checkout-ului și înregistrarea Nebula. Branch-ul se șterge doar dacă baza îl conține deja, fără să se piardă commituri; altfel se păstrează. Nu se opresc sesiuni automat.</DialogDescription>
         </DialogHeader>
         {target && <div className="space-y-2 break-all text-sm">
           <p>{project} · <strong>{target.branch}</strong></p><p className="font-mono">{target.path}</p><p>ID: {target.id}</p>

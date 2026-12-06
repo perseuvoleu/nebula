@@ -45,6 +45,121 @@ pub const PI_MODELS: &[&str] = &[
     "opus",
     "deepseek-flash",
 ];
+/// A model from Pi's own registry (`<pi agent dir>/models.json`), offered by
+/// name on ⌘T. `model` is provider-qualified (`omlx/<id>`) so Pi's
+/// `--model` resolves it exactly instead of fuzzy-matching another provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiNamedModel {
+    pub label: String,
+    pub model: String,
+    /// The id inside its provider, and that provider's `baseUrl`.
+    pub id: String,
+    pub base_url: Option<String>,
+}
+
+/// Only `id` and `name` are read: provider fields such as `apiKey` can be
+/// shell commands Pi runs, so nebula never parses, let alone evaluates, them.
+#[derive(Deserialize)]
+struct PiRegistry {
+    #[serde(default)]
+    providers: std::collections::BTreeMap<String, PiProvider>,
+}
+
+#[derive(Deserialize)]
+struct PiProvider {
+    #[serde(rename = "baseUrl")]
+    base_url: Option<String>,
+    #[serde(default)]
+    models: Vec<PiRegistryModel>,
+}
+
+#[derive(Deserialize)]
+struct PiRegistryModel {
+    id: String,
+    name: Option<String>,
+}
+
+/// Every model in Pi's custom registry; a missing or unreadable file is an
+/// empty list, so ⌘T keeps its plain rows. A name two entries share gets
+/// its qualified id appended, so no two rows look alike but launch different
+/// providers.
+pub fn pi_named_models() -> Vec<PiNamedModel> {
+    let Some(dir) = pi_agent_dir(env_var("PI_CODING_AGENT_DIR"), env_var("HOME")) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("models.json")) else {
+        return Vec::new();
+    };
+    let Ok(registry) = serde_json::from_str::<PiRegistry>(&text) else {
+        return Vec::new();
+    };
+    let mut models: Vec<PiNamedModel> = registry
+        .providers
+        .into_iter()
+        .flat_map(|(provider, p)| {
+            let base_url = p.base_url;
+            p.models.into_iter().map(move |m| PiNamedModel {
+                label: m.name.unwrap_or_else(|| m.id.clone()),
+                model: format!("{provider}/{}", m.id),
+                id: m.id,
+                base_url: base_url.clone(),
+            })
+        })
+        .collect();
+    let labels: Vec<String> = models.iter().map(|m| m.label.clone()).collect();
+    for m in &mut models {
+        if labels.iter().filter(|l| **l == m.label).count() > 1 {
+            m.label = format!("{} ({})", m.label, m.model);
+        }
+    }
+    models
+}
+
+/// Pi's agent dir as Pi resolves it: `PI_CODING_AGENT_DIR` (a leading `~`
+/// is the home dir), else `~/.pi/agent`.
+fn pi_agent_dir(configured: Option<String>, home: Option<String>) -> Option<PathBuf> {
+    match configured {
+        Some(dir) => expand_home(&dir, home.as_deref()),
+        None => Some(PathBuf::from(home?).join(".pi").join("agent")),
+    }
+}
+
+fn expand_home(path: &str, home: Option<&str>) -> Option<PathBuf> {
+    match path.strip_prefix('~') {
+        Some("") => Some(PathBuf::from(home?)),
+        Some(rest) if rest.starts_with('/') => Some(PathBuf::from(home?).join(&rest[1..])),
+        _ => Some(PathBuf::from(path)),
+    }
+}
+
+/// A non-empty environment variable. Tests see only what
+/// [`with_env`] injects, so they run the same lookups against temp dirs.
+pub fn env_var(name: &str) -> Option<String> {
+    #[cfg(test)]
+    let value = TEST_ENV.with(|e| e.borrow().get(name).cloned());
+    #[cfg(not(test))]
+    let value = std::env::var(name).ok();
+    value.filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ENV: std::cell::RefCell<BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+pub fn with_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    let next = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let prev = TEST_ENV.with(|e| e.replace(next));
+    let out = f();
+    TEST_ENV.with(|e| e.replace(prev));
+    out
+}
+
 /// Pi calls it "thinking level" (`--thinking`); it plays the effort role.
 pub const PI_EFFORTS: &[&str] = &[
     "default", "off", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -399,6 +514,10 @@ pub struct Config {
     /// Pi's pair: the "effort" is its `--thinking` level.
     pub pi_model: String,
     pub pi_effort: String,
+    /// The Pi registry model (`provider/id`) the PROJECTS header's switch
+    /// loads and unloads in oMLX. Empty: the switch picks the only oMLX
+    /// model, or asks once when there are several.
+    pub local_model: String,
     /// Hotkey overrides, keyed by `keymap::ActionSpec::id`; the value is a
     /// comma-separated chord list (`"j, down"`), and an empty string means
     /// deliberately unbound. Only rows that differ from the defaults are
@@ -426,6 +545,7 @@ impl Default for Config {
             codex_effort: "default".into(),
             pi_model: "default".into(),
             pi_effort: "default".into(),
+            local_model: String::new(),
             keybindings: BTreeMap::new(),
         }
     }
@@ -494,6 +614,7 @@ impl Config {
         obj.insert("codex_effort".into(), serde_json::json!(self.codex_effort));
         obj.insert("pi_model".into(), serde_json::json!(self.pi_model));
         obj.insert("pi_effort".into(), serde_json::json!(self.pi_effort));
+        obj.insert("local_model".into(), serde_json::json!(self.local_model));
         obj.insert("keybindings".into(), serde_json::json!(self.keybindings));
         let mut bytes = serde_json::to_vec_pretty(&root)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
@@ -705,6 +826,66 @@ pub fn with_config_path<T>(path: PathBuf, f: impl FnOnce() -> T) -> T {
 mod tests {
     use super::*;
     use crate::keymap::Keymap;
+
+    #[test]
+    fn pi_registry_resolves_like_pi_and_disambiguates_shared_names() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("pi-profile");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            serde_json::json!({"providers": {
+                "omlx": {"baseUrl": "http://127.0.0.1:8000/v1", "models": [
+                    {"id": "qwen-local", "name": "Qwen"},
+                    {"id": "inkling", "name": "Inkling"}
+                ]},
+                "hosted": {"models": [{"id": "qwen-cloud", "name": "Qwen"}]}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let home_s = home.path().to_str().unwrap();
+        let labels = with_env(
+            &[("HOME", home_s), ("PI_CODING_AGENT_DIR", "~/pi-profile")],
+            || {
+                pi_named_models()
+                    .into_iter()
+                    .map(|m| (m.label, m.model))
+                    .collect::<Vec<_>>()
+            },
+        );
+        assert_eq!(
+            labels,
+            [
+                (
+                    "Qwen (hosted/qwen-cloud)".to_string(),
+                    "hosted/qwen-cloud".to_string()
+                ),
+                (
+                    "Qwen (omlx/qwen-local)".to_string(),
+                    "omlx/qwen-local".to_string()
+                ),
+                ("Inkling".to_string(), "omlx/inkling".to_string()),
+            ]
+        );
+        assert_eq!(
+            pi_agent_dir(None, Some("/h".into())),
+            Some(PathBuf::from("/h/.pi/agent"))
+        );
+        assert_eq!(
+            pi_agent_dir(Some("/abs".into()), None),
+            Some(PathBuf::from("/abs"))
+        );
+        assert_eq!(
+            pi_agent_dir(Some("~/p".into()), None),
+            None,
+            "no home, no guess"
+        );
+        assert!(
+            with_env(&[], pi_named_models).is_empty(),
+            "no env, no registry"
+        );
+    }
 
     #[test]
     fn defaults_enter_attaches() {

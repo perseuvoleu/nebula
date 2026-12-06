@@ -12,7 +12,7 @@ rsync mirror, `scripts/sync-skills.sh`, also on PATH as `nebula-sync-skills` (al
 
 ```bash
 scripts/sync-skills.sh            # default host: findl
-scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias
+scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias, e.g. leaseweb
 ```
 
 `scripts/sync-skills.sh --check [host]` changes nothing: it prints `differ: N`, the mirrored

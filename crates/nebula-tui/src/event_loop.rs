@@ -5,7 +5,7 @@ use crate::app::{
     Focus, GrepView, HitTarget, LinkRow, MenuAction, MenuItem, MetricsView, NoteInput, NoteView,
     OpenStage, Overlay, Palette, PaletteTarget, PanelEntry, PanelRow, PendingAction, PendingIntent,
     PointerShape, ProjectRow, PromptDialog, PromptKind, SessionRow, SettingsView, SplitterDrag,
-    SubmenuKind, TermSelection, TodoInput, TodoInputTarget, TodoView, WorktreeRollback,
+    SubmenuKind, TermSelection, TodoInput, TodoInputTarget, TodoView, ViewTab, WorktreeRollback,
 };
 use crate::pull_request::PullRequest;
 use crate::text_input::TextInput;
@@ -208,6 +208,9 @@ async fn main_loop(
     let mut pointer_sent = PointerShape::default();
     let mut next_draw = tokio::time::Instant::now();
     let mut next_git_poll = tokio::time::Instant::now();
+    // The header's model switch: status reads and on/off jobs answer here.
+    let (local_model_tx, mut local_model_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.local_model.tx = Some(local_model_tx);
     // Pull-request lookups run off the loop (they hit the network); answers
     // come back here and land in `app.pull_requests`.
     let (pr_tx, mut pr_rx) =
@@ -221,6 +224,8 @@ async fn main_loop(
     // ops without threading the channel through every call.
     let (branch_tx, mut branch_rx) = tokio::sync::mpsc::unbounded_channel::<BranchEvent>();
     app.branch_tx = Some(branch_tx);
+    let (rag_tx, mut rag_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.rag_tx = Some(rag_tx);
     let mut next_metrics_poll = tokio::time::Instant::now();
     let mut next_splash_frame = tokio::time::Instant::now();
     let mut next_sweep_frame = tokio::time::Instant::now();
@@ -301,9 +306,13 @@ async fn main_loop(
             // traffic can't starve the badge refresh.
             _ = tokio::time::sleep_until(next_git_poll) => {
                 spawn_git_changes(&mut app, &git_tx);
+                poll_local_model(&mut app);
                 // The panel's checkout-less branch rows refresh on the same
                 // slow tick — never on the draw path.
                 spawn_branch_list(&mut app);
+                // A project picked while the RAG tab shows gets its notes
+                // read here, never on the draw path.
+                spawn_rag_list(&mut app);
                 // Rides the git tick rather than the repaint, so walking the
                 // worktree list with j/k can't spawn a `gh` per row passed —
                 // only whatever the selection is resting on when it fires.
@@ -503,10 +512,24 @@ async fn main_loop(
                     }
                 }
             }
+            answer = rag_rx.recv() => {
+                // Never None: App holds a sender for the loop's lifetime.
+                if let Some((project, list)) = answer {
+                    app.rag_inflight.remove(&project);
+                    app.rag.insert(project, list);
+                    app.dirty = true;
+                }
+            }
             ev = branch_rx.recv() => {
                 // Never None: App holds a sender for the loop's lifetime.
                 if let Some(ev) = ev {
                     handle_branch_event(&mut app, ev, &mut out);
+                }
+            }
+            answer = local_model_rx.recv() => {
+                // Never None: App holds a sender for the loop's lifetime.
+                if let Some((job, snap)) = answer {
+                    land_local_model(&mut app, job, snap);
                 }
             }
             answer = pr_rx.recv() => {
@@ -1128,8 +1151,13 @@ fn handle_terminal_event(app: &mut App, event: Event, out: &mut Vec<ClientReques
             app.dirty = true;
             handle_key(app, key, out);
             app.dirty |= owed;
+            spawn_rag_list(app);
         }
-        Event::Mouse(mouse) => handle_mouse(app, mouse, out),
+        Event::Mouse(mouse) => {
+            handle_mouse(app, mouse, out);
+            // A project picked on the RAG tab loads its notes right away.
+            spawn_rag_list(app);
+        }
         Event::Paste(text) if app.vim.is_some() => {
             if let Some(vim) = &mut app.vim {
                 // Bracketed paste so vim doesn't auto-indent it to mush.
@@ -2776,6 +2804,59 @@ fn open_hidden_projects_menu(app: &mut App, at: (u16, u16)) {
     }));
 }
 
+/// Leaving CODE moves focus to PROJECTS, the only panel every view keeps,
+/// so keys never reach a hidden panel or session.
+fn switch_view_tab(app: &mut App, tab: ViewTab) {
+    app.view_tab = tab;
+    if tab != ViewTab::Code {
+        app.focus = Focus::Projects;
+    }
+    if tab == ViewTab::Rag {
+        app.rag_sel = 0;
+        load_rag(app, true);
+    }
+}
+
+fn spawn_rag_list(app: &mut App) {
+    load_rag(app, false);
+}
+
+/// Read the selected project's RAG notes off-loop: once per project, or
+/// again when `refresh` (reopening the tab), the old list staying on
+/// screen meanwhile. Remote projects have no local checkout to read the
+/// RAG app from.
+fn load_rag(app: &mut App, refresh: bool) {
+    if app.view_tab != ViewTab::Rag {
+        return;
+    }
+    let Some(tx) = app.rag_tx.clone() else {
+        return;
+    };
+    let Some(project) = app.selected_project() else {
+        return;
+    };
+    let (id, path, remote) = (
+        project.id.clone(),
+        project.repo_path.clone(),
+        project.host.is_some(),
+    );
+    if app.rag_inflight.contains(&id) || (!refresh && app.rag.contains_key(&id)) {
+        return;
+    }
+    if remote {
+        let msg = "RAG is read from a local checkout; this project is remote".to_string();
+        app.rag.insert(id, crate::rag_view::RagList::Failed(msg));
+        return;
+    }
+    app.rag
+        .entry(id.clone())
+        .or_insert(crate::rag_view::RagList::Loading);
+    app.rag_inflight.insert(id.clone());
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send((id, crate::rag_view::load(&path)));
+    });
+}
+
 /// Filter navigation only; never stop or archive a session.
 fn toggle_host_filter(app: &mut App, target: HitTarget, out: &mut Vec<ClientRequest>) {
     let row = app.selected_panel_row();
@@ -3184,6 +3265,33 @@ fn quick_terminal_shortcut(app: &mut App, out: &mut Vec<ClientRequest>) {
             destructive: false,
         },
     ];
+    // Pi's registry lives on this machine, so a remote checkout gets none.
+    if app.worktree_host(&worktree).is_none() {
+        let pi_rows = crate::config::pi_named_models()
+            .into_iter()
+            .map(|m| MenuItem {
+                label: format!("Pi · {}", m.label),
+                action: MenuAction::QuickAgentWithModel {
+                    worktree: worktree.clone(),
+                    kind: AgentKind::Pi,
+                    model: m.model,
+                },
+                destructive: false,
+            });
+        let after_pi = items
+            .iter()
+            .position(|i| {
+                matches!(
+                    i.action,
+                    MenuAction::QuickAgentOfKind {
+                        kind: AgentKind::Pi,
+                        ..
+                    }
+                )
+            })
+            .map_or(0, |p| p + 1);
+        items.splice(after_pi..after_pi, pi_rows);
+    }
     let hover = items.len() - 1; // the shell row: ⌘T's historical behaviour
                                  // The project's twins on other machines get the same rows, flat —
                                  // ⌘T's promise is one keypress to a ready tab, so no submenu.
@@ -6593,6 +6701,22 @@ fn run_menu_action(app: &mut App, action: MenuAction, out: &mut Vec<ClientReques
             // auto-title, attached by its Ack — ⌘T never prompts.
             create_default_agent(app, worktree, kind, PendingIntent::AttachCreated, out);
         }
+        MenuAction::QuickAgentWithModel {
+            worktree,
+            kind,
+            model,
+        } => {
+            let effort = crate::config::Config::load().default_effort(kind);
+            create_agent(app, worktree, kind, Some(model), effort, String::new(), out);
+        }
+        MenuAction::PickLocalModel(model) => {
+            let mut cfg = crate::config::Config::load();
+            cfg.local_model = model;
+            if let Err(err) = cfg.save() {
+                app.flash = Some(format!("could not save local_model: {err}"));
+            }
+            spawn_local_model(app, crate::local_model::Job::Status);
+        }
         MenuAction::SplitAgentOfKind { worktree, kind } => {
             // Straight to the create — the split skips the name prompt and
             // model submenus on purpose: configured defaults, generated
@@ -7629,6 +7753,87 @@ fn create_default_agent(
     if kind == AgentKind::Claude {
         out.push(default_claude_prewarm(worktree));
     }
+}
+
+fn poll_local_model(app: &mut App) {
+    if app.local_model.poll_due(std::time::Instant::now()) {
+        spawn_local_model(app, crate::local_model::Job::Status);
+    }
+}
+
+/// Run one switch job off the loop; its answer comes back through
+/// `local_model_rx`. Without a sender (tests) the job only shows as started.
+fn spawn_local_model(app: &mut App, job: crate::local_model::Job) {
+    app.local_model.start(job);
+    app.dirty = true;
+    let Some(tx) = app.local_model.tx.clone() else {
+        return;
+    };
+    let configured = crate::config::Config::load().local_model;
+    tokio::spawn(async move {
+        let snap = crate::local_model::run(job, &configured).await;
+        let _ = tx.send((job, snap));
+    });
+}
+
+fn land_local_model(
+    app: &mut App,
+    job: crate::local_model::Job,
+    snap: crate::local_model::Snapshot,
+) {
+    if let Some(flash) = app.local_model.land(job, snap, std::time::Instant::now()) {
+        app.flash = Some(flash);
+    }
+    app.dirty = true;
+}
+
+/// The header switch: ON loads (starting a stopped oMLX first), OFF
+/// unloads, and with several oMLX models it first asks which one it drives.
+fn toggle_local_model(app: &mut App, at: (u16, u16)) {
+    use crate::local_model::{Job, Pick, Power};
+    let Some(snap) = app.local_model.snapshot.clone() else {
+        return;
+    };
+    let target = match snap.pick {
+        Pick::None => return,
+        Pick::Several(targets) => {
+            let items = targets
+                .into_iter()
+                .map(|t| MenuItem {
+                    label: t.label,
+                    action: MenuAction::PickLocalModel(t.model),
+                    destructive: false,
+                })
+                .collect();
+            app.overlay = Some(Overlay::Menu(ContextMenu {
+                title: Some("Model switch".into()),
+                items,
+                at: Some(at),
+                hover: 0,
+                area: ratatui::layout::Rect::default(),
+                parent: None,
+                filter: None,
+            }));
+            return;
+        }
+        Pick::One(t) => t,
+    };
+    let short = target.short().to_string();
+    let (job, flash) = match (app.local_model.action, app.local_model.shown()) {
+        (Some(Job::Load), _) | (_, Some(Power::Loading)) => {
+            app.flash = Some(crate::local_model::still_loading(&short));
+            return;
+        }
+        (Some(_), _) | (_, Some(Power::Unloading)) => {
+            app.flash = Some(format!("{short} is still turning off"));
+            return;
+        }
+        (_, Some(Power::On)) => (Job::Unload, format!("{short}: turning off")),
+        (_, Some(Power::Offline)) => (Job::Load, format!("starting oMLX, then {short}")),
+        _ => (Job::Load, format!("{short}: loading")),
+    };
+    app.flash = Some(flash);
+    spawn_local_model(app, job);
 }
 
 fn move_selection(app: &mut App, delta: i64, out: &mut Vec<ClientRequest>) {
@@ -9434,6 +9639,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                         jump_to_target(app, PaletteTarget::Session(id), false, out);
                     }
                 }
+                Some(HitTarget::ViewTab(tab)) => switch_view_tab(app, tab),
+                Some(HitTarget::RagNote(i)) => {
+                    app.rag_sel = i;
+                    app.dirty = true;
+                }
                 Some(HitTarget::ToggleLocal) => {
                     toggle_host_filter(app, HitTarget::ToggleLocal, out)
                 }
@@ -9457,6 +9667,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     app.focus = Focus::Projects;
                     open_hidden_projects_menu(app, (mouse.column, mouse.row));
                 }
+                Some(HitTarget::LocalModel) => toggle_local_model(app, (mouse.column, mouse.row)),
                 Some(HitTarget::GlobalSessionsBg) => {
                     // The section's empty space: just take the column's
                     // focus, like the panel background under it.
@@ -9589,6 +9800,13 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     wheel_into_pane(term, area, &mouse, up, out);
                     app.dirty = true;
                 }
+            } else if matches!(over, Some(HitTarget::RagNote(_))) {
+                app.rag_sel = if up {
+                    app.rag_sel.saturating_sub(1)
+                } else {
+                    app.rag_sel.saturating_add(1)
+                };
+                app.dirty = true;
             } else if matches!(
                 over,
                 Some(HitTarget::GlobalSession(_) | HitTarget::GlobalSessionsBg)
@@ -11731,6 +11949,120 @@ mod tests {
             app.tree.agent_home(remote),
             crate::app::SessionHome::Worktree(WorktreeId("w-remote".into()))
         );
+    }
+
+    #[test]
+    fn view_tabs_open_on_code_and_a_click_switches_to_decisions() {
+        let mut app = App::new();
+        seed_tree(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.lines().next().unwrap().contains("CODE"));
+        assert!(text.contains("DECISIONS"));
+        assert!(text.contains("WORKTREES"));
+        assert!(
+            find_cell(&terminal, "CODE").0 >= app.splitter_x(0),
+            "tabs start right of the PROJECTS column:\n{text}"
+        );
+
+        let (x, y) = find_cell(&terminal, "DECISIONS");
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut Vec::new(),
+        );
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(!text.contains("WORKTREES"), "{text}");
+        assert!(
+            text.contains("PROJECTS"),
+            "the project column stays:\n{text}"
+        );
+        assert!(text.contains("No decisions yet for demo"), "{text}");
+
+        let (x, y) = find_cell(&terminal, "CODE");
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut Vec::new(),
+        );
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(buffer_text(&terminal).contains("WORKTREES"));
+
+        let mut restored = App::new();
+        restore_ui_state(&mut restored, &ui_state_json(&app));
+        app.view_tab = ViewTab::Decisions;
+        restore_ui_state(&mut restored, &ui_state_json(&app));
+        assert_eq!(
+            restored.view_tab,
+            ViewTab::Code,
+            "every launch opens on CODE"
+        );
+    }
+
+    #[test]
+    fn rag_tab_lists_the_projects_notes_and_a_click_shows_one() {
+        use crate::rag_view::{RagList, RagNote};
+        let mut app = App::new();
+        seed_tree(&mut app);
+        let project = app.selected_project().unwrap().id.clone();
+        let note = |id, title: &str, body: &str| RagNote {
+            id,
+            ws: "apps/demo/notes".into(),
+            title: title.into(),
+            body: body.into(),
+            created: 0,
+        };
+        app.rag.insert(
+            project,
+            RagList::Loaded(vec![
+                note(2, "Tabs decided", "CODE stays the default tab"),
+                note(1, "Findl tunnel", "SSH only over Tailscale"),
+            ]),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let click = |app: &mut App, (x, y): (u16, u16)| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &mut Vec::new(),
+            )
+        };
+        click(&mut app, find_cell(&terminal, "RAG"));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("PROJECTS"), "{text}");
+        assert!(
+            text.contains("Tabs decided") && text.contains("Findl tunnel"),
+            "{text}"
+        );
+        assert!(
+            text.contains("CODE stays the default tab"),
+            "newest note open:\n{text}"
+        );
+
+        click(&mut app, find_cell(&terminal, "Findl tunnel"));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("SSH only over Tailscale"), "{text}");
+        assert!(!text.contains("CODE stays the default tab"), "{text}");
     }
 
     fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
@@ -17485,6 +17817,253 @@ mod tests {
         let mut out = Vec::new();
         press(&mut app, KeyCode::Char('t'), KeyModifiers::SUPER, &mut out);
         assert!(!app.quick_term, "⌘T closes the floating quick terminal");
+    }
+
+    /// ⌘T lists each model of Pi's custom registry by name right under the
+    /// plain Pi row; picking one starts Pi at once in the selected checkout
+    /// with the provider-qualified model. The shell row stays hovered, the
+    /// registry's apiKey command never runs, and a remote checkout gets no
+    /// local-registry rows.
+    #[test]
+    fn cmd_t_starts_pi_with_a_named_registry_model() {
+        use nebula_core::AgentKind;
+        let dir = tempfile::tempdir().unwrap();
+        let evaluated = dir.path().join("evaluated");
+        let pi = dir.path().join(".pi/agent");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::write(
+            pi.join("models.json"),
+            serde_json::json!({"providers": {"omlx": {
+                "baseUrl": "http://127.0.0.1:8000/v1",
+                "apiKey": format!("!touch {}", evaluated.display()),
+                "models": [
+                    {"id": "Inkling-2-Mini-oQ4e-mtp", "name": "Inkling 2 Mini local"},
+                    {"id": "Qwen3.8-27B-oQ4e-mtp", "name": "Qwen3.8 27B + Pi LoRA local"}
+                ]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut app = host_filter_fixture();
+        crate::config::with_env(&[("HOME", dir.path().to_str().unwrap())], || {
+            app.sel_worktree = 0;
+            let mut out = Vec::new();
+            press(&mut app, KeyCode::Char('t'), KeyModifiers::SUPER, &mut out);
+            let Some(Overlay::Menu(m)) = &app.overlay else {
+                panic!("⌘T opens the new-tab picker: {:?}", app.overlay);
+            };
+            let labels: Vec<_> = m.items.iter().map(|i| i.label.clone()).collect();
+            let pi = labels.iter().position(|l| l == "Pi").expect("plain Pi row");
+            assert_eq!(
+                labels[pi..pi + 3],
+                [
+                    "Pi",
+                    "Pi · Inkling 2 Mini local",
+                    "Pi · Qwen3.8 27B + Pi LoRA local"
+                ],
+                "named models sit right under plain Pi"
+            );
+            assert_eq!(m.items[m.hover].label, "Terminal (shell)");
+            assert!(
+                !labels
+                    .iter()
+                    .any(|l| l.starts_with("Pi · ") && l.contains("findl")),
+                "twin rows stay plain: {labels:?}"
+            );
+
+            let hovered = |app: &App| match &app.overlay {
+                Some(Overlay::Menu(m)) => m.items[m.hover].label.clone(),
+                _ => String::new(),
+            };
+            for _ in 0..labels.len() {
+                if hovered(&app) == "Pi · Qwen3.8 27B + Pi LoRA local" {
+                    break;
+                }
+                press(&mut app, KeyCode::Up, KeyModifiers::NONE, &mut out);
+            }
+            assert_eq!(hovered(&app), "Pi · Qwen3.8 27B + Pi LoRA local");
+            out.clear();
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+            assert!(app.overlay.is_none(), "the pick closes the menu");
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [ClientRequest::CreateAgent {
+                        worktree,
+                        kind: AgentKind::Pi,
+                        model: Some(model),
+                        auto_title: true,
+                        ..
+                    }] if worktree.as_str() == "w1" && model == "omlx/Qwen3.8-27B-oQ4e-mtp"
+                ),
+                "Pi starts right away with the qualified model: {out:?}"
+            );
+
+            let mut out = Vec::new();
+            toggle_host_filter(&mut app, HitTarget::ToggleLocal, &mut out);
+            assert_eq!(app.selected_worktree().unwrap().id.as_str(), "w-remote");
+            press(&mut app, KeyCode::Char('t'), KeyModifiers::SUPER, &mut out);
+            let Some(Overlay::Menu(m)) = &app.overlay else {
+                panic!("⌘T opens the picker on the remote checkout");
+            };
+            assert!(
+                !m.items.iter().any(|i| i.label.starts_with("Pi · ")),
+                "no local-registry rows on a remote checkout"
+            );
+        });
+        assert!(
+            !evaluated.exists(),
+            "the registry's apiKey command never runs"
+        );
+    }
+
+    /// The PROJECTS header's model switch shows what oMLX reported, a click
+    /// turns it on or off, a second click while it switches only explains,
+    /// and with two oMLX models the first click asks which one it drives.
+    #[test]
+    fn header_switch_turns_the_local_model_on_and_off() {
+        use crate::local_model::{Job, Pick, Power, Snapshot, Target};
+        let target = |id: &str, label: &str| Target {
+            model: format!("omlx/{id}"),
+            id: id.into(),
+            label: label.into(),
+        };
+        let qwen = target("Qwen3.8-27B-oQ4e-mtp", "Qwen3.8 27B + Pi LoRA local");
+        let inkling = target("Inkling-2-Mini-oQ4e-mtp", "Inkling 2 Mini local");
+        let mut app = App::new();
+        seed_tree(&mut app);
+        app.desired_panel_widths = [30, 30];
+        let chip = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(140, 35)).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let hit = app
+                .hits
+                .iter()
+                .find(|(_, t)| *t == HitTarget::LocalModel)
+                .map(|(r, _)| *r);
+            let text = hit.map(|r| {
+                let buf = terminal.backend().buffer();
+                (r.x..r.right())
+                    .map(|x| buf[(x, r.y)].symbol().to_string())
+                    .collect::<String>()
+            });
+            (hit, text)
+        };
+        assert_eq!(chip(&mut app).0, None, "no chip before oMLX answered");
+
+        app.local_model.snapshot = Some(Snapshot {
+            pick: Pick::One(qwen.clone()),
+            power: Some(Power::Off),
+        });
+        let (hit, text) = chip(&mut app);
+        assert_eq!(text.as_deref(), Some("○ Qwen3.8 OFF"));
+        let r = hit.unwrap();
+        let mut out = Vec::new();
+        handle_mouse(
+            &mut app,
+            mev(MouseEventKind::Down(MouseButton::Left), r.x, r.y),
+            &mut out,
+        );
+        assert_eq!(app.local_model.action, Some(Job::Load));
+        assert_eq!(app.flash.as_deref(), Some("Qwen3.8: loading"));
+        assert_eq!(chip(&mut app).1.as_deref(), Some("◐ Qwen3.8 ON…"));
+        handle_mouse(
+            &mut app,
+            mev(MouseEventKind::Down(MouseButton::Left), r.x, r.y),
+            &mut out,
+        );
+        assert_eq!(
+            app.flash.as_deref(),
+            Some("Qwen3.8 is still loading; click OFF when ON")
+        );
+        assert_eq!(app.local_model.action, Some(Job::Load));
+
+        land_local_model(
+            &mut app,
+            Job::Load,
+            Snapshot {
+                pick: Pick::One(qwen.clone()),
+                power: Some(Power::On),
+            },
+        );
+        assert_eq!(app.flash.as_deref(), Some("Qwen3.8 on"));
+        assert_eq!(chip(&mut app).1.as_deref(), Some("● Qwen3.8 ON"));
+        handle_mouse(
+            &mut app,
+            mev(MouseEventKind::Down(MouseButton::Left), r.x, r.y),
+            &mut out,
+        );
+        assert_eq!(app.local_model.action, Some(Job::Unload));
+        assert_eq!(chip(&mut app).1.as_deref(), Some("◐ Qwen3.8 OFF…"));
+        for width in [crate::app::DEFAULT_PANEL_WIDTHS[0], 21] {
+            app.desired_panel_widths = [width, 22];
+            let mut terminal = Terminal::new(TestBackend::new(160, 45)).unwrap();
+            terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+            let r = app
+                .hits
+                .iter()
+                .find(|(_, t)| *t == HitTarget::LocalModel)
+                .map(|(r, _)| *r)
+                .expect("the switch fits a standard sidebar");
+            let row = |y: u16| {
+                let buf = terminal.backend().buffer();
+                (0..width - 1)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            };
+            assert_eq!(row(r.y).trim_end(), " ◐ Qwen3.8 OFF…", "{width} cols");
+            assert!(
+                row(r.y - 1).trim_end().ends_with("PROJECTS · 1"),
+                "{width} cols: the title keeps its count: {:?}",
+                row(r.y - 1)
+            );
+        }
+        app.desired_panel_widths = [12, 22];
+        assert_eq!(
+            chip(&mut app).1.as_deref(),
+            Some("◐ OFF…"),
+            "narrow keeps the word"
+        );
+        app.desired_panel_widths = [30, 30];
+        assert!(out.is_empty(), "the switch never touches sessions: {out:?}");
+
+        app.local_model = Default::default();
+        app.local_model.snapshot = Some(Snapshot {
+            pick: Pick::Several(vec![inkling, qwen]),
+            power: None,
+        });
+        let (hit, text) = chip(&mut app);
+        assert_eq!(text.as_deref(), Some("○ LLM ▾"));
+        let r = hit.unwrap();
+        handle_mouse(
+            &mut app,
+            mev(MouseEventKind::Down(MouseButton::Left), r.x, r.y),
+            &mut out,
+        );
+        let Some(Overlay::Menu(m)) = &app.overlay else {
+            panic!("several oMLX models: the first click asks which one");
+        };
+        assert_eq!(m.title.as_deref(), Some("Model switch"));
+        let labels: Vec<_> = m.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Inkling 2 Mini local", "Qwen3.8 27B + Pi LoRA local"]
+        );
+        assert_eq!(app.local_model.action, None, "asking loads nothing");
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        crate::config::with_config_path(config.clone(), || {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE, &mut out);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+        });
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(saved["local_model"], "omlx/Qwen3.8-27B-oQ4e-mtp");
+        assert!(
+            app.local_model.polling,
+            "the pick re-reads status, never loads"
+        );
+        assert_eq!(app.local_model.action, None);
     }
 
     /// ⌘D with an agent attached splits the pane with a *sibling agent*:

@@ -288,6 +288,12 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE agents ADD COLUMN code_mode_off INTEGER NOT NULL DEFAULT 0;
     ",
+    // 29: a checkout is host + absolute path, so the same path on two
+    // hosts (or here and on a host) is two projects.
+    "
+    DROP INDEX projects_workspace_repo;
+    CREATE UNIQUE INDEX projects_workspace_repo ON projects (COALESCE(workspace_id, 'default'), COALESCE(host, ''), repo_path);
+    ",
 ];
 
 /// A project's twin on a host, as the hook pointer needs it: the host, the
@@ -2129,6 +2135,48 @@ mod tests {
                 .unwrap()
                 .code_mode_off
         );
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// Real upgrade path: a v28 database with an anchor on findl takes the
+    /// same path on another host, while host + path stays unique.
+    #[test]
+    fn migration_29_scopes_repo_uniqueness_to_host() {
+        let path =
+            std::env::temp_dir().join(format!("nebula-mig29-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            for (i, migration) in MIGRATIONS.iter().take(28).enumerate() {
+                conn.execute_batch(&format!(
+                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
+                    i + 1
+                ))
+                .unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at, host) VALUES ('p1', 'default', 'p', '/srv/p', 0, 0, 'findl');",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let mut p = store.get_project(&ProjectId("p1".into())).unwrap().unwrap();
+        for (id, host) in [("p2", Some("leaseweb")), ("p3", None)] {
+            p.id = ProjectId(id.into());
+            p.host = host.map(Into::into);
+            store.insert_project(&p).unwrap();
+        }
+        p.id = ProjectId("p4".into());
+        p.host = Some("findl".into());
+        assert!(store.insert_project(&p).is_err());
+        p.host = None;
+        assert!(store.insert_project(&p).is_err());
+        assert_eq!(store.load_tree().unwrap().0.len(), 3);
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));

@@ -3,6 +3,7 @@
 
 use crate::app::{
     App, ConnState, Focus, HitTarget, Overlay, PaletteTarget, PanelRow, ProjectRow, SessionRow,
+    ViewTab,
 };
 use crate::git_diff::{classify_diff_line, DiffBase, DiffLineKind};
 use crate::keymap::Action;
@@ -75,7 +76,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(f.area());
 
     if app.collapsed {
-        draw_terminal(f, app, body);
+        let [tabs, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(body);
+        draw_view_tabs(f, app, tabs);
+        if app.view_tab != ViewTab::Code {
+            draw_project_view(f, app, body);
+        } else {
+            draw_terminal(f, app, body);
+        }
         if app.focus_tint && app.focus == Focus::Terminal {
             draw_focus_tint(f.buffer_mut(), body, app.theme);
         }
@@ -125,9 +133,34 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ));
     }
 
+    // The view tabs belong to the selected project, so they sit over
+    // everything right of the PROJECTS column, which every view keeps, on
+    // the panels' blank top-padding row so the header rules stay aligned.
+    let right = Rect {
+        x: worktrees_a.x,
+        width: body.right().saturating_sub(worktrees_a.x),
+        ..body
+    };
+    let [tabs, content] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(right);
     draw_projects(f, app, projects_a);
+    if app.view_tab != ViewTab::Code {
+        draw_view_tabs(f, app, tabs);
+        draw_project_view(f, app, content);
+        draw_footer(f, app, footer);
+        if let Some([s1, _, s3]) = app.theme.surfaces {
+            let buf = f.buffer_mut();
+            fill_unpainted(buf, projects_a, s1);
+            fill_unpainted(buf, right, s3);
+            fill_unpainted(buf, footer, s1);
+        }
+        draw_overlay(f, app);
+        draw_vim(f, app);
+        return;
+    }
     draw_worktrees(f, app, worktrees_a);
     draw_terminal(f, app, term_a);
+    draw_view_tabs(f, app, tabs);
     draw_splitter_grips(f.buffer_mut(), app, body);
     // Focus cue (opt-in, `focus_tint` setting): the focused panel's whole
     // background picks up a faint accent tint. The sidebar columns stop
@@ -158,6 +191,183 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_quick_terminal(f, app);
     draw_overlay(f, app);
     draw_vim(f, app);
+}
+
+/// The top view bar: one chip per [`ViewTab`], the active one filled.
+fn draw_view_tabs(f: &mut Frame, app: &mut App, area: Rect) {
+    let th = app.theme;
+    let mut x = area.x + 1;
+    let mut spans = vec![Span::raw(" ")];
+    for tab in ViewTab::ALL {
+        let label = format!(" {} ", tab.label());
+        let w = label.chars().count() as u16;
+        let style = if tab == app.view_tab {
+            Style::default()
+                .fg(th.on_accent)
+                .bg(th.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(th.muted)
+        };
+        // Drawn over the panels' top row, so the tab must win `hit_at`'s
+        // first-match scan against their backgrounds.
+        app.hits.insert(
+            0,
+            (
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w.min(area.right().saturating_sub(x)),
+                    height: 1,
+                },
+                HitTarget::ViewTab(tab),
+            ),
+        );
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(" "));
+        x += w + 1;
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The selected project's view for every tab but CODE.
+fn draw_project_view(f: &mut Frame, app: &mut App, area: Rect) {
+    match app.view_tab {
+        ViewTab::Code => {}
+        ViewTab::Rag => draw_rag(f, app, area),
+        ViewTab::Decisions => draw_decisions(f, app, area),
+    }
+}
+
+/// RAG view: the project's notes, newest first, on the left; the selected
+/// note's text on the right.
+fn draw_rag(f: &mut Frame, app: &mut App, area: Rect) {
+    use crate::rag_view::RagList;
+    let th = app.theme;
+    let area = Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        ..area
+    };
+    let list = app
+        .selected_project()
+        .and_then(|p| app.rag.get(&p.id))
+        .cloned();
+    let notes = match list {
+        Some(RagList::Loaded(notes)) if !notes.is_empty() => notes,
+        other => {
+            let text = match other {
+                Some(RagList::Failed(e)) => format!("RAG unavailable: {e}"),
+                Some(RagList::Loaded(_)) => "No RAG notes for this project yet".into(),
+                _ => "Loading RAG notes…".into(),
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(text, Style::default().fg(th.dim)))
+                    .alignment(ratatui::layout::Alignment::Center),
+                Rect {
+                    y: area.y + area.height / 2,
+                    height: 1,
+                    ..area
+                },
+            );
+            return;
+        }
+    };
+    app.rag_sel = app.rag_sel.min(notes.len() - 1);
+    let [list_a, _, body_a] = Layout::horizontal([
+        Constraint::Percentage(40),
+        Constraint::Length(2),
+        Constraint::Min(10),
+    ])
+    .areas(area);
+    let header = Line::from(Span::styled(
+        format!("NOTES · {}", notes.len()),
+        Style::default().fg(th.muted).add_modifier(Modifier::BOLD),
+    ));
+    f.render_widget(
+        Paragraph::new(header),
+        Rect {
+            height: 1,
+            ..list_a
+        },
+    );
+    let rows = Rect {
+        y: list_a.y + 2,
+        height: list_a.height.saturating_sub(2),
+        ..list_a
+    };
+    let visible = rows.height as usize;
+    let offset = (app.rag_sel + 1).saturating_sub(visible);
+    let now_s = crate::app::now_ms() / 1000;
+    for (i, note) in notes.iter().enumerate().skip(offset).take(visible) {
+        let row = Rect {
+            y: rows.y + (i - offset) as u16,
+            height: 1,
+            ..rows
+        };
+        app.hits.push((row, HitTarget::RagNote(i)));
+        let age = crate::hosts::ago_label((now_s - note.created) * 1000);
+        let budget = (row.width as usize).saturating_sub(age.chars().count() + 2);
+        let selected = i == app.rag_sel;
+        let style = if selected {
+            Style::default().fg(th.text).bg(th.sel_bg)
+        } else {
+            Style::default().fg(th.text)
+        };
+        let title = truncate(note.title.lines().next().unwrap_or(""), budget);
+        let pad = budget.saturating_sub(title.chars().count());
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!("{title}{}", " ".repeat(pad)), style),
+                Span::styled(format!("  {age}"), style.fg(th.dim)),
+            ])),
+            row,
+        );
+    }
+    let note = &notes[app.rag_sel];
+    let meta = format!("{} · note:{}", note.ws, note.id);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(meta, Style::default().fg(th.dim))),
+            Line::from(""),
+        ])
+        .wrap(ratatui::widgets::Wrap { trim: false }),
+        Rect {
+            height: 2,
+            ..body_a
+        },
+    );
+    f.render_widget(
+        Paragraph::new(note.body.as_str())
+            .style(Style::default().fg(th.text))
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        Rect {
+            y: body_a.y + 2,
+            height: body_a.height.saturating_sub(2),
+            ..body_a
+        },
+    );
+}
+
+/// DECISIONS view of the selected project: empty until agents can store
+/// decisions.
+fn draw_decisions(f: &mut Frame, app: &App, area: Rect) {
+    let th = app.theme;
+    let y = area.y + area.height / 2;
+    let text = match app.selected_project() {
+        Some(p) => format!("No decisions yet for {}", p.name),
+        None => "No decisions yet".to_string(),
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(text, Style::default().fg(th.dim)))
+            .alignment(ratatui::layout::Alignment::Center),
+        Rect {
+            y,
+            height: 1,
+            ..area
+        },
+    );
 }
 
 /// The editor, above every overlay: a centered modal, or — spawned from the
@@ -3334,12 +3544,75 @@ fn draw_hidden_projects_chip(f: &mut Frame, app: &mut App, inner: Rect) {
     app.hits.push((r, HitTarget::HiddenProjects));
 }
 
+/// The local-model switch, on the PROJECTS header's blank row under the
+/// title (no extra height), worded like a power button: `● Qwen3.8 ON`,
+/// `○ Qwen3.8 OFF`, `◐ Qwen3.8 ON…` while loading, `◐ Qwen3.8 OFF…`
+/// while stopping, `! Qwen3.8 ERR`; oMLX not running reads OFF (`◌`),
+/// since ON starts it. The glyph sits in the rows' status column. A narrow
+/// column drops the name, then the word. Nothing shows until oMLX answered
+/// a first status read.
+fn draw_local_model_chip(f: &mut Frame, app: &mut App, inner: Rect) {
+    use crate::local_model::{Pick, Power};
+    let th = app.theme;
+    let Some(snap) = &app.local_model.snapshot else {
+        return;
+    };
+    let (glyph, name, word, color) = match &snap.pick {
+        Pick::None => return,
+        Pick::Several(_) => ("○", "LLM".to_string(), "▾", th.dim),
+        Pick::One(t) => {
+            let (glyph, word, color) = match app.local_model.shown() {
+                Some(Power::On) => ("●", "ON", th.ok),
+                Some(Power::Loading) => ("◐", "ON…", th.warn),
+                Some(Power::Unloading) => ("◐", "OFF…", th.warn),
+                Some(Power::Failed(_)) => ("!", "ERR", th.err),
+                Some(Power::Offline) => ("◌", "OFF", th.dim),
+                _ => ("○", "OFF", th.dim),
+            };
+            (glyph, t.short().to_string(), word, color)
+        }
+    };
+    if inner.y < 2 || inner.width < 2 {
+        return;
+    }
+    let glyph_span = Span::styled(glyph, Style::default().fg(color));
+    let word_span = Span::styled(format!(" {word}"), Style::default().fg(color));
+    let tiers = [
+        vec![
+            glyph_span.clone(),
+            Span::styled(format!(" {name}"), Style::default().fg(th.muted)),
+            word_span.clone(),
+        ],
+        vec![glyph_span.clone(), word_span],
+        vec![glyph_span],
+    ];
+    let width = |spans: &[Span]| {
+        spans
+            .iter()
+            .map(|s| s.content.chars().count() as u16)
+            .sum::<u16>()
+    };
+    let room = inner.width - 1;
+    let Some(spans) = tiers.into_iter().find(|spans| width(spans) <= room) else {
+        return;
+    };
+    let r = Rect {
+        x: inner.x + 1,
+        y: inner.y - 2,
+        width: width(&spans),
+        height: 1,
+    };
+    f.render_widget(Paragraph::new(Line::from(spans)), r);
+    app.hits.push((r, HitTarget::LocalModel));
+}
+
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect) {
     let th = app.theme;
     let focused = app.focus == Focus::Projects;
     let count = Some(app.tree.visible_project_count()).filter(|n| *n > 0);
     let inner = draw_column(f, area, "PROJECTS", count, focused, th);
     draw_hidden_projects_chip(f, app, inner);
+    draw_local_model_chip(f, app, inner);
 
     if !app.tree.has_visible_projects() {
         f.render_widget(

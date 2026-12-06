@@ -212,7 +212,8 @@ pub enum ClientRequest {
         project: ProjectId,
         branch: String,
     },
-    /// Conservative web removal: no sessions, clean and merged, branch preserved.
+    /// Conservative web removal: no sessions, clean and merged; the branch
+    /// goes only when its base contains it.
     CheckWorktreeRemoval {
         req_id: u64,
         id: WorktreeId,

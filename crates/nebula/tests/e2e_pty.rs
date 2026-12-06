@@ -6896,15 +6896,22 @@ async fn mobile_safe_removal_preserves_dirty_unmerged_occupied_and_protected_che
         .success());
     let result = remove();
     assert!(result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("branch: deleted — ancestor of main"),
+        "{result:?}"
+    );
     assert!(!Path::new(path).exists());
     assert!(repo.exists());
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(&repo)
-        .args(["show-ref", "--verify", "refs/heads/fixture"])
+        .args(["show-ref", "--verify", "--quiet", "refs/heads/fixture"])
         .status()
         .unwrap();
-    assert!(status.success(), "branch is always kept");
+    assert!(
+        !status.success(),
+        "a branch its base contains goes with the checkout"
+    );
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon);
 }

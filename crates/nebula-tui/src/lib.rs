@@ -24,7 +24,9 @@ pub mod ipc;
 pub mod keymap;
 pub mod keys;
 pub mod links;
+pub mod local_model;
 pub mod pull_request;
+pub mod rag_view;
 pub mod raw_attach;
 pub mod remote;
 pub mod remote_cli;
@@ -138,7 +140,7 @@ pub fn run_worktree_new(name: String, from: Option<String>, project: Option<Stri
     runtime()?.block_on(ipc::worktree_new(name, from, project))
 }
 
-/// Check or remove a clean, merged, session-free checkout by ID while keeping its branch.
+/// Check or remove a clean, merged, session-free checkout by ID; its branch goes only when its base contains it.
 pub fn run_worktree_delete_safe(
     id: String,
     branch: String,

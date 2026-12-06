@@ -4,6 +4,8 @@
 
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const PACKAGE_MANAGER_LOCKFILES: [&str; 4] = [
@@ -42,11 +44,17 @@ fn spawn_err(e: std::io::Error) -> anyhow::Error {
 /// which). A remote hop that fails to connect surfaces ssh's own stderr,
 /// which names the host — the right explanation there.
 async fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    git_with_input(repo, args, "").await
+}
+
+async fn git_with_input(repo: &Path, args: &[&str], input: &str) -> Result<String> {
     let (program, argv) = nebula_core::remote::git_command(repo, args);
-    let output = Command::new(&program)
+    let mut child = Command::new(&program)
         .args(&argv)
-        .output()
-        .await
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             if program == "ssh" {
                 anyhow::Error::new(e).context("run ssh")
@@ -54,6 +62,10 @@ async fn git(repo: &Path, args: &[&str]) -> Result<String> {
                 spawn_err(e)
             }
         })?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin.write_all(input.as_bytes()).await?;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -249,6 +261,7 @@ pub struct WorktreeEntry {
     /// nothing then. An unborn branch also has a zero HEAD but keeps its
     /// `branch` line, so it is not settling.
     pub settling: bool,
+    pub locked: bool,
 }
 
 /// Parse `git worktree list --porcelain`. The first entry is the main
@@ -259,6 +272,7 @@ pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
     let mut path: Option<PathBuf> = None;
     let mut branch: Option<String> = None;
     let mut head: Option<String> = None;
+    let mut locked = false;
     for line in out.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             if let Some(done_path) = path.take() {
@@ -268,14 +282,18 @@ pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
                     branch: branch
                         .take()
                         .unwrap_or_else(|| detached_label(head.as_deref())),
+                    locked,
                 });
             }
             head = None;
+            locked = false;
             path = Some(PathBuf::from(p));
         } else if let Some(sha) = line.strip_prefix("HEAD ") {
             head = Some(sha.to_string());
         } else if let Some(b) = line.strip_prefix("branch ") {
-            branch = Some(b.trim_start_matches("refs/heads/").to_string());
+            branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+        } else if line == "locked" || line.starts_with("locked ") {
+            locked = true;
         }
     }
     if let Some(done_path) = path {
@@ -283,6 +301,7 @@ pub async fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
             path: done_path,
             settling: branch.is_none() && is_null_oid(head.as_deref()),
             branch: branch.unwrap_or_else(|| detached_label(head.as_deref())),
+            locked,
         });
     }
     Ok(entries)
@@ -817,6 +836,220 @@ pub async fn merge_baseline(repo: &Path, created_from: Option<&str>) -> Option<B
     None
 }
 
+/// What removing a checkout does to its branch: delete it at the tip
+/// that was checked while the ref keeping it is still where it was
+/// checked, or keep it and say why.
+enum BranchFate {
+    Delete {
+        tip: String,
+        keeper: String,
+        keeper_at: String,
+        why: String,
+    },
+    Keep(String),
+}
+
+/// The ref that keeps a deleted branch's commits: a local branch, or a
+/// remote's default branch inside that remote. Any other remote-tracking
+/// ref can vanish on a prune.
+async fn keeping_ref(repo: &Path, base: &Baseline) -> Option<String> {
+    let resolved = git(repo, &["rev-parse", "--symbolic-full-name", &base.refname])
+        .await
+        .ok()?
+        .trim()
+        .to_string();
+    if resolved.starts_with("refs/heads/") {
+        return Some(resolved);
+    }
+    let defaults = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(symref)",
+            "refs/remotes/*/HEAD",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    defaults
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .any(|(head, target)| {
+            target == resolved
+                && head
+                    .strip_suffix("HEAD")
+                    .is_some_and(|remote| target.starts_with(remote))
+        })
+        .then_some(resolved)
+}
+
+/// A removed checkout's branch goes only when its tip is an ancestor of a
+/// ref that is not the branch itself (`keeping_ref`), so no commit becomes
+/// unreachable; a squash or patch-id merge keeps it. Main/master, a
+/// symbolic ref, the base itself and a branch still checked out somewhere
+/// other than `leaving` stay too, and so does any of them, or the keeper,
+/// named by an alias: a spelling that resolves but that git does not list,
+/// as a case-folding filesystem allows.
+async fn branch_fate(
+    repo: &Path,
+    branch: &str,
+    created_from: Option<&str>,
+    leaving: &Path,
+) -> BranchFate {
+    if matches!(branch, "main" | "master") {
+        return BranchFate::Keep(format!("{branch} is protected"));
+    }
+    let listed = match git(
+        repo,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => return BranchFate::Keep(format!("could not list branches: {e}")),
+    };
+    let is_alias = |name: String| {
+        let listed = &listed;
+        async move {
+            let local = format!("refs/heads/{name}");
+            !listed.lines().any(|r| r == local)
+                && git(repo, &["rev-parse", "--verify", "-q", &local])
+                    .await
+                    .is_ok()
+        }
+    };
+    if is_alias(branch.to_string()).await {
+        return BranchFate::Keep(format!("{branch} is an alias of another branch"));
+    }
+    let local = format!("refs/heads/{branch}");
+    if git(repo, &["symbolic-ref", "-q", &local]).await.is_ok() {
+        return BranchFate::Keep(format!("{branch} is a symbolic ref"));
+    }
+    let configured = git(repo, &["config", "--get", "nebula.base"]).await.ok();
+    if [created_from, configured.as_deref().map(str::trim)]
+        .into_iter()
+        .flatten()
+        .any(|name| name == branch)
+    {
+        return BranchFate::Keep(format!("{branch} is the base"));
+    }
+    let Some(base) = merge_baseline(repo, created_from).await else {
+        return BranchFate::Keep("no merge baseline".into());
+    };
+    let Some(target) = keeping_ref(repo, &base).await else {
+        return BranchFate::Keep(format!(
+            "{} is not a local branch or a remote default branch",
+            base.short()
+        ));
+    };
+    if let Some(name) = target.strip_prefix("refs/heads/") {
+        if is_alias(name.to_string()).await {
+            return BranchFate::Keep(format!(
+                "the base {} is an alias of another branch",
+                base.short()
+            ));
+        }
+    }
+    let is_branch = target.strip_prefix("refs/heads/") == Some(branch)
+        || target
+            .strip_prefix("refs/remotes/")
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(_, name)| name == branch);
+    if is_branch {
+        return BranchFate::Keep(format!("the base {} is {branch} itself", base.short()));
+    }
+    let entries = match list_worktrees(repo).await {
+        Ok(entries) => entries,
+        Err(e) => return BranchFate::Keep(format!("could not list checkouts: {e}")),
+    };
+    for other in entries.iter().filter(|w| w.path != leaving) {
+        if other.branch == branch {
+            return BranchFate::Keep(format!("still checked out at {}", other.path.display()));
+        }
+        if is_alias(other.branch.clone()).await {
+            return BranchFate::Keep(format!(
+                "{}, an alias of another branch, is checked out at {}",
+                other.branch,
+                other.path.display()
+            ));
+        }
+    }
+    let read = |name: String| async move {
+        git(repo, &["rev-parse", "--verify", &name])
+            .await
+            .map(|oid| oid.trim().to_string())
+    };
+    let tip = match read(format!("{local}^{{commit}}")).await {
+        Ok(tip) => tip,
+        Err(e) => return BranchFate::Keep(format!("could not read its tip: {e}")),
+    };
+    let keeper_at = match read(target.clone()).await {
+        Ok(oid) => oid,
+        Err(e) => return BranchFate::Keep(format!("could not read {target}: {e}")),
+    };
+    let short = short_ref(&target).to_string();
+    if is_ancestor(repo, &tip, &keeper_at).await {
+        BranchFate::Delete {
+            tip,
+            keeper: target,
+            keeper_at,
+            why: format!("ancestor of {short}"),
+        }
+    } else {
+        BranchFate::Keep(format!(
+            "not an ancestor of {short}; a squash or patch-id merge leaves commits only {branch} reaches"
+        ))
+    }
+}
+
+impl BranchFate {
+    /// The report's `branch:` text; with `delete`, a branch to delete goes,
+    /// and only while its tip and the ref keeping it are the ones that were
+    /// checked. Its `branch.<name>.*` config goes with it.
+    async fn settle(self, repo: &Path, branch: &str, delete: bool) -> String {
+        match (self, delete) {
+            (BranchFate::Keep(why), _) => format!("kept — {why}"),
+            (BranchFate::Delete { why, .. }, false) => format!("would be deleted — {why}"),
+            (
+                BranchFate::Delete {
+                    tip,
+                    keeper,
+                    keeper_at,
+                    why,
+                },
+                true,
+            ) => {
+                let script =
+                    format!("verify {keeper} {keeper_at}\ndelete refs/heads/{branch} {tip}\n");
+                match git_with_input(repo, &["update-ref", "--no-deref", "--stdin"], &script).await
+                {
+                    Ok(_) => {
+                        let section = format!("branch.{branch}");
+                        let _ = git(repo, &["config", "--remove-section", &section]).await;
+                        format!("deleted — {why}")
+                    }
+                    Err(e) => format!("kept — deleting it failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// What removing the checkout at `leaving` does to `branch`, applied when
+/// `delete` and described either way.
+pub async fn settle_branch(
+    repo: &Path,
+    branch: &str,
+    created_from: Option<&str>,
+    leaving: &Path,
+    delete: bool,
+) -> String {
+    branch_fate(repo, branch, created_from, leaving)
+        .await
+        .settle(repo, branch, delete)
+        .await
+}
+
 /// Whether merging HEAD into `base` leaves `base`'s tree unchanged — a squash
 /// merge. `merge-tree --write-tree` needs git 2.38; older git falls back to
 /// the trivial three-way form, whose output is empty exactly then.
@@ -886,6 +1119,9 @@ pub async fn safe_remove_worktree(repo: &Path, path: &Path, delete: bool) -> Res
     if !entries.iter().any(|w| w.path == path) || entries.first().is_some_and(|w| w.path == path) {
         bail!("Primary or unregistered checkout is protected");
     }
+    if entries.iter().any(|w| w.path == path && w.locked) {
+        bail!("Checkout is locked; `git worktree unlock` it first");
+    }
     if delete {
         // Do not use legacy remove_worktree: it silently unlocks/retries and prunes unrelated metadata.
         git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]).await?;
@@ -947,6 +1183,209 @@ mod tests {
         git(dir, &["commit", "--allow-empty", "-m", "init"])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_branch_keeps_a_branch_with_no_merge_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo).await;
+        git(repo, &["branch", "-m", "main", "trunk"]).await.unwrap();
+        git(repo, &["branch", "feat"]).await.unwrap();
+
+        let outcome = settle_branch(repo, "feat", None, &repo.join("gone"), true).await;
+
+        assert_eq!(outcome, "kept — no merge baseline");
+        assert!(ref_exists(repo, "refs/heads/feat").await);
+    }
+
+    #[tokio::test]
+    async fn settle_branch_keeps_master() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo).await;
+        git(repo, &["branch", "master"]).await.unwrap();
+
+        let outcome = settle_branch(repo, "master", Some("main"), &repo.join("gone"), true).await;
+
+        assert_eq!(outcome, "kept — master is protected");
+        assert!(ref_exists(repo, "refs/heads/master").await);
+    }
+
+    #[tokio::test]
+    async fn list_worktrees_strips_one_refs_heads_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).await;
+        let nested = tmp.path().join("nested");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "refs/heads/target",
+                nested.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let entries = list_worktrees(&repo).await.unwrap();
+
+        let branch = entries.iter().find(|e| e.path.ends_with("nested"));
+        assert_eq!(branch.map(|e| e.branch.as_str()), Some("refs/heads/target"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs a filesystem that folds case"
+    )]
+    async fn settle_branch_keeps_main_named_in_another_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_folds_unicode_case(tmp.path());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).await;
+        git(&repo, &["checkout", "-q", "-b", "develop"])
+            .await
+            .unwrap();
+        git(&repo, &["commit", "--allow-empty", "-m", "ahead"])
+            .await
+            .unwrap();
+
+        let outcome = settle_branch(&repo, "Main", Some("develop"), &repo.join("gone"), true).await;
+
+        assert_eq!(outcome, "kept — Main is an alias of another branch");
+        assert!(ref_exists(&repo, "refs/heads/main").await);
+    }
+
+    #[tokio::test]
+    async fn settle_branch_keeps_a_branch_whose_tip_moved_after_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo).await;
+        git(repo, &["branch", "feat"]).await.unwrap();
+        let fate = branch_fate(repo, "feat", Some("main"), &repo.join("gone")).await;
+        let moved = git(
+            repo,
+            &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"],
+        )
+        .await
+        .unwrap();
+        git(repo, &["update-ref", "refs/heads/feat", moved.trim()])
+            .await
+            .unwrap();
+
+        let outcome = fate.settle(repo, "feat", true).await;
+
+        assert!(
+            outcome.starts_with("kept — deleting it failed"),
+            "{outcome}"
+        );
+        let tip = git(repo, &["rev-parse", "refs/heads/feat"]).await.unwrap();
+        assert_eq!(tip.trim(), moved.trim(), "the moved tip survives");
+    }
+
+    #[tokio::test]
+    async fn settle_branch_keeps_a_branch_whose_base_moved_after_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo).await;
+        git(repo, &["commit", "--allow-empty", "-m", "feat work"])
+            .await
+            .unwrap();
+        git(repo, &["branch", "feat"]).await.unwrap();
+        let fate = branch_fate(repo, "feat", Some("main"), &repo.join("gone")).await;
+        git(repo, &["update-ref", "refs/heads/main", "HEAD~1"])
+            .await
+            .unwrap();
+
+        let outcome = fate.settle(repo, "feat", true).await;
+
+        assert!(
+            outcome.starts_with("kept — deleting it failed"),
+            "{outcome}"
+        );
+        assert!(ref_exists(repo, "refs/heads/feat").await);
+    }
+
+    fn assert_folds_unicode_case(dir: &Path) {
+        std::fs::write(dir.join("fold-ä"), "").unwrap();
+        assert!(
+            dir.join("FOLD-Ä").exists(),
+            "this filesystem does not fold Unicode case, so names in another case cannot alias"
+        );
+    }
+
+    async fn unicode_case_repo(tmp: &Path) -> PathBuf {
+        assert_folds_unicode_case(tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).await;
+        git(&repo, &["commit", "--allow-empty", "-m", "only on fix-ä"])
+            .await
+            .unwrap();
+        git(&repo, &["branch", "fix-ä"]).await.unwrap();
+        git(&repo, &["reset", "-q", "--hard", "HEAD~1"])
+            .await
+            .unwrap();
+        repo
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs a filesystem that folds case"
+    )]
+    async fn settle_branch_keeps_a_branch_its_base_names_in_another_unicode_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = unicode_case_repo(tmp.path()).await;
+        git(&repo, &["branch", "-m", "main", "trunk"])
+            .await
+            .unwrap();
+        git(&repo, &["config", "nebula.base", "FIX-Ä"])
+            .await
+            .unwrap();
+
+        let outcome = settle_branch(&repo, "fix-ä", None, &repo.join("gone"), true).await;
+
+        assert_eq!(
+            outcome,
+            "kept — the base FIX-Ä is an alias of another branch"
+        );
+        assert!(ref_exists(&repo, "refs/heads/fix-ä").await);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs a filesystem that folds case"
+    )]
+    async fn settle_branch_keeps_a_branch_checked_out_under_another_unicode_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = unicode_case_repo(tmp.path()).await;
+        git(&repo, &["merge", "-q", "--ff-only", "fix-ä"])
+            .await
+            .unwrap();
+        let other = tmp.path().join("other");
+        git(
+            &repo,
+            &["worktree", "add", "-q", other.to_str().unwrap(), "FIX-Ä"],
+        )
+        .await
+        .unwrap();
+
+        let outcome = settle_branch(&repo, "fix-ä", Some("main"), &repo.join("gone"), true).await;
+
+        assert!(
+            outcome.starts_with("kept — FIX-Ä, an alias of another branch, is checked out at"),
+            "{outcome}"
+        );
+        assert!(ref_exists(&repo, "refs/heads/fix-ä").await);
     }
 
     #[test]
