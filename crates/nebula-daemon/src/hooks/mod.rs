@@ -259,21 +259,13 @@ pub async fn start_hook_server(
         tx,
         store,
     });
-    // Claude and Codex UserPromptSubmit hooks pipe this server's response
-    // body to the CLI's stdout, where it lands in the model's context —
-    // that's the auto-title instruction channel. Cursor's dialect has no
-    // such channel (its hooks answer with their own gating JSON), so it
-    // takes the plain route.
-    let app = Router::new()
-        .route("/api/hooks/claude", post(receive_injectable_hook))
-        .route("/api/hooks/codex", post(receive_injectable_hook))
-        .route("/api/hooks/cursor", post(receive_plain_hook))
-        // Pi's nebula extension reads the response body of its
-        // UserPromptSubmit POST and re-injects it as a custom context
-        // message, so it takes the injectable route like claude/codex.
-        .route("/api/hooks/pi", post(receive_injectable_hook))
-        .route("/api/hooks/antigravity", post(receive_antigravity_hook))
-        .with_state(state);
+    let mut app = Router::new();
+    for kind in AgentKind::ALL {
+        app = app.route(
+            &format!("/api/hooks/{}", kind.as_str()),
+            post(receive_hook).with_state((kind, state.clone())),
+        );
+    }
 
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -291,58 +283,17 @@ fn generate_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Claude/Codex route: the UserPromptSubmit hook command pipes this
-/// response's body to stdout, so it must be empty or the injected
-/// instruction — never diagnostic JSON.
-async fn receive_injectable_hook(
-    State(state): State<Arc<HookServerState>>,
-    Query(query): Query<HookQuery>,
-    headers: HeaderMap,
-    body: String,
-) -> (StatusCode, String) {
-    receive_hook(Some(context_injection), None, state, query, headers, body).await
-}
-
-/// agy route: injectable like claude/codex, in agy's injectSteps envelope.
-async fn receive_antigravity_hook(
-    State(state): State<Arc<HookServerState>>,
-    Query(query): Query<HookQuery>,
-    headers: HeaderMap,
-    body: String,
-) -> (StatusCode, String) {
-    receive_hook(
-        Some(inject_steps),
-        Some(AgentKind::Antigravity),
-        state,
-        query,
-        headers,
-        body,
-    )
-    .await
-}
-
-/// Cursor route: every hook command answers cursor with its own gating JSON
-/// and discards this body, so the `{"ok": ...}` diagnostics stay.
-async fn receive_plain_hook(
-    State(state): State<Arc<HookServerState>>,
-    Query(query): Query<HookQuery>,
-    headers: HeaderMap,
-    body: String,
-) -> (StatusCode, String) {
-    receive_hook(None, None, state, query, headers, body).await
-}
-
-/// `kind`: the only agent kind this route may update. A CLI started inside
-/// another agent's PTY inherits that agent's id, so its hooks would
-/// otherwise rewrite the parent's status and resumable session id.
 async fn receive_hook(
-    inject: Option<fn(&[String]) -> String>,
-    kind: Option<AgentKind>,
-    state: Arc<HookServerState>,
-    query: HookQuery,
+    State((kind, state)): State<(AgentKind, Arc<HookServerState>)>,
+    Query(query): Query<HookQuery>,
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
+    let inject: Option<fn(&[String]) -> String> = match kind {
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Pi => Some(context_injection),
+        AgentKind::Antigravity => Some(inject_steps),
+        AgentKind::Cursor => None,
+    };
     // On this path the response body reaches the model's context, so every
     // outcome (auth failure included) must answer with empty-or-instruction.
     let injectable = inject.is_some()
@@ -383,12 +334,10 @@ async fn receive_hook(
         return (StatusCode::OK, String::new());
     }
     let agent_id = AgentId(query.agent_id.clone());
-    if let Some(kind) = kind {
-        if let Ok(Some(agent)) = state.store.get_agent(&agent_id) {
-            if agent.kind != kind {
-                return (StatusCode::OK, String::new());
-            }
-        }
+    match state.store.get_agent(&agent_id) {
+        Ok(Some(agent)) if agent.kind != kind => return (StatusCode::OK, String::new()),
+        Err(_) => return quiet_or(StatusCode::OK, r#"{"ok": false}"#),
+        _ => {}
     }
     let Some(event) = parse_event(&query.hook_event, &payload) else {
         return quiet_or(StatusCode::OK, r#"{"ok": false}"#);
@@ -546,16 +495,16 @@ mod tests {
             .insert_agent_for_spawn(&agent("pending"), true, None)
             .unwrap();
         store.insert_agent(&agent("titled")).unwrap();
-        store
-            .insert_agent_for_spawn(
-                &Agent {
-                    kind: AgentKind::Antigravity,
-                    ..agent("agy")
-                },
-                true,
-                None,
-            )
-            .unwrap();
+        for (kind, id) in [
+            (AgentKind::Antigravity, "agy"),
+            (AgentKind::Codex, "codex"),
+            (AgentKind::Cursor, "cursor"),
+            (AgentKind::Pi, "pi"),
+        ] {
+            store
+                .insert_agent_for_spawn(&Agent { kind, ..agent(id) }, true, None)
+                .unwrap();
+        }
         store
     }
 
@@ -594,7 +543,7 @@ mod tests {
         // Codex shares the injectable dialect.
         let (_, body) = http_post(
             env.port,
-            "/api/hooks/codex?agentId=pending&hookEvent=UserPromptSubmit",
+            "/api/hooks/codex?agentId=codex&hookEvent=UserPromptSubmit",
             &env.token,
             payload,
         )
@@ -635,7 +584,7 @@ mod tests {
         // Cursor's dialect can't inject — no instruction even while pending.
         let (_, body) = http_post(
             env.port,
-            "/api/hooks/cursor?agentId=pending&hookEvent=UserPromptSubmit",
+            "/api/hooks/cursor?agentId=cursor&hookEvent=UserPromptSubmit",
             &env.token,
             payload,
         )
@@ -772,6 +721,51 @@ mod tests {
             (first.event, first.session_id.as_deref()),
             (HookEvent::Stop, Some("claude-own")),
             "a nested agy's hook reached the claude row"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_pi_hooks_leave_the_claude_turn_to_its_owner() {
+        let (env, mut rx) = start_hook_server(seeded_store()).await.unwrap();
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            let (status, body) = http_post(
+                env.port,
+                &format!("/api/hooks/pi?agentId=pending&hookEvent={event}"),
+                &env.token,
+                r#"{"session_id":"nested","cwd":"/nested"}"#,
+            )
+            .await;
+            assert_eq!(status, 200);
+            if event != "Stop" {
+                assert!(body.is_empty(), "nested Pi received context on {event}");
+            }
+        }
+        http_post(
+            env.port,
+            "/api/hooks/claude?agentId=pending&hookEvent=Stop",
+            &env.token,
+            r#"{"session_id":"owner"}"#,
+        )
+        .await;
+        let first = recv_soon(&mut rx).await;
+        assert_eq!(
+            (first.event, first.session_id.as_deref()),
+            (HookEvent::Stop, Some("owner"))
+        );
+
+        let (status, body) = http_post(
+            env.port,
+            "/api/hooks/pi?agentId=pi&hookEvent=UserPromptSubmit",
+            &env.token,
+            r#"{"session_id":"pi-own"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!body.is_empty(), "the Pi worker should receive context");
+        let delivery = recv_soon(&mut rx).await;
+        assert_eq!(
+            (delivery.event, delivery.session_id.as_deref()),
+            (HookEvent::UserPromptSubmit, Some("pi-own"))
         );
     }
 
