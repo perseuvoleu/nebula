@@ -8110,6 +8110,59 @@ async fn agent_new_writer_on_a_host_applies_the_rule_there() {
     wait_for_exit(&mut host_daemon.0);
 }
 
+#[tokio::test]
+async fn keyed_agent_new_reports_how_to_upgrade_a_daemon_that_closes_on_lookup() {
+    let env = TestEnv::new();
+    let mut daemon = env.spawn_daemon();
+    let mut control = connect(&env.sock()).await;
+    handshake(&mut control).await;
+    add_project_get_main_worktree(&mut control, &env.make_repo()).await;
+    let (gate, real) = install_socket_gate(&env);
+    let mut upstream = connect(&real).await;
+    let old_daemon = tokio::spawn(async move {
+        let mut client = hold_next(&gate).await;
+        loop {
+            let req = read_frame::<ClientRequest, _>(&mut client)
+                .await
+                .unwrap()
+                .unwrap();
+            match req {
+                ClientRequest::FindClientRequest { .. } => break,
+                ClientRequest::Hello { .. } | ClientRequest::Subscribe => {
+                    write_frame(&mut upstream, &req).await.unwrap();
+                    let event = read_frame::<ServerEvent, _>(&mut upstream)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    write_frame(&mut client, &event).await.unwrap();
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+    });
+    let runtime_dir = env.runtime_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        nebula_cmd()
+            .args(["agent", "new", "--project", "repo", "--client-request-id=k"])
+            .env("NEBULA_RUNTIME_DIR", runtime_dir)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    old_daemon.await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr.contains("--client-request-id") && stderr.contains("restart"),
+        "{stderr}"
+    );
+    write_frame(&mut control, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon.0);
+}
+
 /// A daemon from before the writer claim speaks protocol 29: it answers
 /// any other Hello with `Incompatible` and closes, as server.rs does.
 #[tokio::test]

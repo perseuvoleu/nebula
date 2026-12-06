@@ -659,7 +659,7 @@ pub(crate) fn resolve_project(
 
 /// The connection closed or timed out after a request went out and before
 /// its reply: the request may have taken effect.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ReplyLost(pub &'static str);
 
 impl std::fmt::Display for ReplyLost {
@@ -1770,9 +1770,13 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
             },
         )
         .await?;
-        if let Some(nebula_core::EntityId::Agent(id)) =
-            await_ack(&mut conn, 1, &mut Vec::new()).await?
-        {
+        let reply = match await_ack(&mut conn, 1, &mut Vec::new()).await {
+            Err(err) if err.downcast_ref::<ReplyLost>() == Some(&CLOSED) => {
+                bail!("the daemon may predate --client-request-id; restart it after upgrading");
+            }
+            reply => reply?,
+        };
+        if let Some(nebula_core::EntityId::Agent(id)) = reply {
             return spawn_receipt(&mut conn, id.to_string()).await;
         }
     }
