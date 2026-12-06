@@ -223,40 +223,31 @@ impl PtySession {
         Ok((session, receiver))
     }
 
-    /// Write one input frame within the deadline, reporting how many bytes preceded a timeout.
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
-        let deadline = std::time::Instant::now() + INPUT_DEADLINE;
-        let mut writer = self
-            .writer
-            .try_lock_until(deadline)
-            .context("PTY writer busy")?;
-        let mut sent = 0;
-        while sent < data.len() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                anyhow::bail!("PTY input timed out after {sent} of {} bytes", data.len());
-            }
-            match writer.write(&data[sent..]) {
-                Ok(0) => anyhow::bail!("PTY closed after {sent} of {} bytes", data.len()),
-                Ok(n) => sent += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    let mut fd = [PollFd::new(self.io.as_fd(), PollFlags::POLLOUT)];
-                    match poll(&mut fd, PollTimeout::try_from(remaining)?) {
-                        Ok(_) | Err(Errno::EINTR) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Err(e) => return Err(e).context(format!("PTY input stopped after {sent} bytes")),
-            }
-        }
-        Ok(())
+        write_frame(&mut **self.writer.lock(), &self.io, data, None)
     }
 
     /// [`Self::write_input`] for a caller that reports delivery. A tty in
     /// line mode takes the write and silently drops what overflows its input
     /// queue, so input that long is refused instead.
     pub fn write_input_whole(&self, data: &[u8]) -> Result<()> {
+        self.refuse_line_mode_overflow(data)?;
+        self.write_input(data)
+    }
+
+    /// [`Self::write_input_whole`] for input the daemon types while holding
+    /// `status_delivery`, bounded so a reader that stopped cannot hold that lock.
+    pub fn type_input(&self, data: &[u8]) -> Result<()> {
+        self.refuse_line_mode_overflow(data)?;
+        let deadline = std::time::Instant::now() + INPUT_DEADLINE;
+        let mut writer = self
+            .writer
+            .try_lock_until(deadline)
+            .context("PTY writer busy")?;
+        write_frame(&mut **writer, &self.io, data, Some(deadline))
+    }
+
+    fn refuse_line_mode_overflow(&self, data: &[u8]) -> Result<()> {
         use nix::sys::termios::LocalFlags;
         let line_mode = self
             .master
@@ -269,7 +260,7 @@ impl PtySession {
                 "the session's terminal is in line mode (its CLI is not reading keys yet) and would drop input past {LINE_MODE_INPUT_MAX} bytes; nothing was sent"
             );
         }
-        self.write_input(data)
+        Ok(())
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -408,6 +399,55 @@ impl PtySession {
     pub fn take_resume_reports(&self) -> Vec<protocols::resume::VerifiedReport> {
         self.protocols.lock().unwrap().take_resume_reports()
     }
+}
+
+/// How much of an input frame the terminal took before the write stopped.
+#[derive(Debug, thiserror::Error)]
+#[error("PTY input stopped after {sent} of {len} bytes: {reason}")]
+pub struct InputStopped {
+    pub sent: usize,
+    len: usize,
+    reason: String,
+}
+
+fn write_frame(
+    writer: &mut dyn Write,
+    io: &File,
+    data: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let mut sent = 0;
+    let stopped = |sent, reason: String| InputStopped {
+        sent,
+        len: data.len(),
+        reason,
+    };
+    while sent < data.len() {
+        let timeout = match deadline {
+            None => PollTimeout::NONE,
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(stopped(sent, "timed out".into()).into());
+                }
+                PollTimeout::try_from(remaining)?
+            }
+        };
+        match writer.write(&data[sent..]) {
+            Ok(0) => return Err(stopped(sent, "PTY closed".into()).into()),
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let mut fd = [PollFd::new(io.as_fd(), PollFlags::POLLOUT)];
+                match poll(&mut fd, timeout) {
+                    Ok(_) | Err(Errno::EINTR) => {}
+                    Err(e) => return Err(stopped(sent, e.to_string()).into()),
+                }
+            }
+            Err(e) => return Err(stopped(sent, e.to_string()).into()),
+        }
+    }
+    Ok(())
 }
 
 /// PTY reads are blocking → dedicated thread per session. After EOF it reaps

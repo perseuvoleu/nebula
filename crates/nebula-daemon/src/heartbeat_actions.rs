@@ -602,7 +602,9 @@ async fn send_to(
             Err(e @ Undelivered::Attached) => ActionOutcome::Skipped {
                 reason: e.to_string(),
             },
-            Err(e @ (Undelivered::Enter(_) | Undelivered::Unconfirmed)) => ActionOutcome::Partial {
+            Err(
+                e @ (Undelivered::Partial(_) | Undelivered::Enter(_) | Undelivered::Unconfirmed),
+            ) => ActionOutcome::Partial {
                 reason: e.to_string(),
             },
             Err(e) => ActionOutcome::Failed {

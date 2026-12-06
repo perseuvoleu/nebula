@@ -218,6 +218,8 @@ pub(crate) enum Undelivered {
     Text(anyhow::Error),
     #[error("text written but submission unconfirmed: {0:#}")]
     Enter(anyhow::Error),
+    #[error("text partly written: {0:#}")]
+    Partial(anyhow::Error),
     #[error("unconfirmed")]
     Unconfirmed,
     #[error("attached, user input since the turn ended")]
@@ -955,6 +957,9 @@ impl Daemon {
                         tokio::time::Instant::now() + PARENT_WAKE_WINDOW * 2u32.pow(failures - 1);
                     continue;
                 }
+                Err(e) if matches!(e.downcast_ref(), Some(Undelivered::Partial(_))) => {
+                    tracing::warn!(%parent, error = %e, "parent wake partly typed");
+                }
                 Err(e) => tracing::warn!(%parent, error = %e, "parent wake dropped"),
             }
             failures = 0;
@@ -1202,7 +1207,13 @@ impl Daemon {
                 pty.feedback_interrupted.store(false, Relaxed);
             }
             let data = if enter { b"\r" } else { line.as_bytes() };
-            crate::server::write_acknowledged(pty, &pty.sref, data).map_err(failed)?;
+            pty.type_input(data).map_err(|e| {
+                match e.downcast_ref::<crate::pty::InputStopped>() {
+                    Some(stopped) if stopped.sent > 0 => Undelivered::Partial(e),
+                    _ => failed(e),
+                }
+            })?;
+            crate::server::note_submitted(&pty.sref, data);
             Ok(Some(row))
         };
         while write(false)?.is_none() {
@@ -1376,12 +1387,16 @@ impl Daemon {
 
     /// Deliver an interactive client's Input frame to its current PTY.
     pub(crate) fn client_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
-        let _delivery = self.status_delivery.lock().unwrap();
-        if let Some(pty) = self.session(session) {
-            pty.client_input_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            pty.last_client_input_at
-                .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
+        let pty = {
+            let _delivery = self.status_delivery.lock().unwrap();
+            self.session(session).inspect(|pty| {
+                pty.client_input_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pty.last_client_input_at
+                    .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        if let Some(pty) = pty {
             pty.write_input(data)?;
             crate::server::note_submitted(session, data);
         }
@@ -3400,7 +3415,7 @@ impl Daemon {
         }
         self.session(&SessionRef::Agent(id.clone()))
             .ok_or_else(|| anyhow::anyhow!("\"{}\" has no live PTY", agent.name))?
-            .write_input_whole(b"\r")
+            .type_input(b"\r")
     }
 
     /// The name of this checkout's writer other than `except`.
@@ -7179,9 +7194,45 @@ mod tests {
         )
         .unwrap();
         status.join().unwrap();
+        let filled = fill.await.unwrap();
         daemon.kill_session(&pty.sref);
         assert!(result.expect("stalled parent held up another session"));
-        assert!(fill.await.unwrap().is_err());
+        filled.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paste_larger_than_the_input_queue_reaches_a_slow_reader_whole() {
+        let (tmp, daemon, _id, pty) =
+            heartbeat_session("stty raw -echo; printf ready; sleep 1; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let paste = [b"\x1b[200~".as_slice(), &[b'x'; 64 * 1024], b"\x1b[201~"].concat();
+        let written = tokio::task::spawn_blocking({
+            let (daemon, sref, paste) = (daemon.clone(), pty.sref.clone(), paste.clone());
+            move || daemon.client_input(&sref, &paste)
+        })
+        .await
+        .unwrap();
+        let received =
+            received_until(&tmp.path().join("received"), |b| b.len() >= paste.len()).await;
+        daemon.kill_session(&pty.sref);
+        written.unwrap();
+        assert_eq!(received, paste);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_line_cut_short_by_a_stalled_reader_is_reported_as_partial() {
+        let (tmp, daemon, id, pty) = heartbeat_session(
+            "stty raw -echo; printf ready; until [ -e go ]; do sleep 0.05; done; dd bs=1 count=100 of=/dev/null 2>/dev/null; printf drained; exec sleep 60",
+        );
+        screen_until(&pty, |s| s.contains("ready")).await;
+        while pty.type_input(b"x").is_ok() {}
+        std::fs::write(tmp.path().join("go"), "").unwrap();
+        screen_until(&pty, |s| s.contains("drained")).await;
+        let result = daemon
+            .submit_line(&id, &pty, &"y".repeat(400), FeedbackPolicy::Skip)
+            .await;
+        daemon.kill_session(&pty.sref);
+        assert!(matches!(result, Err(Undelivered::Partial(_))), "{result:?}");
     }
 
     #[tokio::test]
