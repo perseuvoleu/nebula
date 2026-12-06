@@ -507,8 +507,9 @@ enum AgentCommand {
         /// the session that dispatch already started.
         #[arg(long, value_name = "ID")]
         dispatch: Option<String>,
-        /// Spawn once per project and id. A retry prints the original session.
-        #[arg(long, value_name = "ID", value_parser = parse_client_request_id, allow_hyphen_values = true, conflicts_with = "dispatch")]
+        /// Spawn once per project and id. A retry returns the first session and
+        /// ignores changed arguments, including worktree, kind, and writer.
+        #[arg(long, value_name = "ID", value_parser = parse_client_request_id, conflicts_with = "dispatch")]
         client_request_id: Option<String>,
         /// Accepted for symmetry with the board verbs; the output is JSON anyway.
         #[arg(long)]
@@ -1877,4 +1878,22 @@ fn init_tui_logging() -> Result<()> {
         .with_ansi(false)
         .init();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_request_id_requires_a_value_and_accepts_an_explicit_leading_dash() {
+        let missing =
+            Cli::try_parse_from(["nebula", "agent", "new", "--client-request-id", "--json"]);
+        assert_eq!(missing.err().map(|err| err.exit_code()), Some(2));
+
+        let cli =
+            Cli::try_parse_from(["nebula", "agent", "new", "--client-request-id=-x"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Agent {
+            command: AgentCommand::New { client_request_id: Some(id), .. },
+        }) if id == "-x"));
+    }
 }
