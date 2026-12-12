@@ -104,8 +104,6 @@ impl Daemon {
         });
     }
 
-    /// Only the tab's current PTY writes its records: a report drained after
-    /// the tab was closed or its PTY replaced is dropped.
     fn accept_resume_reports(&self, session: &Arc<PtySession>) {
         let SessionRef::Terminal(id) = &session.sref else {
             return;

@@ -168,12 +168,8 @@ impl ResumeBook {
         };
         match decision {
             Decision::Upsert(record) => file.upsert(record),
-            Decision::RemoveOwner(pid) => {
-                if !file.remove_owner(pid) {
-                    return;
-                }
-            }
-            Decision::Ignore => return,
+            Decision::RemoveOwner(pid) if file.remove_owner(pid) => {}
+            _ => return,
         }
         self.persist(id, file);
     }
@@ -289,15 +285,12 @@ mod tests {
     #[derive(Default)]
     struct FakeProbe {
         procs: Mutex<HashMap<u32, ProcInfo>>,
-        /// Consecutive answers for one pid's start time, for pid reuse mid-decision.
-        restarts: Mutex<HashMap<u32, Vec<(i64, i64)>>>,
+        next_starts: Mutex<HashMap<u32, Vec<(i64, i64)>>>,
         cwds: Mutex<HashMap<u32, PathBuf>>,
-        /// Holds decide() inside its cwd lookup until the test lets it go.
-        pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        pause_in_cwd: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl FakeProbe {
-        /// A chain leader <- 101 <- 102 ... of `depth` hops ending at the returned pid.
         fn chain(&self, depth: u32, start: (i64, i64)) -> u32 {
             let mut procs = self.procs.lock().unwrap();
             procs.insert(
@@ -335,7 +328,7 @@ mod tests {
     impl ProcessProbe for FakeProbe {
         fn info(&self, pid: u32) -> Option<ProcInfo> {
             let mut info = *self.procs.lock().unwrap().get(&pid)?;
-            if let Some(starts) = self.restarts.lock().unwrap().get_mut(&pid) {
+            if let Some(starts) = self.next_starts.lock().unwrap().get_mut(&pid) {
                 if !starts.is_empty() {
                     info.start = starts.remove(0);
                 }
@@ -344,7 +337,7 @@ mod tests {
         }
 
         fn cwd(&self, pid: u32) -> Option<PathBuf> {
-            if let Some((reached, resume)) = self.pause.lock().unwrap().take() {
+            if let Some((reached, resume)) = self.pause_in_cwd.lock().unwrap().take() {
                 reached.send(()).unwrap();
                 resume.recv().unwrap();
             }
@@ -478,7 +471,7 @@ mod tests {
         );
 
         probe
-            .restarts
+            .next_starts
             .lock()
             .unwrap()
             .insert(pid, vec![(5, 0), (9, 0)]);
@@ -578,7 +571,7 @@ mod tests {
         let pid = b.probe.chain(1, (5, 0));
         let (reached_tx, reached) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
-        *b.probe.pause.lock().unwrap() = Some((reached_tx, resume_rx));
+        *b.probe.pause_in_cwd.lock().unwrap() = Some((reached_tx, resume_rx));
         let alive = AtomicBool::new(true);
         std::thread::scope(|s| {
             s.spawn(|| {

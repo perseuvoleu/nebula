@@ -26,8 +26,6 @@ pub struct TerminalFile {
     pub records: Vec<StoredRecord>,
 }
 
-/// Ids name files, so only ids that cannot climb out of `dir` or hide as a
-/// temp file are stored.
 fn path_of(dir: &Path, id: &TerminalId) -> io::Result<PathBuf> {
     let safe = !id.0.is_empty()
         && !id.0.starts_with('.')
