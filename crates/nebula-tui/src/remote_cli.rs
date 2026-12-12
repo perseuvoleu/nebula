@@ -79,7 +79,11 @@ fn sessions_on<'a>(snap: &'a Snapshot, host: &str) -> Vec<(&'a Agent, &'a Worktr
 /// install.sh puts nebula and where the CLIs usually live). Stdout on
 /// success; the host's stderr as the error otherwise.
 pub(crate) fn ssh(host: &str, script: &str, tty: bool) -> Result<String> {
-    let mut cmd = Command::new("ssh");
+    ssh_with_bin(std::path::Path::new("ssh"), host, script, tty)
+}
+
+fn ssh_with_bin(ssh_bin: &std::path::Path, host: &str, script: &str, tty: bool) -> Result<String> {
+    let mut cmd = Command::new(ssh_bin);
     if tty {
         cmd.arg("-t");
     }
@@ -515,51 +519,131 @@ fn chrono_now() -> String {
     )
 }
 
-/// Skills (the same mirror `nss` runs) and a fast-forward pull on every
-/// remote checkout of the host's projects, so the server never trails the
-/// laptop by a stale branch or a missing skill.
-async fn sync(host: &str, force_env: bool) -> Result<()> {
-    match which("nebula-sync-skills") {
-        Some(script) => {
+const GIT_SYNC_CONCURRENCY: usize = 8;
+
+fn git_sync_line(ssh_bin: &std::path::Path, host: &str, path: &str) -> String {
+    let script = format!(
+        "git -C {p} fetch -q origin 2>&1 && git -C {p} pull -q --ff-only 2>&1 && git -C {p} log --oneline -1",
+        p = nebula_core::remote::ssh_quote(path)
+    );
+    match ssh_with_bin(ssh_bin, host, &script, false) {
+        Ok(out) => format!("git {path}: {}", out.trim()),
+        Err(e) => format!("git {path}: {e}"),
+    }
+}
+
+fn parse_sync_hosts(spec: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for part in spec.split(',') {
+        let host = part.trim();
+        if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+            hosts.push(host.to_string());
+        }
+    }
+    hosts
+}
+
+fn sync_checkouts_with(
+    ssh_bin: &std::path::Path,
+    host: &str,
+    paths: &[String],
+    concurrency: usize,
+) -> Vec<String> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let workers = concurrency.max(1).min(paths.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut indexed: Vec<(usize, String)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= paths.len() {
+                            break;
+                        }
+                        out.push((i, git_sync_line(ssh_bin, host, &paths[i])));
+                    }
+                    out
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(paths.len());
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all
+    });
+    indexed.sort_by_key(|(i, _)| *i);
+    indexed.into_iter().map(|(_, line)| line).collect()
+}
+
+fn sync_one_host(
+    host: &str,
+    snap: &Snapshot,
+    force_env: bool,
+    ssh_bin: &std::path::Path,
+    skills_bin: Option<&std::path::Path>,
+    stream_skills: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    match skills_bin {
+        Some(script) if stream_skills => {
             println!("skills → {host}");
-            let status = Command::new(script)
-                .arg(host)
-                .status()
-                .context("run nebula-sync-skills")?;
-            if !status.success() {
-                println!("  skills sync failed ({status})");
+            match Command::new(script).arg(host).status() {
+                Ok(status) if !status.success() => println!("  skills sync failed ({status})"),
+                Err(e) => println!("  skills sync failed ({e})"),
+                Ok(_) => {}
             }
         }
-        None => println!(
-            "skills: `nebula-sync-skills` not on PATH — see the sync-skills skill; skipped"
+        Some(script) => {
+            lines.push(format!("skills → {host}"));
+            match Command::new(script).arg(host).output() {
+                Ok(out) => {
+                    for l in String::from_utf8_lossy(&out.stdout).lines() {
+                        lines.push(format!("  {l}"));
+                    }
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let err = err.trim();
+                        if err.is_empty() {
+                            lines.push(format!("  skills sync failed ({})", out.status));
+                        } else {
+                            lines.push(format!("  skills sync failed ({}): {err}", out.status));
+                        }
+                    }
+                }
+                Err(e) => lines.push(format!("  skills sync failed ({e})")),
+            }
+        }
+        None => lines.push(
+            "skills: `nebula-sync-skills` not on PATH — see the sync-skills skill; skipped".into(),
         ),
     }
-    let snap = snapshot().await?;
-    let checkouts: Vec<&Worktree> = {
-        let projects = projects_on(&snap, host);
+
+    let checkouts: Vec<String> = {
+        let projects = projects_on(snap, host);
         snap.1
             .iter()
             .filter(|w| projects.iter().any(|p| p.id == w.project_id))
+            .map(|w| w.path.to_string_lossy().into_owned())
             .collect()
     };
     if checkouts.is_empty() {
-        println!("git: no remote checkouts on {host}");
+        lines.push(format!("git: no remote checkouts on {host}"));
+    } else {
+        lines.extend(sync_checkouts_with(
+            ssh_bin,
+            host,
+            &checkouts,
+            GIT_SYNC_CONCURRENCY,
+        ));
     }
-    for w in checkouts {
-        let path = w.path.to_string_lossy();
-        let script = format!(
-            "git -C {p} fetch -q origin 2>&1 && git -C {p} pull -q --ff-only 2>&1 && git -C {p} log --oneline -1",
-            p = nebula_core::remote::ssh_quote(&path)
-        );
-        match ssh(host, &script, false) {
-            Ok(out) => println!("git {}: {}", path, out.trim()),
-            Err(e) => println!("git {}: {}", path, e),
-        }
-    }
-    // `.env`s: the laptop's checkout of the same project lends the host
-    // its env files — git never carries them, and a fresh clone on the
-    // host has none. Existing ones stay unless --force-env.
-    for remote in projects_on(&snap, host) {
+
+    for remote in projects_on(snap, host) {
         let Some(local) = snap.0.iter().find(|p| {
             p.host.is_none() && p.name == remote.name && p.workspace_id == remote.workspace_id
         }) else {
@@ -568,12 +652,12 @@ async fn sync(host: &str, force_env: bool) -> Result<()> {
         let files = match nebula_core::envfiles::list_local(&local.repo_path) {
             Ok(files) => files,
             Err(e) => {
-                println!("env {}: {e}", remote.name);
+                lines.push(format!("env {}: {e}", remote.name));
                 continue;
             }
         };
         if files.is_empty() {
-            println!("env {}: no local .env files", remote.name);
+            lines.push(format!("env {}: no local .env files", remote.name));
             continue;
         }
         match nebula_core::envfiles::push(
@@ -591,17 +675,94 @@ async fn sync(host: &str, force_env: bool) -> Result<()> {
                         .join(", ")
                 };
                 if !p.sent.is_empty() {
-                    println!("env {} → {host}: sent {}", remote.name, list(&p.sent));
+                    lines.push(format!(
+                        "env {} → {host}: sent {}",
+                        remote.name,
+                        list(&p.sent)
+                    ));
                 }
                 if !p.kept.is_empty() {
-                    println!(
+                    lines.push(format!(
                         "env {}: kept on {host} (differs? --force-env overwrites): {}",
                         remote.name,
                         list(&p.kept)
-                    );
+                    ));
                 }
             }
-            Err(e) => println!("env {} → {host}: {e}", remote.name),
+            Err(e) => lines.push(format!("env {} → {host}: {e}", remote.name)),
+        }
+    }
+    lines
+}
+
+fn sync_hosts_with(
+    hosts: &[String],
+    snap: &Snapshot,
+    force_env: bool,
+    ssh_bin: &std::path::Path,
+    skills_bin: Option<&std::path::Path>,
+) -> Vec<(String, Vec<String>)> {
+    if hosts.len() <= 1 {
+        return hosts
+            .iter()
+            .map(|h| {
+                (
+                    h.clone(),
+                    sync_one_host(h, snap, force_env, ssh_bin, skills_bin, false),
+                )
+            })
+            .collect();
+    }
+    let mut results: Vec<(usize, String, Vec<String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .enumerate()
+            .map(|(i, host)| {
+                s.spawn(move || {
+                    let out = sync_one_host(host, snap, force_env, ssh_bin, skills_bin, false);
+                    (i, host.clone(), out)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    results.sort_by_key(|(i, _, _)| *i);
+    results
+        .into_iter()
+        .map(|(_, host, out)| (host, out))
+        .collect()
+}
+
+/// Skills (the same mirror `nss` runs) and a fast-forward pull on every
+/// remote checkout of the host's projects, so the server never trails the
+/// laptop by a stale branch or a missing skill.
+async fn sync(host: &str, force_env: bool) -> Result<()> {
+    let hosts = parse_sync_hosts(host);
+    if hosts.is_empty() {
+        bail!("no host specified");
+    }
+    let snap = snapshot().await?;
+    let skills_bin = which("nebula-sync-skills");
+    let ssh_bin = std::path::Path::new("ssh");
+    if hosts.len() == 1 {
+        let lines = sync_one_host(
+            &hosts[0],
+            &snap,
+            force_env,
+            ssh_bin,
+            skills_bin.as_deref(),
+            true,
+        );
+        for line in lines {
+            println!("{line}");
+        }
+    } else {
+        for (h, lines) in sync_hosts_with(&hosts, &snap, force_env, ssh_bin, skills_bin.as_deref())
+        {
+            println!("=== {h} ===");
+            for line in lines {
+                println!("{line}");
+            }
         }
     }
     Ok(())
@@ -777,5 +938,179 @@ mod tests {
             skills_warning("findl", cache.path(), |_| panic!("checked twice")),
             None
         );
+    }
+
+    #[test]
+    fn sync_checkouts_runs_bounded_in_parallel_with_stable_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ssh_bin = dir.path().join("fake-ssh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+state="{state}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host="$1"
+shift
+cmd="$*"
+repo=$(printf '%s' "$cmd" | sed -E "s/.*git -C '([^']+)'.*/\1/")
+idx=${{repo##*-}}
+
+lock() {{ while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.005; done; }}
+unlock() {{ rmdir "$state/lock"; }}
+
+lock
+cur=$(cat "$state/cur" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" >"$state/cur"
+max=$(cat "$state/max" 2>/dev/null || echo 0)
+[ "$cur" -gt "$max" ] && echo "$cur" >"$state/max"
+unlock
+
+case "$idx" in
+  00|01|02|03) sleep 0.25 ;;
+  04|05|06|07) sleep 0.12 ;;
+  *) sleep 0.04 ;;
+esac
+
+lock
+cur=$(cat "$state/cur")
+echo $((cur - 1)) >"$state/cur"
+unlock
+
+echo "abc$idx synced $host:$repo"
+"#,
+            state = state.display()
+        );
+        std::fs::write(&ssh_bin, script).unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths: Vec<String> = (0..12).map(|i| format!("/srv/repo-{i:02}")).collect();
+        let bound = 4;
+        let lines = sync_checkouts_with(&ssh_bin, "box", &paths, bound);
+
+        let max_active: usize = std::fs::read_to_string(state.join("max"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            max_active >= 2 && max_active <= bound,
+            "expected bounded concurrency in 2..={bound}, measured {max_active}"
+        );
+        let expected: Vec<String> = (0..12)
+            .map(|i| format!("git /srv/repo-{i:02}: abc{i:02} synced box:/srv/repo-{i:02}"))
+            .collect();
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn sync_hosts_runs_multiple_hosts_in_parallel_with_stable_order() {
+        use nebula_core::{ProjectId, WorkspaceId, WorktreeId};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ssh_bin = dir.path().join("fake-ssh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+state="{state}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host="$1"
+shift
+lock() {{ while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.005; done; }}
+unlock() {{ rmdir "$state/lock"; }}
+lock
+cur=$(cat "$state/cur" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" >"$state/cur"
+max=$(cat "$state/max" 2>/dev/null || echo 0)
+[ "$cur" -gt "$max" ] && echo "$cur" >"$state/max"
+unlock
+case "$host" in
+  host-a) sleep 0.25 ;;
+  host-b) sleep 0.05 ;;
+esac
+lock
+cur=$(cat "$state/cur")
+echo $((cur - 1)) >"$state/cur"
+unlock
+echo "ok $host"
+"#,
+            state = state.display()
+        );
+        std::fs::write(&ssh_bin, script).unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_pair = |id: &str, host: &str| {
+            let pid = ProjectId(format!("p-{id}"));
+            let p = Project {
+                id: pid.clone(),
+                name: format!("app-{id}"),
+                repo_path: std::path::PathBuf::from(format!("/srv/app-{id}")),
+                workspace_id: WorkspaceId("default".into()),
+                host: Some(host.into()),
+                sort_order: 0,
+                divider_after: false,
+                divider_label: None,
+                divider_before: false,
+                divider_before_label: None,
+            };
+            let w = Worktree {
+                id: WorktreeId(format!("w-{id}")),
+                project_id: pid,
+                branch: "main".into(),
+                path: std::path::PathBuf::from(format!("/srv/app-{id}")),
+                is_main: true,
+                created_from: None,
+                pinned: false,
+                for_branch: false,
+                sort_order: 0,
+            };
+            (p, w)
+        };
+        let (pa, wa) = make_pair("a", "host-a");
+        let (pb, wb) = make_pair("b", "host-b");
+        let snap: Snapshot = (vec![pa, pb], vec![wa, wb], vec![]);
+
+        let hosts = parse_sync_hosts("host-a, host-b, host-a");
+        assert_eq!(hosts, vec!["host-a", "host-b"]);
+
+        let results = sync_hosts_with(&hosts, &snap, false, &ssh_bin, None);
+        let max_active: usize = std::fs::read_to_string(state.join("max"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(max_active, 2, "expected both hosts to run concurrently");
+        assert_eq!(results[0].0, "host-a");
+        assert_eq!(results[1].0, "host-b");
+        assert!(results[0]
+            .1
+            .iter()
+            .any(|l| l == "git /srv/app-a: ok host-a"));
+        assert!(results[1]
+            .1
+            .iter()
+            .any(|l| l == "git /srv/app-b: ok host-b"));
     }
 }
