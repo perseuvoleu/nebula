@@ -104,8 +104,6 @@ mod tests {
         }
     }
 
-    /// A home whose rc files all redefine `probe` and `eval`, and a login
-    /// shell stand-in that prints a marker, so the output is the program's alone.
     struct Fixture {
         dir: tempfile::TempDir,
     }
