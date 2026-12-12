@@ -3352,6 +3352,11 @@ impl Daemon {
         }
         let mut broadcast_agent = agent.clone();
         broadcast_agent.alive = true;
+        program::decorate_agent(
+            &mut broadcast_agent,
+            self.session(&SessionRef::Agent(agent.id.clone()))
+                .as_deref(),
+        );
         self.broadcast(ServerEvent::EntityUpserted {
             entity: Entity::Agent(broadcast_agent),
         });
@@ -8767,6 +8772,56 @@ exec sleep 60
             process_exits(warm).await,
             "the adopted warm PTY outlived its deleted row"
         );
+        daemon.kill_all();
+    }
+
+    #[tokio::test]
+    async fn an_adopted_warm_agent_is_created_with_its_7501_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.sh");
+        std::fs::write(
+            &script,
+            r"printf '\033]7501;state=working:msg=QnVpbGRpbmc=\033\\'; exec sleep 60",
+        )
+        .unwrap();
+        let (_tmp, _repo, daemon, _pid, primary) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: Some(format!("/bin/sh {}", script.display())),
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        daemon
+            .prewarm_agent(&primary.id, AgentKind::Claude, None, None)
+            .await
+            .unwrap();
+        let warm = daemon.session_pids()[0].0.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon
+            .session(&warm)
+            .and_then(|s| s.program_status())
+            .and_then(|v| v.msg)
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "the warm CLI never reported");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut rx = daemon.events.subscribe();
+        let created = create_on(&daemon, &primary.id, "child").await;
+        assert_eq!(created, warm, "the create adopted the warm PTY");
+        let delta = loop {
+            if let ServerEvent::EntityUpserted {
+                entity: Entity::Agent(a),
+            } = rx.try_recv().unwrap()
+            {
+                break a;
+            }
+        };
+        let ServerEvent::Snapshot { agents, .. } = daemon.snapshot().unwrap() else {
+            panic!()
+        };
+        let fresh = agents.into_iter().find(|a| a.id == delta.id).unwrap();
+        assert_eq!(delta.program_msg.as_deref(), Some("Building"));
+        assert_eq!(format!("{delta:?}"), format!("{fresh:?}"));
         daemon.kill_all();
     }
 
