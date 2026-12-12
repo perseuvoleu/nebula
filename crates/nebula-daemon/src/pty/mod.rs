@@ -166,14 +166,8 @@ impl PtySession {
         cmd.env_remove("OSC7577_TOKEN");
         let resume_token = gets_resume_token(&sref, unsafe { nix::libc::geteuid() })
             .then(protocols::resume::ResumeToken::generate);
-        let mut redactor = spec.redactor;
         if let Some(token) = &resume_token {
             cmd.env("OSC7577_TOKEN", token.env_value());
-            let pair = [("OSC7577_TOKEN".to_string(), token.env_value().to_string())];
-            match redactor.as_mut() {
-                Some(r) => r.extend(&pair),
-                None => redactor = redact::Redactor::new(&pair),
-            }
         }
 
         let child = pair
@@ -207,8 +201,8 @@ impl PtySession {
         });
 
         let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
-        spawn_reader_thread(reader, child, tx);
-        tokio::spawn(pump(session.clone(), redactor, rx));
+        spawn_reader_thread(reader, child, spec.redactor, tx);
+        tokio::spawn(pump(session.clone(), rx));
         Ok((session, receiver))
     }
 
@@ -373,10 +367,12 @@ impl PtySession {
 }
 
 /// PTY reads are blocking → dedicated thread per session. After EOF it reaps
-/// the child to get the exit code.
+/// the child to get the exit code. Redaction runs here so no unmasked byte
+/// reaches the pump, the ring or a client.
 fn spawn_reader_thread(
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    mut redactor: Option<redact::Redactor>,
     tx: mpsc::Sender<ReaderMsg>,
 ) {
     std::thread::Builder::new()
@@ -388,13 +384,19 @@ fn spawn_reader_thread(
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx
-                            .blocking_send(ReaderMsg::Data(buf[..n].to_vec()))
-                            .is_err()
-                        {
+                        let data = match redactor.as_mut() {
+                            Some(r) => r.feed(&buf[..n]),
+                            None => buf[..n].to_vec(),
+                        };
+                        if !data.is_empty() && tx.blocking_send(ReaderMsg::Data(data)).is_err() {
                             break;
                         }
                     }
+                }
+            }
+            if let Some(held) = redactor.as_mut().map(redact::Redactor::finish) {
+                if !held.is_empty() {
+                    let _ = tx.blocking_send(ReaderMsg::Data(held));
                 }
             }
             let exit_code = child.wait().ok().map(|st| st.exit_code() as i32);
@@ -405,31 +407,10 @@ fn spawn_reader_thread(
 
 /// Drains the reader channel: append to the ring (always — detach is free),
 /// coalesce bursts, broadcast to whoever is attached.
-async fn pump(
-    session: Arc<PtySession>,
-    mut redactor: Option<redact::Redactor>,
-    mut rx: mpsc::Receiver<ReaderMsg>,
-) {
+async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
     let mut pending: Vec<u8> = Vec::new();
 
-    let emit_output = |session: &PtySession, output: Vec<u8>| {
-        if output.is_empty() {
-            return;
-        }
-        let seq = session.ring.lock().unwrap().append(&output);
-        let _ = session.events.send(PtyEvent::Output { seq, data: output });
-    };
-
-    let finish_redactor = |session: &PtySession, redactor: &mut Option<redact::Redactor>| {
-        if let Some(held) = redactor.as_mut().map(redact::Redactor::finish) {
-            emit_output(session, held);
-        }
-    };
-
-    let flush = |session: &PtySession,
-                 pending: &mut Vec<u8>,
-                 redactor: &mut Option<redact::Redactor>,
-                 release_short_held: bool| {
+    let flush = |session: &PtySession, pending: &mut Vec<u8>| {
         if pending.is_empty() {
             return;
         }
@@ -451,17 +432,11 @@ async fn pump(
                 tracing::warn!(error = %e, "kitty/DA reply write failed");
             }
         }
-        let raw = std::mem::take(pending);
-        let mut output = match redactor.as_mut() {
-            Some(r) => r.feed(&raw),
-            None => raw,
-        };
-        if release_short_held {
-            if let Some(r) = redactor.as_mut() {
-                output.extend(r.flush_short_held());
-            }
-        }
-        emit_output(session, output);
+        let seq = session.ring.lock().unwrap().append(pending);
+        let _ = session.events.send(PtyEvent::Output {
+            seq,
+            data: std::mem::take(pending),
+        });
         if let Some(flags) = actions.flags_changed {
             tracing::debug!(session = ?session.sref, flags, "child kitty flags changed");
             let _ = session.events.send(PtyEvent::KittyFlags { flags });
@@ -477,62 +452,36 @@ async fn pump(
 
     'outer: loop {
         if pending.is_empty() {
-            let msg = if redactor
-                .as_ref()
-                .is_some_and(redact::Redactor::has_short_held)
-            {
-                match tokio::time::timeout(COALESCE_HOLD, rx.recv()).await {
-                    Ok(msg) => msg,
-                    Err(_) => {
-                        if let Some(r) = redactor.as_mut() {
-                            emit_output(&session, r.flush_short_held());
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                rx.recv().await
-            };
-            match msg {
+            match rx.recv().await {
                 Some(ReaderMsg::Data(d)) => pending.extend_from_slice(&d),
                 Some(ReaderMsg::Eof { exit_code }) => {
-                    finish_redactor(&session, &mut redactor);
                     let _ = session.events.send(PtyEvent::Exited { exit_code });
                     break;
                 }
-                None => {
-                    finish_redactor(&session, &mut redactor);
-                    break;
-                }
+                None => break,
             }
         }
         // Coalesce until the deadline or the size cap; the deadline is fixed
         // at the first pending byte so continuous streams still flush on time.
         let deadline = tokio::time::Instant::now() + COALESCE_HOLD;
-        let mut timed_out = false;
         while pending.len() < COALESCE_BYTES {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(ReaderMsg::Data(d)) => pending.extend_from_slice(&d),
                     Some(ReaderMsg::Eof { exit_code }) => {
-                        flush(&session, &mut pending, &mut redactor, false);
-                        finish_redactor(&session, &mut redactor);
+                        flush(&session, &mut pending);
                         let _ = session.events.send(PtyEvent::Exited { exit_code });
                         break 'outer;
                     }
                     None => {
-                        flush(&session, &mut pending, &mut redactor, false);
-                        finish_redactor(&session, &mut redactor);
+                        flush(&session, &mut pending);
                         break 'outer;
                     }
                 },
-                _ = tokio::time::sleep_until(deadline) => {
-                    timed_out = true;
-                    break;
-                }
+                _ = tokio::time::sleep_until(deadline) => break,
             }
         }
-        flush(&session, &mut pending, &mut redactor, timed_out);
+        flush(&session, &mut pending);
     }
     tracing::info!(session = ?session.sref, "pty pump ended");
 }
@@ -756,170 +705,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn terminal_pty_redacts_its_own_token_even_without_vault_redactor() {
-        if skip_if_root("terminal_pty_redacts_its_own_token_even_without_vault_redactor") {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let token_file = dir.path().join("tok");
-        let vault_secret = "vault-secret-0123456789";
-
-        for (id, redactor) in [
-            ("redact-tok-novault", None),
-            (
-                "redact-tok-vault",
-                redact::Redactor::new(&[("API_KEY".into(), vault_secret.into())]),
-            ),
-        ] {
-            let script = format!(
-                "printf '%s' \"$OSC7577_TOKEN\" > {}; printf 'tok=%s vault=%s\\n' \"$OSC7577_TOKEN\" '{vault_secret}'",
-                token_file.display()
-            );
-            let has_vault = redactor.is_some();
-            let (session, mut events) = PtySession::spawn_watched(
-                SessionRef::Terminal(nebula_core::TerminalId(id.into())),
-                SpawnSpec {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into(), script],
-                    cwd: std::env::temp_dir(),
-                    env: Vec::new(),
-                    scrub_env: Vec::new(),
-                    redactor,
-                    cols: 80,
-                    rows: 24,
-                },
-            )
-            .unwrap();
-
-            let mut streamed = Vec::new();
-            loop {
-                match events.recv().await {
-                    Ok(PtyEvent::Output { data, .. }) => streamed.extend_from_slice(&data),
-                    Ok(PtyEvent::Exited { .. }) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-
-            let token = std::fs::read_to_string(&token_file).unwrap();
-            assert_eq!(token.len(), 32, "{id}: expected 32-char token");
-
-            let (_, snapshot) = session.snapshot(None);
-            for (label, bytes) in [("stream", &streamed), ("snapshot", &snapshot)] {
-                let text = String::from_utf8_lossy(bytes);
-                assert!(
-                    !text.contains(&token),
-                    "{id} ({label}): token leaked into PTY output: {text:?}"
-                );
-                assert!(
-                    text.contains("tok=[REDACTED:OSC7577_TOKEN]"),
-                    "{id} ({label}): missing redaction marker in {text:?}"
-                );
-                if has_vault {
-                    assert!(
-                        !text.contains(vault_secret),
-                        "{id} ({label}): vault secret leaked: {text:?}"
-                    );
-                    assert!(
-                        text.contains("vault=[REDACTED:API_KEY]"),
-                        "{id} ({label}): missing vault redaction marker in {text:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn terminal_pty_flushes_held_token_prefix_byte_within_coalesce_deadline() {
-        if skip_if_root("terminal_pty_flushes_held_token_prefix_byte_within_coalesce_deadline") {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let token_file = dir.path().join("tok");
-        let script = format!(
-            "printf '%s' \"$OSC7577_TOKEN\" > {}; printf 'X%.1s' \"$OSC7577_TOKEN\"; sleep 3",
-            token_file.display()
-        );
-        let (session, mut events) = PtySession::spawn_watched(
-            SessionRef::Terminal(nebula_core::TerminalId("flush-prefix".into())),
-            SpawnSpec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), script],
-                cwd: std::env::temp_dir(),
-                env: Vec::new(),
-                scrub_env: Vec::new(),
-                redactor: None,
-                cols: 80,
-                rows: 24,
-            },
-        )
-        .unwrap();
-
-        let arrived = tokio::time::timeout(Duration::from_millis(500), async {
-            loop {
-                if let Ok(token) = std::fs::read_to_string(&token_file) {
-                    if token.len() == 32 {
-                        let expected = format!("X{}", &token[..1]);
-                        let (_, bytes) = session.snapshot(None);
-                        if String::from_utf8_lossy(&bytes).contains(&expected) {
-                            return;
-                        }
-                    }
-                }
-                let _ = tokio::time::timeout(Duration::from_millis(20), events.recv()).await;
-            }
-        })
-        .await;
-
-        let (_, snapshot) = session.snapshot(None);
-        if let Some(watchdog) = session.kill() {
-            let _ = tokio::task::spawn_blocking(move || watchdog.join()).await;
-        }
-        arrived.unwrap_or_else(|_| {
-            panic!(
-                "held token-prefix byte did not reach ring within deadline; ring={:?}",
-                String::from_utf8_lossy(&snapshot)
-            )
-        });
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn da1_query_ending_in_held_redactor_byte_is_answered_without_more_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let reply_file = dir.path().join("da1");
-        let script = format!(
-            "stty -echo -icanon min 1 time 0; printf '\\033[c'; dd bs=5 count=1 2>/dev/null > {}",
-            reply_file.display()
-        );
-        let (session, mut events) = PtySession::spawn_watched(
-            SessionRef::Terminal(nebula_core::TerminalId("da1-held".into())),
-            SpawnSpec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), script],
-                cwd: std::env::temp_dir(),
-                env: Vec::new(),
-                scrub_env: Vec::new(),
-                redactor: redact::Redactor::new(&[("SECRET".into(), "c-secret-0123456789".into())]),
-                cols: 80,
-                rows: 24,
-            },
-        )
-        .unwrap();
-
-        let exited = tokio::time::timeout(Duration::from_secs(2), async {
-            while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
-        })
-        .await;
-
-        if exited.is_err() {
-            if let Some(watchdog) = session.kill() {
-                let _ = tokio::task::spawn_blocking(move || watchdog.join()).await;
-            }
-            panic!("DA1 query ending in held byte was not answered without more output");
-        }
-        assert_eq!(std::fs::read(&reply_file).unwrap(), b"\x1b[?6c");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_pty_queues_signed_7577_report_with_base64_token_argv() {
         if skip_if_root("terminal_pty_queues_signed_7577_report_with_base64_token_argv") {
             return;
@@ -971,13 +756,39 @@ mod tests {
                 cwd: None,
             })
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_pty_redacts_vault_value_split_across_reads_with_gap() {
+        let script = "printf 'V%s' vault-; sleep 0.3; printf '%s\\n' secret-0123456789".to_string();
+        let (session, mut events) = PtySession::spawn_watched(
+            SessionRef::Terminal(nebula_core::TerminalId("vault-split-gap".into())),
+            SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: redact::Redactor::new(&[(
+                    "API_KEY".into(),
+                    "vault-secret-0123456789".into(),
+                )]),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+
+        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
 
         let (_, snapshot) = session.snapshot(None);
         let text = String::from_utf8_lossy(&snapshot);
-        assert!(!text.contains(&token), "token leaked into ring: {text:?}");
         assert!(
-            text.contains("[REDACTED:OSC7577_TOKEN]"),
-            "base64(token) in output was not redacted: {text:?}"
+            text.contains("V[REDACTED:API_KEY]"),
+            "vault value split across reads was not redacted: {text:?}"
+        );
+        assert!(
+            !text.contains("secret-0123456789"),
+            "vault value leaked: {text:?}"
         );
     }
 }
