@@ -6,8 +6,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 exec python3 - "$here/docker-compose.yml" "$@" <<'PY'
 import ipaddress
 import json
+import os
 import subprocess
 import sys
+
+ALLOWED_NETS = [
+    ipaddress.ip_network(net)
+    for net in ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")
+]
 
 
 def parse_args(default_file: str, argv: list[str]) -> tuple[list[str], list[str]]:
@@ -44,10 +50,15 @@ def validate_host_ip(host_ip: object) -> str | None:
         return f"invalid host_ip {host_ip!r}"
     if ip.is_unspecified:
         return f"wildcard bind {host_ip!r} is forbidden"
+    if not any(ip in net for net in ALLOWED_NETS):
+        return f"bind {host_ip!r} is neither loopback nor tailnet"
     return None
 
 
 def check_file(path: str, env_files: list[str]) -> tuple[int, list[str]]:
+    beside = os.path.join(os.path.dirname(os.path.abspath(path)), ".env")
+    if os.path.exists(beside):
+        return 1, [f"{beside}: keep the stack's env file outside the repo and pass it with --env-file"]
     cmd = ["docker", "compose"]
     for ef in env_files:
         cmd.extend(["--env-file", ef])
