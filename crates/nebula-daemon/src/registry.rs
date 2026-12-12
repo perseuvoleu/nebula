@@ -1535,13 +1535,21 @@ impl Daemon {
         }
     }
 
-    /// A parent with a live child must stay up for the child's wake.
+    /// A parent with a live child must stay up for the child's wake. A local
+    /// child without a PTY never settles on its own, so it does not count.
     fn awaits_children(&self, id: &AgentId) -> bool {
-        self.store.child_revisions(id).is_ok_and(|children| {
-            children.values().any(|(_, status, archived)| {
-                !archived && matches!(status, AgentStatus::Fresh | AgentStatus::Running)
+        let unsettled = |status: &AgentStatus, archived: bool| {
+            !archived && matches!(status, AgentStatus::Fresh | AgentStatus::Running)
+        };
+        let local = self.store.child_revisions(id).is_ok_and(|children| {
+            children.iter().any(|(child, (_, status, archived))| {
+                unsettled(status, *archived) && self.is_alive(&SessionRef::Agent(child.clone()))
             })
-        })
+        });
+        local
+            || self.mirrored().iter().flat_map(|m| &m.agents).any(|child| {
+                child.spawned_by.as_ref() == Some(id) && unsettled(&child.status, child.archived)
+            })
     }
 
     /// The worktree a session's row lives under; None when the row is gone
@@ -6565,28 +6573,60 @@ mod tests {
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
-    #[tokio::test]
-    async fn the_idle_reaper_spares_a_parent_until_its_children_settle() {
-        for unsettled in [AgentStatus::Fresh, AgentStatus::Running] {
-            let (_tmp, daemon, lead, pty) = heartbeat_session("exec sleep 60");
-            daemon
-                .store
-                .set_agent_status(&lead, AgentStatus::Finished)
-                .unwrap();
-            let child = seed_child(&daemon, &lead, "child");
-            daemon.store.set_agent_status(&child, unsettled).unwrap();
-            daemon.reap_sessions_idle_for(Duration::ZERO);
-            let spared = daemon.is_alive(&pty.sref);
-            daemon
-                .store
-                .set_agent_status(&child, AgentStatus::Finished)
-                .unwrap();
-            daemon.reap_sessions_idle_for(Duration::ZERO);
-            let reaped = !daemon.is_alive(&pty.sref);
-            daemon.kill_all();
-            assert!(spared, "reaped with a {unsettled:?} child");
-            assert!(reaped, "spared once the child finished");
+    /// Whether the idle reaper spares a finished lead whose child is in
+    /// `unsettled`, with a live (pinned, so never reaped itself) PTY or none.
+    fn reaper_spares_lead(unsettled: AgentStatus, child_live: bool, archived: bool) -> bool {
+        let (tmp, daemon, lead, pty) = heartbeat_session("exec sleep 60");
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.store.set_agent_status(&child, unsettled).unwrap();
+        daemon
+            .store
+            .board_transaction(|tx| {
+                tx.execute(
+                    "UPDATE agents SET pinned = 1, archived = ?1 WHERE id = 'child'",
+                    [archived],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        if child_live {
+            spawn_live(
+                &daemon,
+                SessionRef::Agent(child),
+                tmp.path(),
+                "exec sleep 60",
+            );
         }
+        daemon.reap_sessions_idle_for(Duration::ZERO);
+        let spared = daemon.is_alive(&pty.sref);
+        daemon.kill_all();
+        spared
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_only_while_a_live_child_is_unsettled() {
+        for unsettled in [AgentStatus::Fresh, AgentStatus::Running] {
+            assert!(
+                reaper_spares_lead(unsettled, true, false),
+                "reaped with a live {unsettled:?} child"
+            );
+            assert!(
+                !reaper_spares_lead(unsettled, false, false),
+                "spared for a dead {unsettled:?} child"
+            );
+            assert!(
+                !reaper_spares_lead(unsettled, true, true),
+                "spared for an archived {unsettled:?} child"
+            );
+        }
+        assert!(
+            !reaper_spares_lead(AgentStatus::Finished, true, false),
+            "spared for a finished child"
+        );
     }
 
     #[tokio::test]
