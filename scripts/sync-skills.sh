@@ -118,10 +118,6 @@ record() {
 }
 
 sync() { # sync <local path> <remote path>
-  record "$1" "$2"
-  if [ -n "$check" ]; then
-    return
-  fi
   if [ -d "$1" ]; then
     ssh "$host" "mkdir -p '$2'"
     rsync -az --delete --links $excl "$1/" "$host:$2/"
@@ -135,44 +131,34 @@ compute_stamp() {
   eval "$stamp_calls" | LC_ALL=C sort | hash_stream
 }
 
-if [ -z "$check" ]; then
-  for pair in \
-    "$HOME/Projects/perseu-stack:Projects/perseu-stack" \
-    "$HOME/.agents/skills:.agents/skills" \
-    "$HOME/.agents/pstack-models.md:.agents/pstack-models.md" \
-    "$HOME/.claude/skills:.claude/skills" \
-    "$HOME/.claude/commands:.claude/commands" \
-    "$HOME/.claude/agents:.claude/agents" \
-    "$HOME/.claude/rules:.claude/rules" \
-    "$HOME/.claude/shared:.claude/shared" \
-    "$HOME/.claude/CLAUDE.md:.claude/CLAUDE.md" \
-    "$HOME/.codex/skills:.codex/skills" \
-    "$HOME/.codex/agents:.codex/agents" \
-    "$HOME/.codex/AGENTS.md:.codex/AGENTS.md" \
-    "$HOME/.pi/agent/skills:.pi/agent/skills" \
-    "$HOME/.gemini/config/skills:.gemini/config/skills" \
-    "$HOME/.gemini/GEMINI.md:.gemini/GEMINI.md"; do
-    record "${pair%%:*}" "${pair#*:}"
-  done
-  local_stamp=$(compute_stamp)
-  here_entries= there_entries= stamp_calls=
-fi
+mirror_pairs="
+$HOME/Projects/perseu-stack:Projects/perseu-stack
+$HOME/.agents/skills:.agents/skills
+$HOME/.agents/pstack-models.md:.agents/pstack-models.md
+$HOME/.claude/skills:.claude/skills
+$HOME/.claude/commands:.claude/commands
+$HOME/.claude/agents:.claude/agents
+$HOME/.claude/rules:.claude/rules
+$HOME/.claude/shared:.claude/shared
+$HOME/.claude/CLAUDE.md:.claude/CLAUDE.md
+$HOME/.codex/skills:.codex/skills
+$HOME/.codex/agents:.codex/agents
+$HOME/.codex/AGENTS.md:.codex/AGENTS.md
+$HOME/.pi/agent/skills:.pi/agent/skills
+$HOME/.gemini/config/skills:.gemini/config/skills
+$HOME/.gemini/GEMINI.md:.gemini/GEMINI.md
+"
 
-sync ~/Projects/perseu-stack  Projects/perseu-stack
-sync ~/.agents/skills        .agents/skills
-sync ~/.agents/pstack-models.md .agents/pstack-models.md
-sync ~/.claude/skills        .claude/skills
-sync ~/.claude/commands      .claude/commands
-sync ~/.claude/agents        .claude/agents
-sync ~/.claude/rules         .claude/rules
-sync ~/.claude/shared        .claude/shared
-sync ~/.claude/CLAUDE.md     .claude/CLAUDE.md
-sync ~/.codex/skills         .codex/skills
-sync ~/.codex/agents         .codex/agents
-sync ~/.codex/AGENTS.md      .codex/AGENTS.md
-sync ~/.pi/agent/skills      .pi/agent/skills
-sync ~/.gemini/config/skills .gemini/config/skills
-sync ~/.gemini/GEMINI.md     .gemini/GEMINI.md
+for pair in $mirror_pairs; do
+  record "${pair%%:*}" "${pair#*:}"
+done
+
+if [ -z "$check" ]; then
+  local_stamp=$(compute_stamp)
+  for pair in $mirror_pairs; do
+    sync "${pair%%:*}" "${pair#*:}"
+  done
+fi
 
 if [ -n "$check" ]; then
   hooks_line=
