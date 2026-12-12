@@ -23,6 +23,7 @@ axum = "0.8"
 nix = { version = "0.31", features = ["process", "fs", "dir", "signal", "term", "resource", "time"] }
 tokio-util = "0.7"
 rand = "0.10"
+sha2 = "0.10"
 subtle = "2"
 
 [dev-dependencies]

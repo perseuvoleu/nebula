@@ -1,5 +1,6 @@
 pub mod kitty;
 pub mod progress;
+pub mod protocols;
 pub mod render;
 pub mod ring;
 
