@@ -365,9 +365,9 @@ mod tests {
         let session = spawn(
             &daemon,
             SessionRef::Terminal(id),
-            r"stty raw -echo; printf '\033]7501;?\033\\\033[c'; head -c 15 | cat -v; printf '|'; printf '\033]7501;?\007\033[c'; head -c 15 | cat -v; printf '|end'",
+            r"stty raw -echo; printf '\033]7501;?\033\\\033[c'; head -c 85 | cat -v; printf '|'; printf '\033]7501;?\007\033[c'; head -c 85 | cat -v; printf '|end'",
         );
-        let replies = r"^[]7501;?^[\^[[?6c|";
+        let replies = r"^[]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth^[\^[[?6c|";
         let deadline = Instant::now() + REPORT_WAIT;
         loop {
             let text = String::from_utf8_lossy(&session.snapshot(None).1).into_owned();
@@ -380,6 +380,32 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "replies never arrived: {text:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_echoed_7501_reply_is_not_read_back_as_a_query() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "echo");
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id),
+            r"stty echo -ctlecho; printf '\033]7501;?\033\\\033[c'; sleep 0.5; printf '|end'",
+        );
+        let deadline = Instant::now() + REPORT_WAIT;
+        loop {
+            let text = String::from_utf8_lossy(&session.snapshot(None).1).into_owned();
+            if text.ends_with("|end") {
+                let starts: Vec<usize> =
+                    text.match_indices("\x1b]7501;?").map(|(i, _)| i).collect();
+                assert_eq!(starts.len(), 2, "the query and one echoed reply: {text:?}");
+                let da1 = text.find("\x1b[?6c").expect("no DA1 reply echoed");
+                assert!(starts[1] < da1, "the 7501 reply precedes DA1: {text:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the probe never ended: {text:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         session.kill();

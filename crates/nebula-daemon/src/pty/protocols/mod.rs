@@ -8,7 +8,10 @@ use osc::{Frame, OscNum, OscScanner};
 use resume::{ResumeGate, ResumeToken, VerifiedReport};
 use status::{RecordSet, StatusView};
 
-const STATUS_REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
+/// Spelling out the default lists makes the reply differ from the query, so a
+/// line discipline echoing it back does not trigger another reply.
+const STATUS_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
 /// What changed in a PTY's protocol state. Carries no data: readers pull the
 /// current state from the session, so a lagged receiver repairs itself with
