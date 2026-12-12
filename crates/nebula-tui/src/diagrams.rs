@@ -730,6 +730,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         }
     }

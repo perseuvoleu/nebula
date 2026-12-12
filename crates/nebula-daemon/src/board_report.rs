@@ -532,6 +532,7 @@ mod tests {
             card_id: Some(TodoId("card".into())),
             role: Some(Role::Worker),
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         }
     }

@@ -1331,6 +1331,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         };
         let mut viewer = HtmlViewer::open(tmp.path().to_path_buf(), None, None);

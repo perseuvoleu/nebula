@@ -231,6 +231,8 @@ pub struct Agent {
     /// The `todo run` dispatch that spawned this session.
     #[serde(default)]
     pub dispatch_id: Option<DispatchId>,
+    #[serde(default)]
+    pub program_msg: Option<String>,
     /// Spawned with `agent new --no-code-mode`: every spawn of this claude
     /// session gets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`, since a Code
     /// Mode conversation resumes only with Code Mode on. Skipped when false,
@@ -266,6 +268,8 @@ pub struct TerminalTab {
     /// Same as [`Agent::branch`]: the branch this tab was opened on.
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub program_msg: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

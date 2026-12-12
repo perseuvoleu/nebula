@@ -95,6 +95,7 @@ fn agent(code_mode_off: bool) -> Agent {
         card_id: Some(TodoId("01JD0000000000000000000012".into())),
         role: Some(Role::Worker),
         dispatch_id: Some(DispatchId("01JE0000000000000000000001".into())),
+        program_msg: Some("Building".into()),
         code_mode_off,
     }
 }
@@ -105,11 +106,12 @@ fn agent_tail_code_mode_off_last() {
         json!("01JD0000000000000000000012"),
         json!("worker"),
         json!("01JE0000000000000000000001"),
+        json!("Building"),
     ];
     let flagged = wire_slots(&agent(true));
     let n = flagged.len();
     assert_eq!(flagged[n - 1], json!(true), "{flagged:?}");
-    assert_eq!(flagged[n - 4..n - 1], card_tail, "{flagged:?}");
+    assert_eq!(flagged[n - 5..n - 1], card_tail, "{flagged:?}");
     assert_eq!(
         round_trip(&agent(true)),
         serde_json::to_value(agent(true)).unwrap()
@@ -117,7 +119,7 @@ fn agent_tail_code_mode_off_last() {
 
     let plain = wire_slots(&agent(false));
     assert_eq!(plain.len(), n - 1);
-    assert_eq!(plain[n - 4..], card_tail, "{plain:?}");
+    assert_eq!(plain[n - 5..], card_tail, "{plain:?}");
     assert_eq!(
         round_trip(&agent(false)),
         serde_json::to_value(agent(false)).unwrap()
