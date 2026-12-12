@@ -3,6 +3,7 @@
     reason = "clippy.toml bans sleeps and wall clock in integration tests only; product code waits and times by design"
 )]
 
+mod host;
 mod preview;
 mod ssh;
 mod upgrade;
@@ -279,6 +280,8 @@ enum Command {
         #[arg(long)]
         worktree: Option<String>,
     },
+    /// Enrol machines into the fleet and list the Nebula Home host registry.
+    Host(host::Args),
     /// Open nebula on a remote host over ssh (installs it there if missing).
     Ssh {
         /// ssh destination, passed verbatim (e.g. user@server).
@@ -1725,6 +1728,7 @@ fn main() -> Result<()> {
                 worktree,
             })
         }
+        Some(Command::Host(args)) => host::run(args),
         Some(Command::Ssh { host, path }) => ssh::run_ssh(&host, path.as_deref()),
         Some(Command::Upgrade { force }) => upgrade::run_upgrade(force),
         Some(Command::Proxy { connect_only }) => nebula_tui::run_proxy(connect_only),
