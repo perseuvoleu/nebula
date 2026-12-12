@@ -562,35 +562,51 @@ fn parse_sync_hosts(spec: &str) -> Vec<String> {
     hosts
 }
 
+/// `checkouts` are (repo, path) pairs. Worktrees of one repo share its ref
+/// locks, so each repo's checkouts sync one after another.
 fn sync_checkouts_with(
     ssh_bin: &std::path::Path,
     host: &str,
-    paths: &[String],
+    checkouts: &[(String, String)],
     concurrency: usize,
 ) -> Vec<String> {
-    if paths.is_empty() {
+    let mut repos: Vec<&str> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, (repo, _)) in checkouts.iter().enumerate() {
+        match repos.iter().position(|r| r == repo) {
+            Some(g) => groups[g].push(i),
+            None => {
+                repos.push(repo);
+                groups.push(vec![i]);
+            }
+        }
+    }
+    if groups.is_empty() {
         return Vec::new();
     }
-    let workers = concurrency.max(1).min(paths.len());
+    let workers = concurrency.max(1).min(groups.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut indexed: Vec<(usize, String)> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let next = &next;
+                let groups = &groups;
                 s.spawn(move || {
                     let mut out = Vec::new();
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= paths.len() {
+                        let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(group) = groups.get(g) else {
                             break;
+                        };
+                        for &i in group {
+                            out.push((i, git_sync_line(ssh_bin, host, &checkouts[i].1)));
                         }
-                        out.push((i, git_sync_line(ssh_bin, host, &paths[i])));
                     }
                     out
                 })
             })
             .collect();
-        let mut all = Vec::with_capacity(paths.len());
+        let mut all = Vec::with_capacity(checkouts.len());
         for h in handles {
             all.extend(h.join().unwrap());
         }
@@ -643,12 +659,17 @@ fn sync_one_host(
         ),
     }
 
-    let checkouts: Vec<String> = {
+    let checkouts: Vec<(String, String)> = {
         let projects = projects_on(snap, host);
         snap.1
             .iter()
-            .filter(|w| projects.iter().any(|p| p.id == w.project_id))
-            .map(|w| w.path.to_string_lossy().into_owned())
+            .filter_map(|w| {
+                let p = projects.iter().find(|p| p.id == w.project_id)?;
+                Some((
+                    p.repo_path.to_string_lossy().into_owned(),
+                    w.path.to_string_lossy().into_owned(),
+                ))
+            })
             .collect()
     };
     if checkouts.is_empty() {
@@ -1014,7 +1035,9 @@ echo "abc$idx synced $host:$repo"
         std::fs::write(&ssh_bin, script).unwrap();
         std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let paths: Vec<String> = (0..12).map(|i| format!("/srv/repo-{i:02}")).collect();
+        let paths: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("/srv/repo-{i:02}"), format!("/srv/repo-{i:02}")))
+            .collect();
         let bound = 4;
         let lines = sync_checkouts_with(&ssh_bin, "box", &paths, bound);
 
@@ -1131,6 +1154,114 @@ echo "ok $host"
             .1
             .iter()
             .any(|l| l == "git /srv/app-b: ok host-b"));
+    }
+
+    #[test]
+    fn sync_serializes_worktrees_of_one_repo_and_runs_repos_in_parallel() {
+        use nebula_core::{ProjectId, WorkspaceId, WorktreeId};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ssh_bin = dir.path().join("fake-ssh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+state="{state}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+repo=$(printf '%s' "$*" | sed -E "s/.*git -C '([^']+)'.*/\1/")
+group=$(basename "${{repo%-wt*}}")
+lock() {{ while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.005; done; }}
+unlock() {{ rmdir "$state/lock"; }}
+mkdir "$state/busy-$group" 2>/dev/null || echo "$repo" >>"$state/overlaps"
+lock
+cur=$(cat "$state/cur" 2>/dev/null || echo 0)
+cur=$((cur + 1))
+echo "$cur" >"$state/cur"
+max=$(cat "$state/max" 2>/dev/null || echo 0)
+[ "$cur" -gt "$max" ] && echo "$cur" >"$state/max"
+unlock
+sleep 0.1
+lock
+cur=$(cat "$state/cur")
+echo $((cur - 1)) >"$state/cur"
+unlock
+rmdir "$state/busy-$group" 2>/dev/null || true
+echo "ok"
+"#,
+            state = state.display()
+        );
+        std::fs::write(&ssh_bin, script).unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let project = |id: &str, repo: &str, workspace: &str| Project {
+            id: ProjectId(id.into()),
+            name: id.into(),
+            repo_path: std::path::PathBuf::from(repo),
+            workspace_id: WorkspaceId(workspace.into()),
+            host: Some("box".into()),
+            sort_order: 0,
+            divider_after: false,
+            divider_label: None,
+            divider_before: false,
+            divider_before_label: None,
+        };
+        let worktree = |project: &str, path: &str| Worktree {
+            id: WorktreeId(path.into()),
+            project_id: ProjectId(project.into()),
+            branch: "main".into(),
+            path: std::path::PathBuf::from(path),
+            is_main: !path.contains("-wt"),
+            created_from: None,
+            pinned: false,
+            for_branch: false,
+            sort_order: 0,
+        };
+        let projects = vec![
+            project("a", "/srv/app-a", "one"),
+            project("a-again", "/srv/app-a", "two"),
+            project("b", "/srv/app-b", "one"),
+        ];
+        let paths = [
+            ("a", "/srv/app-a"),
+            ("a", "/srv/app-a-wt1"),
+            ("b", "/srv/app-b"),
+            ("a", "/srv/app-a-wt2"),
+            ("b", "/srv/app-b-wt1"),
+            ("a-again", "/srv/app-a-wt3"),
+            ("b", "/srv/app-b-wt2"),
+        ];
+        let worktrees = paths.iter().map(|(p, path)| worktree(p, path)).collect();
+        let snap: Snapshot = (projects, worktrees, vec![]);
+
+        let lines = sync_one_host("box", &snap, false, &ssh_bin, None, false);
+
+        let overlaps = std::fs::read_to_string(state.join("overlaps")).unwrap_or_default();
+        assert!(
+            overlaps.is_empty(),
+            "worktrees of one repo synced at the same time: {overlaps}"
+        );
+        let max_active: usize = std::fs::read_to_string(state.join("max"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(max_active, 2, "the two repos should sync side by side");
+        let git: Vec<&String> = lines.iter().filter(|l| l.starts_with("git ")).collect();
+        let expected: Vec<String> = paths
+            .iter()
+            .map(|(_, path)| format!("git {path}: ok"))
+            .collect();
+        assert_eq!(git, expected.iter().collect::<Vec<_>>());
     }
 
     #[test]
