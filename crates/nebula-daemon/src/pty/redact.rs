@@ -10,9 +10,7 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    /// Seeds a redactor with the injected (key, value) pairs. Values under
-    /// [`MIN_VALUE_LEN`] are skipped: they would match ordinary output.
-    /// None when nothing is left to redact.
+    /// None when no injected value reaches [`MIN_VALUE_LEN`].
     pub fn new(secrets: &[(String, String)]) -> Option<Self> {
         let mut patterns = Vec::new();
         for (key, value) in secrets {

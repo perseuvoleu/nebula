@@ -67,7 +67,7 @@ pub fn for_project(cfg: &SecretsConfig, project: &str) -> Injection {
             env
         }
         Err(e) => {
-            tracing::warn!(project, error = %e, "vault fetch failed; spawning without vault env");
+            tracing::warn!(project, error = %format_args!("{e:#}"), "vault fetch failed; spawning without vault env");
             Vec::new()
         }
     };
