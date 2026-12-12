@@ -37,6 +37,7 @@ const PREWARM_HOOK_BUFFER_CAP: usize = 64;
 const SAVED_SCREEN_LINES: usize = 200;
 
 const PARENT_WAKE_WINDOW: Duration = Duration::from_secs(2);
+const RESUMED_PROMPT_WAIT: Duration = Duration::from_secs(30);
 
 struct WakeEdge {
     id: AgentId,
@@ -789,7 +790,7 @@ impl Daemon {
         let Some(parent) = child.spawned_by.clone() else {
             return Ok(());
         };
-        let Some(parent_row) = self.store.get_agent(&parent)? else {
+        let Some(parent_row) = self.store.get_agent(&parent)?.filter(|p| !p.archived) else {
             return Ok(());
         };
         let project_of = |agent: &Agent| -> Result<ProjectId> {
@@ -834,7 +835,7 @@ impl Daemon {
             return;
         };
         match self.store.get_agent(&parent) {
-            Ok(Some(_)) => self.enqueue_wake(
+            Ok(Some(row)) if !row.archived => self.enqueue_wake(
                 parent,
                 WakeEdge {
                     id: child.id.clone(),
@@ -843,7 +844,7 @@ impl Daemon {
                     project: Some(project),
                 },
             ),
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => tracing::warn!(%parent, error = %e, "could not queue parent wake"),
         }
     }
@@ -867,19 +868,19 @@ impl Daemon {
         }
     }
 
-    async fn flush_parent_batches(&self, parent: AgentId) {
+    async fn flush_parent_batches(self: &Arc<Self>, parent: AgentId) {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
-            let pty = self.session(&SessionRef::Agent(parent.clone()));
+            let pty = self.wake_session(&parent).await;
             let target = match &pty {
-                Some(pty) => {
+                Ok(pty) => {
                     let submission = pty.submission.lock().await;
                     self.ready_session(&parent, pty)
                         .await
                         .map(|()| (pty, submission))
                 }
-                None => Err(anyhow::anyhow!("session PTY stopped")),
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
@@ -898,6 +899,25 @@ impl Daemon {
                 return;
             }
         }
+    }
+
+    /// The parent's PTY, resuming a reaped or parked one the way `nebula
+    /// agent send` does; a resumed CLI gets until its prompt shows before
+    /// the wake is typed.
+    async fn wake_session(self: &Arc<Self>, parent: &AgentId) -> Result<Arc<PtySession>> {
+        let sref = SessionRef::Agent(parent.clone());
+        if let Some(pty) = self.session(&sref) {
+            return Ok(pty);
+        }
+        let pty = self.ensure_session(&sref, 80, 24)?;
+        let mut screens = pty.screen_updates();
+        let _ = tokio::time::timeout(RESUMED_PROMPT_WAIT, async {
+            while self.current_pty(&pty) && !screens.changed().is_some_and(at_prompt) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        Ok(pty)
     }
 
     async fn ready_session(&self, session: &AgentId, pty: &Arc<PtySession>) -> Result<()> {
@@ -6383,6 +6403,81 @@ mod tests {
         spawn_live(&daemon, sref.clone(), tmp.path(), script);
         let pty = daemon.session(&sref).unwrap();
         (tmp, daemon, id, pty)
+    }
+
+    fn prompt_agent() -> (tempfile::TempDir, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sh");
+        std::fs::write(
+            &path,
+            "printf '❯ '\nwhile IFS= read -r l; do printf '%s\\n' \"$l\" >> \"$(dirname \"$0\")/received\"; printf '❯ '; done\n",
+        )
+        .unwrap();
+        let cmd = format!("/bin/sh {}", path.display());
+        (dir, Some(cmd))
+    }
+
+    fn seed_child(daemon: &Daemon, parent: &AgentId, name: &str) -> AgentId {
+        let child = AgentId(name.into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                name: name.into(),
+                status: AgentStatus::Running,
+                session_id: None,
+                spawned_by: Some(parent.clone()),
+                ..daemon.store.get_agent(parent).unwrap().unwrap()
+            })
+            .unwrap();
+        child
+    }
+
+    async fn log_shows(path: &Path, shows: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                if text.contains(shows) {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "never received {shows:?}; got {:?}",
+                std::fs::read_to_string(path).unwrap_or_default()
+            )
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_resumes_a_stopped_parent_and_reaches_it() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        let resumed = daemon.is_alive(&SessionRef::Agent(lead));
+        daemon.kill_all();
+        assert!(resumed, "the parent session was not resumed");
+        assert_eq!(received.lines().count(), 1, "{received}");
     }
 
     #[tokio::test]
