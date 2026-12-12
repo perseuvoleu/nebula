@@ -51,13 +51,12 @@ impl Redactor {
                 .iter()
                 .filter(|(value, _)| rest.starts_with(value))
                 .max_by_key(|(value, _)| value.len());
-            let full_len = full.map_or(0, |(value, _)| value.len());
             let may_grow = !eof
                 && self
                     .patterns
                     .iter()
                     .any(|(value, _)| value.len() > rest.len() && value.starts_with(rest));
-            if may_grow && rest.len() > full_len {
+            if may_grow {
                 self.held = rest.to_vec();
                 return out;
             }
@@ -135,6 +134,13 @@ mod tests {
         let mut r = redactor(&[("SHORT", "prefix-12345"), ("LONG", "prefix-12345-and-more")]);
         let out = run(&mut r, &[b"x prefix-12345-and", b"-more y prefix-12345 z"]);
         assert_eq!(out, "x [REDACTED:LONG] y [REDACTED:SHORT] z");
+    }
+
+    #[test]
+    fn a_read_ending_where_the_shorter_value_ends_still_masks_the_longer() {
+        let mut r = redactor(&[("SHORT", "prefix-12345"), ("LONG", "prefix-12345-and-more")]);
+        let out = run(&mut r, &[b"x prefix-12345", b"-and-more y"]);
+        assert_eq!(out, "x [REDACTED:LONG] y");
     }
 
     #[test]

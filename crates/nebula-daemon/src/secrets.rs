@@ -40,8 +40,8 @@ fn root_path() -> String {
     "/".into()
 }
 
-/// What a spawn adds to its `SpawnSpec`. Empty unless the vault is enabled
-/// and maps the session's project.
+/// What a spawn adds to its `SpawnSpec`. Empty while the vault is off; once
+/// on, every spawn scrubs the bootstrap vars and a mapped project gets its env.
 #[derive(Default)]
 pub struct Injection {
     pub env: Vec<(String, String)>,
@@ -49,17 +49,21 @@ pub struct Injection {
     pub redactor: Option<Redactor>,
 }
 
-pub fn for_project(cfg: &SecretsConfig, project: &str) -> Injection {
+pub fn for_project(cfg: &SecretsConfig, project: Option<&str>) -> Injection {
     if !cfg.enabled {
         return Injection::default();
     }
-    let Some(mapping) = cfg.projects.get(project) else {
-        return Injection::default();
-    };
     let scrub_env = std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
         .filter(|name| name.starts_with(BOOTSTRAP_PREFIX))
         .collect();
+    let Some((project, mapping)) = project.and_then(|name| Some((name, cfg.projects.get(name)?)))
+    else {
+        return Injection {
+            scrub_env,
+            ..Injection::default()
+        };
+    };
     let env = match fetch(cfg, mapping) {
         Ok(env) => {
             let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
@@ -404,8 +408,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(&server.url, &identity_file(dir.path(), 0o600), true);
 
-        let first = for_project(&cfg, "repo");
-        let second = for_project(&cfg, "repo");
+        let first = for_project(&cfg, Some("repo"));
+        let second = for_project(&cfg, Some("repo"));
 
         let expected = vec![
             ("DB_URL".to_string(), "postgres://u:pw@db/app".to_string()),
@@ -440,7 +444,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(&server.url, &identity_file(dir.path(), 0o640), true);
 
-        let injection = for_project(&cfg, "repo");
+        let injection = for_project(&cfg, Some("repo"));
 
         assert!(injection.env.is_empty());
         assert!(server.seen().is_empty());
@@ -460,27 +464,40 @@ mod tests {
             true,
         );
 
-        let injection = for_project(&cfg, "repo");
+        let injection = for_project(&cfg, Some("repo"));
 
         assert!(injection.env.is_empty());
         assert!(injection.redactor.is_none());
     }
 
     #[test]
-    fn flag_off_or_an_unmapped_project_changes_nothing_and_calls_no_vault() {
+    fn flag_off_changes_nothing_and_an_unmapped_project_only_loses_the_bootstrap_vars() {
+        std::env::set_var("INFISICAL_NEBULA_SCRUB_PROBE", "bootstrap");
         let server = FakeInfisical::start();
         let dir = tempfile::tempdir().unwrap();
         let identity = identity_file(dir.path(), 0o600);
 
-        for (cfg, project) in [
-            (config(&server.url, &identity, false), "repo"),
-            (SecretsConfig::default(), "repo"),
-            (config(&server.url, &identity, true), "other"),
+        for cfg in [
+            config(&server.url, &identity, false),
+            SecretsConfig::default(),
         ] {
-            let injection = for_project(&cfg, project);
+            let injection = for_project(&cfg, Some("repo"));
             assert!(injection.env.is_empty());
             assert!(injection.scrub_env.is_empty());
             assert!(injection.redactor.is_none());
+        }
+        let enabled = config(&server.url, &identity, true);
+        for project in [Some("other"), None] {
+            let injection = for_project(&enabled, project);
+            assert!(injection.env.is_empty());
+            assert!(injection.redactor.is_none());
+            assert!(
+                injection
+                    .scrub_env
+                    .contains(&"INFISICAL_NEBULA_SCRUB_PROBE".to_string()),
+                "{project:?}: {:?}",
+                injection.scrub_env
+            );
         }
         assert!(server.seen().is_empty());
     }
