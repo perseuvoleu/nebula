@@ -1,8 +1,44 @@
 import { S3Client } from "bun";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 
 export class FilesError extends Error {}
 
 export type Fetch = (url: URL, init: RequestInit) => Promise<Response>;
+export type Resolve = (host: string) => Promise<string[]>;
+
+const resolveAll: Resolve = async (host) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
+
+const v4Blocked = (ip: string) => {
+  const [a = 0, b = 0] = ip.split(".").map(Number);
+  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+};
+
+const hextets = (ip: string): number[] => {
+  let s = ip.toLowerCase().split("%")[0]!;
+  const v4 = s.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const [a, b, c, d] = v4[1]!.split(".").map(Number) as [number, number, number, number];
+    s = s.slice(0, -v4[1]!.length) + ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
+  }
+  const [head, tail] = s.split("::") as [string, string | undefined];
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const fill = tail === undefined ? [] : Array(8 - left.length - right.length).fill("0");
+  return [...left, ...fill, ...right].map((h) => parseInt(h, 16));
+};
+
+const v6Blocked = (ip: string) => {
+  const h = hextets(ip);
+  const zeroTo = (n: number) => h.slice(0, n).every((x) => x === 0);
+  if (zeroTo(6) && (h[6] !== 0 || h[7]! > 1)) return v4Blocked(`${h[6]! >> 8}.${h[6]! & 255}.${h[7]! >> 8}.${h[7]! & 255}`);
+  if (zeroTo(5) && h[5] === 0xffff) return v4Blocked(`${h[6]! >> 8}.${h[6]! & 255}.${h[7]! >> 8}.${h[7]! & 255}`);
+  return zeroTo(7) || (h[0]! & 0xfe00) === 0xfc00 || (h[0]! & 0xffc0) === 0xfe80;
+};
+
+/** True for loopback, private, link-local, CGNAT, ULA and unspecified addresses, IPv4-mapped forms included. */
+export const ipBlocked = (ip: string) => (isIP(ip) === 4 ? v4Blocked(ip) : isIP(ip) === 6 ? v6Blocked(ip) : true);
 
 export interface ListPage { folders: string[]; files: { key: string; size: number; modified: string }[]; cursor?: string }
 
@@ -56,7 +92,7 @@ export function normalizePath(input: string, opts: { root?: boolean } = {}): str
 }
 
 export class GrokFiles {
-  constructor(private bucket: Bucket, private fetchImpl: Fetch = fetch) {}
+  constructor(private bucket: Bucket, private fetchImpl: Fetch = fetch, private resolve: Resolve = resolveAll) {}
 
   async list(prefix = "", cursor?: string) {
     const dir = normalizePath(prefix, { root: true });
@@ -161,6 +197,12 @@ export class GrokFiles {
     if (!overwrite && (await this.bucket.stat(key))) throw new FilesError(`${key} already exists; pass overwrite to replace it`);
   }
 
+  private async refusePrivate(host: string) {
+    const addrs = isIP(host) ? [host] : await this.resolve(host).catch(() => []);
+    if (!addrs.length) throw new FilesError(`cannot resolve ${host}`);
+    if (addrs.some(ipBlocked)) throw new FilesError(`${host} is a private or local address`);
+  }
+
   private async allKeys(prefix: string): Promise<string[]> {
     const keys: string[] = [];
     let cursor: string | undefined;
@@ -177,6 +219,7 @@ export class GrokFiles {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const u = URL.canParse(current) ? new URL(current) : null;
       if (u?.protocol !== "https:") throw new FilesError("url must be https");
+      await this.refusePrivate(u.hostname.replace(/^\[|\]$/g, ""));
       const res = await this.fetchImpl(u, { redirect: "manual", signal: AbortSignal.timeout(60_000) });
       const location = res.headers.get("location");
       if (res.status >= 300 && res.status < 400 && location) {

@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { FilesError, GrokFiles, normalizePath, type Fetch } from "./grok-files";
+import { FilesError, GrokFiles, ipBlocked, normalizePath, type Fetch, type Resolve } from "./grok-files";
 import { FakeBucket } from "./fake-bucket";
 
-const setup = (fetchImpl?: Fetch) => {
+const publicDns: Resolve = async () => ["93.184.216.34"];
+const setup = (fetchImpl?: Fetch, resolve: Resolve = publicDns) => {
   const bucket = new FakeBucket();
-  return { bucket, files: new GrokFiles(bucket, fetchImpl) };
+  return { bucket, files: new GrokFiles(bucket, fetchImpl, resolve) };
 };
 const keys = (b: FakeBucket) => [...b.objects.keys()].sort();
 
@@ -108,6 +109,38 @@ describe("files tools", () => {
     const { files } = setup(async () => new Response(null, { status: 302, headers: { location: "http://example.com/x.pdf" } }));
     await expect(files.upload("x.pdf", { url: "http://example.com/x.pdf" })).rejects.toThrow(FilesError);
     await expect(files.upload("x.pdf", { url: "https://example.com/x.pdf" })).rejects.toThrow(FilesError);
+  });
+
+  test.each([
+    "https://127.0.0.1/x.pdf", "https://10.1.2.3/x.pdf", "https://172.16.0.1/x.pdf", "https://172.31.255.255/x.pdf",
+    "https://192.168.1.1/x.pdf", "https://169.254.169.254/x.pdf", "https://100.64.0.1/x.pdf", "https://0.0.0.0/x.pdf",
+    "https://2130706433/x.pdf", "https://[::1]/x.pdf", "https://[::]/x.pdf", "https://[fd00::1]/x.pdf", "https://[fc12::1]/x.pdf",
+    "https://[fe80::1]/x.pdf", "https://[::ffff:127.0.0.1]/x.pdf", "https://[::ffff:a00:1]/x.pdf", "https://[::127.0.0.1]/x.pdf",
+  ])("upload by url refuses the local or private address %s without fetching it", async (url) => {
+    let fetched = 0;
+    const { files } = setup(async () => { fetched++; return new Response("x"); });
+    await expect(files.upload("x.pdf", { url })).rejects.toThrow(FilesError);
+    expect(fetched).toBe(0);
+  });
+
+  test("upload by url refuses a host name that resolves to a private address, and a redirect hop to one", async () => {
+    let fetched = 0;
+    const redirect: Fetch = async () => { fetched++; return new Response(null, { status: 302, headers: { location: "https://internal.example/x.pdf" } }); };
+    const dns: Resolve = async (host) => (host === "internal.example" ? ["93.184.216.34", "10.0.0.5"] : ["93.184.216.34"]);
+    const { files, bucket } = setup(redirect, dns);
+    await expect(files.upload("x.pdf", { url: "https://internal.example/x.pdf" })).rejects.toThrow(FilesError);
+    expect(fetched).toBe(0);
+    await expect(files.upload("x.pdf", { url: "https://cdn.example/x.pdf" })).rejects.toThrow(FilesError);
+    expect(fetched).toBe(1);
+    expect(bucket.objects.size).toBe(0);
+  });
+
+  test("upload by url stores a file from a public host", async () => {
+    const { files, bucket } = setup(async () => new Response("%PDF", { headers: { "content-type": "application/pdf" } }));
+    await files.upload("ok.pdf", { url: "https://cdn.example/ok.pdf" });
+    expect(bucket.objects.get("ok.pdf")).toMatchObject({ type: "application/pdf" });
+    expect(ipBlocked("2606:4700::1111")).toBe(false);
+    expect(ipBlocked("8.8.8.8")).toBe(false);
   });
 
   test("share_link presigns an existing file with a capped ttl", async () => {
