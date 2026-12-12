@@ -1,6 +1,6 @@
 # Fleet infra (as built)
 
-Status: built 2026-12-12 on two local integration branches, not pushed and not deployed. `fleet-infra-rust` (from `main`) holds the nebula side; `fleet-infra-web` (from `grok-mcp`) holds Nebula Home (`web/server`). Tickets 06 (`checkout ff`) and 14 (sync endpoint) were still in fix rounds when this page was written; their parts below describe the contract and the code on branches `fleet-infra-06` and `fleet-infra-14`.
+Status: built 2026-12-12 on two local integration branches, not pushed and not deployed. `fleet-infra-rust` (from `main`) holds the nebula side; `fleet-infra-web` (from `grok-mcp`) holds Nebula Home (`web/server`). Every ticket, 06 (`checkout ff`) and 14 (sync endpoint) included, is on its integration branch.
 
 ## Problem
 
@@ -102,7 +102,7 @@ In Nebula Home, registry rows define the known hosts and their ssh destination; 
 
 - `POST /api/v1/hooks/github` is exempt from bearer auth. It verifies `X-Hub-Signature-256` (HMAC-SHA256 over the raw body, constant-time): 503 when no secret is configured, 401 on a bad or missing signature, 204 for non-push events, 202 for an accepted push.
 - Poller: off unless repos are configured; runs `git ls-remote <url> refs/heads/*` every 60 s by default and triggers once per head change (the first read is the baseline).
-- Fan-out: every online host (registry, else tailscale) runs `nebula checkout ff --repo <name> --json` locally or over ssh, in parallel, with a 30 s default timeout. A host whose binary lacks the verb gets an `unsupported` row. A push to perseu-stack runs the skills form; the spec form is `checkout ff --repo perseu-stack --skills --json`, and at `ccbea31` the branch still sends `checkout ff --skills --json` (open fix-round item R2).
+- Fan-out: every online host (registry, else tailscale) runs `nebula checkout ff --repo <name> --json` locally or over ssh, in parallel, with a 30 s default timeout. A host whose binary lacks the verb gets an `unsupported` row. A push to perseu-stack runs `checkout ff --repo perseu-stack --skills --json`.
 - One run per repo at a time; a push during a run schedules exactly one rerun. `GET /api/v1/sync/last` returns the last run per repo. One web push, counts and names only, fires when a row is refused or a host failed.
 
 ## Real-time, phase A
