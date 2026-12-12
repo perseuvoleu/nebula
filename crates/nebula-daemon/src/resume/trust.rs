@@ -148,14 +148,22 @@ impl TrustTable {
                 continue;
             }
             let name = r.name.unwrap_or_else(|| r.program.clone());
-            let dirs = r
-                .dirs
-                .iter()
-                .map(|d| {
-                    let expanded = expand_tilde(d, home);
-                    std::fs::canonicalize(&expanded).unwrap_or(expanded)
-                })
-                .collect();
+            let had_dirs = !r.dirs.is_empty();
+            let mut dirs = Vec::with_capacity(r.dirs.len());
+            for raw_dir in &r.dirs {
+                let expanded = expand_tilde(raw_dir, home);
+                if !expanded.is_absolute() || has_parent_dir(&expanded) {
+                    tracing::warn!(
+                        "ignoring invalid dir {raw_dir:?} in rule {name:?} of {}",
+                        path.display()
+                    );
+                    continue;
+                }
+                dirs.push(std::fs::canonicalize(&expanded).unwrap_or(expanded));
+            }
+            if had_dirs && dirs.is_empty() {
+                continue;
+            }
             let keep_flags = r.keep_flags.into_iter().map(KeepFlag::from).collect();
             table.rules.push(Rule {
                 name,
@@ -217,9 +225,6 @@ fn has_parent_dir(path: &Path) -> bool {
 }
 
 fn dir_matches(prefix: &Path, cwd: &Path) -> bool {
-    if !prefix.is_absolute() || has_parent_dir(prefix) {
-        return false;
-    }
     if !cwd.is_absolute() || has_parent_dir(cwd) {
         return false;
     }
@@ -659,5 +664,48 @@ mod tests {
         let canonical_proj = std::fs::canonicalize(&proj).unwrap();
         assert!(table.check(&argv, &canonical_proj).is_ok());
         assert!(table.check(&argv, &missing.join("sub")).is_ok());
+    }
+
+    #[test]
+    fn invalid_dir_entries_are_dropped_with_one_warning_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("mixed.json");
+        std::fs::write(
+            &mixed,
+            r#"{
+                "rules": [{
+                    "program": "claude",
+                    "dirs": ["relative/code", "/code/../etc", "~bob/x", "/valid/code"],
+                    "keep_flags": [{ "name": "--resume", "takes_value": true }]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let (table, warns) = load_with_warn_count(&mixed, None);
+        assert_eq!(warns, 3);
+        let argv = args(&["claude", "--resume", "abc"]);
+        assert!(table.check(&argv, Path::new("/valid/code/proj")).is_ok());
+        assert_eq!(
+            table.check(&argv, Path::new("/etc")),
+            Err(Untrusted::DirNotAllowed)
+        );
+
+        let all_bad = dir.path().join("all_bad.json");
+        std::fs::write(
+            &all_bad,
+            r#"{
+                "rules": [{
+                    "program": "claude",
+                    "dirs": ["relative/code", "/code/../etc", "~/code"],
+                    "keep_flags": [{ "name": "--resume", "takes_value": true }]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let (table, warns) = load_with_warn_count(&all_bad, None);
+        assert_eq!(warns, 3);
+        assert!(table.check(&argv, Path::new("/etc")).is_err());
     }
 }
