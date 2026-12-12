@@ -274,18 +274,36 @@ fn skills_drift(host: &str) -> String {
         SkillsCheck::InSync => "in sync".into(),
         SkillsCheck::Differ(1) => "1 file differs".into(),
         SkillsCheck::Differ(n) => format!("{n} files differ"),
+        SkillsCheck::Stale => "stale (differs from this machine)".into(),
         SkillsCheck::Failed(why) => why,
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SkillsCheck {
     InSync,
     Differ(usize),
+    Stale,
     Failed(String),
 }
 
-/// `nebula-sync-skills --check`: what a skills sync would change on the
-/// host, by content checksum over the same entries the sync mirrors.
+fn parse_skills_check(stdout: &str) -> Option<SkillsCheck> {
+    let val = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("differ: "))?
+        .trim();
+    if val == "stale" {
+        return Some(SkillsCheck::Stale);
+    }
+    match val.parse::<usize>().ok()? {
+        0 => Some(SkillsCheck::InSync),
+        n => Some(SkillsCheck::Differ(n)),
+    }
+}
+
+/// `nebula-sync-skills --check`: compares the local digest against the host's
+/// stamp (falling back to content checksum when no stamp exists).
 pub(crate) fn check_skills(host: &str) -> SkillsCheck {
     let Some(script) = which("nebula-sync-skills") else {
         return SkillsCheck::Failed(
@@ -301,14 +319,8 @@ pub(crate) fn check_skills(host: &str) -> SkillsCheck {
         Err(e) => return SkillsCheck::Failed(format!("check failed — {e}")),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let differ = stdout
-        .lines()
-        .rev()
-        .find_map(|l| l.strip_prefix("differ: "))
-        .and_then(|n| n.trim().parse::<usize>().ok());
-    match differ {
-        Some(0) if out.status.success() => SkillsCheck::InSync,
-        Some(n) if out.status.success() => SkillsCheck::Differ(n),
+    match parse_skills_check(&stdout) {
+        Some(result) if out.status.success() => result,
         _ => SkillsCheck::Failed(format!(
             "check failed — {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -418,6 +430,11 @@ pub(crate) fn skills_warning(
             if n == 1 { "" } else { "s" }
         )
     };
+    let stale_warning = || {
+        format!(
+            "warning: skills on {host} differ from this machine; run scripts/sync-skills.sh {host}"
+        )
+    };
     let cache = cache_dir.join(host);
     let fresh = std::fs::metadata(&cache)
         .and_then(|m| m.modified())
@@ -429,6 +446,7 @@ pub(crate) fn skills_warning(
         .flatten();
     let cached = entry.as_deref().and_then(|e| match e {
         "ok" | "failed" => Some(None),
+        "stale" => Some(Some(stale_warning())),
         e => e
             .strip_prefix("differ ")
             .and_then(|n| n.parse::<usize>().ok())
@@ -441,6 +459,7 @@ pub(crate) fn skills_warning(
     let (entry, warning) = match check(host) {
         SkillsCheck::InSync => ("ok".to_string(), None),
         SkillsCheck::Differ(n) => (format!("differ {n}"), Some(differ_warning(n))),
+        SkillsCheck::Stale => ("stale".to_string(), Some(stale_warning())),
         SkillsCheck::Failed(why) => (
             "failed".to_string(),
             Some(format!(
@@ -1112,5 +1131,33 @@ echo "ok $host"
             .1
             .iter()
             .any(|l| l == "git /srv/app-b: ok host-b"));
+    }
+
+    #[test]
+    fn skills_check_parses_stamp_match_and_stale_and_caches_stale_warning() {
+        assert_eq!(
+            parse_skills_check("differ: 0\nhooks: current\n"),
+            Some(SkillsCheck::InSync)
+        );
+        assert_eq!(
+            parse_skills_check("differ: stale\nhooks: current\n"),
+            Some(SkillsCheck::Stale)
+        );
+        assert_eq!(
+            parse_skills_check("differ: 3\nhooks: stale\n"),
+            Some(SkillsCheck::Differ(3))
+        );
+
+        let cache = tempfile::tempdir().unwrap();
+        let expected =
+            "warning: skills on findl differ from this machine; run scripts/sync-skills.sh findl";
+        assert_eq!(
+            skills_warning("findl", cache.path(), |_| SkillsCheck::Stale).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            skills_warning("findl", cache.path(), |_| panic!("checked twice")).as_deref(),
+            Some(expected)
+        );
     }
 }

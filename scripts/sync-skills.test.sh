@@ -114,5 +114,66 @@ else
   fail "a sync with gemini entries exited non-zero: $(cat "$tmp/out")"
 fi
 
+setup
+HOOKS_OUT='' HOOKS_EXIT=2
+run testhost || true
+[ ! -e "$tmp/remote/.agents/.sync-stamp" ] \
+  || fail "a failed sync wrote a stamp file"
+
+setup
+mkdir -p "$tmp/local/Projects/perseu-stack"
+git -C "$tmp/local/Projects/perseu-stack" init -q
+git -C "$tmp/local/Projects/perseu-stack" config user.email "test@example.com"
+git -C "$tmp/local/Projects/perseu-stack" config user.name "Test"
+echo v1 >"$tmp/local/Projects/perseu-stack/README.md"
+git -C "$tmp/local/Projects/perseu-stack" add README.md
+git -C "$tmp/local/Projects/perseu-stack" commit -q -m "init"
+HOOKS_OUT='' HOOKS_EXIT=0
+if run testhost; then
+  [ -s "$tmp/remote/.agents/.sync-stamp" ] \
+    || fail "a successful sync did not write a non-empty stamp file"
+else
+  fail "sync with git tree failed: $(cat "$tmp/out")"
+fi
+
+: >"$CALLS"
+before=$(remote_tree)
+if run --check testhost; then
+  grep -qx 'differ: 0' "$tmp/out" || fail "--check after sync did not match stamp: $(cat "$tmp/out")"
+  grep -qx 'hooks: current' "$tmp/out" || fail "--check after sync missing hooks line: $(cat "$tmp/out")"
+  [ "$(wc -l <"$tmp/out")" -eq 2 ] || fail "--check after sync printed $(wc -l <"$tmp/out") lines, not two: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check with stamp ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+  [ "$(remote_tree)" = "$before" ] || fail "--check with stamp modified remote home"
+else
+  fail "--check after sync exited non-zero: $(cat "$tmp/out")"
+fi
+
+: >"$CALLS"
+if run --check --deep testhost; then
+  grep -qx 'differ: 4' "$tmp/out" || fail "--check --deep did not run full content check (expected differ: 4): $(cat "$tmp/out")"
+  grep -qx 'hooks: current' "$tmp/out" || fail "--check --deep missing hooks line: $(cat "$tmp/out")"
+else
+  fail "--check --deep exited non-zero: $(cat "$tmp/out")"
+fi
+
+echo "changed" >"$tmp/local/.claude/rules/a.md"
+: >"$CALLS"
+if run --check testhost; then
+  grep -qx 'differ: stale' "$tmp/out" || fail "--check after local non-git edit did not report differ: stale: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check mismatch ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+else
+  fail "--check after local non-git edit exited non-zero: $(cat "$tmp/out")"
+fi
+
+run testhost || fail "re-sync after non-git edit failed"
+echo "dirty" >>"$tmp/local/Projects/perseu-stack/README.md"
+: >"$CALLS"
+if run --check testhost; then
+  grep -qx 'differ: stale' "$tmp/out" || fail "--check after local git edit did not report differ: stale: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check git mismatch ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+else
+  fail "--check after local git edit exited non-zero: $(cat "$tmp/out")"
+fi
+
 [ "$failures" -eq 0 ] || exit 1
 echo "sync-skills.test.sh: ok"
