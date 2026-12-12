@@ -955,14 +955,16 @@ impl Daemon {
         }
     }
 
-    /// A failed wake is tried again while its parent is unarchived, unless
-    /// its line was already typed: a second copy would stack in the input.
+    /// A failed wake is tried again while its parent is unarchived and the
+    /// daemon runs, unless its line was already typed: a second copy would
+    /// stack in the input.
     fn wake_retryable(&self, parent: &AgentId, error: &anyhow::Error) -> bool {
         let typed = matches!(
             error.downcast_ref::<Undelivered>(),
             Some(Undelivered::Enter(_) | Undelivered::Unconfirmed | Undelivered::Attached)
         );
         !typed
+            && !self.shutdown.is_cancelled()
             && self
                 .store
                 .get_agent(parent)
@@ -6738,6 +6740,36 @@ mod tests {
         let received = std::fs::read_to_string(&received_path).unwrap();
         daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_cut_short_by_shutdown_is_dropped_without_retries() {
+        let (_agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let sref = SessionRef::Agent(lead.clone());
+        daemon.ensure_session(&sref, 80, 24).unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let queued = daemon.parent_batches.lock().unwrap().contains_key(&lead);
+        daemon.kill_all();
+        assert!(
+            !queued,
+            "the wake is still queued for a retry after shutdown"
+        );
     }
 
     #[tokio::test]
