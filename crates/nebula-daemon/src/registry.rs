@@ -1579,7 +1579,8 @@ impl Daemon {
     }
 
     /// A parent with a live child must stay up for the child's wake. A local
-    /// child without a PTY never settles on its own, so it does not count.
+    /// or mirrored child without a live PTY never settles on its own, so it
+    /// does not count.
     fn awaits_children(&self, id: &AgentId) -> bool {
         let unsettled = |status: &AgentStatus, archived: bool| {
             !archived && matches!(status, AgentStatus::Fresh | AgentStatus::Running)
@@ -1591,7 +1592,9 @@ impl Daemon {
         });
         local
             || self.mirrored().iter().flat_map(|m| &m.agents).any(|child| {
-                child.spawned_by.as_ref() == Some(id) && unsettled(&child.status, child.archived)
+                child.spawned_by.as_ref() == Some(id)
+                    && child.alive
+                    && unsettled(&child.status, child.archived)
             })
     }
 
@@ -6699,6 +6702,30 @@ mod tests {
         .await;
         daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_only_while_a_mirrored_child_is_alive() {
+        for alive in [true, false] {
+            let (_tmp, daemon, lead, pty) = heartbeat_session("exec sleep 60");
+            daemon
+                .store
+                .set_agent_status(&lead, AgentStatus::Finished)
+                .unwrap();
+            let (relay, _requests) = crate::relay::Relay::detached("remote");
+            relay.mirror.lock().unwrap().agents.push(Agent {
+                id: AgentId("remote-child".into()),
+                status: AgentStatus::Running,
+                spawned_by: Some(lead.clone()),
+                alive,
+                ..daemon.agent_entity(&lead).unwrap()
+            });
+            daemon.relays.lock().unwrap().insert("remote".into(), relay);
+            daemon.reap_sessions_idle_for(Duration::ZERO);
+            let spared = daemon.is_alive(&pty.sref);
+            daemon.kill_all();
+            assert_eq!(spared, alive, "mirrored child alive: {alive}");
+        }
     }
 
     #[tokio::test]

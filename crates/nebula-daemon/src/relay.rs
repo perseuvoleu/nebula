@@ -85,7 +85,7 @@ impl RelayClient {
     }
 }
 
-struct QueuedRequest {
+pub(crate) struct QueuedRequest {
     request: ClientRequest,
     enqueued: tokio::time::Instant,
 }
@@ -122,6 +122,27 @@ const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 impl Relay {
+    /// A relay with no run loop, for tests that fill its mirror by hand.
+    #[cfg(test)]
+    pub(crate) fn detached(host: &str) -> (Arc<Relay>, mpsc::Receiver<QueuedRequest>) {
+        let (out, out_rx) = mpsc::channel(256);
+        let relay = Arc::new(Relay {
+            host: host.into(),
+            out,
+            admission: Mutex::new(()),
+            mirror: Mutex::new(Mirror::default()),
+            attached: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_req: AtomicU64::new(1),
+            connected: AtomicBool::new(false),
+            pending_adds: Mutex::new(HashMap::new()),
+            adopted: Mutex::new(HashSet::new()),
+            host_tree: Mutex::new(Mirror::default()),
+            task: Mutex::new(None),
+        });
+        (relay, out_rx)
+    }
+
     pub fn spawn(daemon: Arc<Daemon>, host: String) -> Arc<Relay> {
         let (out, out_rx) = mpsc::channel(256);
         let relay = Arc::new(Relay {
@@ -1178,21 +1199,7 @@ mod tests {
                 token: String::new(),
             },
         );
-        let (out, out_rx) = mpsc::channel(256);
-        let relay = Arc::new(Relay {
-            host: "test-host".into(),
-            out,
-            admission: Mutex::new(()),
-            mirror: Mutex::new(Mirror::default()),
-            attached: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-            next_req: AtomicU64::new(1),
-            connected: AtomicBool::new(false),
-            pending_adds: Mutex::new(HashMap::new()),
-            adopted: Mutex::new(HashSet::new()),
-            host_tree: Mutex::new(Mirror::default()),
-            task: Mutex::new(None),
-        });
+        let (relay, out_rx) = Relay::detached("test-host");
         (daemon, relay, out_rx)
     }
 
