@@ -394,14 +394,22 @@ pub(crate) fn relay_command(host: &str, proxy: &str) -> tokio::process::Command 
     let remote =
         format!("export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; exec nebula {proxy}");
     let mut cmd = tokio::process::Command::new("ssh");
-    cmd.args(nebula_core::remote::SSH_BATCH_OPTS);
+    // OpenSSH honors the first -o for each keyword; keep the relay off the
+    // shared ControlMaster socket.
+    cmd.args([
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPersist=no",
+    ]);
+    cmd.args(nebula_core::remote::ssh_batch_opts());
     cmd.args([
         "-o",
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=3",
-        "-o",
-        "ControlPath=none",
         "--",
         host,
         &remote,
@@ -2066,5 +2074,24 @@ mod tests {
             matches!(re, ClientRequest::CreateTerminal { worktree, .. } if worktree.as_str() == "w1")
         );
         assert_eq!(request_req_id(&ClientRequest::Subscribe), None);
+    }
+
+    #[test]
+    fn relay_disables_control_master_before_batch_opts() {
+        let cmd = relay_command("findl", "proxy");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let none_pos = args.iter().position(|a| a == "ControlPath=none").unwrap();
+        let shared_pos = args
+            .iter()
+            .position(|a| a.starts_with("ControlPath=") && a != "ControlPath=none")
+            .unwrap();
+        assert!(
+            none_pos < shared_pos,
+            "ControlPath=none must precede shared ControlPath: {args:?}"
+        );
     }
 }

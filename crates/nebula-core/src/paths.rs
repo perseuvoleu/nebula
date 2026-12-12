@@ -14,12 +14,19 @@ pub fn runtime_dir() -> PathBuf {
             return PathBuf::from(dir).join("nebula");
         }
     }
-    let uid = libc_geteuid();
+    let uid = effective_uid();
     PathBuf::from(format!("/tmp/nebula-{uid}"))
 }
 
+/// Short, nebula-owned directory for SSH ControlMaster sockets (stays well
+/// under the 104-byte Unix domain socket path limit on macOS).
+pub fn ssh_control_dir() -> PathBuf {
+    let uid = effective_uid();
+    PathBuf::from(format!("/tmp/nebula-ssh-{uid}"))
+}
+
 // Avoid a libc dependency in this dep-light crate for one call.
-fn libc_geteuid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     extern "C" {
         fn geteuid() -> u32;
     }

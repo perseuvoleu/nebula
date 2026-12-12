@@ -455,7 +455,7 @@ fn proxy(args: &RagArgs) -> Result<i32> {
         nebula_core::remote::join_quoted(words.iter().map(String::as_str))
     );
     let mut cmd = Command::new("ssh");
-    cmd.args(nebula_core::remote::SSH_BATCH_OPTS);
+    cmd.args(nebula_core::remote::ssh_batch_opts());
     if !reads_stdin {
         cmd.arg("-n");
     }

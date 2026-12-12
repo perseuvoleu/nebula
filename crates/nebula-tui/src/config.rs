@@ -554,6 +554,10 @@ pub struct Config {
     /// written, so the file stays small and new defaults reach existing
     /// installs. See [`crate::keymap`].
     pub keybindings: BTreeMap<String, String>,
+    /// The perseu-stack checkout `nebula checkout ff --skills` moves.
+    /// Unset: ~/Projects/perseu-stack, then ~/perseu-stack. Hand-edited
+    /// only, so `save` leaves it as it is in the file.
+    pub skills_repo: Option<String>,
 }
 
 impl Default for Config {
@@ -577,6 +581,7 @@ impl Default for Config {
             pi_effort: "default".into(),
             local_model: String::new(),
             keybindings: BTreeMap::new(),
+            skills_repo: None,
         }
     }
 }

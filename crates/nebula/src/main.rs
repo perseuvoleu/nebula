@@ -201,7 +201,7 @@ enum Command {
     /// The host-side view of remote projects: what runs on a server, its
     /// nebula, orphaned agent processes; sync skills and checkouts; upgrade.
     Remote {
-        /// ssh destination (an alias from ~/.ssh/config works).
+        /// ssh destination, or comma-separated hosts for `sync` (an alias from ~/.ssh/config works).
         host: String,
         #[command(subcommand)]
         command: RemoteCommand,
@@ -280,6 +280,11 @@ enum Command {
         #[arg(long)]
         worktree: Option<String>,
     },
+    /// This host's checkouts against their upstream.
+    Checkout {
+        #[command(subcommand)]
+        command: CheckoutCommand,
+    },
     /// Enrol machines into the fleet and list the Nebula Home host registry.
     Host(host::Args),
     /// Open nebula on a remote host over ssh (installs it there if missing).
@@ -316,6 +321,29 @@ enum Command {
         /// Fail when no daemon is running instead of starting one.
         #[arg(long)]
         connect_only: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckoutCommand {
+    /// Fast-forward every registered checkout that is idle (no live or
+    /// working session), clean (no tracked changes) and on a branch with an
+    /// upstream: `git fetch`, then `git merge --ff-only @{u}`. Refused rows
+    /// name their reason and stay untouched; exits non-zero only when the
+    /// daemon is unreachable.
+    Ff {
+        /// Only checkouts whose origin is this URL (ssh/https/.git forms
+        /// match each other) or whose project has this name.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Also the perseu-stack checkout (config `skills_repo`, default
+        /// ~/Projects/perseu-stack, then ~/perseu-stack), running its link
+        /// and install steps after it moves.
+        #[arg(long)]
+        skills: bool,
+        /// Print {"host","results":[...]} as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1222,6 +1250,9 @@ fn main() -> Result<()> {
                 stop_busy,
             } => nebula_tui::run_worktree_checkout(branch, project, stop_busy),
         },
+        Some(Command::Checkout {
+            command: CheckoutCommand::Ff { repo, skills, json },
+        }) => nebula_tui::run_checkout_ff(repo, skills, json),
         Some(Command::Switch {
             branch,
             from,
