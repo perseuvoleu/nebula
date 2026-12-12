@@ -661,6 +661,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   mountMcp(app, opts.mcp ?? mcpConfigFromEnv(), {
     agents: async (f) => (await fleet.snapshot(f)).agents,
     resolve: resolveAgent,
+    knownHost: (host) => fleet.knows(host),
     read: async (a, lines) => (await fleet.read(a, lines)).output,
     send: async (a, text) => {
       const { agent, output } = await fleet.send(a, text);

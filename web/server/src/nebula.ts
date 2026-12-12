@@ -1,7 +1,7 @@
 import { sshNebula } from "./hosts";
 
 const bin = () => process.env.NH_NEBULA_BIN ?? "nebula";
-const ROLES = new Set(["worker", "review", "fix", "verify", "research"]);
+export const ROLES = ["worker", "review", "fix", "verify", "research"] as const;
 
 export class NebulaError extends Error {
   constructor(message: string, readonly exitCode: number) { super(message); }
@@ -64,7 +64,7 @@ export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown
   let worktree = a.worktree || "primary";
   let created: Record<string, unknown> | undefined;
   if (a.newWorktree) {
-    const out = await runOn(a.host, targetProject, ["worktree", "new", ...(a.from ? ["--from", a.from] : []), a.newWorktree], env, 60_000);
+    const out = await runOn(a.host, targetProject, ["worktree", "new", ...(a.from ? ["--from", a.from] : []), "--", a.newWorktree], env, 60_000);
     created = parseJson(out) as Record<string, unknown>;
     worktree = typeof created?.branch === "string" ? created.branch : a.newWorktree.trim().replace(/\s+/g, "-");
   }
@@ -73,7 +73,7 @@ export async function spawnSession(a: SpawnArgs): Promise<Record<string, unknown
   if (a.kind) args.push("--kind", a.kind);
   if (a.model) args.push("--model", a.model);
   if (a.effort) args.push("--effort", a.effort);
-  if (ROLES.has(a.role)) args.push("--role", a.role);
+  if ((ROLES as readonly string[]).includes(a.role)) args.push("--role", a.role);
   if (a.title) args.push("--name", a.title);
   const out = parseJson(await runOn(a.host, targetProject, args, env));
   const session = out && typeof out === "object" ? (out as Record<string, unknown>) : { output: out };

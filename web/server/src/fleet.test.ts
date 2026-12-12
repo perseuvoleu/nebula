@@ -469,7 +469,7 @@ describe("spawn", () => {
     const { body } = await post(a, "/spawn", { project: "nebula", role: "orchestrator", host: "leaseweb", prompt: "go", kind: "codex", new_worktree: "feat y", from: "main" });
     expect(body.session).toMatchObject({ id: "01NEW", created_worktree: { branch: "feat-y" } });
     const [wt, agentNew] = spawned();
-    expect(wt).toEqual(["worktree", "new", "--project", "nebula", "--from", "main", "feat y"]);
+    expect(wt).toEqual(["worktree", "new", "--project", "nebula", "--from", "main", "--", "feat y"]);
     expect(agentNew!.slice(0, 6)).toEqual(["agent", "new", "--project", "nebula", "--worktree", "feat-y"]);
     expect(agentNew).toContain("codex");
     expect(agentNew!.find((x) => x.startsWith("[nebula-home]"))).toContain(`NEBULA_NODE_ID=${body.node.id}`);

@@ -1,12 +1,13 @@
 import type { Hono } from "hono";
 import { McpServer, WebStandardStreamableHTTPServerTransport, type CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
-
-type SpawnRequest = z.infer<typeof SpawnSchema>;
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { SpawnRequest as SpawnSchema } from "@nebula/shared";
 import type { AgentRow } from "./fleet";
 import { GrokFiles, grokBucketFromEnv, type Bucket, type Fetch } from "./grok-files";
+import { ROLES } from "./nebula";
+
+type SpawnRequest = z.infer<typeof SpawnSchema>;
 
 export interface AuditLine { tool: string; ref?: string; bytes?: number; ok: boolean; error?: string }
 
@@ -24,6 +25,8 @@ export interface McpConfig {
 export interface NebulaOps {
   agents(f: { project?: string; host?: string }): Promise<AgentRow[]>;
   resolve(ref: string): Promise<AgentRow>;
+  /** True for a fleet host's name or ssh alias, and for `local`. */
+  knownHost(host: string): Promise<boolean>;
   read(a: AgentRow, lines?: number): Promise<string>;
   send(a: AgentRow, text: string): Promise<string>;
   approve(a: AgentRow): Promise<string>;
@@ -44,10 +47,11 @@ export interface NebulaOps {
 
 export function mcpConfigFromEnv(env: Record<string, string | undefined> = process.env): McpConfig {
   const projects = env.MCP_GROK_PROJECTS?.trim();
+  const token = env.MCP_GROK_TOKEN?.trim() || undefined;
   return {
-    token: env.MCP_GROK_TOKEN || undefined,
+    token,
     projects: !projects || projects === "*" ? "*" : projects.split(",").map((p) => p.trim()).filter(Boolean),
-    bucket: env.MCP_GROK_TOKEN ? grokBucketFromEnv(env) : null,
+    bucket: token ? grokBucketFromEnv(env) : null,
   };
 }
 
@@ -167,7 +171,10 @@ function buildServer(cfg: McpConfig, ops: NebulaOps): McpServer {
     async (a, audit) => {
       audit.ref = a.ref;
       const agent = await ops.resolve(a.ref);
-      return json({ ok: true, id: agent.id, output: await ops.approve(agent) });
+      guard(agent.project);
+      const output = await ops.approve(agent);
+      ops.notify(`Grok: approve ${agent.name || agent.id}`, `${agent.project}@${agent.host}`);
+      return json({ ok: true, id: agent.id, output });
     });
   tool("agent_wait", "Wait until the agents finish or need input (all of them, or any with any=true).",
     { refs: z.array(z.string().min(1)).min(1).max(20), timeout: z.number().int().min(1).max(300).default(300), any: z.boolean().default(false) },
@@ -176,13 +183,16 @@ function buildServer(cfg: McpConfig, ops: NebulaOps): McpServer {
       const rows = await Promise.all(a.refs.map((r) => ops.resolve(r)));
       return json((await ops.wait(rows, a.timeout, a.any)).map(agentView));
     });
+  const positional = z.string().min(1).refine((s) => !s.startsWith("-"), "must not start with -");
   tool("spawn", "Start a nebula agent on a project with a prompt.", {
-    project: z.string().min(1), prompt: z.string().min(1), host: z.string().optional(), role: z.string().min(1).default("worker"),
-    kind: z.string().optional(), model: z.string().optional(), worktree: z.string().optional(), new_worktree: z.string().optional(),
+    project: positional.refine((s) => !s.includes("@"), "names no host; pass host instead"), prompt: z.string().min(1),
+    host: z.string().optional(), role: z.enum(ROLES).default("worker"),
+    kind: z.string().optional(), model: z.string().optional(), worktree: positional.optional(), new_worktree: positional.optional(),
   }, async (a, audit) => {
     audit.ref = a.project;
     audit.bytes = bytes(a.prompt);
     guard(a.project);
+    if (a.host && !(await ops.knownHost(a.host))) throw new Error(`unknown host ${a.host}`);
     const r = await ops.spawn(a);
     if (r.status >= 400) throw new Error(String(r.body.error ?? `spawn failed (${r.status})`));
     ops.notify(`Grok: spawn ${a.project}`, a.prompt.slice(0, 300));

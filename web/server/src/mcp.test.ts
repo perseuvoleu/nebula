@@ -3,7 +3,9 @@ import { openDb, Store } from "./db";
 import { createApp } from "./index";
 import { Notifier, type PushPayload } from "./notify";
 import type { Storage } from "./r2";
-import type { AuditLine, McpConfig } from "./mcp";
+import { mcpConfigFromEnv, type AuditLine, type McpConfig } from "./mcp";
+import { Fleet } from "./fleet";
+import type { HostInfo } from "./term";
 import { FakeBucket } from "./fake-bucket";
 
 const storage: Storage = { remote: false, put: async () => {}, get: async () => null };
@@ -11,11 +13,22 @@ const TOKEN = "grok-secret-token";
 let pushes: PushPayload[];
 let audit: AuditLine[];
 
+const HOSTS: HostInfo[] = [{ name: "leaseweb", label: "leaseweb (local)", ssh: null, online: true, local: true },
+  { name: "findl", label: "findl", ssh: "findl", online: true, local: false }];
+const AGENTS = [{ id: "01NEBULA", name: "neb", kind: "claude", status: "waiting", project: "nebula" },
+  { id: "01BANK", name: "banker", kind: "claude", status: "waiting", project: "bank" }];
+let fleetCalls: string[][];
+
 let store: Store;
 const appWith = (mcp: Partial<McpConfig>) => {
   store = new Store(openDb(":memory:"));
   const notifier = new Notifier(store, async (p) => { pushes.push(p); });
-  return createApp(store, storage, { token: "nh-api-token", notifier, projects: async () => [],
+  const local = async (args: string[]) => {
+    fleetCalls.push(args);
+    return args[0] === "agent" && args[1] === "list" ? JSON.stringify(AGENTS) : args[0] === "worktree" ? "[]" : "ok";
+  };
+  const fleet = new Fleet(async () => HOSTS, local, async (_host, args) => { fleetCalls.push(args); return "[]"; }, 0, { pathExists: () => true });
+  return createApp(store, storage, { token: "nh-api-token", notifier, fleet, projects: async () => [],
     mcp: { token: TOKEN, projects: ["nebula"], bucket: new FakeBucket(), audit: (line) => audit.push(line), ...mcp } });
 };
 
@@ -32,6 +45,7 @@ const call = async (app: ReturnType<typeof createApp>, name: string, args: Recor
 beforeEach(() => {
   pushes = [];
   audit = [];
+  fleetCalls = [];
 });
 
 describe("/mcp auth", () => {
@@ -125,5 +139,51 @@ describe("/mcp round trip", () => {
     expect(audit[0]).toMatchObject({ tool: "spawn", ref: "bank", ok: false });
     expect(pushes).toEqual([]);
     expect(store.listCards({})).toEqual([]);
+  });
+});
+
+describe("/mcp nebula guards", () => {
+  const refused = async (app: ReturnType<typeof createApp>, name: string, args: Record<string, unknown>) => {
+    const result = await call(app, name, args);
+    expect(result.isError).toBe(true);
+    expect(pushes).toEqual([]);
+    expect(store.listCards({})).toEqual([]);
+    return result.content[0]!.text;
+  };
+
+  test("spawn refuses the home role, which would prompt the agent to act on every project and host", async () => {
+    await refused(appWith({}), "spawn", { project: "nebula", prompt: "hi", role: "home" });
+  });
+
+  test("spawn refuses a host the fleet does not know, without reaching it", async () => {
+    expect(await refused(appWith({}), "spawn", { project: "nebula", prompt: "hi", host: "evil.example" })).toContain("evil.example");
+    expect(fleetCalls.some((a) => a[1] === "new")).toBe(false);
+  });
+
+  test.each([
+    { project: "-rf" }, { project: "nebula@findl" }, { worktree: "--help" }, { new_worktree: "-x" },
+  ])("spawn refuses an argument that reads as a flag or another host: %o", async (bad) => {
+    await refused(appWith({ projects: "*" }), "spawn", { project: "nebula", prompt: "hi", ...bad });
+  });
+
+  test("agent_approve outside MCP_GROK_PROJECTS is refused and sends no key", async () => {
+    const result = await call(appWith({ projects: ["nebula"] }), "agent_approve", { ref: "01BANK" });
+    expect(result.isError).toBe(true);
+    expect(fleetCalls.some((a) => a[1] === "key")).toBe(false);
+    expect(pushes).toEqual([]);
+  });
+
+  test("agent_approve inside MCP_GROK_PROJECTS presses Enter and notifies the owner", async () => {
+    const result = await call(appWith({ projects: ["nebula"] }), "agent_approve", { ref: "01NEBULA" });
+    expect(result.isError).toBeFalsy();
+    expect(fleetCalls).toContainEqual(["agent", "key", "--project", "nebula", "01NEBULA", "Enter"]);
+    expect(pushes.map((p) => p.title)).toEqual(["Grok: approve neb"]);
+  });
+});
+
+describe("mcpConfigFromEnv", () => {
+  test("a blank MCP_GROK_TOKEN leaves /mcp off", () => {
+    expect(mcpConfigFromEnv({ MCP_GROK_TOKEN: "  \n" }).token).toBeUndefined();
+    expect(mcpConfigFromEnv({ MCP_GROK_TOKEN: " tok \n" }).token).toBe("tok");
   });
 });

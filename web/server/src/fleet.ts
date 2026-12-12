@@ -87,6 +87,10 @@ export class Fleet {
     return all.find((h) => h.name === host || h.ssh === host)?.name ?? host;
   }
 
+  async knows(host: string): Promise<boolean> {
+    return host === "local" || (await this.hosts()).some((h) => h.name === host || h.ssh === host);
+  }
+
   /** A call that changes nothing (`mutates` false) keeps the host's cached listing. */
   async exec(host: string, args: string[], timeoutMs = 20_000, mutates = true): Promise<string> {
     const all = await this.hosts();
