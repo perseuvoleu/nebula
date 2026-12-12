@@ -5238,6 +5238,16 @@ mod tests {
             !resumed_args.contains(&"do it".to_string()),
             "resume must not re-submit the prompt: {resumed_args:?}"
         );
+        // Codex runs its turns in its own process, not the shared app-server,
+        // so hooks carry this session's env and the reaper sees its commands.
+        for sid in [None, Some("sid-2")] {
+            let (_, codex_args, _) =
+                agent_spawn_command(AgentKind::Codex, sid, None, None, None, None);
+            assert!(
+                codex_args.contains(&"--no-daemon".to_string()),
+                "codex must spawn without the shared app-server: {codex_args:?}"
+            );
+        }
         // Codex/cursor run in skip-permissions mode too.
         assert_eq!(
             agent_spawn_command(AgentKind::Codex, None, None, None, None, None),
