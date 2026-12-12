@@ -82,11 +82,11 @@ pub(crate) async fn try_connect(sock: &std::path::Path) -> Result<UnixStream> {
     Ok(UnixStream::connect(sock).await?)
 }
 
-fn spawn_daemon() -> Result<()> {
+fn daemon_command(exe: &Path) -> std::process::Command {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().context("resolve current_exe")?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
+        .env_remove("OSC7577_TOKEN")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -104,7 +104,14 @@ fn spawn_daemon() -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("spawn nebula daemon")?;
+    cmd
+}
+
+fn spawn_daemon() -> Result<()> {
+    let exe = std::env::current_exe().context("resolve current_exe")?;
+    daemon_command(&exe)
+        .spawn()
+        .context("spawn nebula daemon")?;
     Ok(())
 }
 
@@ -2964,5 +2971,35 @@ mod tests {
             .expect("follow ended on the split frame");
         assert_eq!(line["type"], "status");
         assert_eq!(line["changed_at"], 7);
+    }
+
+    #[test]
+    fn spawn_daemon_strips_osc7577_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        let script = dir.path().join("fake-nebula");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'TOK:%s:END' \"${{OSC7577_TOKEN:-}}\" > '{}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = {
+            let _guard = crate::test_env::EnvGuard::set("OSC7577_TOKEN", "leak");
+            daemon_command(&script).spawn().unwrap()
+        };
+        let status = child.wait().unwrap();
+        assert!(status.success(), "fake-nebula exited with {status}");
+        let contents = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            contents, "TOK::END",
+            "OSC7577_TOKEN leaked into spawned daemon"
+        );
     }
 }

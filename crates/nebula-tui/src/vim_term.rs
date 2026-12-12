@@ -98,6 +98,7 @@ impl VimTerm {
         cmd.args(args);
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
+        cmd.env_remove("OSC7577_TOKEN");
 
         let mut child = pair
             .slave
@@ -286,5 +287,38 @@ mod tests {
         .map(|_| ())
         .unwrap_err();
         assert!(err.contains("failed to launch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn osc7577_token_does_not_leak_into_vim_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut term = {
+            let _guard = crate::test_env::EnvGuard::set("OSC7577_TOKEN", "leak");
+            VimTerm::spawn_cmd(
+                "/bin/sh",
+                &[
+                    "-c".into(),
+                    "printf 'TOK:%s:END' \"${OSC7577_TOKEN:-}\"".into(),
+                ],
+                dir.path(),
+                "test".into(),
+                80,
+                24,
+                2,
+                tx,
+            )
+            .unwrap()
+        };
+
+        recv_until(&mut rx, &mut term, |_, ev| {
+            matches!(ev, VimEvent::Exited { generation: 2 })
+        })
+        .await;
+        let contents = term.parser.screen().contents();
+        assert!(
+            contents.contains("TOK::END"),
+            "OSC7577_TOKEN leaked into vim_term: {contents:?}"
+        );
     }
 }

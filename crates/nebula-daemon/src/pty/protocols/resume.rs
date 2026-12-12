@@ -82,6 +82,7 @@ pub struct VerifiedReport {
 
 /// Queues a report only after MAC (`subtle::ConstantTimeEq`) and the ±60 s
 /// window pass; a report failing either leaves no trace.
+#[derive(Debug)]
 pub struct ResumeGate {
     token: ResumeToken,
     pending: Vec<VerifiedReport>,
