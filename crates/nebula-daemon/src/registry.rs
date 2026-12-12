@@ -981,10 +981,19 @@ impl Daemon {
                     .into_iter()
                     .find_map(|mirror| mirror.agents.into_iter().find(|a| a.id == edge.id)),
             };
-            if child.is_some_and(|child| !child.archived) {
-                visible.push(edge);
-            } else {
-                tracing::info!(%parent, child = %edge.id, "omitting archived or deleted child from wake");
+            match child {
+                Some(child) if child.archived => {
+                    tracing::info!(%parent, child = %edge.id, "omitting archived child from wake")
+                }
+                // Started again since the edge was queued: its next
+                // settle queues a fresh edge.
+                Some(child) if child.status != edge.status => {
+                    tracing::info!(%parent, child = %edge.id, status = %child.status.as_str(), "omitting a child no longer settled from wake")
+                }
+                Some(_) => visible.push(edge),
+                None => {
+                    tracing::info!(%parent, child = %edge.id, "omitting deleted child from wake")
+                }
             }
         }
         if visible.is_empty() {
@@ -6669,6 +6678,22 @@ mod tests {
         daemon.publish_session_end(&child_session, SessionEnd::Parked);
         let received = log_shows(&tmp.path().join("received"), r#""child" disconnected"#).await;
         daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_wake_skips_a_child_that_started_again_before_delivery() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        daemon.apply_hook_event(&child, HookEvent::UserPromptSubmit, None);
+        let log = tmp.path().join("received");
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let stale = std::fs::read_to_string(&log).unwrap_or_default();
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received = log_shows(&log, r#""child" finished"#).await;
+        daemon.kill_all();
+        assert_eq!(stale, "", "woke the parent for a child that runs again");
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
