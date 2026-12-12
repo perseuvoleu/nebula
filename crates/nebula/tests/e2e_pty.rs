@@ -7699,6 +7699,8 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     };
     git(&["branch", "feat"]);
+    git(&["commit", "--allow-empty", "-m", "second base"]);
+    let second_base = git(&["rev-parse", "main"]);
     let script = env.tmp.path().join("idle-agent");
     write_executable(&script, "#!/bin/sh\nexec sleep 60\n");
     let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
@@ -7739,12 +7741,31 @@ async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() 
         assert_eq!(git(&["branch", "--show-current"]), "main", "{args:?}");
     }
 
+    let refused = cli(&["switch", "topic", "--from", "feat"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("holder"),
+        "{refused:?}"
+    );
+    assert!(git(&["branch", "--list", "topic"]).is_empty());
+
     let archived = cli(&["agent", "archive", "holder"]);
     assert!(archived.status.success(), "{archived:?}");
+    let dirty = cli(&["switch", "topic", "--from", "feat"]);
+    assert!(!dirty.status.success(), "{dirty:?}");
+    assert!(
+        String::from_utf8_lossy(&dirty.stderr).contains("uncommitted"),
+        "{dirty:?}"
+    );
+    assert!(git(&["branch", "--list", "topic"]).is_empty());
     git(&["restore", "README.md"]);
     let switched = cli(&["switch", "feat", "--stop-busy"]);
     assert!(switched.status.success(), "{switched:?}");
     assert_eq!(git(&["branch", "--show-current"]), "feat");
+    let retry = cli(&["switch", "topic", "--from", "main"]);
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(git(&["branch", "--show-current"]), "topic");
+    assert_eq!(git(&["rev-parse", "HEAD"]), second_base);
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon.0);
 }
@@ -8095,6 +8116,59 @@ async fn agent_new_writer_on_a_host_applies_the_rule_there() {
     handshake(&mut h).await;
     write_frame(&mut h, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut host_daemon.0);
+}
+
+#[tokio::test]
+async fn keyed_agent_new_reports_how_to_upgrade_a_daemon_that_closes_on_lookup() {
+    let env = TestEnv::new();
+    let mut daemon = env.spawn_daemon();
+    let mut control = connect(&env.sock()).await;
+    handshake(&mut control).await;
+    add_project_get_main_worktree(&mut control, &env.make_repo()).await;
+    let (gate, real) = install_socket_gate(&env);
+    let mut upstream = connect(&real).await;
+    let old_daemon = tokio::spawn(async move {
+        let mut client = hold_next(&gate).await;
+        loop {
+            let req = read_frame::<ClientRequest, _>(&mut client)
+                .await
+                .unwrap()
+                .unwrap();
+            match req {
+                ClientRequest::FindClientRequest { .. } => break,
+                ClientRequest::Hello { .. } | ClientRequest::Subscribe => {
+                    write_frame(&mut upstream, &req).await.unwrap();
+                    let event = read_frame::<ServerEvent, _>(&mut upstream)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    write_frame(&mut client, &event).await.unwrap();
+                }
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+    });
+    let runtime_dir = env.runtime_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        nebula_cmd()
+            .args(["agent", "new", "--project", "repo", "--client-request-id=k"])
+            .env("NEBULA_RUNTIME_DIR", runtime_dir)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    old_daemon.await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr.contains("--client-request-id") && stderr.contains("restart"),
+        "{stderr}"
+    );
+    write_frame(&mut control, &ClientRequest::Shutdown)
+        .await
+        .unwrap();
+    wait_for_exit(&mut daemon.0);
 }
 
 /// A daemon from before the writer claim speaks protocol 29: it answers

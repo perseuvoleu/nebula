@@ -666,7 +666,7 @@ pub(crate) fn resolve_project(
 
 /// The connection closed or timed out after a request went out and before
 /// its reply: the request may have taken effect.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ReplyLost(pub &'static str);
 
 impl std::fmt::Display for ReplyLost {
@@ -858,9 +858,15 @@ pub async fn switch(
             false,
         ),
         None => {
-            if local && !pre_existing {
-                git_create_branch(&project.repo_path, &branch, base.as_deref())?;
-            }
+            let created_at = if local && !pre_existing {
+                Some(git_create_branch(
+                    &project.repo_path,
+                    &branch,
+                    base.as_deref(),
+                )?)
+            } else {
+                None
+            };
             let req_id = 1u64;
             write_frame(
                 &mut conn.stream,
@@ -874,9 +880,14 @@ pub async fn switch(
             )
             .await?;
             let mut upserts = Vec::new();
-            await_ack(&mut conn, req_id, &mut upserts)
-                .await
-                .map_err(|e| with_busy_hint(e, RERUN_WITH_STOP_BUSY))?;
+            if let Err(err) = await_ack(&mut conn, req_id, &mut upserts).await {
+                // A lost reply may hide a switch that happened; only a refusal proves the branch unused.
+                if let Some(sha) = created_at.filter(|_| err.downcast_ref::<ReplyLost>().is_none())
+                {
+                    git_delete_branch_at(&project.repo_path, &branch, &sha);
+                }
+                return Err(with_busy_hint(err, RERUN_WITH_STOP_BUSY));
+            }
             (
                 Some(primary.path.display().to_string()),
                 local && !pre_existing,
@@ -949,7 +960,7 @@ fn git_branch_exists(repo: &std::path::Path, branch: &str) -> bool {
 
 /// `git branch <name> [<base>]` in the repo — no base means the primary's
 /// HEAD, like git itself.
-fn git_create_branch(repo: &std::path::Path, branch: &str, base: Option<&str>) -> Result<()> {
+fn git_create_branch(repo: &std::path::Path, branch: &str, base: Option<&str>) -> Result<String> {
     let mut args = vec!["branch", branch];
     args.extend(base);
     let out = std::process::Command::new("git")
@@ -963,7 +974,25 @@ fn git_create_branch(repo: &std::path::Path, branch: &str, base: Option<&str>) -
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .current_dir(repo)
+        .output()
+        .context("running git")?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Deletes `branch` only while it still points at `sha`, so a branch someone
+/// else moved meanwhile survives.
+fn git_delete_branch_at(repo: &std::path::Path, branch: &str, sha: &str) {
+    let deleted = std::process::Command::new("git")
+        .args(["update-ref", "-d", &format!("refs/heads/{branch}"), sha])
+        .current_dir(repo)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !deleted {
+        eprintln!("left branch {branch} in place: it moved after this switch created it");
+    }
 }
 
 /// The branch checked out in the current directory; `None` when detached
@@ -1791,9 +1820,13 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
             },
         )
         .await?;
-        if let Some(nebula_core::EntityId::Agent(id)) =
-            await_ack(&mut conn, 1, &mut Vec::new()).await?
-        {
+        let reply = match await_ack(&mut conn, 1, &mut Vec::new()).await {
+            Err(err) if err.downcast_ref::<ReplyLost>() == Some(&CLOSED) => {
+                bail!("the daemon may predate --client-request-id; restart it after upgrading");
+            }
+            reply => reply?,
+        };
+        if let Some(nebula_core::EntityId::Agent(id)) = reply {
             return spawn_receipt(&mut conn, id.to_string()).await;
         }
     }

@@ -131,8 +131,8 @@ enum Command {
         /// Project name (default: the project owning this shell or cwd).
         #[arg(long)]
         project: Option<String>,
-        /// Stop the agents and shells on the primary checkout instead of
-        /// refusing; warm agent PTYs are always stopped.
+        /// Stop other sessions on primary. Another session's writer claim still
+        /// blocks the switch. Warm agent PTYs are always stopped on a switch.
         #[arg(long)]
         stop_busy: bool,
     },
@@ -426,7 +426,8 @@ enum WorktreeCommand {
         project: Option<String>,
     },
     /// Deliberately switch primary. Refused while other sessions run there
-    /// (unless `--stop-busy`), primary has uncommitted changes, an untracked
+    /// (unless `--stop-busy`), another session holds the writer claim,
+    /// primary has uncommitted changes, an untracked
     /// file the branch would overwrite, or the branch already has a checkout;
     /// use that checkout instead.
     Checkout {
@@ -436,8 +437,8 @@ enum WorktreeCommand {
         /// calling session's project).
         #[arg(long)]
         project: Option<String>,
-        /// Stop the agents and shells on the primary checkout instead of
-        /// refusing; warm agent PTYs are always stopped.
+        /// Stop other sessions on primary. Another session's writer claim still
+        /// blocks the switch. Warm agent PTYs are always stopped on a switch.
         #[arg(long)]
         stop_busy: bool,
     },
@@ -506,8 +507,9 @@ enum AgentCommand {
         /// the session that dispatch already started.
         #[arg(long, value_name = "ID")]
         dispatch: Option<String>,
-        /// Spawn once per project and id. A retry prints the original session.
-        #[arg(long, value_name = "ID", value_parser = parse_client_request_id, allow_hyphen_values = true, conflicts_with = "dispatch")]
+        /// Spawn once per project and id. A retry returns the first session and
+        /// ignores changed arguments, including worktree, kind, and writer.
+        #[arg(long, value_name = "ID", value_parser = parse_client_request_id, conflicts_with = "dispatch")]
         client_request_id: Option<String>,
         /// Accepted for symmetry with the board verbs; the output is JSON anyway.
         #[arg(long)]
@@ -1876,4 +1878,22 @@ fn init_tui_logging() -> Result<()> {
         .with_ansi(false)
         .init();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_request_id_requires_a_value_and_accepts_an_explicit_leading_dash() {
+        let missing =
+            Cli::try_parse_from(["nebula", "agent", "new", "--client-request-id", "--json"]);
+        assert_eq!(missing.err().map(|err| err.exit_code()), Some(2));
+
+        let cli =
+            Cli::try_parse_from(["nebula", "agent", "new", "--client-request-id=-x"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Agent {
+            command: AgentCommand::New { client_request_id: Some(id), .. },
+        }) if id == "-x"));
+    }
 }
