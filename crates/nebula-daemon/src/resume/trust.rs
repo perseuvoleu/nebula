@@ -196,7 +196,7 @@ fn check_rule(
     rule: &Rule,
     argv: &[String],
     cwd: &Path,
-    _table_drop_flags: &[String],
+    table_drop_flags: &[String],
 ) -> Result<ResumeCommand, Untrusted> {
     match &rule.shape {
         Shape::Fixed(matchers) => {
@@ -219,16 +219,36 @@ fn check_rule(
                 argv: argv.to_vec(),
             })
         }
-        Shape::AnyArgs { .. } => {
+        Shape::AnyArgs { drop_flags } => {
             if !rule.dirs.is_empty() && !rule.dirs.iter().any(|p| dir_matches(p, cwd)) {
                 return Err(Untrusted::DirNotAllowed);
             }
+            let mut filtered = Vec::with_capacity(argv.len());
+            filtered.push(argv[0].clone());
+            for arg in &argv[1..] {
+                if !is_dropped_flag(arg, table_drop_flags, drop_flags) {
+                    filtered.push(arg.clone());
+                }
+            }
             Ok(ResumeCommand {
                 rule: rule.name.clone(),
-                argv: argv.to_vec(),
+                argv: filtered,
             })
         }
     }
+}
+
+fn is_dropped_flag(arg: &str, table_flags: &[String], rule_flags: &[String]) -> bool {
+    table_flags
+        .iter()
+        .chain(rule_flags.iter())
+        .filter(|f| !f.is_empty())
+        .any(|flag| {
+            arg == flag
+                || arg
+                    .strip_prefix(flag.as_str())
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
 }
 
 impl Matcher {
@@ -351,5 +371,67 @@ mod tests {
             table.check(&argv, Path::new("/home/alice/code/../secrets")),
             Err(Untrusted::DirNotAllowed)
         );
+    }
+
+    #[test]
+    fn dropped_flags_strip_both_bare_and_equals_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "rules": [
+                    { "name": "tool", "program": "tool", "drop_flags": ["--f"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let table = TrustTable::load_from(&path, None);
+        let cmd = table
+            .check(
+                &args(&["tool", "--f", "--keep", "--f=v", "--foo", "--foo=bar"]),
+                Path::new("/tmp"),
+            )
+            .expect("tool trusted");
+        assert_eq!(cmd.argv, args(&["tool", "--keep", "--foo", "--foo=bar"]));
+    }
+
+    #[test]
+    fn dangerously_skip_permissions_dropped_by_default_and_kept_with_empty_drop_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_path = dir.path().join("default.json");
+        std::fs::write(
+            &default_path,
+            r#"{ "rules": [{ "program": "claude" }] }"#,
+        )
+        .unwrap();
+
+        let table = TrustTable::load_from(&default_path, None);
+        let cmd = table
+            .check(
+                &args(&[
+                    "claude",
+                    "--dangerously-skip-permissions",
+                    "--dangerously-skip-permissions=true",
+                    "--resume",
+                    "abc",
+                ]),
+                Path::new("/tmp"),
+            )
+            .expect("claude trusted");
+        assert_eq!(cmd.argv, args(&["claude", "--resume", "abc"]));
+
+        let keep_path = dir.path().join("keep.json");
+        std::fs::write(
+            &keep_path,
+            r#"{ "drop_flags": [], "rules": [{ "program": "claude" }] }"#,
+        )
+        .unwrap();
+
+        let table = TrustTable::load_from(&keep_path, None);
+        let argv = args(&["claude", "--dangerously-skip-permissions", "--resume", "abc"]);
+        let cmd = table.check(&argv, Path::new("/tmp")).expect("claude trusted");
+        assert_eq!(cmd.argv, argv);
     }
 }
