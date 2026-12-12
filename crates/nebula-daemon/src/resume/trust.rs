@@ -69,12 +69,14 @@ fn builtin_pi_rule() -> Rule {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResumeFileConfig {
     #[serde(default)]
     rules: Vec<RuleConfig>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RuleConfig {
     #[serde(default)]
     name: Option<String>,
@@ -93,6 +95,7 @@ enum KeepFlagConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeepFlagSpec {
     name: String,
     #[serde(default)]
@@ -538,8 +541,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn malformed_file_returns_builtins_and_emits_one_warning() {
+    fn load_with_warn_count(path: &Path, home: Option<&Path>) -> (TrustTable, usize) {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -559,30 +561,63 @@ mod tests {
             }
         }
 
+        let warns = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warns)));
+        let table =
+            tracing::subscriber::with_default(subscriber, || TrustTable::load_from(path, home));
+        (table, warns.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn malformed_file_returns_builtins_and_emits_one_warning() {
         let dir = tempfile::tempdir().unwrap();
         let bad_path = dir.path().join("resume.json");
         std::fs::write(&bad_path, "{ not valid json").unwrap();
 
-        let warns = Arc::new(AtomicUsize::new(0));
-        let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warns)));
-
-        let table = tracing::subscriber::with_default(subscriber, || {
-            TrustTable::load_from(&bad_path, None)
-        });
-
-        assert_eq!(warns.load(Ordering::SeqCst), 1);
+        let (table, warns) = load_with_warn_count(&bad_path, None);
+        assert_eq!(warns, 1);
 
         let uuid = "015d3962-6f9e-45c3-92bc-c7cef5068215";
         let argv = args(&["pi", "--session", uuid]);
         assert!(table.check(&argv, Path::new("/tmp")).is_ok());
 
-        let missing_warns = Arc::new(AtomicUsize::new(0));
-        let missing_sub =
-            tracing_subscriber::registry().with(WarnCounter(Arc::clone(&missing_warns)));
-        let missing_table = tracing::subscriber::with_default(missing_sub, || {
-            TrustTable::load_from(&dir.path().join("absent.json"), None)
-        });
-        assert_eq!(missing_warns.load(Ordering::SeqCst), 0);
+        let (missing_table, missing_warns) =
+            load_with_warn_count(&dir.path().join("absent.json"), None);
+        assert_eq!(missing_warns, 0);
         assert!(missing_table.check(&argv, Path::new("/tmp")).is_ok());
+    }
+
+    #[test]
+    fn unknown_config_fields_fail_closed_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = "015d3962-6f9e-45c3-92bc-c7cef5068215";
+        let pi_argv = args(&["pi", "--session", uuid]);
+        let claude_argv = args(&["claude", "--resume", "x"]);
+
+        for (filename, content) in [
+            (
+                "typo_dir.json",
+                r#"{ "rules": [{ "program": "claude", "dir": ["/code"], "keep_flags": [{ "name": "--resume", "takes_value": true }] }] }"#,
+            ),
+            (
+                "unknown_top.json",
+                r#"{ "drop_flags": [], "rules": [{ "program": "claude", "keep_flags": [{ "name": "--resume", "takes_value": true }] }] }"#,
+            ),
+            (
+                "typo_keep_flag.json",
+                r#"{ "rules": [{ "program": "claude", "keep_flags": [{ "name": "--resume", "takes_val": true }] }] }"#,
+            ),
+        ] {
+            let path = dir.path().join(filename);
+            std::fs::write(&path, content).unwrap();
+            let (table, warns) = load_with_warn_count(&path, None);
+            assert_eq!(warns, 1, "expected 1 warning for {filename}");
+            assert_eq!(
+                table.check(&claude_argv, Path::new("/etc")),
+                Err(Untrusted::NoRule),
+                "expected fail-closed for {filename}"
+            );
+            assert!(table.check(&pi_argv, Path::new("/tmp")).is_ok());
+        }
     }
 }
