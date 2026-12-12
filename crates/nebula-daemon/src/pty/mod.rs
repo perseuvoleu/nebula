@@ -185,7 +185,7 @@ impl PtySession {
             events,
             last_size: Mutex::new((spec.cols, spec.rows)),
             kitty: Mutex::new(kitty::KittyScanner::new()),
-            protocols: Mutex::new(protocols::Protocols::new()),
+            protocols: Mutex::new(protocols::Protocols::new(None)),
             feedback_interrupted: false.into(),
             last_client_input_at: i64::MIN.into(),
             client_input_count: 0.into(),
@@ -394,7 +394,11 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
         if pending.is_empty() {
             return;
         }
-        let effects = session.protocols.lock().unwrap().feed(pending);
+        let effects = session
+            .protocols
+            .lock()
+            .unwrap()
+            .feed(pending, crate::board::now_ms());
         // Kitty keyboard negotiation rides in the output stream; nothing else
         // would ever answer the child's queries (tmux does the same).
         let actions = session.kitty.lock().unwrap().feed(pending);
