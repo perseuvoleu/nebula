@@ -1,20 +1,32 @@
-//! OSC 7501 glue between the PTY layer and the entity tree: the read-time
-//! display merge and the debounced upsert. Nothing 7501-derived is stored.
+//! OSC 7501 and 7577 glue between the PTY layer and the daemon: the read-time
+//! display merge, the debounced upsert, and the resume book's drain, forget
+//! and sweep. Nothing 7501-derived is stored.
 
 use super::Daemon;
 use crate::pty::protocols::{status::ProgramState, ProtocolChange};
 use crate::pty::PtySession;
-use nebula_core::{Agent, AgentStatus, Entity, ServerEvent, SessionRef, TerminalTab};
+use crate::resume::ResumeBook;
+use nebula_core::{Agent, AgentStatus, Entity, ServerEvent, SessionRef, TerminalId, TerminalTab};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// At most one status upsert per session per window (the spec's rate limit).
 const UPSERT_DEBOUNCE: Duration = Duration::from_millis(100);
 
-#[derive(Default)]
 pub(super) struct ProgramHub {
     upsert_scheduled: Mutex<HashSet<SessionRef>>,
+    book: ResumeBook,
+}
+
+impl ProgramHub {
+    pub(super) fn new(resume_data_dir: &Path) -> Self {
+        Self {
+            upsert_scheduled: Mutex::default(),
+            book: ResumeBook::new(resume_data_dir),
+        }
+    }
 }
 
 /// A hook status on the tab wins; the 7501 view fills only an empty one.
@@ -57,6 +69,9 @@ impl Daemon {
         session: &Arc<PtySession>,
         change: ProtocolChange,
     ) {
+        if change.resume {
+            self.accept_resume_reports(session);
+        }
         if !change.status
             || !self
                 .program
@@ -88,6 +103,49 @@ impl Daemon {
             }
         });
     }
+
+    /// Only the tab's current PTY writes its records: a report drained after
+    /// the tab was closed or its PTY replaced is dropped.
+    fn accept_resume_reports(&self, session: &Arc<PtySession>) {
+        let SessionRef::Terminal(id) = &session.sref else {
+            return;
+        };
+        let worktree = self
+            .store
+            .get_terminal(id)
+            .ok()
+            .flatten()
+            .and_then(|t| self.store.get_worktree(&t.worktree_id).ok().flatten());
+        let (Some(leader), Some(worktree)) = (session.child_pid, worktree) else {
+            return;
+        };
+        let current = || self.current_pty(session);
+        if !current() {
+            return;
+        }
+        for report in session.take_resume_reports() {
+            self.program
+                .book
+                .accept(id, report, leader, &worktree.path, current);
+        }
+    }
+
+    pub(super) fn forget_resume(&self, id: &TerminalId) {
+        self.program.book.forget(id);
+    }
+
+    pub(crate) fn load_resume_records(&self) {
+        self.program
+            .book
+            .load(|id| !matches!(self.store.get_terminal(id), Ok(None)));
+    }
+
+    /// Shutdown SIGHUPs every owner; their records must outlive it.
+    pub(crate) fn sweep_resume_owners(&self) {
+        if !self.shutdown.is_cancelled() {
+            self.program.book.sweep();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,13 +158,26 @@ mod tests {
     const REPORT_WAIT: Duration = Duration::from_secs(5);
 
     fn daemon() -> Arc<Daemon> {
+        daemon_with(DaemonOverrides::default())
+    }
+
+    fn resume_daemon() -> (Arc<Daemon>, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = daemon_with(DaemonOverrides {
+            resume_data_dir: tmp.path().into(),
+            ..DaemonOverrides::default()
+        });
+        (daemon, tmp)
+    }
+
+    fn daemon_with(overrides: DaemonOverrides) -> Arc<Daemon> {
         let daemon = Daemon::with_overrides(
             Arc::new(Store::open_in_memory().unwrap()),
             HookEnv {
                 port: 0,
                 token: String::new(),
             },
-            DaemonOverrides::default(),
+            overrides,
         );
         daemon
             .store
@@ -141,12 +212,16 @@ mod tests {
     }
 
     fn terminal(daemon: &Daemon, id: &str) -> TerminalId {
+        terminal_in(daemon, id, &WorktreeId("wt".into()))
+    }
+
+    fn terminal_in(daemon: &Daemon, id: &str, worktree: &WorktreeId) -> TerminalId {
         let id = TerminalId(id.into());
         daemon
             .store
             .insert_terminal(&TerminalTab {
                 id: id.clone(),
-                worktree_id: WorktreeId("wt".into()),
+                worktree_id: worktree.clone(),
                 name: id.to_string(),
                 sort_order: 0,
                 alive: false,
@@ -472,5 +547,169 @@ mod tests {
             start.elapsed()
         );
         session.kill();
+    }
+
+    fn resume_file(daemon: &Daemon, id: &TerminalId) -> PathBuf {
+        daemon.program.book.dir().join(format!("{}.json", id.0))
+    }
+
+    fn give_resume_file(daemon: &Daemon, id: &TerminalId) -> PathBuf {
+        crate::resume::store::save(daemon.program.book.dir(), id, &Default::default()).unwrap();
+        resume_file(daemon, id)
+    }
+
+    fn pi_report(pid: u32) -> crate::pty::protocols::resume::VerifiedReport {
+        use crate::pty::protocols::resume::{ReportBody, VerifiedReport};
+        VerifiedReport {
+            pid: Some(pid),
+            time: 1,
+            body: Ok(ReportBody::Argv {
+                argv: vec![
+                    "pi".into(),
+                    "--session".into(),
+                    "0b3f2c1d-8e9a-4b5c-9d6e-7f8a9b0c1d2e".into(),
+                ],
+                cwd: None,
+            }),
+        }
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signed_7577_report_from_a_tab_is_saved_for_that_tab() {
+        let (daemon, _tmp) = resume_daemon();
+        let id = terminal(&daemon, "reports");
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            r#"p="pid=$$:time=$(date +%s):argv=cGk=,LS1zZXNzaW9u,MGIzZjJjMWQtOGU5YS00YjVjLTlkNmUtN2Y4YTliMGMxZDJl"; m=$(printf '%s:%s' "$p" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64); printf '\033]7577;%s:mac=%s\033\\' "$p" "$m"; sleep 5"#,
+        );
+        let path = resume_file(&daemon, &id);
+        let deadline = Instant::now() + REPORT_WAIT;
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "no resume file at {path:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let saved = crate::resume::store::load_all(daemon.program.book.dir());
+        let record = &saved[0].1.records[0];
+        assert_eq!(saved[0].0, id);
+        assert_eq!(Some(record.owner_pid), session.child_pid);
+        assert_eq!(record.reported_argv[0], "pi");
+        session.kill();
+    }
+
+    #[test]
+    fn closing_a_tab_forgets_its_resume_file() {
+        let (daemon, _tmp) = resume_daemon();
+        let id = terminal(&daemon, "closed");
+        let path = give_resume_file(&daemon, &id);
+        daemon.close_terminal(&id).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn removing_a_project_forgets_its_tabs_resume_files() {
+        let (daemon, _tmp) = resume_daemon();
+        let id = terminal(&daemon, "in-project");
+        let path = give_resume_file(&daemon, &id);
+        daemon.remove_project(&ProjectId("p".into())).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_worktree_forgets_its_tabs_resume_files() {
+        let (daemon, tmp) = resume_daemon();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        let EntityId::Project(project) =
+            daemon.add_project(&repo, None, false, None).await.unwrap()
+        else {
+            panic!("add_project returned no project");
+        };
+        let EntityId::Worktree(wt) = daemon
+            .create_worktree(&project, "feat", None)
+            .await
+            .unwrap()
+        else {
+            panic!("create_worktree returned no worktree");
+        };
+        let id = terminal_in(&daemon, "in-worktree", &wt);
+        let path = give_resume_file(&daemon, &id);
+        daemon.delete_worktree(&wt, true).await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn boot_load_drops_resume_files_of_tabs_that_are_gone() {
+        let (daemon, _tmp) = resume_daemon();
+        let kept = terminal(&daemon, "kept");
+        let kept_path = give_resume_file(&daemon, &kept);
+        let orphan_path = give_resume_file(&daemon, &TerminalId("orphan".into()));
+        daemon.load_resume_records();
+        assert!(kept_path.exists());
+        assert!(!orphan_path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exited_owner_is_swept_after_the_grace_unless_shutdown_began() {
+        for shutting_down in [false, true] {
+            let (daemon, tmp) = resume_daemon();
+            let id = terminal(&daemon, "owner");
+            let session = spawn(&daemon, SessionRef::Terminal(id.clone()), "sleep 30");
+            let pid = session.child_pid.unwrap();
+            daemon
+                .program
+                .book
+                .accept(&id, pi_report(pid), pid, tmp.path(), || true);
+            let path = resume_file(&daemon, &id);
+            assert!(path.exists(), "the owner's record was saved");
+            session.kill();
+            let deadline = Instant::now() + REPORT_WAIT;
+            while crate::resume::procs::ProcessProbe::info(&crate::resume::procs::SystemProbe, pid)
+                .is_some()
+            {
+                assert!(Instant::now() < deadline, "owner {pid} never exited");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if shutting_down {
+                daemon.shutdown.cancel();
+            }
+            daemon.sweep_resume_owners();
+            daemon.program.book.sweep_at(now_ms() + 4_000);
+            assert_eq!(
+                path.exists(),
+                shutting_down,
+                "shutting down: {shutting_down}"
+            );
+        }
     }
 }

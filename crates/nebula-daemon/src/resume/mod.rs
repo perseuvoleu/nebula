@@ -640,7 +640,7 @@ mod tests {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert_eq!(left, [b.id.clone()]);
+        assert_eq!(left, std::slice::from_ref(&b.id));
         b.probe.kill(pid);
         rebooted.sweep_at(0);
         rebooted.sweep_at(OWNER_EXIT_GRACE_MS + 1);

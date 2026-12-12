@@ -84,6 +84,7 @@ async fn serve() -> Result<()> {
     tracing::info!(port = hook_env.port, "hook receiver listening");
 
     let daemon = registry::Daemon::new(store, hook_env);
+    daemon.load_resume_records();
     daemon.refresh_remote_hosts();
     daemon.ensure_relays();
     let rag_copy = rag_copy::start(daemon.store.clone(), daemon.shutdown.clone());
@@ -197,6 +198,7 @@ async fn serve() -> Result<()> {
                 // every tick, since the kernel read costs nothing and the
                 // shell reports no event of its own.
                 daemon.sync_terminal_cwds();
+                daemon.sweep_resume_owners();
                 let Ok((projects, _, _, _)) = daemon.store.load_tree() else {
                     continue;
                 };
