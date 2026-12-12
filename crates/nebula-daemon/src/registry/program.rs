@@ -5,11 +5,14 @@
 use super::Daemon;
 use crate::pty::protocols::{status::ProgramState, ProtocolChange};
 use crate::pty::PtySession;
+use crate::resume::launch::{launcher, Launch};
 use crate::resume::ResumeBook;
-use nebula_core::{Agent, AgentStatus, Entity, ServerEvent, SessionRef, TerminalId, TerminalTab};
-use std::collections::HashSet;
+use nebula_core::{
+    Agent, AgentStatus, Entity, ServerEvent, SessionRef, TerminalId, TerminalTab, Worktree,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// At most one status upsert per session per window (the spec's rate limit).
@@ -18,6 +21,7 @@ const UPSERT_DEBOUNCE: Duration = Duration::from_millis(100);
 pub(super) struct ProgramHub {
     upsert_scheduled: Mutex<HashSet<SessionRef>>,
     book: ResumeBook,
+    launch_locks: Mutex<HashMap<TerminalId, Weak<Mutex<()>>>>,
 }
 
 impl ProgramHub {
@@ -25,6 +29,7 @@ impl ProgramHub {
         Self {
             upsert_scheduled: Mutex::default(),
             book: ResumeBook::new(resume_data_dir),
+            launch_locks: Mutex::default(),
         }
     }
 }
@@ -128,6 +133,24 @@ impl Daemon {
                 .book
                 .accept(id, report, leader, &worktree.path, current);
         }
+    }
+
+    /// Held across a terminal's session check, spawn and insert, so two
+    /// first attaches cannot both spawn and the resumed PTY is never replaced.
+    pub(super) fn terminal_launch_lock(&self, id: &TerminalId) -> Arc<Mutex<()>> {
+        let mut locks = self.program.launch_locks.lock().unwrap();
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(super) fn resume_launch(&self, t: &TerminalTab, w: &Worktree) -> Option<Launch> {
+        let (command, cwd) = self.program.book.take_launch(&t.id, &w.path)?;
+        launcher(&super::user_shell(), &command.argv, &cwd)
     }
 
     pub(super) fn forget_resume(&self, id: &TerminalId) {
@@ -882,5 +905,154 @@ mod tests {
                 "shutting down: {shutting_down}"
             );
         }
+    }
+
+    fn uid() -> u32 {
+        unsafe { nix::libc::geteuid() }
+    }
+
+    fn resumable(tmp: &tempfile::TempDir, id: &TerminalId) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = tmp.path().join("tool");
+        let ran = tmp.path().join("ran");
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\npwd -P >> '{}'\nexec sleep 30\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            tmp.path().join("resume.json"),
+            format!(r#"{{"rules":[{{"program":"{}"}}]}}"#, tool.display()),
+        )
+        .unwrap();
+        let cwd = std::fs::canonicalize(tmp.path()).unwrap().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let record = crate::resume::store::StoredRecord {
+            owner_pid: 1,
+            owner_start: (1, 0),
+            depth: 1,
+            uid: uid(),
+            reported_argv: vec![tool.display().to_string()],
+            cwd: cwd.clone(),
+            cwd_from_report: true,
+            accepted_time: 1,
+            owner_exited_at: None,
+        };
+        crate::resume::store::save(
+            &tmp.path().join("resume"),
+            id,
+            &crate::resume::store::TerminalFile {
+                records: vec![record],
+            },
+        )
+        .unwrap();
+        (ran, cwd)
+    }
+
+    fn repo_worktree(daemon: &Daemon, tmp: &tempfile::TempDir) -> WorktreeId {
+        let repo = tmp.path().join("repo");
+        if !repo.exists() {
+            std::fs::create_dir(&repo).unwrap();
+            let ok = std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git init");
+        }
+        let id = WorktreeId("repo".into());
+        daemon
+            .store
+            .insert_worktree(&Worktree {
+                id: id.clone(),
+                project_id: ProjectId("p".into()),
+                path: repo,
+                branch: "main".into(),
+                is_main: false,
+                created_from: None,
+                pinned: false,
+                for_branch: false,
+                sort_order: 1,
+            })
+            .unwrap();
+        id
+    }
+
+    fn shell_args(session: &PtySession) -> String {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "args=", "-p"])
+            .arg(session.child_pid.unwrap().to_string())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_concurrent_first_attaches_resume_the_program_once_in_its_cwd() {
+        let (daemon, tmp) = resume_daemon();
+        let id = terminal_in(&daemon, "resumed", &repo_worktree(&daemon, &tmp));
+        let (ran, cwd) = resumable(&tmp, &id);
+        daemon.load_resume_records();
+        let sref = SessionRef::Terminal(id.clone());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let attaches: Vec<_> = (0..2)
+            .map(|_| {
+                let (daemon, sref, barrier) = (daemon.clone(), sref.clone(), barrier.clone());
+                tokio::task::spawn_blocking(move || {
+                    barrier.wait();
+                    daemon.ensure_session(&sref, 80, 24).unwrap()
+                })
+            })
+            .collect();
+        let mut sessions = Vec::new();
+        for attach in attaches {
+            sessions.push(attach.await.unwrap());
+        }
+        assert!(
+            Arc::ptr_eq(&sessions[0], &sessions[1]),
+            "both attaches got the one resumed session"
+        );
+        let deadline = Instant::now() + REPORT_WAIT;
+        while !ran.exists() {
+            assert!(Instant::now() < deadline, "the program never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap(),
+            format!("{}\n", cwd.display())
+        );
+        assert!(daemon
+            .session(&sref)
+            .is_some_and(|s| Arc::ptr_eq(&s, &sessions[0])));
+        sessions[0].kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_spawn_spends_the_record_so_the_next_boot_gets_a_bare_shell() {
+        let (daemon, tmp) = resume_daemon();
+        let id = terminal_in(&daemon, "failed", &repo_worktree(&daemon, &tmp));
+        let (ran, _) = resumable(&tmp, &id);
+        daemon.load_resume_records();
+        let sref = SessionRef::Terminal(id.clone());
+        daemon.shutdown.cancel();
+        assert!(daemon.ensure_session(&sref, 80, 24).is_err());
+        assert!(!resume_file(&daemon, &id).exists());
+
+        let rebooted = daemon_with(DaemonOverrides {
+            resume_data_dir: tmp.path().into(),
+            ..DaemonOverrides::default()
+        });
+        terminal_in(&rebooted, "failed", &repo_worktree(&rebooted, &tmp));
+        rebooted.load_resume_records();
+        let session = rebooted.ensure_session(&sref, 80, 24).unwrap();
+        assert_eq!(
+            shell_args(&session),
+            format!("{} -l", super::super::user_shell())
+        );
+        assert!(!ran.exists());
+        session.kill();
     }
 }

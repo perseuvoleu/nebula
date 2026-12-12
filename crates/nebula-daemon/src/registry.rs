@@ -4236,6 +4236,8 @@ impl Daemon {
                 Ok(session)
             }
             SessionRef::Terminal(id) => {
+                let lock = self.terminal_launch_lock(id);
+                let _launch = lock.lock().unwrap();
                 if let Some(pty) = self.session(sref) {
                     return Ok(pty);
                 }
@@ -4418,10 +4420,13 @@ impl Daemon {
         let vault = self.vault_injection(worktree);
         let mut env = vault.env;
         env.extend(self.hook_env_pairs(&format!("{TERMINAL_HOOK_PREFIX}{}", terminal.id.as_str())));
+        let launch = self.resume_launch(terminal, worktree).unwrap_or_else(|| {
+            crate::resume::launch::Launch::bare_shell(&user_shell(), &worktree.path)
+        });
         let spec = SpawnSpec {
-            program: user_shell(),
-            args: vec!["-l".into()],
-            cwd: worktree.path.clone(),
+            program: launch.program,
+            args: launch.args,
+            cwd: launch.cwd,
             env,
             scrub_env: scrubbed_env_names(),
             redactor: vault.redactor,

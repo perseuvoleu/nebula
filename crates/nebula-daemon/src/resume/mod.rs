@@ -1,3 +1,4 @@
+pub mod launch;
 pub mod procs;
 pub mod store;
 pub mod trust;
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use store::{StoredRecord, TerminalFile};
-use trust::TrustTable;
+use trust::{ResumeCommand, TrustTable};
 
 /// The spec suggests 1-2 s; the sweep rides the 2 s tick.
 const OWNER_EXIT_GRACE_MS: i64 = 3_000;
@@ -160,7 +161,8 @@ impl ResumeBook {
         let entry = entries
             .entry(id.clone())
             .or_insert_with(|| Entry::Live(TerminalFile::default()));
-        if matches!(entry, Entry::Pending(_)) {
+        let was_pending = matches!(entry, Entry::Pending(_));
+        if was_pending {
             *entry = Entry::Live(TerminalFile::default());
         }
         let Entry::Live(file) = entry else {
@@ -168,10 +170,53 @@ impl ResumeBook {
         };
         match decision {
             Decision::Upsert(record) => file.upsert(record),
-            Decision::RemoveOwner(pid) if file.remove_owner(pid) => {}
+            Decision::RemoveOwner(pid) if file.remove_owner(pid) || was_pending => {}
             _ => return,
         }
         self.persist(id, file);
+    }
+
+    /// Spends a Pending entry: its file is unlinked and the entry turned Live
+    /// before anything is checked, so a record launches at most once, even
+    /// when the spawn after it fails. A reported cwd that is gone gives no
+    /// launch; a probed one falls back to `fallback_cwd`.
+    pub fn take_launch(
+        &self,
+        id: &TerminalId,
+        fallback_cwd: &Path,
+    ) -> Option<(ResumeCommand, PathBuf)> {
+        let file = {
+            let mut entries = self.entries.lock().unwrap();
+            let entry = entries.get_mut(id)?;
+            if !matches!(entry, Entry::Pending(_)) {
+                return None;
+            }
+            let Entry::Pending(file) =
+                std::mem::replace(entry, Entry::Live(TerminalFile::default()))
+            else {
+                return None;
+            };
+            if let Err(e) = store::remove(&self.dir, id) {
+                tracing::warn!(terminal = %id, error = %e, "not resuming: the record could not be spent");
+                return None;
+            }
+            file
+        };
+        let record = file.records.into_iter().min_by_key(|r| r.depth)?;
+        if record.uid != self.uid {
+            return None;
+        }
+        let cwd = if record.cwd.is_dir() {
+            crate::registry::canonical_or_raw(&record.cwd)
+        } else if record.cwd_from_report {
+            return None;
+        } else {
+            crate::registry::canonical_or_raw(fallback_cwd)
+        };
+        let command = TrustTable::load(&self.data_dir)
+            .check(&record.reported_argv, &cwd)
+            .ok()?;
+        Some((command, cwd))
     }
 
     fn live_record(&self, id: &TerminalId, pid: u32) -> Option<StoredRecord> {
@@ -277,6 +322,7 @@ mod tests {
 
     const LEADER: u32 = 100;
     const UUID: &str = "0b3f2c1d-8e9a-4b5c-9d6e-7f8a9b0c1d2e";
+    const TOOL: &str = "/opt/nebula-test/tool";
 
     fn uid() -> u32 {
         unsafe { nix::libc::geteuid() }
@@ -638,5 +684,164 @@ mod tests {
         rebooted.sweep_at(0);
         rebooted.sweep_at(OWNER_EXIT_GRACE_MS + 1);
         assert_eq!(b.times(), [(pid, 50)], "a Pending entry is never probed");
+    }
+    fn pending(b: &Book, records: Vec<StoredRecord>) -> ResumeBook {
+        store::save(b.book.dir(), &b.id, &TerminalFile { records }).unwrap();
+        let rebooted = ResumeBook::with_probe(b._tmp.path(), b.probe.clone());
+        rebooted.load(|_| true);
+        rebooted
+    }
+
+    fn stored(depth: u8, argv: Vec<String>, cwd: &Path, cwd_from_report: bool) -> StoredRecord {
+        StoredRecord {
+            owner_pid: LEADER + u32::from(depth),
+            owner_start: (5, 0),
+            depth,
+            uid: uid(),
+            reported_argv: argv,
+            cwd: cwd.to_path_buf(),
+            cwd_from_report,
+            accepted_time: 10,
+            owner_exited_at: None,
+        }
+    }
+
+    fn pi_session(uuid: &str) -> Vec<String> {
+        vec!["pi".into(), "--session".into(), uuid.into()]
+    }
+
+    #[test]
+    fn a_pending_record_launches_once_from_its_shallowest_owner() {
+        let b = Book::new();
+        let cwd = std::fs::canonicalize(b._tmp.path()).unwrap();
+        let other = "1b3f2c1d-8e9a-4b5c-9d6e-7f8a9b0c1d2e";
+        let book = pending(
+            &b,
+            vec![
+                stored(2, pi_session(other), &cwd, true),
+                stored(1, pi_argv(), &cwd, true),
+            ],
+        );
+        let (command, at) = book.take_launch(&b.id, Path::new("/")).expect("a launch");
+        assert_eq!((command.argv, at), (pi_argv(), cwd));
+        assert_eq!(b.on_disk(), None, "the file is spent before the spawn");
+        assert_eq!(
+            book.take_launch(&b.id, Path::new("/")),
+            None,
+            "launched once"
+        );
+        let restarted = ResumeBook::with_probe(b._tmp.path(), b.probe.clone());
+        restarted.load(|_| true);
+        assert_eq!(
+            restarted.take_launch(&b.id, Path::new("/")),
+            None,
+            "after a restart"
+        );
+    }
+
+    #[test]
+    fn a_missing_probed_cwd_falls_back_to_the_worktree_path() {
+        let b = Book::new();
+        let gone = b._tmp.path().join("gone");
+        let book = pending(&b, vec![stored(1, pi_argv(), &gone, false)]);
+        let worktree = std::fs::canonicalize(b._tmp.path()).unwrap();
+        let (_, at) = book.take_launch(&b.id, &worktree).expect("a launch");
+        assert_eq!(at, worktree);
+    }
+
+    #[test]
+    fn an_unlaunchable_pending_record_gives_a_bare_shell_and_is_still_spent() {
+        for (case, record) in [
+            (
+                "reported cwd gone",
+                stored(1, pi_argv(), Path::new("/nonexistent/nebula-gone"), true),
+            ),
+            (
+                "trust rule removed since save",
+                stored(1, vec![TOOL.into()], Path::new("/"), true),
+            ),
+            (
+                "uid mismatch",
+                StoredRecord {
+                    uid: uid() + 1,
+                    ..stored(1, pi_argv(), Path::new("/"), true)
+                },
+            ),
+        ] {
+            let b = Book::new();
+            let rules = b._tmp.path().join("resume.json");
+            std::fs::write(&rules, format!(r#"{{"rules":[{{"program":"{TOOL}"}}]}}"#)).unwrap();
+            let book = pending(&b, vec![record]);
+            std::fs::remove_file(&rules).unwrap();
+            assert_eq!(book.take_launch(&b.id, b._tmp.path()), None, "{case}");
+            assert_eq!(b.on_disk(), None, "{case}: the file is spent");
+        }
+    }
+
+    #[test]
+    fn a_user_rule_still_in_place_launches() {
+        let b = Book::new();
+        std::fs::write(
+            b._tmp.path().join("resume.json"),
+            format!(r#"{{"rules":[{{"program":"{TOOL}"}}]}}"#),
+        )
+        .unwrap();
+        let cwd = std::fs::canonicalize(b._tmp.path()).unwrap();
+        let book = pending(&b, vec![stored(1, vec![TOOL.into()], &cwd, true)]);
+        let (command, _) = book.take_launch(&b.id, &cwd).expect("a launch");
+        assert_eq!(command.argv, [TOOL]);
+    }
+
+    #[test]
+    fn a_report_replacing_a_pending_entry_unlinks_the_preboot_file() {
+        let b = Book::new();
+        let pid = b.probe.chain(1, (5, 0));
+        let book = pending(&b, vec![stored(1, pi_argv(), b._tmp.path(), true)]);
+        book.accept(
+            &b.id,
+            report(pid, 50, Ok(ReportBody::Clear)),
+            LEADER,
+            b._tmp.path(),
+            || true,
+        );
+        assert_eq!(b.on_disk(), None);
+    }
+
+    #[test]
+    fn a_symlinked_cwd_is_judged_where_it_points() {
+        let b = Book::new();
+        let base = std::fs::canonicalize(b._tmp.path()).unwrap();
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = allowed.join("proj");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        std::fs::write(
+            b._tmp.path().join("resume.json"),
+            format!(
+                r#"{{"rules":[{{"program":"{TOOL}","dirs":["{}"]}}]}}"#,
+                allowed.display()
+            ),
+        )
+        .unwrap();
+        let book = pending(&b, vec![stored(1, vec![TOOL.into()], &link, true)]);
+        assert_eq!(book.take_launch(&b.id, &base), None);
+    }
+
+    #[test]
+    fn a_live_record_survives_a_reattach_and_is_swept_once_its_owner_exits() {
+        let b = Book::new();
+        let pid = b.probe.chain(1, (5, 0));
+        b.accept(pi(pid, 50));
+        assert_eq!(b.book.take_launch(&b.id, b._tmp.path()), None);
+        assert_eq!(b.times(), [(pid, 50)], "a re-attach leaves the live record");
+        b.probe.kill(pid);
+        b.book.sweep_at(0);
+        b.book.sweep_at(OWNER_EXIT_GRACE_MS + 1);
+        assert_eq!(b.on_disk(), None, "swept after the grace");
+        let restarted = ResumeBook::with_probe(b._tmp.path(), b.probe.clone());
+        restarted.load(|_| true);
+        assert_eq!(restarted.take_launch(&b.id, b._tmp.path()), None);
     }
 }
