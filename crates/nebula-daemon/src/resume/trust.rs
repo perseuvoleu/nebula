@@ -118,8 +118,8 @@ impl From<KeepFlagConfig> for KeepFlag {
 }
 
 impl TrustTable {
-    pub fn load() -> Self {
-        let path = nebula_core::paths::config_path().with_file_name("resume.json");
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join("resume.json");
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);

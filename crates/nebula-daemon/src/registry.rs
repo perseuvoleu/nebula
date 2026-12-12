@@ -408,7 +408,7 @@ impl Daemon {
             relays: Mutex::new(HashMap::new()),
             board_link: Default::default(),
             host_links: Default::default(),
-            program: Default::default(),
+            program: program::ProgramHub::new(&overrides.resume_data_dir),
         })
     }
 
@@ -1996,6 +1996,7 @@ impl Daemon {
             let sref = SessionRef::Terminal(t.id.clone());
             self.kill_session(&sref);
             Self::forget_screen(&sref);
+            self.forget_resume(&t.id);
         }
         self.kill_prewarmed_in(&wt_ids);
         // Removing a project only forgets it in nebula — never touches disk.
@@ -2657,6 +2658,7 @@ impl Daemon {
             let sref = SessionRef::Terminal(t.id.clone());
             self.kill_session(&sref);
             Self::forget_screen(&sref);
+            self.forget_resume(&t.id);
         }
         self.kill_prewarmed_in(std::slice::from_ref(id));
 
@@ -4192,6 +4194,7 @@ impl Daemon {
         self.kill_session(&sref);
         self.store.delete_terminal(id)?;
         Self::forget_screen(&sref);
+        self.forget_resume(id);
         self.broadcast(ServerEvent::EntityRemoved {
             id: EntityId::Terminal(id.clone()),
         });
@@ -4734,7 +4737,7 @@ pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
-fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
+pub(crate) fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -4748,6 +4751,8 @@ pub struct DaemonOverrides {
     pub secrets: Option<crate::secrets::SecretsConfig>,
     /// A missed codex Stop must not hold a wake, and the PTY's submission lock, forever.
     pub codex_turn_wait: Duration,
+    /// Holds the 7577 resume records and `resume.json`.
+    pub resume_data_dir: PathBuf,
 }
 
 impl Default for DaemonOverrides {
@@ -4757,6 +4762,11 @@ impl Default for DaemonOverrides {
             agent_cmd: None,
             secrets: None,
             codex_turn_wait: Duration::from_secs(600),
+            resume_data_dir: if cfg!(test) {
+                std::env::temp_dir().join(format!("nebula-daemon-test-{}", std::process::id()))
+            } else {
+                nebula_core::paths::data_dir()
+            },
         }
     }
 }
