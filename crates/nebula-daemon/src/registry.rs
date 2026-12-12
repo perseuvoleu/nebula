@@ -1247,7 +1247,8 @@ impl Daemon {
                 Gate::Closed => return Err(Undelivered::Superseded),
                 Gate::Held(seen) => {
                     if self.attached(&pty.sref)
-                        && pty.last_client_input_at.load(Relaxed) >= row.status_changed_at
+                        && (pty.client_writes.load(Relaxed) > 0
+                            || pty.last_client_input_at.load(Relaxed) >= row.status_changed_at)
                     {
                         return Err(Undelivered::Attached);
                     }
@@ -1452,17 +1453,23 @@ impl Daemon {
 
     /// Deliver an interactive client's Input frame to its current PTY.
     pub(crate) fn client_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
         let pty = {
             let _delivery = self.status_delivery.lock().unwrap();
             self.session(session).inspect(|pty| {
-                pty.client_input_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                pty.last_client_input_at
-                    .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
+                pty.client_input_count.fetch_add(1, Relaxed);
+                pty.client_writes.fetch_add(1, Relaxed);
+                pty.last_client_input_at.store(epoch_ms(), Relaxed);
             })
         };
         if let Some(pty) = pty {
-            pty.write_input(data)?;
+            let written = pty.write_input(data);
+            {
+                let _delivery = self.status_delivery.lock().unwrap();
+                pty.last_client_input_at.store(epoch_ms(), Relaxed);
+                pty.client_writes.fetch_sub(1, Relaxed);
+            }
+            written?;
             crate::server::note_submitted(session, data);
         }
         Ok(())
@@ -8032,6 +8039,51 @@ mod tests {
         assert_eq!(outcome(&cleared), Some(ActionOutcome::Sent));
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap();
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_attached_paste_straddling_stop_gets_no_enter_from_the_heartbeat() {
+        let (tmp, daemon, id, pty) = heartbeat_session(
+            "stty raw -echo; printf ready; until [ -e go ]; do sleep 0.05; done; exec cat > received",
+        );
+        screen_until(&pty, |s| s.contains("ready")).await;
+        daemon.note_attached(&pty.sref);
+        let paste = vec![b'x'; 1024 * 1024];
+        let pasting = tokio::task::spawn_blocking({
+            let (daemon, sref, paste) = (daemon.clone(), pty.sref.clone(), paste.clone());
+            move || daemon.client_input(&sref, &paste)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!pasting.is_finished(), "the paste never stalled");
+        daemon.apply_status_effects(&id, vec![Effect::SetStatus(AgentStatus::Finished)]);
+        std::fs::write(tmp.path().join("go"), "").unwrap();
+        pasting.await.unwrap().unwrap();
+        let changed = daemon
+            .store
+            .get_agent(&id)
+            .unwrap()
+            .unwrap()
+            .status_changed_at;
+        let result = daemon
+            .submit_line_if(&id, &pty, "kick", FeedbackPolicy::Skip, || {
+                Ok(Gate::Held(Seen {
+                    end_seq: pty.end_seq(),
+                    status_changed_at: changed,
+                    screen_bound: false,
+                    related: Related::None,
+                }))
+            })
+            .await;
+        let log = tmp.path().join("received");
+        received_until(&log, |b| b.len() >= paste.len()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let received = std::fs::read(&log).unwrap();
+        daemon.kill_session(&pty.sref);
+        assert!(
+            !received.contains(&b'\r'),
+            "the heartbeat submitted the paste"
+        );
+        assert!(matches!(result, Err(Undelivered::Attached)), "{result:?}");
     }
 
     #[tokio::test]

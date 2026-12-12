@@ -77,6 +77,9 @@ pub struct PtySession {
     pub(crate) last_client_input_at: std::sync::atomic::AtomicI64,
     /// Number of client Input frames received over this PTY's lifetime.
     pub(crate) client_input_count: std::sync::atomic::AtomicU64,
+    /// Client Input frames still being written: such a frame counts as input
+    /// after any status change it straddles.
+    pub(crate) client_writes: std::sync::atomic::AtomicUsize,
     io: Arc<File>,
     writer: parking_lot::Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -214,6 +217,7 @@ impl PtySession {
             feedback_interrupted: false.into(),
             last_client_input_at: i64::MIN.into(),
             client_input_count: 0.into(),
+            client_writes: 0.into(),
             killed: std::sync::atomic::AtomicBool::new(false),
         });
 
