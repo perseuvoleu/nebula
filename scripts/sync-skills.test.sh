@@ -52,6 +52,15 @@ remote_tree() {
   (cd "$tmp/remote" && find . -print -type f -exec cksum {} + | LC_ALL=C sort)
 }
 
+for args in "--deep testhost" "" "--check" "--check --deep"; do
+  setup
+  HOOKS_OUT='' HOOKS_EXIT=0
+  if run $args; then
+    fail "sync-skills $args exited 0 instead of refusing"
+  fi
+  [ ! -s "$CALLS" ] || fail "sync-skills $args reached ssh or rsync: $(cat "$CALLS")"
+done
+
 setup
 HOOKS_OUT='written  ~/.claude/settings.json
 current  ~/.codex/hooks.json

@@ -6,7 +6,7 @@
 //! token) travel on stdin, never in a spawned process's argv.
 
 use anyhow::{bail, Context, Result};
-use nebula_core::remote::{ssh_quote, SSH_BATCH_OPTS};
+use nebula_core::remote::{ssh_batch_opts, ssh_quote};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::io::Write;
@@ -213,7 +213,7 @@ fn remote(dest: &str, script: &str, args: &[&str], stdin: Option<String>) -> Inv
         line.push(' ');
         line.push_str(&ssh_quote(arg));
     }
-    let mut argv: Vec<String> = SSH_BATCH_OPTS.iter().map(|s| s.to_string()).collect();
+    let mut argv: Vec<String> = ssh_batch_opts().iter().map(|s| s.to_string()).collect();
     argv.extend(["--".to_string(), dest.to_string(), line]);
     Invocation {
         program: "ssh".into(),
@@ -257,10 +257,17 @@ fn registry_request(
     token: Option<&str>,
     body: Option<&Value>,
 ) -> Invocation {
-    let mut args: Vec<String> = ["-sS", "--fail-with-body", "-X", method]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut args: Vec<String> = [
+        "-sS",
+        "--fail-with-body",
+        "-w",
+        "\n%{http_code}",
+        "-X",
+        method,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     if token.is_some() {
         args.extend(["--config".into(), "-".into()]);
     }
@@ -368,8 +375,22 @@ impl Registry {
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<String> {
         let url = format!("{}/api/v1{path}", self.base);
-        spawn(&registry_request(method, &url, self.token.as_deref(), body))
-            .with_context(|| format!("{method} {url}"))
+        let out = spawn(&registry_request(method, &url, self.token.as_deref(), body))
+            .with_context(|| format!("{method} {url}"))?;
+        let (body, status) = out.rsplit_once('\n').unwrap_or(("", &out));
+        if status.len() != 3 || !status.starts_with('2') {
+            bail!("{method} {url}: HTTP {status}");
+        }
+        Ok(body.to_string())
+    }
+
+    fn put_host(&self, alias: &str, row: &Value) -> Result<()> {
+        let body = self.request("PUT", &format!("/hosts/{alias}"), Some(row))?;
+        let saved: HostRow = serde_json::from_str(&body).context("parse the registry's answer")?;
+        if saved.alias != alias {
+            bail!("the registry answered with host {}", saved.alias);
+        }
+        Ok(())
     }
 }
 
@@ -444,13 +465,7 @@ fn run_step(step: Step, opts: &AddOpts) -> Result<()> {
         ),
         Step::Registry => {
             let host = probe(&opts.ssh)?;
-            opts.registry
-                .request(
-                    "PUT",
-                    &format!("/hosts/{}", opts.alias),
-                    Some(&row(opts, &host)),
-                )
-                .map(drop)
+            opts.registry.put_host(&opts.alias, &row(opts, &host))
         }
     }
 }
@@ -521,6 +536,12 @@ struct HostRow {
     role: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default, rename = "projects")]
+    _projects: Vec<String>,
+    #[serde(rename = "added_at")]
+    _added_at: f64,
+    #[serde(rename = "updated_at")]
+    _updated_at: f64,
 }
 
 #[derive(Deserialize)]
@@ -530,11 +551,11 @@ struct HostList {
 
 fn list(registry: Registry, json: bool) -> Result<()> {
     let body = registry.request("GET", "/hosts", None)?;
+    let list: HostList = serde_json::from_str(&body).context("parse the host registry")?;
     if json {
         println!("{}", body.trim());
         return Ok(());
     }
-    let list: HostList = serde_json::from_str(&body).context("parse the host registry")?;
     let dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
     for h in list.hosts {
         println!(
@@ -726,6 +747,111 @@ mod tests {
         assert!(run_install(&url, &staging).success());
         assert!(marker.exists(), "installer did not run");
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    fn serve_once(status: &str, content_type: &str, body: &str) -> Registry {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nlocation: /login\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if rest.len() >= length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            conn.write_all(response.as_bytes()).unwrap();
+        });
+        Registry { base, token: None }
+    }
+
+    const LOGIN_PAGE: &str = "<html><body>Sign in</body></html>";
+
+    #[test]
+    fn a_redirected_host_list_fails() {
+        let registry = serve_once("302 Found", "text/html", LOGIN_PAGE);
+        assert!(list(registry, true).is_err());
+    }
+
+    #[test]
+    fn a_registration_answered_with_a_page_fails() {
+        let registry = serve_once("200 OK", "text/html", LOGIN_PAGE);
+        assert!(registry.put_host("box", &json!({"ssh": "box"})).is_err());
+    }
+
+    #[test]
+    fn a_registration_answered_with_another_hosts_row_fails() {
+        let registry = serve_once(
+            "200 OK",
+            "application/json",
+            r#"{"alias":"other","ssh":"other"}"#,
+        );
+        assert!(registry.put_host("box", &json!({"ssh": "box"})).is_err());
+    }
+
+    const SERVER_ROW: &str = r#"{"alias":"box","ssh":"box","tailnet_name":null,"os":"linux","arch":"x86_64","role":null,"tags":[],"nebula_version":"0.21.0","projects":[],"added_at":1765497600000,"updated_at":1765497600000}"#;
+    const INCOMPLETE_ROW: &str = r#"{"alias":"box","ssh":"box"}"#;
+    const MISTYPED_ROW: &str = r#"{"alias":"box","ssh":"box","tags":[],"projects":3,"added_at":1765497600000,"updated_at":true}"#;
+
+    #[test]
+    fn a_registration_answered_with_its_row_succeeds() {
+        let registry = serve_once("200 OK", "application/json", SERVER_ROW);
+        registry.put_host("box", &json!({"ssh": "box"})).unwrap();
+    }
+
+    #[test]
+    fn a_registration_answered_with_an_incomplete_or_mistyped_row_fails() {
+        for row in [INCOMPLETE_ROW, MISTYPED_ROW] {
+            let registry = serve_once("200 OK", "application/json", row);
+            assert!(
+                registry.put_host("box", &json!({"ssh": "box"})).is_err(),
+                "accepted {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_list_in_the_registry_shape_succeeds() {
+        let registry = serve_once(
+            "200 OK",
+            "application/json",
+            &format!(r#"{{"hosts":[{SERVER_ROW}]}}"#),
+        );
+        list(registry, true).unwrap();
+    }
+
+    #[test]
+    fn a_host_list_with_an_incomplete_or_mistyped_row_fails() {
+        for row in [INCOMPLETE_ROW, MISTYPED_ROW] {
+            let registry = serve_once(
+                "200 OK",
+                "application/json",
+                &format!(r#"{{"hosts":[{row}]}}"#),
+            );
+            assert!(list(registry, true).is_err(), "accepted {row}");
+        }
     }
 
     #[test]

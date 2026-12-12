@@ -11,11 +11,10 @@ rsync mirror, `scripts/sync-skills.sh`, also on PATH as `nebula-sync-skills` (al
 ## Run it
 
 ```bash
-scripts/sync-skills.sh            # default host: findl
-scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias, e.g. leaseweb
+scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias, e.g. findl, leaseweb
 ```
 
-`scripts/sync-skills.sh --check [host]` changes nothing: it prints `differ: N`, the mirrored
+`scripts/sync-skills.sh --check <host>` changes nothing: it prints `differ: N`, the mirrored
 files whose content (cksum) or link target differs, or that exist on one side only — what
 `nebula remote <host> status` reports as `skills: …`.
 
