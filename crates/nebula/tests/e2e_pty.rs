@@ -7956,7 +7956,7 @@ async fn mobile_safe_removal_preserves_dirty_unmerged_occupied_and_protected_che
 
 /// Use literal peer versions so a simultaneous client/server constant change cannot mask a mismatch.
 #[tokio::test]
-async fn protocol34_handshake_accepts_repeated_probes_and_rejects_protocol33() {
+async fn protocol35_handshake_accepts_repeated_probes_and_rejects_protocol34() {
     let env = TestEnv::new();
     let _daemon = env.spawn_daemon();
     let mut c = connect(&env.sock()).await;
@@ -7964,7 +7964,7 @@ async fn protocol34_handshake_accepts_repeated_probes_and_rejects_protocol33() {
         write_frame(
             &mut c,
             &ClientRequest::Hello {
-                protocol_version: 34,
+                protocol_version: 35,
             },
         )
         .await
@@ -7978,7 +7978,7 @@ async fn protocol34_handshake_accepts_repeated_probes_and_rejects_protocol33() {
             matches!(
                 reply,
                 Some(ServerEvent::HelloOk {
-                    protocol_version: 34,
+                    protocol_version: 35,
                     ..
                 })
             ),
@@ -7989,7 +7989,7 @@ async fn protocol34_handshake_accepts_repeated_probes_and_rejects_protocol33() {
     write_frame(
         &mut old,
         &ClientRequest::Hello {
-            protocol_version: 33,
+            protocol_version: 34,
         },
     )
     .await
@@ -8005,7 +8005,7 @@ async fn protocol34_handshake_accepts_repeated_probes_and_rejects_protocol33() {
         matches!(
             reply,
             Some(ServerEvent::Incompatible {
-                daemon_protocol_version: 34
+                daemon_protocol_version: 35
             })
         ),
         "{reply:?}"
@@ -8015,6 +8015,8 @@ async fn protocol34_handshake_accepts_repeated_probes_and_rejects_protocol33() {
 /// A fake agent CLI that records every byte its PTY hands it. `raw` picks
 /// the tty mode a running CLI uses; without it the tty stays in line mode,
 /// as it is while a CLI is still booting.
+/// Records every byte a session's PTY receives and echoes it onto a `›`
+/// composer line that Enter clears, so a send can see its message taken.
 fn input_recorder(env: &TestEnv, raw: bool) -> (PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let capture = env.tmp.path().join("input");
@@ -8024,7 +8026,7 @@ fn input_recorder(env: &TestEnv, raw: bool) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(
         &script,
         format!(
-            "#!/usr/bin/python3\nimport os, tty\n{mode}open({ready:?}, 'w').close()\nwhile True:\n with open({capture:?}, 'ab', buffering=0) as f: f.write(os.read(0, 65536))\n"
+            "#!/usr/bin/python3\nimport os, re, tty\n{mode}open({ready:?}, 'w').close()\nos.write(1, '\u{203a} '.encode())\nwhile True:\n data = os.read(0, 65536)\n with open({capture:?}, 'ab', buffering=0) as f: f.write(data)\n os.write(1, re.sub(rb'\\x1b\\[[0-9;]*~', b'', data).replace(b'\\r', '\\r\\n\u{203a} '.encode()))\n"
         ),
     )
     .unwrap();

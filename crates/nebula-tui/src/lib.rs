@@ -403,6 +403,7 @@ pub fn run_agent_send(
     text: String,
     file: Option<std::path::PathBuf>,
     paste: bool,
+    resubmit: bool,
     project: Option<String>,
 ) -> Result<()> {
     let text = match file {
@@ -412,7 +413,9 @@ pub fn run_agent_send(
         None => Ok(text),
     };
     match text.and_then(|text| ipc::send_payload(&text, paste).map(|payload| (text, payload))) {
-        Ok((text, payload)) => runtime()?.block_on(ipc::agent_send(name, text, payload, project)),
+        Ok((text, payload)) => {
+            runtime()?.block_on(ipc::agent_send(name, text, payload, resubmit, project))
+        }
         Err(why) => {
             eprintln!("{why}");
             std::process::exit(2);

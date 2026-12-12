@@ -1613,6 +1613,7 @@ pub async fn agent_send(
     name: String,
     text: String,
     payload: Vec<u8>,
+    resubmit: bool,
     project_flag: Option<String>,
 ) -> Result<()> {
     let sock = paths::socket_path();
@@ -1629,22 +1630,28 @@ pub async fn agent_send(
             a.status.as_str()
         );
     }
-    // Acknowledged writes: "sent" is printed only for text the PTY took.
-    for (req_id, data) in [(1, payload), (2, b"\r".to_vec())] {
-        if req_id == 2 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+    // "sent" is printed only once the agent's CLI took the message.
+    write_frame(
+        &mut conn.stream,
+        &ClientRequest::SubmitLine {
+            req_id: 1,
+            id: a.id.clone(),
+            project: project.id.clone(),
+            text: text.clone(),
+            data: payload,
+            resubmit,
+        },
+    )
+    .await?;
+    if let Err(e) = await_ack(&mut conn, 1, &mut Vec::new()).await {
+        if e.to_string() == "unconfirmed" {
+            bail!(
+                "unconfirmed: \"{name}\" did not take the message; it may still sit typed in its input. \
+                 Check with `nebula agent read {name}`, then `nebula agent send --resubmit` with the same text \
+                 presses Enter only if the input still shows it"
+            );
         }
-        write_frame(
-            &mut conn.stream,
-            &ClientRequest::InputAcknowledged {
-                req_id,
-                id: a.id.clone(),
-                project: project.id.clone(),
-                data,
-            },
-        )
-        .await?;
-        await_ack(&mut conn, req_id, &mut Vec::new()).await?;
+        return Err(e);
     }
     println!(
         "{}",

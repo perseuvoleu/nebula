@@ -322,7 +322,20 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
 pub(crate) enum FeedbackPolicy {
     Wait,
     Skip,
+    /// A message the user sends: typed even while the session waits for
+    /// feedback or runs a Codex turn, as a person at the keyboard would.
+    Type,
 }
+
+/// How long the input may take to show typed text before Enter goes anyway.
+const TEXT_SHOWN_WAIT: Duration = Duration::from_millis(500);
+/// The pause between the input showing the text and Enter. Codex reads an
+/// Enter that follows a burst of typed keys within ~120 ms as part of a
+/// paste and keeps the message in its composer.
+const ENTER_SETTLE: Duration = Duration::from_millis(150);
+/// After this long with the exact text still in the input, the Enter was
+/// swallowed, and one more is pressed.
+const RESUBMIT_AFTER: Duration = Duration::from_millis(1500);
 
 /// How far a guarded line got before it stopped.
 #[derive(Debug, thiserror::Error)]
@@ -1415,6 +1428,8 @@ impl Daemon {
             parent,
             pty,
             &line,
+            line.as_bytes(),
+            false,
             FeedbackPolicy::Wait,
             Gate::Open,
             codex_until,
@@ -1452,12 +1467,48 @@ impl Daemon {
                 .submission
                 .try_lock()
                 .map_err(|_| Undelivered::Superseded)?,
-            FeedbackPolicy::Wait => pty.submission.lock().await,
+            FeedbackPolicy::Wait | FeedbackPolicy::Type => pty.submission.lock().await,
         };
         let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
         let gate = gate().map_err(Undelivered::Text)?;
-        self.submit_locked(id, pty, line, feedback, gate, codex_until, &|| Ok(()))
-            .await
+        self.submit_locked(
+            id,
+            pty,
+            line,
+            line.as_bytes(),
+            false,
+            feedback,
+            gate,
+            codex_until,
+            &|| Ok(()),
+        )
+        .await
+    }
+
+    /// `nebula agent send`: types `data`, which the input shows as `text`,
+    /// and confirms the submission the way a wake is confirmed.
+    pub(crate) async fn submit_message(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        text: &str,
+        data: &[u8],
+        resubmit: bool,
+    ) -> std::result::Result<(), Undelivered> {
+        let _submission = pty.submission.lock().await;
+        let codex_until = tokio::time::Instant::now();
+        self.submit_locked(
+            id,
+            pty,
+            text,
+            data,
+            resubmit,
+            FeedbackPolicy::Type,
+            Gate::Open,
+            codex_until,
+            &|| Ok(()),
+        )
+        .await
     }
 
     pub(crate) fn current_pty(&self, pty: &Arc<PtySession>) -> bool {
@@ -1473,18 +1524,28 @@ impl Daemon {
         id: &AgentId,
         pty: &Arc<PtySession>,
         line: &str,
+        typed: &[u8],
+        resubmit: bool,
         feedback: FeedbackPolicy,
         gate: Gate,
         codex_until: tokio::time::Instant,
         claim: &(dyn Fn() -> Result<()> + Sync),
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
-        if !line.chars().all(|c| line_character(&c)) {
+        if typed == line.as_bytes() && !line.chars().all(|c| line_character(&c)) {
             return Err(Undelivered::Text(anyhow::anyhow!(
                 "line contains a control character"
             )));
         }
-        let mut input_count_at_text = 0;
+        // A paste can outgrow the screen, so its end is what the input shows.
+        let line = match typed == line.as_bytes() {
+            true => line,
+            false => {
+                let text = line.trim_end();
+                &text[text.char_indices().rev().nth(39).map_or(0, |(at, _)| at)..]
+            }
+        };
+        let mut input_count_at_text = pty.client_input_count.load(Relaxed);
         let mut write = |enter: bool| {
             let failed = if enter {
                 Undelivered::Enter
@@ -1508,8 +1569,9 @@ impl Daemon {
             if row.archived {
                 return Err(failed(anyhow::anyhow!("session archived")));
             }
-            if row.status == AgentStatus::NeedsFeedback
-                || (!enter && mid_codex_turn(&row, codex_until))
+            if feedback != FeedbackPolicy::Type
+                && (row.status == AgentStatus::NeedsFeedback
+                    || (!enter && mid_codex_turn(&row, codex_until)))
             {
                 return Ok(None);
             }
@@ -1548,7 +1610,7 @@ impl Daemon {
                 input_count_at_text = pty.client_input_count.load(Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
-            let data = if enter { b"\r" } else { line.as_bytes() };
+            let data: &[u8] = if enter { b"\r" } else { typed };
             pty.type_input(data).map_err(|e| {
                 match e.downcast_ref::<crate::pty::InputStopped>() {
                     Some(stopped) if stopped.sent > 0 => Undelivered::Partial(e),
@@ -1558,24 +1620,48 @@ impl Daemon {
             crate::server::note_submitted(&pty.sref, data);
             Ok(Some(row))
         };
-        while write(false)?.is_none() {
-            if feedback == FeedbackPolicy::Skip {
-                return Err(Undelivered::Superseded);
-            }
-            self.ready_session(id, pty, codex_until)
-                .await
-                .map_err(Undelivered::Text)?;
-        }
         let mut screens = pty.screen_updates();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
+        let left_pending = resubmit && screens.changed().is_some_and(|s| input_contains(s, line));
+        if !left_pending {
+            while write(false)?.is_none() {
+                if feedback == FeedbackPolicy::Skip {
+                    return Err(Undelivered::Superseded);
+                }
+                self.ready_session(id, pty, codex_until)
+                    .await
+                    .map_err(Undelivered::Text)?;
+            }
+        }
+        let typed_at = tokio::time::Instant::now();
+        let mut shown = left_pending.then_some(typed_at);
+        loop {
+            if shown.is_none() && screens.changed().is_some_and(|s| input_contains(s, line)) {
+                shown = Some(tokio::time::Instant::now());
+            }
+            let enter_at = match shown {
+                Some(at) => (at + ENTER_SETTLE).max(typed_at + ENTER_SETTLE),
+                None => typed_at + TEXT_SHOWN_WAIT,
+            };
+            if tokio::time::Instant::now() >= enter_at {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut seen = shown.is_some();
         let mut prompts = self.collect_events.subscribe();
         let before = write(true)?
             .context("feedback interrupted the submission")
             .map_err(Undelivered::Enter)?;
+        let entered = tokio::time::Instant::now();
+        let mut pending = seen;
+        let mut pressed_again = false;
         let confirmed = async {
             loop {
                 if !self.current_pty(pty) {
+                    // A message the user sent may end the CLI, as `exit` does.
+                    if feedback == FeedbackPolicy::Type {
+                        return Ok(());
+                    }
                     return Err(Undelivered::Enter(anyhow::anyhow!(
                         "session PTY stopped after the Enter"
                     )));
@@ -1599,11 +1685,20 @@ impl Daemon {
                     }
                 }
                 if let Some(screen) = screens.changed() {
-                    let pending = input_contains(screen, line);
+                    pending = input_contains(screen, line);
                     if seen && !pending {
                         return Ok(());
                     }
                     seen |= pending;
+                }
+                if feedback == FeedbackPolicy::Type
+                    && seen
+                    && pending
+                    && !pressed_again
+                    && entered.elapsed() >= RESUBMIT_AFTER
+                {
+                    pressed_again = true;
+                    write(true)?;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -9163,6 +9258,63 @@ mod tests {
         assert!(
             bytes.ends_with(b" edit") && !bytes.contains(&b'\n'),
             "{bytes:?}"
+        );
+    }
+
+    const COMPOSER: &str = "import os, sys, tty\ntty.setraw(0)\nswallow, line = int(sys.argv[1]), b''\nos.write(1, '\u{203a} '.encode())\nwhile True:\n    for b in os.read(0, 65536):\n        if b == 13 and swallow:\n            swallow -= 1\n        elif b == 13:\n            open('submitted', 'ab').write(line + b'\\n')\n            line = b''\n            os.write(1, '\\r\\n\u{203a} '.encode())\n        elif b >= 32:\n            line += bytes([b])\n            os.write(1, bytes([b]))\n";
+
+    /// A composer that keeps the typed text through its first `swallow` Enters,
+    /// the way Codex keeps an Enter it reads as part of a typed burst.
+    fn composer_session(
+        swallow: usize,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<Daemon>,
+        AgentId,
+        Arc<PtySession>,
+    ) {
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("composer.py");
+        std::fs::write(&path, COMPOSER).unwrap();
+        let (tmp, daemon, id, pty) =
+            heartbeat_session(&format!("exec python3 {} {swallow}", path.display()));
+        (bin, tmp, daemon, id, pty)
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_the_composer_kept_is_submitted_by_one_more_enter() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(1);
+        screen_until(&pty, |s| s.contains('\u{203a}')).await;
+        let result = daemon
+            .submit_message(&id, &pty, "hello codex", b"hello codex", false)
+            .await;
+        daemon.kill_session(&pty.sref);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("submitted")).unwrap(),
+            "hello codex\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_still_in_the_composer_is_unconfirmed_and_a_resubmit_only_presses_enter()
+    {
+        let (_bin, tmp, daemon, id, pty) = composer_session(2);
+        screen_until(&pty, |s| s.contains('\u{203a}')).await;
+        let first = daemon
+            .submit_message(&id, &pty, "hello codex", b"hello codex", false)
+            .await;
+        assert!(matches!(first, Err(Undelivered::Unconfirmed)), "{first:?}");
+        assert!(!tmp.path().join("submitted").exists());
+        let again = daemon
+            .submit_message(&id, &pty, "hello codex", b"hello codex", true)
+            .await;
+        daemon.kill_session(&pty.sref);
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("submitted")).unwrap(),
+            "hello codex\n"
         );
     }
 

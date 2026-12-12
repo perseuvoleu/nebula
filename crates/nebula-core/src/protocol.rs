@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 /// Bump on any breaking change to these enums. The daemon refuses mismatched
 /// clients; the client then offers a kill-and-restart of the old daemon.
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// Max IPC frame size (length prefix sanity bound).
 pub const MAX_FRAME_LEN: u32 = 4 * 1024 * 1024;
@@ -176,6 +176,19 @@ pub enum ClientRequest {
         project: ProjectId,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+    },
+    /// `nebula agent send`: type `data` (which the input shows as `text`)
+    /// and press Enter, acknowledged only once the agent's CLI took the
+    /// message. `resubmit` presses Enter without typing when the input still
+    /// shows `text` from an earlier unconfirmed send.
+    SubmitLine {
+        req_id: u64,
+        id: AgentId,
+        project: ProjectId,
+        text: String,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        resubmit: bool,
     },
     Resize {
         session: SessionRef,

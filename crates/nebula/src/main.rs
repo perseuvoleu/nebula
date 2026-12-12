@@ -615,6 +615,10 @@ enum AgentCommand {
         /// shell tab or a CLI that treats a paste as input.
         #[arg(long)]
         paste: bool,
+        /// After an unconfirmed send: press Enter without typing again when
+        /// the input still shows this exact text, else send it as usual.
+        #[arg(long)]
+        resubmit: bool,
         /// Project name, or `name@host` for a remote project (default: the
         /// calling session's project).
         #[arg(long)]
@@ -1359,8 +1363,9 @@ fn main() -> Result<()> {
                 text,
                 file,
                 paste,
+                resubmit,
                 project,
-            } => nebula_tui::run_agent_send(name, text.join(" "), file, paste, project),
+            } => nebula_tui::run_agent_send(name, text.join(" "), file, paste, resubmit, project),
             AgentCommand::Archive { name, project } => {
                 nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Archive, name, project)
             }
