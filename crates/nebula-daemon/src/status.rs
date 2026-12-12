@@ -194,6 +194,9 @@ pub struct AgentStatusMachine {
     command_running: bool,
     command_hold: Option<CommandHold>,
     turn: u64,
+    /// Spawned by another agent, whose wake needs a settled status even
+    /// when this one dies before its first turn.
+    spawned: bool,
 }
 
 impl AgentStatusMachine {
@@ -209,7 +212,13 @@ impl AgentStatusMachine {
             command_running: false,
             command_hold: None,
             turn: 0,
+            spawned: false,
         }
+    }
+
+    pub fn spawned(mut self, spawned: bool) -> Self {
+        self.spawned = spawned;
+        self
     }
 
     /// Only Claude's Stop can precede live Task subagents *and* has the
@@ -434,6 +443,8 @@ impl AgentStatusMachine {
                         AgentStatus::Terminated
                     };
                     self.set_status(status, &mut effects);
+                } else if self.status == AgentStatus::Fresh && self.spawned {
+                    self.set_status(AgentStatus::Terminated, &mut effects);
                 }
             }
             HookEvent::Parked => {
@@ -1069,6 +1080,17 @@ mod tests {
         m.handle(HookEvent::UserPromptSubmit, Some("s1"), now);
         let fx = m.handle(HookEvent::SessionEnded { exit_code: Some(0) }, None, now);
         assert_eq!(status_of(&fx), Some(AgentStatus::Finished));
+    }
+
+    #[test]
+    fn a_pty_death_before_the_first_turn_terminates_only_a_spawned_agent() {
+        let ended = HookEvent::SessionEnded { exit_code: Some(1) };
+        let mut opened = AgentStatusMachine::new(AgentStatus::Fresh, None);
+        assert!(opened.handle(ended.clone(), None, t0()).is_empty());
+        assert_eq!(opened.status(), AgentStatus::Fresh);
+        let mut spawned = AgentStatusMachine::new(AgentStatus::Fresh, None).spawned(true);
+        let fx = spawned.handle(ended, None, t0());
+        assert_eq!(status_of(&fx), Some(AgentStatus::Terminated));
     }
 
     #[test]

@@ -37,7 +37,14 @@ const PREWARM_HOOK_BUFFER_CAP: usize = 64;
 const SAVED_SCREEN_LINES: usize = 200;
 
 const PARENT_WAKE_WINDOW: Duration = Duration::from_secs(2);
+const RESUMED_PROMPT_WAIT: Duration = Duration::from_secs(30);
+/// Further attempts at a wake that failed before its line was typed, each
+/// after twice the previous backoff, starting at the batching window.
+const WAKE_RETRIES: u32 = 3;
+/// How often a wait on a session re-reads it: a killed PTY sends no event.
+const PTY_RECHECK: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
 struct WakeEdge {
     id: AgentId,
     name: String,
@@ -55,6 +62,15 @@ fn settles(status: AgentStatus) -> bool {
         status,
         AgentStatus::Finished | AgentStatus::NeedsFeedback | AgentStatus::Terminated
     )
+}
+
+/// Enter typed into codex mid-turn leaves the line in its composer; its Stop
+/// is authoritative, so a line waits the turn out, though never past
+/// `codex_until`: a missed Stop must not hold it forever.
+fn mid_codex_turn(row: &Agent, codex_until: tokio::time::Instant) -> bool {
+    row.kind == AgentKind::Codex
+        && row.status == AgentStatus::Running
+        && tokio::time::Instant::now() < codex_until
 }
 
 fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
@@ -88,7 +104,7 @@ fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
 fn has_prompt(row: &str) -> bool {
     row.trim_start()
         .strip_prefix(['❯', '›', '>'])
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// A restarted agent has displayed a prompt on its cursor row.
@@ -309,6 +325,8 @@ pub struct Daemon {
     /// Makes a writer spawn's holder check and its row insert one step.
     writer_claims: tokio::sync::Mutex<()>,
     stop_deadline: Duration,
+    /// How long a line waits out a running codex turn before it is typed anyway.
+    codex_turn_wait: Duration,
     agent_cmd_override: Option<String>,
     secrets_override: Option<crate::secrets::SecretsConfig>,
     /// Warm agent CLIs awaiting adoption, at most one per (worktree, kind).
@@ -376,6 +394,7 @@ impl Daemon {
             checkout_locks: CheckoutLocks::default(),
             writer_claims: tokio::sync::Mutex::new(()),
             stop_deadline: overrides.stop_deadline,
+            codex_turn_wait: overrides.codex_turn_wait,
             agent_cmd_override: overrides.agent_cmd,
             secrets_override: overrides.secrets,
             prewarmed: Mutex::new(HashMap::new()),
@@ -547,11 +566,16 @@ impl Daemon {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     // Lazily seed from the persisted row.
                     match self.store.get_agent(agent_id) {
-                        Ok(Some(agent)) => Some(slot.insert(AgentStatusMachine::for_kind(
-                            agent.status,
-                            agent.session_id,
-                            agent.kind,
-                        ))),
+                        Ok(Some(agent)) => Some(
+                            slot.insert(
+                                AgentStatusMachine::for_kind(
+                                    agent.status,
+                                    agent.session_id,
+                                    agent.kind,
+                                )
+                                .spawned(agent.spawned_by.is_some()),
+                            ),
+                        ),
                         _ => None,
                     }
                 }
@@ -742,6 +766,12 @@ impl Daemon {
         for effect in effects {
             match effect {
                 Effect::SetStatus(status) => {
+                    let prior = self
+                        .store
+                        .get_agent(agent_id)
+                        .ok()
+                        .flatten()
+                        .map(|a| a.status);
                     let changed_at = match self.store.set_agent_status(agent_id, status) {
                         Ok(stamp) => {
                             if let Some(pty) = self.session(&SessionRef::Agent(agent_id.clone())) {
@@ -752,7 +782,7 @@ impl Daemon {
                                 pty.last_client_input_at
                                     .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
                             }
-                            if let Err(e) = self.queue_parent_wake(agent_id, status) {
+                            if let Err(e) = self.queue_parent_wake(agent_id, status, prior) {
                                 tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
                             }
                             stamp
@@ -783,15 +813,22 @@ impl Daemon {
         }
     }
 
-    fn queue_parent_wake(self: &Arc<Self>, id: &AgentId, status: AgentStatus) -> Result<()> {
-        if !settles(status) {
+    fn queue_parent_wake(
+        self: &Arc<Self>,
+        id: &AgentId,
+        status: AgentStatus,
+        prior: Option<AgentStatus>,
+    ) -> Result<()> {
+        let parked_mid_turn =
+            status == AgentStatus::Disconnected && prior == Some(AgentStatus::Running);
+        if !settles(status) && !parked_mid_turn {
             return Ok(());
         }
         let child = self.store.get_agent(id)?.context("missing settled child")?;
         let Some(parent) = child.spawned_by.clone() else {
             return Ok(());
         };
-        let Some(parent_row) = self.store.get_agent(&parent)? else {
+        let Some(parent_row) = self.store.get_agent(&parent)?.filter(|p| !p.archived) else {
             return Ok(());
         };
         let project_of = |agent: &Agent| -> Result<ProjectId> {
@@ -836,7 +873,7 @@ impl Daemon {
             return;
         };
         match self.store.get_agent(&parent) {
-            Ok(Some(_)) => self.enqueue_wake(
+            Ok(Some(row)) if !row.archived => self.enqueue_wake(
                 parent,
                 WakeEdge {
                     id: child.id.clone(),
@@ -845,7 +882,7 @@ impl Daemon {
                     project: Some(project),
                 },
             ),
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => tracing::warn!(%parent, error = %e, "could not queue parent wake"),
         }
     }
@@ -869,31 +906,50 @@ impl Daemon {
         }
     }
 
-    async fn flush_parent_batches(&self, parent: AgentId) {
+    async fn flush_parent_batches(self: &Arc<Self>, parent: AgentId) {
+        let mut failures = 0;
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
-            let pty = self.session(&SessionRef::Agent(parent.clone()));
+            let pty = self.wake_session(&parent).await;
+            let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
             let target = match &pty {
-                Some(pty) => {
+                Ok(pty) => {
                     let submission = pty.submission.lock().await;
-                    self.ready_session(&parent, pty)
+                    self.ready_session(&parent, pty, codex_until)
                         .await
                         .map(|()| (pty, submission))
                 }
-                None => Err(anyhow::anyhow!("session PTY stopped")),
+                Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
             };
             let result = match target {
-                Ok((pty, _submission)) => self.submit_wake(&parent, pty, edges).await,
+                Ok((pty, _submission)) => {
+                    self.submit_wake(&parent, pty, edges.clone(), codex_until)
+                        .await
+                }
                 Err(error) => Err(error),
             };
-            if let Err(e) = result {
-                tracing::warn!(%parent, error = %e, "parent wake dropped");
+            match result {
+                Ok(()) => {}
+                Err(e) if failures < WAKE_RETRIES && self.wake_retryable(&parent, &e) => {
+                    failures += 1;
+                    tracing::warn!(%parent, error = %e, attempt = failures, "parent wake failed, retrying");
+                    let mut batches = self.parent_batches.lock().unwrap();
+                    let batch = batches.get_mut(&parent).unwrap();
+                    let mut retry = edges;
+                    retry.append(&mut batch.edges);
+                    batch.edges = retry;
+                    batch.deadline =
+                        tokio::time::Instant::now() + PARENT_WAKE_WINDOW * 2u32.pow(failures - 1);
+                    continue;
+                }
+                Err(e) => tracing::warn!(%parent, error = %e, "parent wake dropped"),
             }
+            failures = 0;
             let mut batches = self.parent_batches.lock().unwrap();
             if batches[&parent].edges.is_empty() {
                 batches.remove(&parent);
@@ -902,18 +958,63 @@ impl Daemon {
         }
     }
 
-    async fn ready_session(&self, session: &AgentId, pty: &Arc<PtySession>) -> Result<()> {
+    /// A failed wake is tried again while its parent is unarchived and the
+    /// daemon runs, unless its line was already typed: a second copy would
+    /// stack in the input.
+    fn wake_retryable(&self, parent: &AgentId, error: &anyhow::Error) -> bool {
+        let typed = matches!(
+            error.downcast_ref::<Undelivered>(),
+            Some(Undelivered::Enter(_) | Undelivered::Unconfirmed | Undelivered::Attached)
+        );
+        !typed
+            && !self.shutdown.is_cancelled()
+            && self
+                .store
+                .get_agent(parent)
+                .ok()
+                .flatten()
+                .is_some_and(|p| !p.archived)
+    }
+
+    /// The parent's PTY, resuming a reaped or parked one the way `nebula
+    /// agent send` does; a resumed CLI gets until its prompt shows before
+    /// the wake is typed.
+    async fn wake_session(self: &Arc<Self>, parent: &AgentId) -> Result<Arc<PtySession>> {
+        let sref = SessionRef::Agent(parent.clone());
+        if let Some(pty) = self.session(&sref) {
+            return Ok(pty);
+        }
+        let pty = self.ensure_session(&sref, 80, 24)?;
+        let mut screens = pty.screen_updates();
+        let _ = tokio::time::timeout(RESUMED_PROMPT_WAIT, async {
+            while self.current_pty(&pty) && !screens.changed().is_some_and(at_prompt) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        Ok(pty)
+    }
+
+    async fn ready_session(
+        &self,
+        session: &AgentId,
+        pty: &Arc<PtySession>,
+        codex_until: tokio::time::Instant,
+    ) -> Result<()> {
         let mut events = self.events.subscribe();
         loop {
             let row = self.store.get_agent(session)?.context("missing session")?;
             anyhow::ensure!(!row.archived, "session archived");
             anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
-            if row.status != AgentStatus::NeedsFeedback {
+            let mid_codex_turn = mid_codex_turn(&row, codex_until);
+            if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn {
                 return Ok(());
             }
             loop {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => bail!("daemon shutting down"),
+                    _ = tokio::time::sleep_until(codex_until), if mid_codex_turn => break,
+                    _ = tokio::time::sleep(PTY_RECHECK) => break,
                     event = events.recv() => match event {
                         Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == session => break,
                         Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == session => break,
@@ -932,6 +1033,7 @@ impl Daemon {
         parent: &AgentId,
         pty: &Arc<PtySession>,
         edges: Vec<WakeEdge>,
+        codex_until: tokio::time::Instant,
     ) -> Result<()> {
         let mut visible = Vec::new();
         for edge in edges {
@@ -942,19 +1044,39 @@ impl Daemon {
                     .into_iter()
                     .find_map(|mirror| mirror.agents.into_iter().find(|a| a.id == edge.id)),
             };
-            if child.is_some_and(|child| !child.archived) {
-                visible.push(edge);
-            } else {
-                tracing::info!(%parent, child = %edge.id, "omitting archived or deleted child from wake");
+            match child {
+                Some(child) if child.archived => {
+                    tracing::info!(%parent, child = %edge.id, "omitting archived child from wake")
+                }
+                // Started again since the edge was queued: its next
+                // settle queues a fresh edge.
+                Some(child)
+                    if matches!(child.status, AgentStatus::Fresh | AgentStatus::Running) =>
+                {
+                    tracing::info!(%parent, child = %edge.id, status = %child.status.as_str(), "omitting a child that started again from wake")
+                }
+                Some(_) => visible.push(edge),
+                None => {
+                    tracing::info!(%parent, child = %edge.id, "omitting deleted child from wake")
+                }
             }
         }
         if visible.is_empty() {
             return Ok(());
         }
         let line = wake_line(&visible);
-        Ok(self
-            .submit_locked(parent, pty, &line, FeedbackPolicy::Wait, Gate::Open)
-            .await?)
+        self.submit_locked(
+            parent,
+            pty,
+            &line,
+            FeedbackPolicy::Wait,
+            Gate::Open,
+            codex_until,
+        )
+        .await?;
+        let children = visible.iter().map(|e| &e.id).collect::<HashSet<_>>().len();
+        tracing::info!(%parent, children, "parent wake delivered");
+        Ok(())
     }
 
     /// Submit one printable line to the specified PTY, checking feedback before each frame.
@@ -985,7 +1107,9 @@ impl Daemon {
                 .map_err(|_| Undelivered::Superseded)?,
             FeedbackPolicy::Wait => pty.submission.lock().await,
         };
-        self.submit_locked(id, pty, line, feedback, gate().map_err(Undelivered::Text)?)
+        let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
+        let gate = gate().map_err(Undelivered::Text)?;
+        self.submit_locked(id, pty, line, feedback, gate, codex_until)
             .await
     }
 
@@ -1003,6 +1127,7 @@ impl Daemon {
         line: &str,
         feedback: FeedbackPolicy,
         gate: Gate,
+        codex_until: tokio::time::Instant,
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
         if !line.chars().all(|c| line_character(&c)) {
@@ -1030,7 +1155,9 @@ impl Daemon {
             if row.archived {
                 return Err(failed(anyhow::anyhow!("session archived")));
             }
-            if row.status == AgentStatus::NeedsFeedback {
+            if row.status == AgentStatus::NeedsFeedback
+                || (!enter && mid_codex_turn(&row, codex_until))
+            {
                 return Ok(None);
             }
             if enter && pty.feedback_interrupted.load(Relaxed) {
@@ -1074,20 +1201,23 @@ impl Daemon {
             if feedback == FeedbackPolicy::Skip {
                 return Err(Undelivered::Superseded);
             }
-            self.ready_session(id, pty)
+            self.ready_session(id, pty, codex_until)
                 .await
                 .map_err(Undelivered::Text)?;
         }
         let mut screens = pty.screen_updates();
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
+        let mut prompts = self.collect_events.subscribe();
         let before = write(true)?
             .context("feedback interrupted the submission")
             .map_err(Undelivered::Enter)?;
         let confirmed = async {
             loop {
                 if !self.current_pty(pty) {
-                    return Err(Undelivered::Superseded);
+                    return Err(Undelivered::Enter(anyhow::anyhow!(
+                        "session PTY stopped after the Enter"
+                    )));
                 }
                 let current = self
                     .store
@@ -1100,6 +1230,12 @@ impl Daemon {
                         || current.status_changed_at != before.status_changed_at)
                 {
                     return Ok(());
+                }
+                while let Ok(event) = prompts.try_recv() {
+                    if matches!(event, crate::collect::CollectEvent::Prompt(agent) if &agent == id)
+                    {
+                        return Ok(());
+                    }
                 }
                 if let Some(screen) = screens.changed() {
                     let pending = input_contains(screen, line);
@@ -1382,9 +1518,12 @@ impl Daemon {
     /// (`reap_prewarmed` owns those). A reaped session revives on the next
     /// attach or prewarm; agents resume their conversation.
     pub fn reap_idle_sessions(self: &Arc<Self>) {
-        let Some(timeout) = crate::config::Config::load().session_idle_timeout() else {
-            return;
-        };
+        if let Some(timeout) = crate::config::Config::load().session_idle_timeout() {
+            self.reap_sessions_idle_for(timeout);
+        }
+    }
+
+    fn reap_sessions_idle_for(self: &Arc<Self>, timeout: Duration) {
         let sessions: Vec<(SessionRef, Arc<PtySession>)> = self
             .sessions
             .lock()
@@ -1423,6 +1562,8 @@ impl Daemon {
                                 AgentStatus::Running | AgentStatus::NeedsFeedback
                             )
                             || agent_has_command_child(&session)
+                            || self.awaits_children(id)
+                            || self.parent_batches.lock().unwrap().contains_key(id)
                     }
                     // Row vanished mid-sweep: its delete kills the PTY anyway.
                     None => true,
@@ -1442,6 +1583,26 @@ impl Daemon {
                 self.broadcast(ServerEvent::EntityUpserted { entity });
             }
         }
+    }
+
+    /// A parent with a live child must stay up for the child's wake. A local
+    /// or mirrored child without a live PTY never settles on its own, so it
+    /// does not count.
+    fn awaits_children(&self, id: &AgentId) -> bool {
+        let unsettled = |status: &AgentStatus, archived: bool| {
+            !archived && matches!(status, AgentStatus::Fresh | AgentStatus::Running)
+        };
+        let local = self.store.child_revisions(id).is_ok_and(|children| {
+            children.iter().any(|(child, (_, status, archived))| {
+                unsettled(status, *archived) && self.is_alive(&SessionRef::Agent(child.clone()))
+            })
+        });
+        local
+            || self.mirrored().iter().flat_map(|m| &m.agents).any(|child| {
+                child.spawned_by.as_ref() == Some(id)
+                    && child.alive
+                    && unsettled(&child.status, child.archived)
+            })
     }
 
     /// The worktree a session's row lives under; None when the row is gone
@@ -4568,6 +4729,8 @@ pub struct DaemonOverrides {
     pub agent_cmd: Option<String>,
     /// Used in place of config.json's `secrets`.
     pub secrets: Option<crate::secrets::SecretsConfig>,
+    /// A missed codex Stop must not hold a wake, and the PTY's submission lock, forever.
+    pub codex_turn_wait: Duration,
 }
 
 impl Default for DaemonOverrides {
@@ -4576,6 +4739,7 @@ impl Default for DaemonOverrides {
             stop_deadline: crate::pty::STOP_DEADLINE,
             agent_cmd: None,
             secrets: None,
+            codex_turn_wait: Duration::from_secs(600),
         }
     }
 }
@@ -6410,6 +6574,276 @@ mod tests {
         (tmp, daemon, id, pty)
     }
 
+    fn prompt_agent() -> (tempfile::TempDir, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sh");
+        std::fs::write(
+            &path,
+            "printf '❯ '\nwhile IFS= read -r l; do printf '%s\\n' \"$l\" >> \"$(dirname \"$0\")/received\"; printf '❯ '; done\n",
+        )
+        .unwrap();
+        let cmd = format!("/bin/sh {}", path.display());
+        (dir, Some(cmd))
+    }
+
+    fn seed_child(daemon: &Daemon, parent: &AgentId, name: &str) -> AgentId {
+        let child = AgentId(name.into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: child.clone(),
+                name: name.into(),
+                status: AgentStatus::Running,
+                session_id: None,
+                spawned_by: Some(parent.clone()),
+                ..daemon.store.get_agent(parent).unwrap().unwrap()
+            })
+            .unwrap();
+        child
+    }
+
+    async fn log_shows(path: &Path, shows: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = std::fs::read_to_string(path).unwrap_or_default();
+                if text.contains(shows) {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "never received {shows:?}; got {:?}",
+                std::fs::read_to_string(path).unwrap_or_default()
+            )
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_resumes_a_stopped_parent_and_reaches_it() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        let resumed = daemon.is_alive(&SessionRef::Agent(lead));
+        daemon.kill_all();
+        assert!(resumed, "the parent session was not resumed");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    /// Whether the idle reaper spares a finished lead whose child is in
+    /// `unsettled`, with a live (pinned, so never reaped itself) PTY or none.
+    fn reaper_spares_lead(unsettled: AgentStatus, child_live: bool, archived: bool) -> bool {
+        let (tmp, daemon, lead, pty) = heartbeat_session("exec sleep 60");
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.store.set_agent_status(&child, unsettled).unwrap();
+        daemon
+            .store
+            .board_transaction(|tx| {
+                tx.execute(
+                    "UPDATE agents SET pinned = 1, archived = ?1 WHERE id = 'child'",
+                    [archived],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        if child_live {
+            spawn_live(
+                &daemon,
+                SessionRef::Agent(child),
+                tmp.path(),
+                "exec sleep 60",
+            );
+        }
+        daemon.reap_sessions_idle_for(Duration::ZERO);
+        let spared = daemon.is_alive(&pty.sref);
+        daemon.kill_all();
+        spared
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_with_a_wake_on_its_way() {
+        let (tmp, daemon, lead, pty) = heartbeat_session("stty -echo; exec cat > received");
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        daemon.reap_sessions_idle_for(Duration::ZERO);
+        let spared = daemon.is_alive(&pty.sref);
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        daemon.kill_all();
+        assert!(spared, "reaped inside the wake window");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_whose_parent_stops_before_delivery_is_retried() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let sref = SessionRef::Agent(lead.clone());
+        daemon.ensure_session(&sref, 80, 24).unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.kill_session(&sref);
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_whose_parent_exits_after_the_enter_is_not_typed_again() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let script = agent_dir.path().join("agent.sh");
+        std::fs::write(
+            &script,
+            "stty -echo\nprintf '❯ '\nIFS= read -r l\nprintf '%s\\n' \"$l\" >> \"$(dirname \"$0\")/received\"\n",
+        )
+        .unwrap();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: Some(format!("/bin/sh {}", script.display())),
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .ensure_session(&SessionRef::Agent(lead.clone()), 80, 24)
+            .unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received_path = agent_dir.path().join("received");
+        log_shows(&received_path, r#"[nebula] worker "child" finished"#).await;
+        tokio::time::sleep(PARENT_WAKE_WINDOW * 3 + Duration::from_secs(5)).await;
+        let received = std::fs::read_to_string(&received_path).unwrap();
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_cut_short_by_shutdown_is_dropped_without_retries() {
+        let (_agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let sref = SessionRef::Agent(lead.clone());
+        daemon.ensure_session(&sref, 80, 24).unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let queued = daemon.parent_batches.lock().unwrap().contains_key(&lead);
+        daemon.kill_all();
+        assert!(
+            !queued,
+            "the wake is still queued for a retry after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_only_while_a_mirrored_child_is_alive() {
+        for alive in [true, false] {
+            let (_tmp, daemon, lead, pty) = heartbeat_session("exec sleep 60");
+            daemon
+                .store
+                .set_agent_status(&lead, AgentStatus::Finished)
+                .unwrap();
+            let (relay, _requests) = crate::relay::Relay::detached("remote");
+            relay.mirror.lock().unwrap().agents.push(Agent {
+                id: AgentId("remote-child".into()),
+                status: AgentStatus::Running,
+                spawned_by: Some(lead.clone()),
+                alive,
+                ..daemon.agent_entity(&lead).unwrap()
+            });
+            daemon.relays.lock().unwrap().insert("remote".into(), relay);
+            daemon.reap_sessions_idle_for(Duration::ZERO);
+            let spared = daemon.is_alive(&pty.sref);
+            daemon.kill_all();
+            assert_eq!(spared, alive, "mirrored child alive: {alive}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_only_while_a_live_child_is_unsettled() {
+        for unsettled in [AgentStatus::Fresh, AgentStatus::Running] {
+            assert!(
+                reaper_spares_lead(unsettled, true, false),
+                "reaped with a live {unsettled:?} child"
+            );
+            assert!(
+                !reaper_spares_lead(unsettled, false, false),
+                "spared for a dead {unsettled:?} child"
+            );
+            assert!(
+                !reaper_spares_lead(unsettled, true, true),
+                "spared for an archived {unsettled:?} child"
+            );
+        }
+        assert!(
+            !reaper_spares_lead(AgentStatus::Finished, true, false),
+            "spared for a finished child"
+        );
+    }
+
     #[tokio::test]
     async fn a_live_agent_attaches_while_its_checkout_is_changing() {
         let (_tmp, daemon, id, pty) = heartbeat_session("exec sleep 60");
@@ -6441,6 +6875,187 @@ mod tests {
         .await
         .unwrap();
         daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn a_line_a_running_agent_accepts_is_confirmed_by_its_prompt_hook() {
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let log = tmp.path().join("received");
+        let (result, ()) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                log_shows(&log, "wake\n").await;
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+            }
+        );
+        daemon.kill_session(&pty.sref);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn a_claude_prompt_drawn_with_a_no_break_space_holds_the_wrapped_line() {
+        let line = "[nebula] worker \"reviewer of the wake path\" finished — nebula agent read 01M9MR2R1XKRHWX1QCGJ8BNVVN";
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process("❯\u{a0}".as_bytes());
+        assert!(at_prompt(parser.screen()), "an empty NBSP prompt");
+        let (head, tail) = line.split_at(70);
+        parser.process(format!("{head}\r\n  {tail}").as_bytes());
+        assert!(input_contains(parser.screen(), line));
+    }
+
+    #[tokio::test]
+    async fn a_wake_to_a_codex_parent_mid_turn_waits_for_its_stop() {
+        let daemon = test_daemon();
+        let (tmp, lead, pty) = running_codex_lead(&daemon);
+        let sref = pty.sref.clone();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let log = tmp.path().join("received");
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let typed_mid_turn = std::fs::read_to_string(&log).unwrap_or_default();
+        daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+        let received = log_shows(&log, r#"[nebula] worker "child" finished"#).await;
+        daemon.kill_session(&sref);
+        assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    fn running_codex_lead(daemon: &Arc<Daemon>) -> (tempfile::TempDir, AgentId, Arc<PtySession>) {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_projects(daemon, &["p"]);
+        seed_worktree(daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        seed_agent(daemon, "lead", "w", None);
+        let lead = AgentId("lead".into());
+        daemon
+            .store
+            .board_transaction(|tx| {
+                tx.execute("UPDATE agents SET kind = 'codex' WHERE id = 'lead'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let sref = SessionRef::Agent(lead.clone());
+        spawn_live(
+            daemon,
+            sref.clone(),
+            tmp.path(),
+            "stty -echo; exec cat > received",
+        );
+        let pty = daemon.session(&sref).unwrap();
+        (tmp, lead, pty)
+    }
+
+    #[tokio::test]
+    async fn a_line_to_a_codex_agent_mid_turn_waits_for_its_stop() {
+        let daemon = test_daemon();
+        let (tmp, lead, pty) = running_codex_lead(&daemon);
+        let log = tmp.path().join("received");
+        let (_, (typed_mid_turn, received)) = tokio::join!(
+            daemon.submit_line(&lead, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let typed_mid_turn = std::fs::read_to_string(&log).unwrap_or_default();
+                daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+                (typed_mid_turn, log_shows(&log, "wake\n").await)
+            }
+        );
+        daemon.kill_session(&pty.sref);
+        assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        assert_eq!(received, "wake\n");
+    }
+
+    #[tokio::test]
+    async fn a_wake_to_a_codex_parent_whose_turn_never_ends_is_typed_after_the_cap() {
+        let daemon = test_daemon_with(DaemonOverrides {
+            codex_turn_wait: Duration::from_secs(1),
+            ..DaemonOverrides::default()
+        });
+        let (tmp, lead, pty) = running_codex_lead(&daemon);
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_child_whose_pty_dies_before_it_starts_wakes_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon
+            .store
+            .set_agent_status(&child, AgentStatus::Fresh)
+            .unwrap();
+        spawn_live(
+            &daemon,
+            SessionRef::Agent(child.clone()),
+            tmp.path(),
+            "exit 0",
+        );
+        let received = log_shows(&tmp.path().join("received"), r#""child" terminated"#).await;
+        daemon.kill_all();
+        assert_eq!(agent_row(&daemon, &child).status, AgentStatus::Terminated);
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_child_parked_mid_turn_wakes_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "exec sleep 60");
+        daemon.publish_session_end(&child_session, SessionEnd::Parked);
+        let received = log_shows(&tmp.path().join("received"), r#""child" disconnected"#).await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_child_parked_before_its_first_turn_does_not_wake_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon
+            .store
+            .set_agent_status(&child, AgentStatus::Fresh)
+            .unwrap();
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "exec sleep 60");
+        daemon.publish_session_end(&child_session, SessionEnd::Parked);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_all();
+        assert_eq!(agent_row(&daemon, &child).status, AgentStatus::Disconnected);
+        assert_eq!(received, "", "woke the parent for a child that never ran");
+    }
+
+    #[tokio::test]
+    async fn a_wake_skips_a_child_that_started_again_before_delivery() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        daemon.apply_hook_event(&child, HookEvent::UserPromptSubmit, None);
+        let log = tmp.path().join("received");
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let stale = std::fs::read_to_string(&log).unwrap_or_default();
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received = log_shows(&log, r#""child" finished"#).await;
+        daemon.kill_all();
+        assert_eq!(stale, "", "woke the parent for a child that runs again");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_child_parked_before_delivery_still_wakes_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "exec sleep 60");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        daemon.publish_session_end(&child_session, SessionEnd::Parked);
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
     }
 
     #[tokio::test]
@@ -8039,7 +8654,7 @@ exec sleep 60
             primary_with_feat_on(test_daemon_with(DaemonOverrides {
                 stop_deadline: Duration::from_millis(1500),
                 agent_cmd: agent,
-                secrets: None,
+                ..DaemonOverrides::default()
             }))
             .await;
 
@@ -8087,7 +8702,7 @@ exec sleep 60
             primary_with_feat_on(test_daemon_with(DaemonOverrides {
                 stop_deadline: Duration::from_millis(1500),
                 agent_cmd: agent,
-                secrets: None,
+                ..DaemonOverrides::default()
             }))
             .await;
         let warm = warm_pid(&daemon, &primary.id).await;
@@ -8136,7 +8751,7 @@ exec sleep 60
             primary_with_feat_on(test_daemon_with(DaemonOverrides {
                 stop_deadline: Duration::from_millis(1500),
                 agent_cmd: agent,
-                secrets: None,
+                ..DaemonOverrides::default()
             }))
             .await;
         let fail_write = |on: bool| {
