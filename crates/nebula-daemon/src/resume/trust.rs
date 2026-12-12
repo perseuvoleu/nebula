@@ -215,11 +215,7 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = raw.strip_prefix("~/") {
         let home = home?;
         let suffix = Path::new(rest);
-        if suffix.is_absolute()
-            || suffix
-                .components()
-                .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
-        {
+        if suffix.is_absolute() {
             return None;
         }
         return Some(home.join(suffix));
