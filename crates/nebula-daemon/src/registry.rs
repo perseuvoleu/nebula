@@ -546,11 +546,16 @@ impl Daemon {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     // Lazily seed from the persisted row.
                     match self.store.get_agent(agent_id) {
-                        Ok(Some(agent)) => Some(slot.insert(AgentStatusMachine::for_kind(
-                            agent.status,
-                            agent.session_id,
-                            agent.kind,
-                        ))),
+                        Ok(Some(agent)) => Some(
+                            slot.insert(
+                                AgentStatusMachine::for_kind(
+                                    agent.status,
+                                    agent.session_id,
+                                    agent.kind,
+                                )
+                                .spawned(agent.spawned_by.is_some()),
+                            ),
+                        ),
                         _ => None,
                     }
                 }
@@ -741,6 +746,12 @@ impl Daemon {
         for effect in effects {
             match effect {
                 Effect::SetStatus(status) => {
+                    let prior = self
+                        .store
+                        .get_agent(agent_id)
+                        .ok()
+                        .flatten()
+                        .map(|a| a.status);
                     let changed_at = match self.store.set_agent_status(agent_id, status) {
                         Ok(stamp) => {
                             if let Some(pty) = self.session(&SessionRef::Agent(agent_id.clone())) {
@@ -751,7 +762,7 @@ impl Daemon {
                                 pty.last_client_input_at
                                     .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
                             }
-                            if let Err(e) = self.queue_parent_wake(agent_id, status) {
+                            if let Err(e) = self.queue_parent_wake(agent_id, status, prior) {
                                 tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
                             }
                             stamp
@@ -782,8 +793,15 @@ impl Daemon {
         }
     }
 
-    fn queue_parent_wake(self: &Arc<Self>, id: &AgentId, status: AgentStatus) -> Result<()> {
-        if !settles(status) {
+    fn queue_parent_wake(
+        self: &Arc<Self>,
+        id: &AgentId,
+        status: AgentStatus,
+        prior: Option<AgentStatus>,
+    ) -> Result<()> {
+        let parked_mid_turn =
+            status == AgentStatus::Disconnected && prior == Some(AgentStatus::Running);
+        if !settles(status) && !parked_mid_turn {
             return Ok(());
         }
         let child = self.store.get_agent(id)?.context("missing settled child")?;
@@ -6619,6 +6637,38 @@ mod tests {
         let received = log_shows(&log, r#"[nebula] worker "child" finished"#).await;
         daemon.kill_session(&sref);
         assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_child_whose_pty_dies_before_it_starts_wakes_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon
+            .store
+            .set_agent_status(&child, AgentStatus::Fresh)
+            .unwrap();
+        spawn_live(
+            &daemon,
+            SessionRef::Agent(child.clone()),
+            tmp.path(),
+            "exit 0",
+        );
+        let received = log_shows(&tmp.path().join("received"), r#""child" terminated"#).await;
+        daemon.kill_all();
+        assert_eq!(agent_row(&daemon, &child).status, AgentStatus::Terminated);
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_child_parked_mid_turn_wakes_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "exec sleep 60");
+        daemon.publish_session_end(&child_session, SessionEnd::Parked);
+        let received = log_shows(&tmp.path().join("received"), r#""child" disconnected"#).await;
+        daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 

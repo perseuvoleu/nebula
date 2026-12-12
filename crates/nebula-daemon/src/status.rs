@@ -194,6 +194,9 @@ pub struct AgentStatusMachine {
     command_running: bool,
     command_hold: Option<CommandHold>,
     turn: u64,
+    /// Spawned by another agent, whose wake needs a settled status even
+    /// when this one dies before its first turn.
+    spawned: bool,
 }
 
 impl AgentStatusMachine {
@@ -209,7 +212,13 @@ impl AgentStatusMachine {
             command_running: false,
             command_hold: None,
             turn: 0,
+            spawned: false,
         }
+    }
+
+    pub fn spawned(mut self, spawned: bool) -> Self {
+        self.spawned = spawned;
+        self
     }
 
     /// Only Claude's Stop can precede live Task subagents *and* has the
@@ -434,6 +443,8 @@ impl AgentStatusMachine {
                         AgentStatus::Terminated
                     };
                     self.set_status(status, &mut effects);
+                } else if self.status == AgentStatus::Fresh && self.spawned {
+                    self.set_status(AgentStatus::Terminated, &mut effects);
                 }
             }
             HookEvent::Parked => {
