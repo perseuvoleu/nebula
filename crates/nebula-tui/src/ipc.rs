@@ -2043,7 +2043,6 @@ pub async fn agent_list(
     Ok(())
 }
 
-/// One `agent list` row; `agent watch` prints the same shape.
 fn agent_row(
     a: &nebula_core::Agent,
     worktree: &nebula_core::Worktree,
@@ -2068,7 +2067,6 @@ fn agent_row(
     })
 }
 
-/// One `worktree list` row; `agent watch` prints the same shape.
 fn worktree_row(
     w: &nebula_core::Worktree,
     project: &nebula_core::Project,
@@ -2098,8 +2096,6 @@ fn worktree_row(
     })
 }
 
-/// `agent watch`'s copy of the daemon's tree, kept current from the
-/// subscription, and the contract-C1 JSON line each event becomes.
 pub(crate) struct Watch {
     projects: Vec<nebula_core::Project>,
     worktrees: Vec<nebula_core::Worktree>,
@@ -2313,7 +2309,6 @@ pub async fn agent_watch(
     }
 }
 
-/// One line on stdout, flushed; false once the reader has gone (EPIPE).
 fn print_line(line: &serde_json::Value) -> Result<bool> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -2710,8 +2705,6 @@ mod tests {
         }
     }
 
-    /// Two projects: `app` (worktree w1: live a1, archived a2) and `ops`
-    /// (worktree w2: live a3).
     fn watch(scope: Option<&str>, active: bool) -> Watch {
         Watch {
             projects: vec![watch_project("p1", "app"), watch_project("p2", "ops")],
