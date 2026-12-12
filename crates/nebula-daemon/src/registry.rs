@@ -932,7 +932,7 @@ impl Daemon {
                 Err(error) => Err(error),
             };
             match result {
-                Ok(()) => failures = 0,
+                Ok(()) => {}
                 Err(e) if failures < WAKE_RETRIES && self.wake_retryable(&parent, &e) => {
                     failures += 1;
                     tracing::warn!(%parent, error = %e, attempt = failures, "parent wake failed, retrying");
@@ -947,6 +947,7 @@ impl Daemon {
                 }
                 Err(e) => tracing::warn!(%parent, error = %e, "parent wake dropped"),
             }
+            failures = 0;
             let mut batches = self.parent_batches.lock().unwrap();
             if batches[&parent].edges.is_empty() {
                 batches.remove(&parent);
