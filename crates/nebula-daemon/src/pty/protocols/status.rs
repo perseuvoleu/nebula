@@ -11,6 +11,7 @@ const MAX_APP_BYTES: usize = 32;
 const MAX_ID_BYTES: usize = 128;
 const MAX_ID_SEGMENT_BYTES: usize = 32;
 const MAX_ID_DEPTH: usize = 8;
+const MAX_RECORDS: usize = 256;
 
 /// 1..=8 segments of `[A-Za-z0-9_.+-]{1,32}`, at most 128 bytes. Only `parse()` builds one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -321,6 +322,16 @@ impl RecordSet {
         let before = self.view();
         match op {
             Op::Set { id, mut record } => {
+                if !self.records.contains_key(&id) && self.records.len() >= MAX_RECORDS {
+                    if let Some(oldest) = self
+                        .records
+                        .iter()
+                        .min_by_key(|(_, r)| r.seq)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.records.remove(&oldest);
+                    }
+                }
                 record.seq = self.next_seq;
                 self.next_seq += 1;
                 self.records.insert(id, record);
@@ -337,11 +348,16 @@ impl RecordSet {
     }
 
     pub fn reset(&mut self) -> bool {
-        false
+        let before = self.view();
+        self.records.clear();
+        self.view() != before
     }
 
     pub fn settle(&mut self) -> bool {
-        false
+        let before = self.view();
+        self.records
+            .retain(|_, r| !matches!(r.state, ProgramState::Working | ProgramState::Blocked));
+        self.view() != before
     }
 
     fn resolve_app(&self, id: Option<&RecordId>, own: Option<&str>) -> Option<String> {
@@ -780,5 +796,96 @@ mod tests {
             set.view().and_then(|v| v.msg),
             Some("safe txt.exeok".to_string())
         );
+    }
+
+    #[test]
+    fn lru_eviction_at_257_evicts_lowest_seq_regardless_of_wall_clock() {
+        let mut set = RecordSet::new();
+        for i in 0..256 {
+            let body = format!("state=idle:id=r{i}");
+            apply_raw(&mut set, body.as_bytes(), 1000 - i as i64);
+        }
+        assert_eq!(set.len(), 256);
+
+        apply_raw(&mut set, b"state=idle:id=r0", 1);
+        assert_eq!(set.len(), 256);
+
+        apply_raw(&mut set, b"state=idle:id=r256", 1);
+        assert_eq!(set.len(), 256);
+
+        let id_r0 = RecordId::parse(b"r0").unwrap();
+        let id_r1 = RecordId::parse(b"r1").unwrap();
+        let id_r256 = RecordId::parse(b"r256").unwrap();
+        assert!(set.get(Some(&id_r0)).is_some());
+        assert!(set.get(Some(&id_r1)).is_none());
+        assert!(set.get(Some(&id_r256)).is_some());
+    }
+
+    #[test]
+    fn settle_keeps_idle_done_error_and_reset_clears_all() {
+        let mut set = RecordSet::new();
+        apply_raw(&mut set, b"state=idle:id=a", 1);
+        apply_raw(&mut set, b"state=working:id=b", 2);
+        apply_raw(&mut set, b"state=blocked:id=c", 3);
+        apply_raw(&mut set, b"state=done:id=d", 4);
+        apply_raw(&mut set, b"state=error:id=e", 5);
+        assert_eq!(set.len(), 5);
+
+        assert!(set.settle());
+        assert_eq!(set.len(), 3);
+        assert!(set.get(Some(&RecordId::parse(b"a").unwrap())).is_some());
+        assert!(set.get(Some(&RecordId::parse(b"b").unwrap())).is_none());
+        assert!(set.get(Some(&RecordId::parse(b"c").unwrap())).is_none());
+        assert!(set.get(Some(&RecordId::parse(b"d").unwrap())).is_some());
+        assert!(set.get(Some(&RecordId::parse(b"e").unwrap())).is_some());
+        assert_eq!(set.view().map(|v| v.state), Some(ProgramState::Error));
+        assert!(!set.settle());
+
+        assert!(set.reset());
+        assert!(set.is_empty());
+        assert_eq!(set.view(), None);
+        assert!(!set.reset());
+    }
+
+    #[test]
+    fn view_precedence_tiebreaks_and_app_inheritance() {
+        let mut set = RecordSet::new();
+
+        apply_raw(&mut set, b"state=idle:id=i:app=rootapp", 1);
+        assert_eq!(set.view().map(|v| v.state), Some(ProgramState::Idle));
+
+        apply_raw(&mut set, b"state=done:id=d", 2);
+        assert_eq!(set.view().map(|v| v.state), Some(ProgramState::Done));
+
+        apply_raw(&mut set, b"state=error:id=e", 3);
+        assert_eq!(set.view().map(|v| v.state), Some(ProgramState::Error));
+
+        apply_raw(&mut set, b"state=working:id=w", 4);
+        assert_eq!(set.view().map(|v| v.state), Some(ProgramState::Working));
+
+        apply_raw(&mut set, b"state=blocked:id=b1:msg=Zmlyc3Q=", 500);
+        assert_eq!(set.view().map(|v| v.state), Some(ProgramState::Blocked));
+
+        apply_raw(&mut set, b"state=blocked:id=b2:msg=c2Vjb25k", 10);
+        assert_eq!(set.view().and_then(|v| v.msg), Some("second".into()));
+
+        apply_raw(&mut set, b"state=blocked:msg=cm9vdA==", 5);
+        assert_eq!(set.view().and_then(|v| v.msg), Some("root".into()));
+
+        let mut tree = RecordSet::new();
+        apply_raw(&mut tree, b"state=idle:app=rootapp", 1);
+        apply_raw(&mut tree, b"state=idle:id=a:app=a-app", 2);
+        apply_raw(&mut tree, b"state=idle:id=a/b", 3);
+        apply_raw(&mut tree, b"state=working:id=a/b/c", 4);
+        assert_eq!(tree.view().and_then(|v| v.app), Some("a-app".into()));
+
+        apply_raw(&mut tree, b"state=idle:id=a/b:app=b-app", 5);
+        assert_eq!(tree.view().and_then(|v| v.app), Some("b-app".into()));
+
+        apply_raw(&mut tree, b"state=working:id=a/b/c:app=c-app", 6);
+        assert_eq!(tree.view().and_then(|v| v.app), Some("c-app".into()));
+
+        apply_raw(&mut tree, b"state=blocked:id=orphan/leaf", 7);
+        assert_eq!(tree.view().and_then(|v| v.app), Some("rootapp".into()));
     }
 }
