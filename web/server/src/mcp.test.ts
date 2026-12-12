@@ -62,8 +62,9 @@ describe("/mcp round trip", () => {
     expect(init.result.serverInfo.name).toBeTruthy();
     const list = (await (await rpc(app, "tools/list")).json()) as { result: { tools: { name: string }[] } };
     const names = list.result.tools.map((t) => t.name).sort();
-    expect(names).toEqual(["agent_approve", "agent_read", "agent_send", "agent_wait", "agents_list", "files_delete", "files_list",
-      "files_mkdir", "files_move", "files_read", "files_share_link", "files_upload", "files_write", "notify", "search", "spawn"]);
+    expect(names).toEqual(["agent_approve", "agent_read", "agent_send", "agent_wait", "agents_list", "card_tree", "cards_list", "files_delete",
+      "files_list", "files_mkdir", "files_move", "files_read", "files_share_link", "files_upload", "files_write", "home_context",
+      "memories_list", "node_get", "notifications_list", "notify", "search", "spawn"]);
   });
 
   test("without a Grok bucket the files tools are not registered", async () => {
@@ -79,6 +80,39 @@ describe("/mcp round trip", () => {
     expect(audit[0]).toMatchObject({ tool: "files_write", ref: "notes/a.md", bytes: 11, ok: true });
     expect(JSON.stringify(audit)).not.toContain("secret body");
     expect(JSON.stringify(audit)).not.toContain(TOKEN);
+  });
+
+  test("card_tree and node_get read seeded Nebula Home data, with an absolute artifact link", async () => {
+    const app = appWith({});
+    const k = store.createCard({ project: "nebula", title: "Grok reads home" });
+    const plan = store.createNode(k.id, { kind: "plan", title: "The plan", body_md: "# step one" });
+    const recap = store.patchNode(store.createNode(k.id, { kind: "recap", title: "Recap", parent_id: plan.id }).id,
+      { r2_prefix: "artifacts/x/", artifact_url: "/a/grant123/x/index.html" });
+
+    const tree = JSON.parse((await call(app, "card_tree", { card_id: k.id })).content[0]!.text);
+    expect(tree.card.title).toBe("Grok reads home");
+    expect(tree.outline.map((n: { title: string; parent_id: string | null }) => [n.title, n.parent_id])).toEqual([["The plan", null], ["Recap", plan.id]]);
+
+    const got = JSON.parse((await call(app, "node_get", { node_id: plan.id })).content[0]!.text);
+    expect(got.node.body_md).toBe("# step one");
+    expect(got.children.map((n: { id: string }) => n.id)).toEqual([recap.id]);
+    const art = JSON.parse((await call(app, "node_get", { node_id: recap.id })).content[0]!.text);
+    expect(art.link).toMatch(/^https:\/\/[^/]+\/a\/grant123\/x\/index\.html$/);
+
+    expect((await call(app, "card_tree", { card_id: "nope" })).isError).toBe(true);
+  });
+
+  test("notifications_list returns unread notifications only when asked", async () => {
+    const app = appWith({});
+    const read = await call(app, "notify", { title: "old", body: "seen" });
+    expect(read.isError).toBeFalsy();
+    store.markRead();
+    await call(app, "notify", { title: "fresh", body: "new" });
+    const unread = JSON.parse((await call(app, "notifications_list", { unread_only: true })).content[0]!.text);
+    expect(unread.items.map((n: { title: string }) => n.title)).toEqual(["fresh"]);
+    expect(unread.unread).toBe(1);
+    const all = JSON.parse((await call(app, "notifications_list", {})).content[0]!.text);
+    expect(all.items).toHaveLength(2);
   });
 
   test("a path traversal comes back as a tool error", async () => {

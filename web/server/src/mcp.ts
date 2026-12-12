@@ -31,6 +31,15 @@ export interface NebulaOps {
   spawn(input: SpawnRequest): Promise<{ status: number; body: Record<string, unknown> }>;
   search(q: string, project?: string): unknown[];
   notify(title: string, body: string): void;
+  home: {
+    context(project?: string): unknown;
+    cards(f: { project?: string; stage?: string }): unknown[];
+    cardTree(cardId: string): unknown;
+    /** The node, its children and actions, plus an absolute link for an artifact node (the same grant link the web app opens). */
+    node(nodeId: string): unknown;
+    memories(f: { project?: string; kind?: string; pinned?: boolean }): unknown[];
+    notifications(unreadOnly: boolean): unknown;
+  };
 }
 
 export function mcpConfigFromEnv(env: Record<string, string | undefined> = process.env): McpConfig {
@@ -181,6 +190,20 @@ function buildServer(cfg: McpConfig, ops: NebulaOps): McpServer {
   });
   tool("search", "Search Nebula Home cards, nodes and memories.", { query: z.string().min(1), project: z.string().optional() },
     async (a, audit) => { audit.ref = a.project; return json(ops.search(a.query, a.project)); });
+  tool("home_context", "Nebula Home overview: pinned memories, active cards, recent nodes and projects.", { project: z.string().optional() },
+    async (a, audit) => { audit.ref = a.project; return json(ops.home.context(a.project)); });
+  tool("cards_list", "List Nebula Home cards (work items), optionally by project and stage (backlog, next, doing, review, done).",
+    { project: z.string().optional(), stage: z.string().optional() },
+    async (a, audit) => { audit.ref = a.project; return json(ops.home.cards(a)); });
+  tool("card_tree", "A card with the outline of its nodes (plans, recaps, decisions, sessions...).", { card_id: z.string().min(1) },
+    async (a, audit) => { audit.ref = a.card_id; return json(ops.home.cardTree(a.card_id)); });
+  tool("node_get", "One node with its body, children and actions; artifact nodes carry a link to open on the phone.", { node_id: z.string().min(1) },
+    async (a, audit) => { audit.ref = a.node_id; return json(ops.home.node(a.node_id)); });
+  tool("memories_list", "List Nebula Home memories (facts, decisions, preferences, procedures, lessons).",
+    { project: z.string().optional(), kind: z.string().optional(), pinned: z.boolean().optional() },
+    async (a, audit) => { audit.ref = a.project; return json(ops.home.memories(a)); });
+  tool("notifications_list", "List notifications and the unread count.", { unread_only: z.boolean().default(false) },
+    async (a) => json(ops.home.notifications(a.unread_only)));
   tool("notify", "Send a push notification to the owner's phone.", { title: z.string().min(1).max(100), body: z.string().max(2000).default("") },
     async (a, audit) => { audit.bytes = bytes(a.body); ops.notify(a.title, a.body); return json({ ok: true }); });
 

@@ -471,6 +471,8 @@ Tools:
 - Nebula: `agents_list`, `agent_read`, `agent_send`, `agent_approve`, `agent_wait` (at most 300 s),
   `spawn`, `search`, `notify`. Every `spawn` and `agent_send` pushes a "Grok: …" notification.
   Terminals, deletes, archives, bots and memory edits are not exposed.
+- Nebula Home, read-only: `home_context`, `cards_list`, `card_tree`, `node_get` (body, children, and an
+  absolute grant link for artifact nodes), `memories_list`, `notifications_list`. The only Home write is `notify`.
 
 ## Delivery semantics and limitations
 

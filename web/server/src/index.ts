@@ -177,15 +177,13 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return c.json({ project, actions }, 201);
   });
 
-  api.get("/context", (c) => {
-    const project = c.req.query("project") || undefined;
-    return c.json({
-      pinned_memories: store.listMemories({ project, pinned: true }),
-      active_cards: store.listCards({ project }).filter((k) => k.stage !== "done"),
-      recent_nodes: store.recentNodes(project),
-      projects: store.listProjects(),
-    });
+  const homeContext = (project?: string) => ({
+    pinned_memories: store.listMemories({ project, pinned: true }),
+    active_cards: store.listCards({ project }).filter((k) => k.stage !== "done"),
+    recent_nodes: store.recentNodes(project),
+    projects: store.listProjects(),
   });
+  api.get("/context", (c) => c.json(homeContext(c.req.query("project") || undefined)));
 
   api.get("/search", (c) => c.json({
     items: store.search({
@@ -207,14 +205,11 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const k = card(c.req.param("id"));
     return c.json({ card: k, nodes: store.cardNodes(k.id), actions: store.cardActions(k.id) });
   });
-  api.get("/cards/:id/tree", (c) => {
-    const k = card(c.req.param("id"));
-    const outline = store.cardNodes(k.id).map((n) => ({
-      id: n.id, parent_id: n.parent_id, seq: n.seq, kind: n.kind, status: n.status, title: n.title, summary: n.summary,
-      artifact_url: n.artifact_url, session_host: n.session_host, session_id: n.session_id,
-    }));
-    return c.json({ card: k, outline });
-  });
+  const cardTree = (k: ReturnType<typeof card>) => ({ card: k, outline: store.cardNodes(k.id).map((n) => ({
+    id: n.id, parent_id: n.parent_id, seq: n.seq, kind: n.kind, status: n.status, title: n.title, summary: n.summary,
+    artifact_url: n.artifact_url, session_host: n.session_host, session_id: n.session_id,
+  })) });
+  api.get("/cards/:id/tree", (c) => c.json(cardTree(card(c.req.param("id")))));
   api.patch("/cards/:id", async (c) => {
     const k = card(c.req.param("id"));
     return c.json(store.patchCard(k.id, await body(c, S.CardPatch)));
@@ -234,10 +229,8 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     const k = card(c.req.param("cardId"));
     return c.json(store.createNode(k.id, await body(c, S.NodeCreate)));
   });
-  api.get("/nodes/:id", (c) => {
-    const n = node(c.req.param("id"));
-    return c.json({ node: n, children: store.childNodes(n.id), actions: store.nodeActions(n.id) });
-  });
+  const nodeView = (n: Node) => ({ node: n, children: store.childNodes(n.id), actions: store.nodeActions(n.id) });
+  api.get("/nodes/:id", (c) => c.json(nodeView(node(c.req.param("id")))));
   api.patch("/nodes/:id", async (c) => {
     const n = node(c.req.param("id"));
     return c.json(store.patchNode(n.id, await body(c, S.NodePatch)));
@@ -396,10 +389,8 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return c.json({ run: bots.finishRun(c.req.param("id"), input) });
   });
 
-  api.get("/notifications", (c) => c.json({
-    items: store.listNotifications({ unread: c.req.query("unread") === "1" || c.req.query("unread") === "true" }),
-    unread: store.unreadCount(),
-  }));
+  const notificationsView = (unread: boolean) => ({ items: store.listNotifications({ unread }), unread: store.unreadCount() });
+  api.get("/notifications", (c) => c.json(notificationsView(c.req.query("unread") === "1" || c.req.query("unread") === "true")));
   api.get("/notifications/unread-count", (c) => c.json({ unread: store.unreadCount() }));
   api.post("/notifications", async (c) => {
     const input = await body(c, S.NotificationCreate);
@@ -685,6 +676,18 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     spawn: spawnAgent,
     search: (q, project) => store.search({ q, project, limit: 20 }),
     notify: (title, text) => { notifier.notify({ kind: "bot", title, body: text }); },
+    home: {
+      context: homeContext,
+      cards: (f) => store.listCards(f),
+      cardTree: (id) => cardTree(store.getCard(id) ?? (() => { throw new Error(`card ${id} not found`); })()),
+      node: (id) => {
+        const n = store.getNode(id);
+        if (!n) throw new Error(`node ${id} not found`);
+        return { ...nodeView(n), link: n.artifact_url ? new URL(n.artifact_url, process.env.NH_PUBLIC_URL ?? "https://code.possu.dev").href : null };
+      },
+      memories: (f) => store.listMemories(f),
+      notifications: notificationsView,
+    },
   });
 
   let usageCache: { data: unknown; at: number } | null = null;
