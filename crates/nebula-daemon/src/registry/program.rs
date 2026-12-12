@@ -79,6 +79,8 @@ impl Daemon {
             if daemon.shutdown.is_cancelled() {
                 return;
             }
+            let _delivery = matches!(session.sref, SessionRef::Agent(_))
+                .then(|| daemon.status_delivery.lock().unwrap());
             let entity = match &session.sref {
                 SessionRef::Terminal(id) => daemon.terminal_entity(id).map(Entity::Terminal),
                 SessionRef::Agent(id) => daemon.agent_entity(id).map(Entity::Agent),
@@ -95,6 +97,7 @@ mod tests {
     use super::super::*;
     use super::{ProtocolChange, UPSERT_DEBOUNCE};
     use crate::pty::PtyEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const BUILDING: &str = "Building";
     const REPORT_WAIT: Duration = Duration::from_secs(5);
@@ -155,6 +158,38 @@ mod tests {
                 status: None,
                 status_changed_at: 0,
                 program_msg: None,
+            })
+            .unwrap();
+        id
+    }
+
+    fn agent(daemon: &Daemon) -> AgentId {
+        let id = AgentId("agent".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: id.clone(),
+                worktree_id: WorktreeId("wt".into()),
+                name: "agent".into(),
+                status: AgentStatus::Finished,
+                archived: false,
+                archived_at: 0,
+                pinned: false,
+                kind: AgentKind::Claude,
+                model: None,
+                effort: None,
+                session_id: None,
+                sort_order: 0,
+                status_changed_at: 0,
+                alive: false,
+                branch: None,
+                spawned_by: None,
+                writer: false,
+                card_id: None,
+                role: None,
+                dispatch_id: None,
+                program_msg: None,
+                code_mode_off: false,
             })
             .unwrap();
         id
@@ -252,34 +287,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_agent_7501_report_sets_only_its_program_msg() {
         let daemon = daemon();
-        let id = AgentId("agent".into());
-        daemon
-            .store
-            .insert_agent(&Agent {
-                id: id.clone(),
-                worktree_id: WorktreeId("wt".into()),
-                name: "agent".into(),
-                status: AgentStatus::Finished,
-                archived: false,
-                archived_at: 0,
-                pinned: false,
-                kind: AgentKind::Claude,
-                model: None,
-                effort: None,
-                session_id: None,
-                sort_order: 0,
-                status_changed_at: 0,
-                alive: false,
-                branch: None,
-                spawned_by: None,
-                writer: false,
-                card_id: None,
-                role: None,
-                dispatch_id: None,
-                program_msg: None,
-                code_mode_off: false,
-            })
-            .unwrap();
+        let id = agent(&daemon);
         let mut rx = daemon.events.subscribe();
         let session = spawn(
             &daemon,
@@ -310,15 +318,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_upsert_waits_for_a_hook_delivery_in_flight() {
+        let daemon = daemon();
+        let id = agent(&daemon);
+        let session = spawn(&daemon, SessionRef::Agent(id.clone()), "sleep 5");
+        let mut rx = daemon.events.subscribe();
+        let released = Arc::new(AtomicBool::new(false));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let hook = {
+            let (daemon, released) = (daemon.clone(), released.clone());
+            std::thread::spawn(move || {
+                let _delivery = daemon.status_delivery.lock().unwrap();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(UPSERT_DEBOUNCE * 3);
+                released.store(true, Ordering::SeqCst);
+            })
+        };
+        held_rx.recv().unwrap();
+        daemon.on_protocol_change(&session, ProtocolChange::ALL);
+        tokio::time::timeout(REPORT_WAIT, async {
+            loop {
+                if let ServerEvent::EntityUpserted {
+                    entity: Entity::Agent(a),
+                } = rx.recv().await.unwrap()
+                {
+                    if a.id == id {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no agent upsert");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the agent upsert was published inside a hook delivery"
+        );
+        hook.join().unwrap();
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_7501_probe_reads_its_reply_before_the_da1_reply() {
         let daemon = daemon();
         let id = terminal(&daemon, "probe");
         let session = spawn(
             &daemon,
             SessionRef::Terminal(id),
-            r"stty raw -echo; printf '\033]7501;?\033\\\033[c'; head -c 15 | cat -v; printf '|'; printf '\033]7501;?\007\033[c'; head -c 15 | cat -v; printf '|end'",
+            r"stty raw -echo; printf '\033]7501;?\033\\\033[c'; head -c 85 | cat -v; printf '|'; printf '\033]7501;?\007\033[c'; head -c 85 | cat -v; printf '|end'",
         );
-        let replies = r"^[]7501;?^[\^[[?6c|";
+        let replies = r"^[]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth^[\^[[?6c|";
         let deadline = Instant::now() + REPORT_WAIT;
         loop {
             let text = String::from_utf8_lossy(&session.snapshot(None).1).into_owned();
@@ -331,6 +380,32 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "replies never arrived: {text:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_echoed_7501_reply_is_not_read_back_as_a_query() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "echo");
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id),
+            r"stty echo -ctlecho; printf '\033]7501;?\033\\\033[c'; sleep 0.5; printf '|end'",
+        );
+        let deadline = Instant::now() + REPORT_WAIT;
+        loop {
+            let text = String::from_utf8_lossy(&session.snapshot(None).1).into_owned();
+            if text.ends_with("|end") {
+                let starts: Vec<usize> =
+                    text.match_indices("\x1b]7501;?").map(|(i, _)| i).collect();
+                assert_eq!(starts.len(), 2, "the query and one echoed reply: {text:?}");
+                let da1 = text.find("\x1b[?6c").expect("no DA1 reply echoed");
+                assert!(starts[1] < da1, "the 7501 reply precedes DA1: {text:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the probe never ended: {text:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         session.kill();
