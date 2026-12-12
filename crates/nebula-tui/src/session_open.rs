@@ -282,7 +282,7 @@ pub fn open_on_argv(
 /// spaces into the remote command line.
 pub fn ssh_argv(host: &str, words: &[&str]) -> Result<Vec<String>> {
     check_host(host)?;
-    let mut argv: Vec<String> = nebula_core::remote::SSH_BATCH_OPTS
+    let mut argv: Vec<String> = nebula_core::remote::ssh_batch_opts()
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -353,6 +353,12 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPath=/tmp/nebula-ssh-%i/%C",
+                "-o",
+                "ControlPersist=60",
                 "--",
                 "me@mbp.tail.ts.net",
                 "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\";",

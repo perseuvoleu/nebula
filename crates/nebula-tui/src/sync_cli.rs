@@ -287,7 +287,7 @@ impl HostRunner for SshHost {
             std::fs::create_dir_all(local_repo.join(".scratch")).context("create .scratch")?;
             (remote, local)
         };
-        let ssh = format!("ssh {}", nebula_core::remote::SSH_BATCH_OPTS.join(" "));
+        let ssh = format!("ssh {}", nebula_core::remote::ssh_batch_opts().join(" "));
         rsync_update(&src, &dst, Some(&ssh))
     }
 

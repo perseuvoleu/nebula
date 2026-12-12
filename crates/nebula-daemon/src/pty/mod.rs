@@ -1,5 +1,6 @@
 pub mod kitty;
 pub mod progress;
+pub mod redact;
 pub mod render;
 pub mod ring;
 
@@ -123,6 +124,8 @@ pub struct SpawnSpec {
     pub env: Vec<(String, String)>,
     /// Env var names to scrub from the inherited environment.
     pub scrub_env: Vec<String>,
+    /// Masks injected secret values in the output before the ring sees it.
+    pub redactor: Option<redact::Redactor>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -190,7 +193,7 @@ impl PtySession {
         });
 
         let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
-        spawn_reader_thread(reader, child, tx);
+        spawn_reader_thread(reader, child, spec.redactor, tx);
         tokio::spawn(pump(session.clone(), rx));
         Ok((session, receiver))
     }
@@ -344,10 +347,12 @@ impl PtySession {
 }
 
 /// PTY reads are blocking → dedicated thread per session. After EOF it reaps
-/// the child to get the exit code.
+/// the child to get the exit code. Redaction runs here so no unmasked byte
+/// reaches the pump, the ring or a client.
 fn spawn_reader_thread(
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    mut redactor: Option<redact::Redactor>,
     tx: mpsc::Sender<ReaderMsg>,
 ) {
     std::thread::Builder::new()
@@ -359,13 +364,19 @@ fn spawn_reader_thread(
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx
-                            .blocking_send(ReaderMsg::Data(buf[..n].to_vec()))
-                            .is_err()
-                        {
+                        let data = match redactor.as_mut() {
+                            Some(r) => r.feed(&buf[..n]),
+                            None => buf[..n].to_vec(),
+                        };
+                        if !data.is_empty() && tx.blocking_send(ReaderMsg::Data(data)).is_err() {
                             break;
                         }
                     }
+                }
+            }
+            if let Some(held) = redactor.as_mut().map(redact::Redactor::finish) {
+                if !held.is_empty() {
+                    let _ = tx.blocking_send(ReaderMsg::Data(held));
                 }
             }
             let exit_code = child.wait().ok().map(|st| st.exit_code() as i32);
@@ -441,4 +452,35 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
         flush(&session, &mut pending);
     }
     tracing::info!(session = ?session.sref, "pty pump ended");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ring_holds_the_key_where_the_child_printed_an_injected_value() {
+        let value = "injected-value-0123456789";
+        let script =
+            "printf 'v=injected-val'; sleep 0.2; printf 'ue-0123456789 end\\n'".to_string();
+        let (session, mut events) = PtySession::spawn_watched(
+            SessionRef::Terminal(nebula_core::TerminalId("redact".into())),
+            SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: redact::Redactor::new(&[("API_KEY".into(), value.into())]),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        let (_, bytes) = session.snapshot(None);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("v=[REDACTED:API_KEY] end"), "{text:?}");
+        assert!(!text.contains("0123456789"), "{text:?}");
+    }
 }

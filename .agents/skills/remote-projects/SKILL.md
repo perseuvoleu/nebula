@@ -50,10 +50,15 @@ checkout; transfer needed recipes as ignored files, not commits or recipe-only m
 Tell delegated remote workers the same rule. The runbook covers safe untracking and
 preserving each host's copy when synchronizing a cleanup commit.
 
-## Hosts: four machines on one tailnet
+## Hosts: the registry
 
-Nebula hosts are exactly these four, joined by Tailscale (tailnet `perseuvoleu.github`). Each
-ssh alias resolves to the tailnet IP, so nothing here needs a public port:
+The Nebula Home host registry is the source of truth for which machines are nebula hosts:
+`nebula host list` (`--json` for the rows). `nebula host add <alias> --ssh <dest>
+--ts-authkey-file <f>` enrols one over ssh (tailnet join, release nebula, mise, registry row) and
+is safe to re-run; `--dry-run` prints the plan only. Hosts join Tailscale (tailnet
+`perseuvoleu.github`) and each ssh alias resolves to the tailnet IP, so nothing needs a public port.
+
+As of 2026-12-12 the fleet was these four machines (a dated note; the registry wins when they differ):
 
 | ssh alias | machine | user, checkouts | role |
 |---|---|---|---|
