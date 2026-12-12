@@ -977,7 +977,12 @@ impl Daemon {
     fn wake_retryable(&self, parent: &AgentId, error: &anyhow::Error) -> bool {
         let typed = matches!(
             error.downcast_ref::<Undelivered>(),
-            Some(Undelivered::Enter(_) | Undelivered::Unconfirmed | Undelivered::Attached)
+            Some(
+                Undelivered::Partial(_)
+                    | Undelivered::Enter(_)
+                    | Undelivered::Unconfirmed
+                    | Undelivered::Attached
+            )
         );
         !typed
             && !self.shutdown.is_cancelled()
@@ -6831,6 +6836,29 @@ mod tests {
         let received = std::fs::read_to_string(&received_path).unwrap();
         daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_partly_typed_into_a_stalled_lead_is_not_typed_again() {
+        let (tmp, daemon, lead, pty) = heartbeat_session(
+            "stty raw -echo; printf ready; until [ -e go ]; do sleep 0.05; done; dd bs=1 count=20 of=/dev/null 2>/dev/null; printf drained; until [ -e flush ]; do sleep 0.05; done; exec cat > received",
+        );
+        screen_until(&pty, |s| s.contains("ready")).await;
+        while pty.type_input(b"x").is_ok() {}
+        std::fs::write(tmp.path().join("go"), "").unwrap();
+        screen_until(&pty, |s| s.contains("drained")).await;
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        std::fs::write(tmp.path().join("flush"), "").unwrap();
+        tokio::time::sleep(PARENT_WAKE_WINDOW * 3).await;
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_all();
+        assert_eq!(received.matches("[nebula]").count(), 1, "{received}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
