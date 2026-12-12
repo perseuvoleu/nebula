@@ -4655,10 +4655,12 @@ fn command_parents() -> Option<HashSet<u32>> {
     )
 }
 
-/// Claude runs nebula's own hooks as `<shell> -c` children too.
+/// Claude runs nebula's own hooks as `<shell> -c` children too, and wraps
+/// its session-long helpers (`git fsmonitor--daemon`) in a stdin watcher.
 fn is_background_command(args: &str) -> bool {
     is_shell_command(args.split_whitespace())
         && !crate::hooks::installer::is_nebula_hook_command(args)
+        && !args.contains("watcher=$!; (read -r _ <&3; kill 0)")
 }
 
 /// `argv` is a POSIX-ish shell running a command string: `zsh -c …`,
@@ -9616,6 +9618,15 @@ exec sleep 60
         assert!(is_background_command(
             "/bin/zsh -c sleep 40 && echo probe-ok"
         ));
+    }
+
+    #[test]
+    fn claude_helper_wrapper_is_not_a_background_command() {
+        // Claude Code keeps `git fsmonitor--daemon` alive under this wrapper
+        // for the whole session (seen 2026-12-12); holding a Stop on it pins
+        // the agent on running.
+        let wrapper = r#"/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /opt/homebrew/bin/git -c core.fsmonitor= fsmonitor--daemon run"#;
+        assert!(!is_background_command(wrapper));
     }
 
     #[test]
