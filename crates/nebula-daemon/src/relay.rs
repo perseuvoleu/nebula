@@ -404,7 +404,7 @@ pub(crate) fn relay_command(host: &str, proxy: &str) -> tokio::process::Command 
         "-o",
         "ControlPersist=no",
     ]);
-    cmd.args(nebula_core::remote::SSH_BATCH_OPTS);
+    cmd.args(nebula_core::remote::ssh_batch_opts());
     cmd.args([
         "-o",
         "ServerAliveInterval=15",

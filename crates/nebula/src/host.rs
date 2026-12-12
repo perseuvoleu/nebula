@@ -6,7 +6,7 @@
 //! token) travel on stdin, never in a spawned process's argv.
 
 use anyhow::{bail, Context, Result};
-use nebula_core::remote::{ssh_quote, SSH_BATCH_OPTS};
+use nebula_core::remote::{ssh_batch_opts, ssh_quote};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::io::Write;
@@ -213,7 +213,7 @@ fn remote(dest: &str, script: &str, args: &[&str], stdin: Option<String>) -> Inv
         line.push(' ');
         line.push_str(&ssh_quote(arg));
     }
-    let mut argv: Vec<String> = SSH_BATCH_OPTS.iter().map(|s| s.to_string()).collect();
+    let mut argv: Vec<String> = ssh_batch_opts().iter().map(|s| s.to_string()).collect();
     argv.extend(["--".to_string(), dest.to_string(), line]);
     Invocation {
         program: "ssh".into(),

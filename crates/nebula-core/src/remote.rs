@@ -87,7 +87,7 @@ pub fn join_quoted<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
 /// Options every non-interactive ssh hop uses: no password prompts (a
 /// daemon has no tty to answer them on), a bounded connect wait, and a
 /// shared ControlMaster socket under a short nebula-owned dir.
-pub const SSH_BATCH_OPTS: [&str; 10] = [
+const SSH_BATCH_OPTS: [&str; 10] = [
     "-o",
     "BatchMode=yes",
     "-o",
