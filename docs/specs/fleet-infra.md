@@ -60,9 +60,9 @@ Bearer auth like the other `/api/v1` routes.
 
 ## Secrets
 
-The daemon side is documented in [secrets.md](secrets.md): Infisical fetch at spawn, `INFISICAL_*` scrub whenever the vault is on, PTY redaction, limits. The `.env` copy (`envfiles`, including the tar push) stays as the fallback.
+The daemon side is documented in [secrets.md](secrets.md): Infisical fetch at spawn, `INFISICAL_*` scrub from every child whether the vault is on or off, PTY redaction, limits. The `.env` copy (`envfiles`, including the tar push) stays as the fallback.
 
-The vault itself is `deploy/infisical/`: Infisical, PostgreSQL and Redis, where only Infisical publishes a port, as `${INFISICAL_BIND:-127.0.0.1}:${INFISICAL_PORT:-8080}:8080`. `check-binds.sh` renders the compose model (`docker compose config --format json`) and refuses a published port with no host IP or bound to `0.0.0.0`/`::`. `bootstrap-local.sh` creates a local admin, project, `dev` environment, one secret and a Universal Auth identity with the `no-access` org role, and writes its credentials to a 0600 file. The README covers the tailnet bind on leaseweb, `age` backups of `ENCRYPTION_KEY`/`AUTH_SECRET`, and one machine identity per host.
+The vault itself is `deploy/infisical/`: Infisical, PostgreSQL and Redis, where only Infisical publishes a port, as `${INFISICAL_BIND:-127.0.0.1}:${INFISICAL_PORT:-8080}:8080`. The stack's env file (`ENCRYPTION_KEY`, `AUTH_SECRET`, `POSTGRES_PASSWORD`) lives outside the repo, by default `~/.config/infisical/infisical.env`, so `envfiles` never copies it to worktrees or twins; compose and `check-binds.sh` take it with `--env-file`. `check-binds.sh` renders the compose model (`docker compose config --format json`), refuses a `.env` beside the compose file, and refuses a published port whose host IP is missing or outside loopback (`127.0.0.0/8`, `::1`) and the tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). `bootstrap-local.sh` creates a local admin, project, `dev` environment, one secret and a Universal Auth identity with the `no-access` org role, and writes its credentials to a 0600 file. The README covers the tailnet bind on leaseweb, `age` backups of `ENCRYPTION_KEY`/`AUTH_SECRET`, and one machine identity per host.
 
 ### R2 broker
 
@@ -120,7 +120,7 @@ In Nebula Home, registry rows define the known hosts and their ssh destination; 
 | Daemon `config.json` | `secrets.enabled`, `secrets.provider`, `secrets.site_url`, `secrets.identity_file`, `secrets.projects.<name>.{project_id, environment, path}` (see secrets.md) |
 | Daemon env | `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET` |
 | TUI config (`fleet-infra-06`) | `skills_repo` |
-| Infisical `.env` | `INFISICAL_BIND`, `INFISICAL_PORT`, `SITE_URL`, `ENCRYPTION_KEY`, `AUTH_SECRET`, `POSTGRES_PASSWORD` |
+| Infisical env file (`~/.config/infisical/infisical.env`, `--env-file`) | `INFISICAL_BIND`, `INFISICAL_PORT`, `SITE_URL`, `ENCRYPTION_KEY`, `AUTH_SECRET`, `POSTGRES_PASSWORD` |
 | `nebula host` | `NH_API_URL`, `NH_API_TOKEN` (env, then `~/.config/nebula-home.env`), `NEBULA_RELEASE_VERSION`, `NEBULA_INSTALL_URL`, `NEBULA_MISE_INSTALL_URL`; OAuth client file keys `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_CLIENT_SECRET` |
 | Nebula Home streams and push | `NH_HOST_STREAMS` (`0` disables streams), `NOTIFY_TRANSITIONS` (`0` disables transition pushes) |
 | Broker | `R2_BROKER_CF_ACCOUNT_ID` (or `CF_ACCOUNT_ID`), `R2_BROKER_CF_API_TOKEN`, `R2_BROKER_PARENT_ACCESS_KEY_ID`, `R2_BROKER_ALLOWLIST`, `R2_BROKER_MAX_TTL_SECONDS`, `R2_BROKER_CF_API_BASE` |
