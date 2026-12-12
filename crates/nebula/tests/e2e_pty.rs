@@ -9549,8 +9549,8 @@ async fn checkout_ff_moves_safe_checkouts_and_refuses_the_rest() {
     let env = TestEnv::new();
     let root = env.tmp.path().canonicalize().unwrap();
     let (bare, pusher) = bare_origin(&root, "origin", &[("README.md", "seed\n")]);
-    let [fresh, dirty, busy, diverged] =
-        ["fresh", "dirty", "busy", "diverged"].map(|name| clone_of(&bare, &root.join(name)));
+    let [fresh, dirty, busy, diverged, tab] =
+        ["fresh", "dirty", "busy", "diverged", "tab"].map(|name| clone_of(&bare, &root.join(name)));
     let seeded = git_in(&fresh, &["rev-parse", "HEAD"]);
 
     let fixture = root.join("waiting");
@@ -9567,13 +9567,44 @@ async fn checkout_ff_moves_safe_checkouts_and_refuses_the_rest() {
         .await
         .unwrap();
     let mut busy_wt = None;
-    for (i, repo) in [&fresh, &dirty, &busy, &diverged].into_iter().enumerate() {
+    let mut tab_wt = None;
+    for (i, repo) in [&fresh, &dirty, &busy, &diverged, &tab]
+        .into_iter()
+        .enumerate()
+    {
         let wt = add_project(&mut c, repo, 10 + i as u64).await;
         if repo == &busy {
             busy_wt = Some(wt);
+        } else if repo == &tab {
+            tab_wt = Some(wt);
         }
     }
     create_agent_get_id(&mut c, &busy_wt.unwrap().id, "holder", 20).await;
+    write_frame(
+        &mut c,
+        &ClientRequest::CreateTerminal {
+            expected_branch: None,
+            req_id: 21,
+            worktree: tab_wt.unwrap().id,
+            name: Some("shell".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let events = read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        find_ack(evs, 21).is_some()
+    })
+    .await;
+    assert!(
+        matches!(
+            find_ack(&events, 21),
+            Some(ServerEvent::Ack {
+                created: Some(EntityId::Terminal(_)),
+                ..
+            })
+        ),
+        "CreateTerminal failed: {events:#?}"
+    );
 
     std::fs::write(dirty.join("README.md"), "local edit\n").unwrap();
     commit_file(&diverged, "local.txt", "local");
@@ -9592,6 +9623,7 @@ async fn checkout_ff_moves_safe_checkouts_and_refuses_the_rest() {
         ("dirty", "dirty", &seeded),
         ("busy", "busy:holder", &seeded),
         ("diverged", "diverged", &diverged_head),
+        ("tab", "busy:shell", &seeded),
     ] {
         let row = ff_row(&rows, project);
         assert_eq!(row["outcome"], "refused", "{row}");
@@ -9615,12 +9647,65 @@ async fn checkout_ff_moves_safe_checkouts_and_refuses_the_rest() {
 
     let by_url = format!("file://{}", bare.display());
     let rows = ff_rows(&checkout_ff(&env, &["--repo", &by_url]));
-    assert_eq!(rows.len(), 4, "every clone of that origin: {rows:?}");
+    assert_eq!(rows.len(), 5, "every clone of that origin: {rows:?}");
 
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon);
     let out = checkout_ff(&env, &[]);
     assert!(!out.status.success(), "no daemon must fail: {out:?}");
+}
+
+/// Linked worktrees share one repository's refs, so fetching them side by
+/// side must not make all but one fail on a ref lock.
+#[tokio::test]
+async fn checkout_ff_moves_every_sibling_worktree_of_one_repo() {
+    let env = TestEnv::new();
+    let root = env.tmp.path().canonicalize().unwrap();
+    let (bare, pusher) = bare_origin(&root, "origin", &[("README.md", "seed\n")]);
+    let main = clone_of(&bare, &root.join("main"));
+    let linked: Vec<PathBuf> = (1..=4)
+        .map(|i| {
+            let path = root.join(format!("linked{i}"));
+            let branch = format!("w{i}");
+            git_in(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--track",
+                    "-b",
+                    &branch,
+                    path.to_str().unwrap(),
+                    "origin/main",
+                ],
+            );
+            path
+        })
+        .collect();
+    let mut daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    write_frame(&mut c, &ClientRequest::Subscribe)
+        .await
+        .unwrap();
+    add_project(&mut c, &main, 10).await;
+
+    for round in 0..3 {
+        let upstream = push_commit(&pusher, &format!("round{round}.txt"));
+        let rows = ff_rows(&checkout_ff(&env, &[]));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        for row in &rows {
+            assert_eq!(row["outcome"], "fast_forwarded", "round {round}: {row}");
+            assert_eq!(row["to"], upstream.as_str(), "round {round}: {row}");
+        }
+        for path in std::iter::once(&main).chain(&linked) {
+            assert_eq!(git_in(path, &["rev-parse", "HEAD"]), upstream, "{path:?}");
+        }
+    }
+
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
 }
 
 /// `--skills` adds the configured perseu-stack checkout and, once it moved,

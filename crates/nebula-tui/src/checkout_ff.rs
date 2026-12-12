@@ -4,10 +4,13 @@
 use crate::ipc;
 use anyhow::{bail, Result};
 use futures::stream::{self, StreamExt};
-use nebula_core::{Agent, AgentStatus, Project, Worktree};
+use nebula_core::{Agent, AgentStatus, Project, TerminalTab, Worktree};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 const PARALLEL: usize = 4;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -98,7 +101,8 @@ pub async fn run(repo: Option<String>, skills: bool, json: bool) -> Result<()> {
         bail!("no nebula daemon is running");
     };
     let mut conn = ipc::handshake(stream).await?;
-    let (projects, worktrees, agents) = ipc::subscribe_snapshot(&mut conn).await?;
+    let (projects, worktrees, agents, terminals) =
+        ipc::subscribe_snapshot_with_terminals(&mut conn).await?;
     let mut targets = Vec::new();
     for project in projects.iter().filter(|p| p.host.is_none()) {
         if let Some(filter) = &repo {
@@ -114,7 +118,7 @@ pub async fn run(repo: Option<String>, skills: bool, json: bool) -> Result<()> {
                     project: project.name.clone(),
                     path: w.path.clone(),
                     branch: w.branch.clone(),
-                    busy: busy_session(w, &agents),
+                    busy: busy_session(w, &agents, &terminals),
                     skills: false,
                 }),
         );
@@ -128,15 +132,16 @@ pub async fn run(repo: Option<String>, skills: bool, json: bool) -> Result<()> {
                 busy: worktrees
                     .iter()
                     .find(|w| w.path == path)
-                    .and_then(|w| busy_session(w, &agents)),
+                    .and_then(|w| busy_session(w, &agents, &terminals)),
                 path,
                 branch: String::new(),
                 skills: true,
             }),
         }
     }
+    let fetches = Fetches::default();
     let results = stream::iter(targets)
-        .map(settle)
+        .map(|target| settle(target, &fetches))
         .buffered(PARALLEL)
         .collect()
         .await;
@@ -159,12 +164,30 @@ pub async fn run(repo: Option<String>, skills: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn busy_session(worktree: &Worktree, agents: &[Agent]) -> Option<String> {
-    agents
+fn busy_session(
+    worktree: &Worktree,
+    agents: &[Agent],
+    terminals: &[TerminalTab],
+) -> Option<String> {
+    let working = |status: Option<AgentStatus>| {
+        matches!(
+            status,
+            Some(AgentStatus::Running | AgentStatus::NeedsFeedback)
+        )
+    };
+    let agent = agents
         .iter()
         .filter(|a| a.worktree_id == worktree.id && !a.archived)
-        .find(|a| a.alive || matches!(a.status, AgentStatus::Running | AgentStatus::NeedsFeedback))
-        .map(|a| a.name.clone())
+        .find(|a| a.alive || working(Some(a.status)))
+        .map(|a| &a.name);
+    let tab = || {
+        terminals
+            .iter()
+            .filter(|t| t.worktree_id == worktree.id)
+            .find(|t| t.alive || working(t.status))
+            .map(|t| &t.name)
+    };
+    agent.or_else(tab).cloned()
 }
 
 async fn project_matches(project: &Project, filter: &str) -> bool {
@@ -217,8 +240,8 @@ fn skills_repo() -> PathBuf {
     }
 }
 
-async fn settle(target: Target) -> Row {
-    let outcome = fast_forward(&target).await;
+async fn settle(target: Target, fetches: &Fetches) -> Row {
+    let outcome = fast_forward(&target, fetches).await;
     let (installed, install_failed) = match &outcome {
         Outcome::FastForwarded { .. } if target.skills => install_skills(&target.path).await,
         _ => (Vec::new(), None),
@@ -239,7 +262,7 @@ async fn settle(target: Target) -> Row {
     }
 }
 
-async fn fast_forward(target: &Target) -> Outcome {
+async fn fast_forward(target: &Target, fetches: &Fetches) -> Outcome {
     let path = target.path.as_path();
     if !path.is_dir() {
         return refused(None, Refusal::Missing);
@@ -252,19 +275,16 @@ async fn fast_forward(target: &Target) -> Outcome {
         Ok(changes) if changes.is_empty() => {}
         _ => return refused(from, Refusal::Dirty),
     }
-    if git(path, &["symbolic-ref", "--quiet", "HEAD"])
-        .await
-        .is_err()
-    {
+    let Ok(head) = git(path, &["symbolic-ref", "--quiet", "HEAD"]).await else {
         return refused(from, Refusal::Detached);
-    }
+    };
     if git(path, &["rev-parse", "--abbrev-ref", "@{u}"])
         .await
         .is_err()
     {
         return refused(from, Refusal::NoUpstream);
     }
-    if let Err(why) = fetch(path).await {
+    if let Err(why) = fetches.fetch(path, &head).await {
         return refused(from, Refusal::FetchFailed(why));
     }
     let (Some(from), Ok(upstream)) = (from, git(path, &["rev-parse", "@{u}"]).await) else {
@@ -292,8 +312,38 @@ fn refused(from: Option<String>, reason: Refusal) -> Outcome {
     Outcome::Refused { from, reason }
 }
 
-async fn fetch(path: &Path) -> Result<(), String> {
-    let mut cmd = git_command(path, &["fetch", "--quiet"]);
+/// Linked worktrees share one repository's remote refs, so each remote of a
+/// repository is fetched once: side-by-side fetches fail on the ref locks.
+#[derive(Default)]
+struct Fetches(Mutex<HashMap<(String, String), Arc<FetchOnce>>>);
+
+type FetchOnce = OnceCell<Result<(), String>>;
+
+impl Fetches {
+    async fn fetch(&self, path: &Path, head: &str) -> Result<(), String> {
+        let common = git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
+        let remote = git(
+            path,
+            &["for-each-ref", "--format=%(upstream:remotename)", head],
+        )
+        .await?;
+        let once = self
+            .0
+            .lock()
+            .unwrap()
+            .entry((common, remote.clone()))
+            .or_default()
+            .clone();
+        once.get_or_init(|| fetch(path, &remote)).await.clone()
+    }
+}
+
+async fn fetch(path: &Path, remote: &str) -> Result<(), String> {
+    let mut cmd = git_command(path, &["fetch", "--quiet", remote]);
     cmd.env("GIT_SSH_COMMAND", FETCH_SSH);
     match tokio::time::timeout(FETCH_TIMEOUT, output(cmd)).await {
         Ok(done) => done.map(drop),

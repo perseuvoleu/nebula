@@ -568,7 +568,7 @@ pub(crate) async fn subscribe_snapshot(
     Ok((projects, worktrees, agents))
 }
 
-async fn subscribe_snapshot_with_terminals(
+pub(crate) async fn subscribe_snapshot_with_terminals(
     conn: &mut Connection,
 ) -> Result<(
     Vec<nebula_core::Project>,
