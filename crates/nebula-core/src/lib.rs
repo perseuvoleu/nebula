@@ -20,7 +20,7 @@ pub mod relay_status;
 pub mod remote;
 
 #[cfg(test)]
-scrub_git_env_before_main!();
+isolate_test_git_env!();
 
 pub use entities::*;
 pub use ids::*;

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-nebula_core::scrub_git_env_before_main!();
+nebula_core::isolate_test_git_env!();
 
 const COLS: u16 = 120;
 const ROWS: u16 = 36;

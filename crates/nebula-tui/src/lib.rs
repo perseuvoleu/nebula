@@ -4,7 +4,7 @@
 )]
 
 #[cfg(test)]
-nebula_core::scrub_git_env_before_main!();
+nebula_core::isolate_test_git_env!();
 
 pub mod app;
 pub mod artifact_cli;

@@ -1141,7 +1141,7 @@ enum WorkspaceCommand {
 }
 
 #[cfg(test)]
-nebula_core::scrub_git_env_before_main!();
+nebula_core::isolate_test_git_env!();
 
 fn main() -> Result<()> {
     nebula_core::build_id::set(env!("NEBULA_BUILD_ID"));
@@ -1152,7 +1152,9 @@ fn main() -> Result<()> {
         Some(Command::Daemon { foreground }) => {
             // Sessions and worktrees span every project; a GIT_DIR from the
             // shell that started the daemon would point them all at one repo.
-            nebula_core::git_env::scrub();
+            // SAFETY: first statement of this arm, before logging or the
+            // daemon's runtime start a thread; clap parsing spawns none.
+            unsafe { nebula_core::git_env::scrub_repo_selection() };
             init_daemon_logging(foreground)?;
             log_fatal(
                 nebula_daemon::run_daemon(),

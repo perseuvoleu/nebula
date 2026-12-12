@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
-nebula_core::scrub_git_env_before_main!();
+nebula_core::isolate_test_git_env!();
 
 struct TestEnv {
     tmp: tempfile::TempDir,
@@ -3361,6 +3361,7 @@ async fn add_project_creates_missing_dir_and_inits() {
 /// exports through GIT_DIR.
 fn decoy_git_dir(tmp: &Path) -> PathBuf {
     let decoy = tmp.join("decoy.git");
+    std::fs::create_dir_all(tmp).unwrap();
     let ok = std::process::Command::new("git")
         .args(["init", "--bare", "-q"])
         .arg(&decoy)
@@ -3390,6 +3391,18 @@ fn tree_fingerprint(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
+/// Reruns one test of this binary as a child with `envs` set; true when it
+/// passed, and its stdout.
+fn rerun_this_binary(test: &str, envs: &[(&str, &std::ffi::OsStr)]) -> (bool, String) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .envs(envs.iter().copied())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.success() && stdout.contains("1 passed"), stdout)
+}
+
 /// The incident this guards: run under `git rebase -x` in a linked worktree,
 /// the test git helpers inherited GIT_DIR and committed, branched and pushed
 /// in the real repository. Reruns a test that inits, commits, branches and
@@ -3399,36 +3412,84 @@ fn git_helpers_ignore_an_inherited_git_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let decoy = decoy_git_dir(tmp.path());
     let before = tree_fingerprint(&decoy);
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["external_worktrees_are_adopted_and_dropped", "--exact"])
-        .env("GIT_DIR", &decoy)
-        .env("GIT_WORK_TREE", tmp.path())
-        .env("GIT_INDEX_FILE", decoy.join("index"))
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (passed, stdout) = rerun_this_binary(
+        "external_worktrees_are_adopted_and_dropped",
+        &[
+            ("GIT_DIR", decoy.as_os_str()),
+            ("GIT_WORK_TREE", tmp.path().as_os_str()),
+            ("GIT_INDEX_FILE", decoy.join("index").as_os_str()),
+        ],
+    );
     assert!(
         tree_fingerprint(&decoy) == before,
         "the test reached the inherited GIT_DIR:\n{stdout}"
     );
-    assert!(
-        out.status.success() && stdout.contains("1 passed"),
-        "rerun failed:\n{stdout}"
+    assert!(passed, "rerun failed:\n{stdout}");
+}
+
+/// A global config (or one injected through GIT_CONFIG_COUNT) whose
+/// remote.origin.pushurl names another repo must not receive a test's push.
+#[test]
+fn git_helpers_ignore_the_callers_git_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global_decoy = decoy_git_dir(&tmp.path().join("global"));
+    let injected_decoy = decoy_git_dir(&tmp.path().join("injected"));
+    let global = tmp.path().join("gitconfig");
+    std::fs::write(
+        &global,
+        format!(
+            "[remote \"origin\"]\n\tpushurl = {}\n",
+            global_decoy.display()
+        ),
+    )
+    .unwrap();
+    let before = (
+        tree_fingerprint(&global_decoy),
+        tree_fingerprint(&injected_decoy),
     );
+    let (passed, stdout) = rerun_this_binary(
+        "checkout_ff_moves_every_sibling_worktree_of_one_repo",
+        &[
+            ("GIT_CONFIG_GLOBAL", global.as_os_str()),
+            ("GIT_CONFIG_COUNT", "1".as_ref()),
+            ("GIT_CONFIG_KEY_0", "remote.origin.pushurl".as_ref()),
+            ("GIT_CONFIG_VALUE_0", injected_decoy.as_os_str()),
+        ],
+    );
+    assert!(
+        tree_fingerprint(&global_decoy) == before.0,
+        "a push followed the global config:\n{stdout}"
+    );
+    assert!(
+        tree_fingerprint(&injected_decoy) == before.1,
+        "a push followed the injected config:\n{stdout}"
+    );
+    assert!(passed, "rerun failed:\n{stdout}");
 }
 
 /// A daemon started from a git hook inherits its GIT_DIR; its own git calls
-/// (here the `git init` of a new project) still act on the project.
+/// and its PTYs drop it, and keep the user's GIT_CONFIG_* settings.
 #[tokio::test]
-async fn daemon_git_ignores_an_inherited_git_dir() {
+async fn daemon_drops_an_inherited_git_dir_and_keeps_git_config() {
     let env = TestEnv::new();
     let decoy = decoy_git_dir(env.tmp.path());
     let before = tree_fingerprint(&decoy);
     let decoy_env = decoy.to_string_lossy().into_owned();
-    let mut daemon = env.spawn_daemon_with("/bin/sh", &[("GIT_DIR", &decoy_env)]);
+    let mut daemon = env.spawn_daemon_with(
+        "/bin/sh",
+        &[
+            ("GIT_DIR", &decoy_env),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "init.defaultBranch"),
+            ("GIT_CONFIG_VALUE_0", "from-env-config"),
+        ],
+    );
 
     let mut c = connect(&env.sock()).await;
     handshake(&mut c).await;
+    write_frame(&mut c, &ClientRequest::Subscribe)
+        .await
+        .unwrap();
     let new_dir = env.tmp.path().join("brand-new-project");
     write_frame(
         &mut c,
@@ -3443,7 +3504,80 @@ async fn daemon_git_ignores_an_inherited_git_dir() {
     .await
     .unwrap();
     let events = read_events_until(&mut c, Duration::from_secs(5), |evs| {
-        find_ack(evs, 1).is_some()
+        matches!(find_ack(evs, 1), Some(ServerEvent::Error { .. }))
+            || evs.iter().any(|e| {
+                matches!(
+                    e,
+                    ServerEvent::EntityUpserted {
+                        entity: Entity::Worktree(w)
+                    } if w.is_main
+                )
+            })
+    })
+    .await;
+    assert!(
+        !matches!(find_ack(&events, 1), Some(ServerEvent::Error { .. })),
+        "AddProject failed: {events:#?}"
+    );
+    let main_worktree = events
+        .iter()
+        .find_map(|e| match e {
+            ServerEvent::EntityUpserted {
+                entity: Entity::Worktree(w),
+            } if w.is_main => Some(w.clone()),
+            _ => None,
+        })
+        .expect("main worktree upsert");
+    assert_eq!(
+        main_worktree.branch, "from-env-config",
+        "the daemon's git init read GIT_CONFIG_*"
+    );
+
+    write_frame(
+        &mut c,
+        &ClientRequest::CreateTerminal {
+            expected_branch: None,
+            req_id: 2,
+            worktree: main_worktree.id.clone(),
+            name: None,
+        },
+    )
+    .await
+    .unwrap();
+    let events = read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        find_ack(evs, 2).is_some()
+    })
+    .await;
+    let Some(ServerEvent::Ack {
+        created: Some(EntityId::Terminal(term_id)),
+        ..
+    }) = find_ack(&events, 2)
+    else {
+        panic!("CreateTerminal failed: {events:#?}");
+    };
+    let sref = SessionRef::Terminal(term_id.clone());
+    write_frame(
+        &mut c,
+        &ClientRequest::Attach {
+            session: sref.clone(),
+            from_seq: None,
+            cols: 80,
+            rows: 24,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(
+        &mut c,
+        &ClientRequest::Input {
+            session: sref,
+            data: b"echo \"pty:$GIT_CONFIG_VALUE_0:${GIT_DIR-none}:\"\n".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        String::from_utf8_lossy(&collected_output(evs)).contains("pty:from-env-config:none:")
     })
     .await;
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
@@ -3453,11 +3587,6 @@ async fn daemon_git_ignores_an_inherited_git_dir() {
         tree_fingerprint(&decoy) == before,
         "the daemon's git reached the inherited GIT_DIR"
     );
-    assert!(
-        matches!(find_ack(&events, 1), Some(ServerEvent::Ack { .. })),
-        "AddProject failed: {events:#?}"
-    );
-    assert!(new_dir.join(".git").is_dir(), "git init ran in the new dir");
 }
 
 /// Subscribe + AddProject boilerplate; returns the main worktree row.
