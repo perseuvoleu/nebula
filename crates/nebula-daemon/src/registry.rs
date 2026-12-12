@@ -4142,6 +4142,7 @@ impl Daemon {
             cwd: worktree.path.clone(),
             env,
             scrub_env: scrubbed_env_names(),
+            redactor: None,
             cols,
             rows,
         };
@@ -4242,6 +4243,7 @@ impl Daemon {
             cwd: worktree.path.clone(),
             env: hook_env,
             scrub_env: scrubbed_env_names(),
+            redactor: None,
             cols,
             rows,
         };
@@ -6325,6 +6327,7 @@ mod tests {
                 cwd: cwd.to_path_buf(),
                 env: Vec::new(),
                 scrub_env: Vec::new(),
+                redactor: None,
                 cols: 80,
                 rows: 24,
             },
