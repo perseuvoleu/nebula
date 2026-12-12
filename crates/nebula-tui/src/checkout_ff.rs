@@ -14,8 +14,6 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Without BatchMode a host key or passphrase prompt would hang the fetch.
 const FETCH_SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=15";
 const SKILLS_PROJECT: &str = "perseu-stack";
-/// perseu-stack's own steps after its files change: skill links, the core
-/// rules block in each agent's instructions, and the managed hooks.
 const SKILLS_INSTALL_STEPS: [&str; 3] =
     ["bin/link-skills", "bin/install-core", "bin/install-hooks"];
 
@@ -161,8 +159,6 @@ pub async fn run(repo: Option<String>, skills: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The first session that makes the checkout unsafe to move: one with a
-/// live PTY, or one mid-turn or waiting on the user.
 fn busy_session(worktree: &Worktree, agents: &[Agent]) -> Option<String> {
     agents
         .iter()
@@ -338,7 +334,6 @@ fn git_command(path: &Path, args: &[&str]) -> tokio::process::Command {
     cmd
 }
 
-/// Trimmed stdout on success, else the last line of stderr.
 async fn output(mut cmd: tokio::process::Command) -> Result<String, String> {
     let out = cmd
         .stdin(std::process::Stdio::null())

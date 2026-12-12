@@ -9437,8 +9437,6 @@ fn git_in(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A bare origin under `root` seeded with one commit, and a clone of it
-/// named `pusher` that test commits are pushed from.
 fn bare_origin(root: &Path, name: &str, seed: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     let bare = root.join(format!("{name}.git"));
     git_in(
