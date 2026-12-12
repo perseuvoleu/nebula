@@ -7406,18 +7406,11 @@ mod tests {
     #[tokio::test]
     async fn every_spawned_child_loses_the_infisical_bootstrap_vars_with_the_vault_on_or_off() {
         std::env::set_var("INFISICAL_NEBULA_SCRUB_PROBE", "bootstrap");
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("flags");
-        std::fs::write(
-            &script,
-            "echo probe=${INFISICAL_NEBULA_SCRUB_PROBE+present}, agent=${NEBULA_AGENT_ID+present}, end",
-        )
-        .unwrap();
         let mut seen = Vec::new();
         for enabled in [false, true] {
-            let (_tmp, _repo, daemon, _pid, primary) =
+            let (_tmp, repo, daemon, _pid, primary) =
                 primary_with_feat_on(test_daemon_with(DaemonOverrides {
-                    agent_cmd: Some(format!("sh {}", script.display())),
+                    agent_cmd: Some("sh flags".into()),
                     secrets: Some(crate::secrets::SecretsConfig {
                         enabled,
                         ..Default::default()
@@ -7425,6 +7418,11 @@ mod tests {
                     ..DaemonOverrides::default()
                 }))
                 .await;
+            std::fs::write(
+                repo.join("flags"),
+                "echo probe=${INFISICAL_NEBULA_SCRUB_PROBE+present}, agent=${NEBULA_AGENT_ID+present}, end",
+            )
+            .unwrap();
             seed_agent(&daemon, "lead", primary.id.as_str(), None);
             let pty = daemon
                 .ensure_session(&SessionRef::Agent(AgentId("lead".into())), 80, 24)
