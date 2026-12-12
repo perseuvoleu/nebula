@@ -194,7 +194,7 @@ if code not in (200, 201):
 code, ident_body = request(
     "POST",
     "/api/v1/identities",
-    {"name": IDENTITY_NAME, "organizationId": org_id, "role": "member"},
+    {"name": IDENTITY_NAME, "organizationId": org_id, "role": "no-access"},
     token=admin_token,
 )
 if code not in (200, 201):
@@ -267,9 +267,23 @@ names = [s.get("secretKey") for s in read_body.get("secrets", [])]
 if SECRET_NAME not in names:
     sys.exit(f"secret {SECRET_NAME} not returned by project read (got keys: {names})")
 
+probe_code, probe_body = request(
+    "POST",
+    "/api/v1/projects",
+    {"projectName": "nebula-priv-probe", "type": "secret-manager"},
+    token=login_body["accessToken"],
+)
+if probe_code in (200, 201):
+    probe_id = (probe_body.get("project") or probe_body).get("id")
+    if probe_id:
+        request("DELETE", f"/api/v1/projects/{probe_id}", token=login_body["accessToken"])
+    sys.exit(f"identity is over-privileged: POST /api/v1/projects succeeded (HTTP {probe_code})")
+if probe_code != 403:
+    sys.exit(f"unexpected response to POST /api/v1/projects probe (HTTP {probe_code})")
+
 print(
     f"bootstrapped {BASE}: project={PROJECT_NAME} ({project_id}), env={PROJECT_ENV}, "
     f"secret={SECRET_NAME} (len={len(secret_value)}), login=HTTP {login_code}, read=HTTP {read_code}, "
-    f"creds={OUT_FILE} (mode 0600)"
+    f"create_project_probe=HTTP {probe_code}, creds={OUT_FILE} (mode 0600)"
 )
 PY

@@ -47,6 +47,7 @@ Also schedule regular logical PostgreSQL backups (`docker compose exec -T postgr
 
 Create one Universal Auth machine identity per Nebula host (for example `host-leaseweb`, `host-macbook-pro`, `vm-<name>`) rather than sharing credentials across machines:
 
+- Assign the identity the `no-access` organization role so a leaked host credential cannot create projects or read organization-wide resources.
 - Grant each host identity only the projects it actually runs (typically `viewer` role for read-only secret injection).
 - Store the host's `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID` and `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET` in a mode-`0600` file referenced by Nebula's daemon config (or in the daemon's environment; Nebula scrubs `INFISICAL_*` before spawning agent PTYs).
 - Revoke a compromised or retired host by deleting its machine identity or client secret without affecting other hosts.
