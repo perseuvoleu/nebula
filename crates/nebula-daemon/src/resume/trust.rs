@@ -148,7 +148,14 @@ impl TrustTable {
                 continue;
             }
             let name = r.name.unwrap_or_else(|| r.program.clone());
-            let dirs = r.dirs.iter().map(|d| expand_tilde(d, home)).collect();
+            let dirs = r
+                .dirs
+                .iter()
+                .map(|d| {
+                    let expanded = expand_tilde(d, home);
+                    std::fs::canonicalize(&expanded).unwrap_or(expanded)
+                })
+                .collect();
             let keep_flags = r.keep_flags.into_iter().map(KeepFlag::from).collect();
             table.rules.push(Rule {
                 name,
@@ -160,6 +167,9 @@ impl TrustTable {
         table
     }
 
+    /// Checks whether `argv` is trusted to resume in `cwd`.
+    ///
+    /// Callers must pass a canonicalized `cwd`; rule `dirs` are canonicalized at load time.
     pub fn check(&self, argv: &[String], cwd: &Path) -> Result<ResumeCommand, Untrusted> {
         let Some(program) = argv.first() else {
             return Err(Untrusted::NoRule);
@@ -619,5 +629,35 @@ mod tests {
             );
             assert!(table.check(&pi_argv, Path::new("/tmp")).is_ok());
         }
+    }
+
+    #[test]
+    fn rule_dirs_canonicalize_symlinks_and_fall_back_to_lexical_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let proj = real.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let missing = dir.path().join("does-not-exist");
+        let cfg_path = dir.path().join("resume.json");
+        let cfg = serde_json::json!({
+            "rules": [{
+                "program": "claude",
+                "dirs": [link.to_string_lossy(), missing.to_string_lossy()],
+                "keep_flags": [{ "name": "--resume", "takes_value": true }]
+            }]
+        });
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+        let table = TrustTable::load_from(&cfg_path, None);
+        let argv = args(&["claude", "--resume", "abc"]);
+
+        let canonical_proj = std::fs::canonicalize(&proj).unwrap();
+        assert!(table.check(&argv, &canonical_proj).is_ok());
+        assert!(table.check(&argv, &missing.join("sub")).is_ok());
     }
 }
