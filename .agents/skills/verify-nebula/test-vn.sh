@@ -26,6 +26,14 @@ check "a second up keeps the same daemon" "$vn" up
 check "the second up left the pid alone" test "$first_pid" = "$(cat "$NV_STATE/daemon.pid")"
 check "doctor passes on a fresh instance" "$vn" doctor
 check "the daemon socket lives in the state dir" test -S "$NV_STATE/rt/daemon.sock"
+touch "$NV_STATE/data/keep-across-restart"
+check "restart replaces the daemon and keeps state" "$vn" restart
+restarted_pid=$(cat "$NV_STATE/daemon.pid")
+check "restart started a new daemon pid" test "$restarted_pid" != "$first_pid"
+check "restart stopped the previous daemon" sh -c "! kill -0 $first_pid 2>/dev/null"
+check "restart preserved the data dir" test -f "$NV_STATE/data/keep-across-restart"
+check "doctor passes after restart" "$vn" doctor
+first_pid=$restarted_pid
 
 check "a lead session spawns" "$vn" nebula agent new --project repo --worktree main --name Lead
 check "a codex session spawns" "$vn" nebula agent new --project repo --worktree main --kind codex --name Coder

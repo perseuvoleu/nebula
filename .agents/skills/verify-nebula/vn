@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # vn: an isolated nebula (own daemon, data, socket, agent-CLI config) for verification.
-# Usage: vn build | up [--seed [db]] | doctor | tui [nebula args] | keys <tmux keys>... | wait <text> [secs]
+# Usage: vn build | up [--seed [db]] | restart | doctor | tui [nebula args] | keys <tmux keys>... | wait <text> [secs]
 #        | shot <name> | nebula <args>... | down
 # Env: NV_STATE (default /tmp/nv-<checkout hash>), NV_EVIDENCE (default <checkout>/.scratch/verify-nebula),
 #      NV_BIN (default <checkout>/target/verify-nebula/debug/nebula)
@@ -182,6 +182,30 @@ cmd_up() {
   die "daemon never answered; see $state/daemon.log"
 }
 
+cmd_restart() {
+  refuse_link
+  refuse_unowned
+  [ -d "$state" ] || die "not up; run vn up"
+  [ -x "$bin" ] || die "no binary at $bin; run vn build first"
+  tmux -S "$tmux_sock" kill-server 2>/dev/null || true
+  local pid
+  if pid=$(daemon_pid); then stop_tree "$pid"; fi
+  rm -f "$state/rt/daemon.sock"
+  fingerprint >"$state/daemon.sha256"
+  (cd "$state/repo" && exec "${isolated_env[@]}" nohup "$bin" daemon --foreground >>"$state/daemon.log" 2>&1) &
+  launched=$!
+  echo "$launched" >"$state/daemon.pid"
+  local deadline=$((SECONDS + 10))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -S "$state/rt/daemon.sock" ] && answers; then
+      echo "vn: restarted at $state (daemon $(cat "$state/daemon.pid"))"
+      return
+    fi
+    sleep 0.1
+  done
+  die "daemon never answered after restart; see $state/daemon.log"
+}
+
 cmd_doctor() {
   local bad=0 pid build daemon_build
   line() { echo "$1 $2"; [ "$1" = ok ] || bad=1; }
@@ -254,6 +278,7 @@ sub=${1:-}
 case "$sub" in
   build) cmd_build ;;
   up) cmd_up "$@" ;;
+  restart) cmd_restart ;;
   doctor) cmd_doctor ;;
   tui) cmd_tui "$@" ;;
   keys) cmd_keys "$@" ;;
