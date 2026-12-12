@@ -1,17 +1,34 @@
 use super::b64;
 use std::collections::BTreeMap;
 
+const MAX_BODY_BYTES: usize = 4096;
+const MAX_KEY_BYTES: usize = 16;
+const MAX_MSG_ENCODED: usize = 2732;
+const MAX_MSG_DECODED: usize = 2048;
+const MAX_TITLE_ENCODED: usize = 256;
+const MAX_TITLE_DECODED: usize = 192;
+const MAX_APP_BYTES: usize = 32;
+const MAX_ID_BYTES: usize = 128;
+const MAX_ID_SEGMENT_BYTES: usize = 32;
+const MAX_ID_DEPTH: usize = 8;
+
 /// 1..=8 segments of `[A-Za-z0-9_.+-]{1,32}`, at most 128 bytes. Only `parse()` builds one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordId(Box<str>);
 
 impl RecordId {
     fn parse(raw: &[u8]) -> Option<Self> {
-        if raw.is_empty() {
+        if raw.is_empty() || raw.len() > MAX_ID_BYTES {
             return None;
         }
+        let mut depth = 0usize;
         for seg in raw.split(|&b| b == b'/') {
-            if seg.is_empty() || !seg.iter().all(|&b| is_ident_byte(b)) {
+            depth += 1;
+            if depth > MAX_ID_DEPTH
+                || seg.is_empty()
+                || seg.len() > MAX_ID_SEGMENT_BYTES
+                || !seg.iter().all(|&b| is_ident_byte(b))
+            {
                 return None;
             }
         }
@@ -77,13 +94,46 @@ pub enum BlockKind {
 pub struct SafeLine(Box<str>);
 
 impl SafeLine {
+    fn decode(encoded: &[u8], max_encoded: usize, max_decoded: usize) -> Option<Self> {
+        if encoded.len() > max_encoded {
+            return None;
+        }
+        let decoded = b64::decode(encoded)?;
+        if decoded.len() > max_decoded {
+            return None;
+        }
+        let text = String::from_utf8(decoded).ok()?;
+        if text.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self(text.into_boxed_str()))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
     pub fn display(&self) -> String {
-        self.0.to_string()
+        self.0
+            .chars()
+            .filter(|&c| !is_invisible_format_char(c))
+            .collect()
     }
+}
+
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +161,10 @@ pub enum Op {
 
 /// Parses an OSC 7501 body (`pairs`). Returns `None` when the report is ignored or discarded.
 pub fn parse(body: &[u8], now_ms: i64) -> Option<Op> {
+    if body.len() > MAX_BODY_BYTES {
+        return None;
+    }
+
     enum RawState {
         State(ProgramState),
         Clear,
@@ -131,6 +185,9 @@ pub fn parse(body: &[u8], now_ms: i64) -> Option<Op> {
         };
         let key = trim_ascii(&raw_pair[..eq]);
         let val = trim_ascii(&raw_pair[eq + 1..]);
+        if key.len() > MAX_KEY_BYTES {
+            return None;
+        }
         if key.is_empty()
             || !key.iter().all(u8::is_ascii_lowercase)
             || !val.iter().all(|&b| is_value_byte(b))
@@ -172,6 +229,9 @@ pub fn parse(body: &[u8], now_ms: i64) -> Option<Op> {
                 };
             }
             b"app" => {
+                if val.len() > MAX_APP_BYTES {
+                    return None;
+                }
                 app = if !val.is_empty() && val.iter().all(|&b| is_ident_byte(b)) {
                     std::str::from_utf8(val).ok().map(Into::into)
                 } else {
@@ -179,14 +239,10 @@ pub fn parse(body: &[u8], now_ms: i64) -> Option<Op> {
                 };
             }
             b"title" => {
-                let decoded = b64::decode(val)?;
-                let text = String::from_utf8(decoded).ok()?;
-                title = Some(SafeLine(text.into_boxed_str()));
+                title = Some(SafeLine::decode(val, MAX_TITLE_ENCODED, MAX_TITLE_DECODED)?);
             }
             b"msg" => {
-                let decoded = b64::decode(val)?;
-                let text = String::from_utf8(decoded).ok()?;
-                msg = Some(SafeLine(text.into_boxed_str()));
+                msg = Some(SafeLine::decode(val, MAX_MSG_ENCODED, MAX_MSG_DECODED)?);
             }
             _ => {}
         }
@@ -581,5 +637,148 @@ mod tests {
 
         assert_eq!(set.len(), 1);
         assert_eq!(set.get(None).expect("root").state, ProgramState::Working);
+    }
+
+    fn b64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        let mut chunks = input.chunks_exact(3);
+        for c in &mut chunks {
+            let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+        match chunks.remainder() {
+            [a] => {
+                let n = (*a as u32) << 16;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            [a, b] => {
+                let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                out.push('=');
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[test]
+    fn limits_discard_whole_report() {
+        let pad_4096 = format!("state=working:x={}", "a".repeat(4096 - 16));
+        assert_eq!(pad_4096.len(), 4096);
+        assert!(parse(pad_4096.as_bytes(), 1).is_some());
+        let pad_4097 = format!("state=working:x={}", "a".repeat(4097 - 16));
+        assert_eq!(pad_4097.len(), 4097);
+        assert_eq!(parse(pad_4097.as_bytes(), 1), None);
+
+        let key_16 = format!("state=working:{}=1", "k".repeat(16));
+        assert!(parse(key_16.as_bytes(), 1).is_some());
+        let key_17 = format!("state=working:{}=1", "k".repeat(17));
+        assert_eq!(parse(key_17.as_bytes(), 1), None);
+
+        let msg_2048 = b64_encode(&vec![b'a'; 2048]);
+        assert_eq!(msg_2048.len(), 2732);
+        assert!(parse(format!("state=working:msg={msg_2048}").as_bytes(), 1).is_some());
+        let msg_2049 = b64_encode(&vec![b'a'; 2049]);
+        assert_eq!(msg_2049.len(), 2732);
+        assert_eq!(parse(format!("state=working:msg={msg_2049}").as_bytes(), 1), None);
+        let msg_2733 = "A".repeat(2733);
+        assert_eq!(parse(format!("state=working:msg={msg_2733}").as_bytes(), 1), None);
+
+        let title_192 = b64_encode(&vec![b't'; 192]);
+        assert_eq!(title_192.len(), 256);
+        assert!(parse(format!("state=working:title={title_192}").as_bytes(), 1).is_some());
+        let title_193 = b64_encode(&vec![b't'; 193]);
+        assert_eq!(parse(format!("state=working:title={title_193}").as_bytes(), 1), None);
+
+        let app_32 = format!("state=working:app={}", "a".repeat(32));
+        assert!(parse(app_32.as_bytes(), 1).is_some());
+        let app_33 = format!("state=working:app={}", "a".repeat(33));
+        assert_eq!(parse(app_33.as_bytes(), 1), None);
+
+        let id_128 = format!(
+            "state=working:id={}/{}/{}/{}",
+            "a".repeat(32),
+            "b".repeat(32),
+            "c".repeat(32),
+            "d".repeat(29)
+        );
+        assert!(parse(id_128.as_bytes(), 1).is_some());
+        let id_129 = format!(
+            "state=working:id={}/{}/{}/{}",
+            "a".repeat(32),
+            "b".repeat(32),
+            "c".repeat(32),
+            "d".repeat(30)
+        );
+        assert_eq!(parse(id_129.as_bytes(), 1), None);
+
+        let seg_32 = format!("state=working:id={}", "s".repeat(32));
+        assert!(parse(seg_32.as_bytes(), 1).is_some());
+        let seg_33 = format!("state=working:id={}", "s".repeat(33));
+        assert_eq!(parse(seg_33.as_bytes(), 1), None);
+
+        assert!(parse(b"state=working:id=a/b/c/d/e/f/g/h", 1).is_some());
+        assert_eq!(parse(b"state=working:id=a/b/c/d/e/f/g/h/i", 1), None);
+    }
+
+    #[test]
+    fn base64_padding_and_control_chars_in_msg_discard_report() {
+        let Some(Op::Set { record, .. }) = parse(b"state=working:msg=Zm8", 1) else {
+            panic!("unpadded base64 should parse");
+        };
+        assert_eq!(record.msg.as_ref().map(SafeLine::as_str), Some("fo"));
+
+        assert_eq!(parse(b"state=working:msg=Zg=", 1), None);
+        assert_eq!(parse(b"state=working:msg=Zm8==", 1), None);
+        assert_eq!(parse(b"state=working:msg=/w==", 1), None);
+
+        for bad_text in [
+            "line1\nline2",
+            "col1\tcol2",
+            "null\0byte",
+            "del\x7fchar",
+            "c1\u{0085}nel",
+            "c1\u{009f}apc",
+        ] {
+            let encoded = b64_encode(bad_text.as_bytes());
+            assert_eq!(
+                parse(format!("state=working:msg={encoded}").as_bytes(), 1),
+                None,
+                "control char should discard report: {:?}",
+                bad_text
+            );
+            assert_eq!(
+                parse(format!("state=working:title={encoded}").as_bytes(), 1),
+                None,
+                "control char in title should discard report: {:?}",
+                bad_text
+            );
+        }
+    }
+
+    #[test]
+    fn display_strips_bidi_override_u202e_and_invisible_format_chars() {
+        let raw = "safe \u{202e}txt.exe\u{202c}\u{200b}ok\u{feff}";
+        let body = format!("state=working:msg={}", b64_encode(raw.as_bytes()));
+        let mut set = RecordSet::new();
+        apply_raw(&mut set, body.as_bytes(), 1);
+
+        let record = set.get(None).expect("root");
+        let msg = record.msg.as_ref().expect("msg");
+        assert_eq!(msg.display(), "safe txt.exeok");
+        assert_eq!(
+            set.view().and_then(|v| v.msg),
+            Some("safe txt.exeok".to_string())
+        );
     }
 }
