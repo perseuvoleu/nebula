@@ -493,10 +493,31 @@ enum AgentCommand {
         /// Every project, not just one.
         #[arg(long)]
         all: bool,
+        /// Leave archived sessions out.
+        #[arg(long)]
+        active: bool,
         /// Only sessions on this worktree (branch, directory name, or
         /// "root"/"primary" for the primary checkout).
         #[arg(long)]
         worktree: Option<String>,
+    },
+    /// Stream the sessions and worktrees as JSON Lines: a snapshot of
+    /// `agent list` and `worktree list` rows, then agent, worktree, status
+    /// and removed lines as they change, and a ping every 15 s. Exits 0 when
+    /// stdin closes, nonzero when the daemon connection drops.
+    Watch {
+        /// Project name (default: the calling session's project).
+        #[arg(long)]
+        project: Option<String>,
+        /// Every project, not just one.
+        #[arg(long)]
+        all: bool,
+        /// Leave archived sessions out; archiving one prints `removed`.
+        #[arg(long)]
+        active: bool,
+        /// Accepted for symmetry with the board verbs; the output is JSON anyway.
+        #[arg(long)]
+        json: bool,
     },
     /// One session's full JSON row (status, model, path, timestamps).
     Show {
@@ -1253,8 +1274,23 @@ fn main() -> Result<()> {
             AgentCommand::List {
                 project,
                 all,
+                active,
                 worktree,
-            } => nebula_tui::run_agent_list(project, all, worktree),
+            } => nebula_tui::run_agent_list(project, all, active, worktree),
+            AgentCommand::Watch {
+                project,
+                all,
+                active,
+                json: _,
+            } => nebula_tui::run_agent_watch(
+                project,
+                all,
+                active,
+                <Cli as clap::CommandFactory>::command()
+                    .render_version()
+                    .trim_end()
+                    .to_string(),
+            ),
             AgentCommand::Show { name, project } => nebula_tui::run_agent_show(name, project),
             AgentCommand::Read {
                 name,

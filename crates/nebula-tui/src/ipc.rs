@@ -1365,28 +1365,7 @@ pub async fn worktree_list(project_flag: Option<String>, all: bool) -> Result<()
                     return None;
                 }
             }
-            let sessions: Vec<serde_json::Value> = agents
-                .iter()
-                .filter(|a| a.worktree_id == w.id && !a.archived)
-                .map(|a| {
-                    serde_json::json!({
-                        "name": a.name,
-                        "kind": a.kind.as_str(),
-                        "status": a.status.as_str(),
-                        "alive": a.alive,
-                    })
-                })
-                .collect();
-            Some(serde_json::json!({
-                "project": project.name,
-                "branch": w.branch,
-                "path": w.path.display().to_string(),
-                "is_main": w.is_main,
-                "id": w.id,
-                "pinned": w.pinned,
-                "created_from": w.created_from,
-                "sessions": sessions,
-            }))
+            Some(worktree_row(w, project, &agents))
         })
         .collect();
     println!("{}", serde_json::Value::Array(rows));
@@ -2018,6 +1997,7 @@ async fn spawn_receipt(conn: &mut Connection, id: String) -> Result<serde_json::
 pub async fn agent_list(
     project_flag: Option<String>,
     all: bool,
+    active: bool,
     worktree_flag: Option<String>,
 ) -> Result<()> {
     let sock = paths::socket_path();
@@ -2038,6 +2018,7 @@ pub async fn agent_list(
     };
     let rows: Vec<serde_json::Value> = agents
         .iter()
+        .filter(|a| !(active && a.archived))
         .filter_map(|a| {
             let worktree = worktrees.iter().find(|w| w.id == a.worktree_id)?;
             let project = projects.iter().find(|p| p.id == worktree.project_id)?;
@@ -2055,27 +2036,292 @@ pub async fn agent_list(
                     return None;
                 }
             }
-            Some(serde_json::json!({
-                "id": a.id.to_string(),
-                "name": a.name,
-                "kind": a.kind.as_str(),
-                "status": a.status.as_str(),
-                "status_changed_at": a.status_changed_at,
-                "project": project.name,
-                "worktree": worktree.branch,
-                "path": worktree.path.display().to_string(),
-                "archived": a.archived,
-                "writer": a.writer,
-                "code_mode_off": a.code_mode_off,
-                "spawned_by": a.spawned_by,
-                "session_id": a.session_id,
-                "alive": a.alive,
-                "host": project.host,
-            }))
+            Some(agent_row(a, worktree, project))
         })
         .collect();
     println!("{}", serde_json::Value::Array(rows));
     Ok(())
+}
+
+/// One `agent list` row; `agent watch` prints the same shape.
+fn agent_row(
+    a: &nebula_core::Agent,
+    worktree: &nebula_core::Worktree,
+    project: &nebula_core::Project,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": a.id.to_string(),
+        "name": a.name,
+        "kind": a.kind.as_str(),
+        "status": a.status.as_str(),
+        "status_changed_at": a.status_changed_at,
+        "project": project.name,
+        "worktree": worktree.branch,
+        "path": worktree.path.display().to_string(),
+        "archived": a.archived,
+        "writer": a.writer,
+        "code_mode_off": a.code_mode_off,
+        "spawned_by": a.spawned_by,
+        "session_id": a.session_id,
+        "alive": a.alive,
+        "host": project.host,
+    })
+}
+
+/// One `worktree list` row; `agent watch` prints the same shape.
+fn worktree_row(
+    w: &nebula_core::Worktree,
+    project: &nebula_core::Project,
+    agents: &[nebula_core::Agent],
+) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = agents
+        .iter()
+        .filter(|a| a.worktree_id == w.id && !a.archived)
+        .map(|a| {
+            serde_json::json!({
+                "name": a.name,
+                "kind": a.kind.as_str(),
+                "status": a.status.as_str(),
+                "alive": a.alive,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "project": project.name,
+        "branch": w.branch,
+        "path": w.path.display().to_string(),
+        "is_main": w.is_main,
+        "id": w.id,
+        "pinned": w.pinned,
+        "created_from": w.created_from,
+        "sessions": sessions,
+    })
+}
+
+/// `agent watch`'s copy of the daemon's tree, kept current from the
+/// subscription, and the contract-C1 JSON line each event becomes.
+pub(crate) struct Watch {
+    projects: Vec<nebula_core::Project>,
+    worktrees: Vec<nebula_core::Worktree>,
+    agents: Vec<nebula_core::Agent>,
+    scope: Option<nebula_core::ProjectId>,
+    active: bool,
+}
+
+impl Watch {
+    fn project_in_scope(&self, id: &nebula_core::ProjectId) -> Option<&nebula_core::Project> {
+        if self.scope.as_ref().is_some_and(|scope| scope != id) {
+            return None;
+        }
+        self.projects.iter().find(|p| &p.id == id)
+    }
+
+    fn agent_row(&self, a: &nebula_core::Agent) -> Option<serde_json::Value> {
+        if self.active && a.archived {
+            return None;
+        }
+        let worktree = self.worktrees.iter().find(|w| w.id == a.worktree_id)?;
+        let project = self.project_in_scope(&worktree.project_id)?;
+        Some(agent_row(a, worktree, project))
+    }
+
+    fn worktree_row(&self, w: &nebula_core::Worktree) -> Option<serde_json::Value> {
+        let project = self.project_in_scope(&w.project_id)?;
+        Some(worktree_row(w, project, &self.agents))
+    }
+
+    fn agent_shown(&self, id: &AgentId) -> bool {
+        self.agents
+            .iter()
+            .find(|a| &a.id == id)
+            .and_then(|a| self.agent_row(a))
+            .is_some()
+    }
+
+    fn worktree_shown(&self, id: &nebula_core::WorktreeId) -> bool {
+        self.worktrees
+            .iter()
+            .find(|w| &w.id == id)
+            .and_then(|w| self.worktree_row(w))
+            .is_some()
+    }
+
+    pub(crate) fn snapshot(&self, version: &str) -> serde_json::Value {
+        let agents: Vec<_> = self
+            .agents
+            .iter()
+            .filter_map(|a| self.agent_row(a))
+            .collect();
+        let worktrees: Vec<_> = self
+            .worktrees
+            .iter()
+            .filter_map(|w| self.worktree_row(w))
+            .collect();
+        serde_json::json!({
+            "type": "snapshot",
+            "version": version,
+            "agents": agents,
+            "worktrees": worktrees,
+        })
+    }
+
+    pub(crate) fn apply(&mut self, event: ServerEvent) -> Option<serde_json::Value> {
+        use nebula_core::{Entity, EntityId};
+        let removed = |id: &dyn std::fmt::Display| {
+            Some(serde_json::json!({"type": "removed", "id": id.to_string()}))
+        };
+        match event {
+            ServerEvent::EntityUpserted {
+                entity: Entity::Agent(agent),
+            } => {
+                let was_shown = self.agent_shown(&agent.id);
+                let row = self.agent_row(&agent);
+                let id = agent.id.clone();
+                match self.agents.iter_mut().find(|a| a.id == agent.id) {
+                    Some(old) => *old = agent,
+                    None => self.agents.push(agent),
+                }
+                match row {
+                    Some(row) => Some(serde_json::json!({"type": "agent", "agent": row})),
+                    None if was_shown => removed(&id),
+                    None => None,
+                }
+            }
+            ServerEvent::EntityUpserted {
+                entity: Entity::Worktree(worktree),
+            } => {
+                let row = self.worktree_row(&worktree);
+                match self.worktrees.iter_mut().find(|w| w.id == worktree.id) {
+                    Some(old) => *old = worktree,
+                    None => self.worktrees.push(worktree),
+                }
+                row.map(|row| serde_json::json!({"type": "worktree", "worktree": row}))
+            }
+            ServerEvent::EntityUpserted {
+                entity: Entity::Project(project),
+            } => {
+                match self.projects.iter_mut().find(|p| p.id == project.id) {
+                    Some(old) => *old = project,
+                    None => self.projects.push(project),
+                }
+                None
+            }
+            ServerEvent::StatusChanged {
+                agent,
+                status,
+                changed_at,
+            } => {
+                let a = self.agents.iter_mut().find(|a| a.id == agent)?;
+                a.status = status;
+                a.status_changed_at = changed_at;
+                self.agent_shown(&agent).then(|| {
+                    serde_json::json!({
+                        "type": "status",
+                        "id": agent.to_string(),
+                        "status": status.as_str(),
+                        "changed_at": changed_at,
+                    })
+                })
+            }
+            ServerEvent::EntityRemoved {
+                id: EntityId::Agent(id),
+            } => {
+                let was_shown = self.agent_shown(&id);
+                self.agents.retain(|a| a.id != id);
+                if was_shown {
+                    removed(&id)
+                } else {
+                    None
+                }
+            }
+            ServerEvent::EntityRemoved {
+                id: EntityId::Worktree(id),
+            } => {
+                let was_shown = self.worktree_shown(&id);
+                self.worktrees.retain(|w| w.id != id);
+                if was_shown {
+                    removed(&id.0)
+                } else {
+                    None
+                }
+            }
+            ServerEvent::EntityRemoved {
+                id: EntityId::Project(id),
+            } => {
+                self.projects.retain(|p| p.id != id);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `nebula agent watch --json [--active] [--project <name>|--all]`: contract
+/// C1 of the fleet-infra spec. A snapshot line, then one JSON line per
+/// delta in scope and a ping every 15 s. Exits 0 when stdin closes or
+/// stdout's reader goes away, with an error when the daemon link drops.
+pub async fn agent_watch(
+    project_flag: Option<String>,
+    all: bool,
+    active: bool,
+    version: String,
+) -> Result<()> {
+    let sock = paths::socket_path();
+    let Ok(stream) = try_connect(&sock).await else {
+        bail!("no nebula daemon is running");
+    };
+    let mut conn = handshake(stream).await?;
+    let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
+    let scope = if all {
+        None
+    } else {
+        Some(resolve_project(&projects, &worktrees, &agents, project_flag.as_deref())?.id)
+    };
+    let mut watch = Watch {
+        projects,
+        worktrees,
+        agents,
+        scope,
+        active,
+    };
+    if !print_line(&watch.snapshot(&version))? {
+        return Ok(());
+    }
+    let (stdin_tx, mut stdin_closed) = tokio::sync::oneshot::channel::<()>();
+    // A plain thread: a blocking stdin read would hold up tokio's shutdown.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = stdin_tx.send(());
+    });
+    let period = Duration::from_secs(15);
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    loop {
+        let line = tokio::select! {
+            frame = read_frame::<ServerEvent, _>(&mut conn.stream) => match frame? {
+                Some(event) => match watch.apply(event) {
+                    Some(line) => line,
+                    None => continue,
+                },
+                None => bail!("the nebula daemon closed the connection"),
+            },
+            _ = ping.tick() => serde_json::json!({"type": "ping", "at": crate::app::now_ms()}),
+            _ = &mut stdin_closed => return Ok(()),
+        };
+        if !print_line(&line)? {
+            return Ok(());
+        }
+    }
+}
+
+/// One line on stdout, flushed; false once the reader has gone (EPIPE).
+fn print_line(line: &serde_json::Value) -> Result<bool> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A worker has settled once it is out of the busy states: `fresh` (spawned,
@@ -2407,5 +2653,222 @@ mod tests {
         )
         .is_err());
         assert!(file_pointer(Path::new(env!("CARGO_MANIFEST_DIR")), false).is_err());
+    }
+
+    fn watch_project(id: &str, name: &str) -> nebula_core::Project {
+        nebula_core::Project {
+            workspace_id: Default::default(),
+            id: nebula_core::ProjectId(id.into()),
+            name: name.into(),
+            repo_path: format!("/srv/{name}").into(),
+            sort_order: 0,
+            divider_after: false,
+            divider_before: false,
+            divider_label: None,
+            divider_before_label: None,
+            host: None,
+        }
+    }
+
+    fn watch_worktree(id: &str, project: &str) -> nebula_core::Worktree {
+        nebula_core::Worktree {
+            id: nebula_core::WorktreeId(id.into()),
+            project_id: nebula_core::ProjectId(project.into()),
+            path: format!("/srv/{id}").into(),
+            branch: format!("branch-{id}"),
+            is_main: false,
+            created_from: None,
+            pinned: false,
+            for_branch: false,
+            sort_order: 0,
+        }
+    }
+
+    fn watch_agent(id: &str, worktree: &str, archived: bool) -> nebula_core::Agent {
+        nebula_core::Agent {
+            id: AgentId(id.into()),
+            worktree_id: nebula_core::WorktreeId(worktree.into()),
+            name: format!("agent {id}"),
+            status: nebula_core::AgentStatus::Finished,
+            archived,
+            archived_at: 0,
+            pinned: false,
+            status_changed_at: 0,
+            kind: Default::default(),
+            model: None,
+            effort: None,
+            session_id: None,
+            sort_order: 0,
+            alive: !archived,
+            branch: None,
+            spawned_by: None,
+            writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
+            code_mode_off: false,
+        }
+    }
+
+    /// Two projects: `app` (worktree w1: live a1, archived a2) and `ops`
+    /// (worktree w2: live a3).
+    fn watch(scope: Option<&str>, active: bool) -> Watch {
+        Watch {
+            projects: vec![watch_project("p1", "app"), watch_project("p2", "ops")],
+            worktrees: vec![watch_worktree("w1", "p1"), watch_worktree("w2", "p2")],
+            agents: vec![
+                watch_agent("a1", "w1", false),
+                watch_agent("a2", "w1", true),
+                watch_agent("a3", "w2", false),
+            ],
+            scope: scope.map(|s| nebula_core::ProjectId(s.into())),
+            active,
+        }
+    }
+
+    fn ids(rows: &serde_json::Value) -> Vec<&str> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_watch_snapshot_carries_the_version_and_list_rows_in_scope() {
+        let all = watch(None, false).snapshot("nebula 9.9.9 (abc)");
+        assert_eq!(all["type"], "snapshot");
+        assert_eq!(all["version"], "nebula 9.9.9 (abc)");
+        assert_eq!(ids(&all["agents"]), ["a1", "a2", "a3"]);
+        assert_eq!(ids(&all["worktrees"]), ["w1", "w2"]);
+        assert_eq!(all["agents"][0]["project"], "app");
+        assert_eq!(all["agents"][0]["worktree"], "branch-w1");
+        assert_eq!(all["worktrees"][0]["sessions"][0]["name"], "agent a1");
+
+        let app = watch(Some("p1"), false).snapshot("v");
+        assert_eq!(ids(&app["agents"]), ["a1", "a2"]);
+        assert_eq!(ids(&app["worktrees"]), ["w1"]);
+    }
+
+    #[test]
+    fn an_active_watch_leaves_archived_agents_out_of_the_snapshot() {
+        let snap = watch(None, true).snapshot("v");
+        assert_eq!(ids(&snap["agents"]), ["a1", "a3"]);
+    }
+
+    #[test]
+    fn a_status_change_becomes_a_status_line() {
+        let mut w = watch(None, false);
+        let line = w.apply(ServerEvent::StatusChanged {
+            agent: AgentId("a1".into()),
+            status: nebula_core::AgentStatus::Running,
+            changed_at: 1234,
+        });
+        assert_eq!(
+            line,
+            Some(
+                serde_json::json!({"type": "status", "id": "a1", "status": "running", "changed_at": 1234})
+            )
+        );
+        let snap = w.snapshot("v");
+        assert_eq!(snap["agents"][0]["status"], "running");
+        assert_eq!(snap["agents"][0]["status_changed_at"], 1234);
+    }
+
+    #[test]
+    fn events_outside_the_scope_print_nothing() {
+        let mut w = watch(Some("p1"), false);
+        assert_eq!(
+            w.apply(ServerEvent::StatusChanged {
+                agent: AgentId("a3".into()),
+                status: nebula_core::AgentStatus::Running,
+                changed_at: 1,
+            }),
+            None
+        );
+        let mut renamed = watch_agent("a3", "w2", false);
+        renamed.name = "elsewhere".into();
+        assert_eq!(
+            w.apply(ServerEvent::EntityUpserted {
+                entity: nebula_core::Entity::Agent(renamed)
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agent_upsert_prints_its_list_row() {
+        let mut w = watch(None, false);
+        let mut renamed = watch_agent("a1", "w1", false);
+        renamed.name = "renamed".into();
+        let line = w
+            .apply(ServerEvent::EntityUpserted {
+                entity: nebula_core::Entity::Agent(renamed),
+            })
+            .unwrap();
+        assert_eq!(line["type"], "agent");
+        assert_eq!(line["agent"]["id"], "a1");
+        assert_eq!(line["agent"]["name"], "renamed");
+        assert_eq!(line["agent"]["project"], "app");
+    }
+
+    #[test]
+    fn a_worktree_upsert_prints_its_list_row() {
+        let mut w = watch(None, false);
+        let line = w
+            .apply(ServerEvent::EntityUpserted {
+                entity: nebula_core::Entity::Worktree(watch_worktree("w3", "p2")),
+            })
+            .unwrap();
+        assert_eq!(line["type"], "worktree");
+        assert_eq!(line["worktree"]["id"], "w3");
+        assert_eq!(line["worktree"]["project"], "ops");
+    }
+
+    #[test]
+    fn archiving_under_active_removes_the_agent_and_plain_watch_prints_the_row() {
+        let archived = || nebula_core::Entity::Agent(watch_agent("a1", "w1", true));
+        let mut plain = watch(None, false);
+        let line = plain
+            .apply(ServerEvent::EntityUpserted { entity: archived() })
+            .unwrap();
+        assert_eq!(line["agent"]["archived"], true);
+
+        let mut active = watch(None, true);
+        assert_eq!(
+            active.apply(ServerEvent::EntityUpserted { entity: archived() }),
+            Some(serde_json::json!({"type": "removed", "id": "a1"}))
+        );
+        assert_eq!(
+            active.apply(ServerEvent::EntityUpserted { entity: archived() }),
+            None
+        );
+        assert_eq!(
+            active.apply(ServerEvent::StatusChanged {
+                agent: AgentId("a1".into()),
+                status: nebula_core::AgentStatus::Running,
+                changed_at: 1,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_removed_entity_prints_a_removed_line_once() {
+        let mut w = watch(None, false);
+        let removed = || ServerEvent::EntityRemoved {
+            id: nebula_core::EntityId::Agent(AgentId("a3".into())),
+        };
+        assert_eq!(
+            w.apply(removed()),
+            Some(serde_json::json!({"type": "removed", "id": "a3"}))
+        );
+        assert_eq!(w.apply(removed()), None);
+        assert_eq!(
+            w.apply(ServerEvent::EntityRemoved {
+                id: nebula_core::EntityId::Worktree(nebula_core::WorktreeId("w2".into())),
+            }),
+            Some(serde_json::json!({"type": "removed", "id": "w2"}))
+        );
     }
 }
