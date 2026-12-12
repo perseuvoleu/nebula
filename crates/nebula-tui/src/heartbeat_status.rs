@@ -95,10 +95,11 @@ async fn read_report() -> Result<HeartbeatReport> {
 }
 
 fn span(ms: u64) -> String {
-    match ms / 1000 {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s => format!("{}h", s / 3600),
+    let nearest = |unit: u64| (ms + unit / 2) / unit;
+    match (nearest(1000), nearest(60_000)) {
+        (s, _) if s < 60 => format!("{s}s"),
+        (_, m) if m < 60 => format!("{m}m"),
+        _ => format!("{}h", nearest(3_600_000)),
     }
 }
 
@@ -132,6 +133,7 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
     };
     let mut blocked = 0;
     let mut done = 0;
+    let mut warnings = String::new();
     for row in &report.checkpoints {
         match row.state {
             CheckpointState::Blocked => blocked += 1,
@@ -160,9 +162,10 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
             _ => {}
         }
         for warning in &row.warnings {
-            let _ = writeln!(out, "warning  {}  {warning}", row.path);
+            let _ = writeln!(warnings, "warning  {}  {warning}", row.path);
         }
     }
+    out.push_str(&warnings);
     for worker in &report.worker_actions {
         let _ = writeln!(
             out,
@@ -273,6 +276,93 @@ mod tests {
         }
         for raw in ["28800000", "125000"] {
             assert!(!text.contains(raw), "{text}");
+        }
+    }
+
+    #[test]
+    fn status_text_lists_open_rows_before_any_warning() {
+        let now = 1_764_931_200_000;
+        let row = |path: &str, effort: &str, state, queue, warning: Option<&str>| Checkpoint {
+            path: path.into(),
+            project: "repo".into(),
+            effort: effort.into(),
+            queue: Some(queue),
+            state,
+            warnings: warning.into_iter().map(String::from).collect(),
+            ..Default::default()
+        };
+        let report = HeartbeatReport {
+            checkpoints: vec![
+                row(
+                    "/r/a/orchestration.md",
+                    "a",
+                    CheckpointState::Idle,
+                    Queue::Open,
+                    None,
+                ),
+                row(
+                    "/r/b/orchestration.md",
+                    "b",
+                    CheckpointState::Done,
+                    Queue::Done,
+                    Some("use done"),
+                ),
+                row(
+                    "/r/c/orchestration.md",
+                    "c",
+                    CheckpointState::Idle,
+                    Queue::Open,
+                    None,
+                ),
+                row(
+                    "/r/d/orchestration.md",
+                    "d",
+                    CheckpointState::Blocked,
+                    Queue::Blocked,
+                    Some("trailing text"),
+                ),
+                row(
+                    "/r/e/orchestration.md",
+                    "e",
+                    CheckpointState::Idle,
+                    Queue::Open,
+                    None,
+                ),
+            ],
+            ..Default::default()
+        };
+        let text = report_text(&report, now);
+        let lines: Vec<&str> = text.lines().collect();
+        let open: Vec<usize> = ["repo/a ", "repo/c ", "repo/e "]
+            .iter()
+            .map(|p| {
+                lines
+                    .iter()
+                    .position(|l| l.starts_with(p))
+                    .unwrap_or_else(|| panic!("{p}: {text}"))
+            })
+            .collect();
+        let warnings: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].starts_with("warning"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{text}");
+        assert!(open.iter().max() < warnings.iter().min(), "{text}");
+    }
+
+    #[test]
+    fn durations_round_to_the_nearest_unit() {
+        for (ms, shown) in [
+            (599_999, "10m"),
+            (59_600, "1m"),
+            (59_400, "59s"),
+            (60_000, "1m"),
+            (89_000, "1m"),
+            (90_000, "2m"),
+            (3_600_000, "1h"),
+            (3_599_000, "1h"),
+            (5_400_000, "2h"),
+        ] {
+            assert_eq!(span(ms), shown, "{ms} ms");
         }
     }
 }

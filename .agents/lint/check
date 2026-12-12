@@ -58,8 +58,10 @@ for crate in "${crates[@]}"; do
   [ -n "$name" ] && packages+=(-p "$name")
 done
 if [ ${#packages[@]} -gt 0 ]; then
+  clippy_stderr=$(mktemp) || broken "could not capture cargo clippy stderr"
+  trap 'rm -f "$clippy_stderr"' EXIT
   json=$(CARGO_TARGET_DIR=${AGENT_LINT_TARGET_DIR:-$root/target/agent-lint} cargo clippy --quiet "${packages[@]}" \
-    --no-default-features --all-targets --message-format=json --color never -- -D warnings 2>/dev/null)
+    --no-default-features --all-targets --message-format=json --color never -- -D warnings 2>"$clippy_stderr")
   code=$?
   touched=$(printf '%s\n' "${files[@]}" | jq -R . | jq -s .)
   messages=$(printf '%s\n' "$json" | jq -r --argjson touched "$touched" '
@@ -68,8 +70,10 @@ if [ ${#packages[@]} -gt 0 ]; then
     | ($touched | index($span.file_name)) as $edited
     | select($edited != null or .level == "error")
     | "\($span.file_name):\($span.line_start): \(if $edited == null then "outside the edited files: " else "" end)\(.level)\(if .code.code then " " + .code.code else "" end): \(.message | gsub("\\s+"; " "))"' 2>/dev/null | sort -u)
-  [ "$code" -eq 0 ] || printf '%s\n' "$json" | jq -e 'select(.reason == "compiler-message" and .message.level == "error" and any(.message.spans[]; .is_primary))' >/dev/null 2>&1 ||
-    broken "cargo clippy exited $code without a located compiler error"
+  [ "$code" -eq 0 ] || printf '%s\n' "$json" | jq -e 'select(.reason == "compiler-message" and .message.level == "error" and any(.message.spans[]; .is_primary))' >/dev/null 2>&1 || {
+    cause=$(awk '/^error:/ { last = $0 } END { print last }' "$clippy_stderr")
+    broken "cargo clippy exited $code without a located compiler error${cause:+: $cause}"
+  }
   [ -z "$messages" ] || add "$messages"
 fi
 
