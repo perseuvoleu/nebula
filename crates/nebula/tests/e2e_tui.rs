@@ -1000,11 +1000,12 @@ fn tui_reloads_in_place_from_the_palette() {
 
 /// Session identity a test run inherits when started from inside a live
 /// nebula session; the isolated TUI, its daemon and CLI calls must not carry it.
-const LIVE_SESSION_ENV: [&str; 4] = [
+const LIVE_SESSION_ENV: [&str; 5] = [
     "NEBULA_AGENT_ID",
     "NEBULA_API_URL",
     "NEBULA_API_TOKEN",
     "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
+    "OSC7577_TOKEN",
 ];
 
 fn nebula_cmd() -> std::process::Command {
@@ -1450,5 +1451,56 @@ fn open_session_fails_when_the_attach_fails() {
     assert!(
         stderr.starts_with("Error: nebula could not attach \"broken\": attach: "),
         "{stderr}"
+    );
+}
+
+#[test]
+fn foreground_daemon_scrubs_inherited_osc7577_token_before_startup_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let capture = tmp.path().join("seen");
+    let capture_tmp = tmp.path().join("seen.tmp");
+    let probe_shell = tmp.path().join("probe-shell.sh");
+    std::fs::write(
+        &probe_shell,
+        format!(
+            "#!/bin/sh\nprintf 'TOK:%s:END' \"${{OSC7577_TOKEN:-}}\" > '{}'\nmv '{}' '{}'\n",
+            capture_tmp.display(),
+            capture_tmp.display(),
+            capture.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pid = std::process::id();
+    let runtime_dir = std::env::temp_dir().join(format!("nr{pid}-f6"));
+    let data_dir = std::env::temp_dir().join(format!("nd{pid}-f6"));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let mut daemon = nebula_cmd()
+        .args(["daemon", "--foreground"])
+        .env("NEBULA_RUNTIME_DIR", &runtime_dir)
+        .env("NEBULA_DATA_DIR", &data_dir)
+        .env("SHELL", &probe_shell)
+        .env("OSC7577_TOKEN", "synthetic-leaked-token")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let seen = poll_until(WAIT, || std::fs::read_to_string(&capture).ok());
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    assert_eq!(
+        seen.as_deref(),
+        Some("TOK::END"),
+        "inherited OSC7577_TOKEN reached daemon startup shell probe"
     );
 }

@@ -36,6 +36,7 @@ const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 /// Entry point for the daemon process (already detached by the launcher,
 /// or running with --foreground).
 pub fn run_daemon() -> Result<()> {
+    std::env::remove_var("OSC7577_TOKEN");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -151,14 +151,15 @@ impl TrustTable {
             let had_dirs = !r.dirs.is_empty();
             let mut dirs = Vec::with_capacity(r.dirs.len());
             for raw_dir in &r.dirs {
-                let expanded = expand_tilde(raw_dir, home);
-                if !expanded.is_absolute() || has_parent_dir(&expanded) {
+                let Some(expanded) =
+                    expand_tilde(raw_dir, home).filter(|p| p.is_absolute() && !has_parent_dir(p))
+                else {
                     tracing::warn!(
                         "ignoring invalid dir {raw_dir:?} in rule {name:?} of {}",
                         path.display()
                     );
                     continue;
-                }
+                };
                 dirs.push(std::fs::canonicalize(&expanded).unwrap_or(expanded));
             }
             if had_dirs && dirs.is_empty() {
@@ -207,17 +208,19 @@ impl TrustTable {
     }
 }
 
-fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+fn expand_tilde(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     if raw == "~" {
-        if let Some(h) = home {
-            return h.to_path_buf();
-        }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(h) = home {
-            return h.join(rest);
-        }
+        return home.map(Path::to_path_buf);
     }
-    PathBuf::from(raw)
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = home?;
+        let suffix = Path::new(rest);
+        if suffix.is_absolute() {
+            return None;
+        }
+        return Some(home.join(suffix));
+    }
+    Some(PathBuf::from(raw))
 }
 
 fn has_parent_dir(path: &Path) -> bool {
@@ -727,5 +730,58 @@ mod tests {
         let (table, warns) = load_with_warn_count(&all_bad, None);
         assert_eq!(warns, 3);
         assert!(table.check(&argv, Path::new("/etc")).is_err());
+    }
+
+    #[test]
+    fn tilde_dir_with_absolute_suffix_never_escapes_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Path::new("/home/alice");
+        let argv = args(&["demo"]);
+
+        for (filename, bad_dir, escaped_cwd) in [
+            ("double_slash.json", "~//", "/"),
+            ("triple_slash_etc.json", "~///etc", "/etc"),
+            ("double_slash_x.json", "~//x", "/x"),
+        ] {
+            let path = dir.path().join(filename);
+            let cfg = serde_json::json!({
+                "rules": [{ "program": "demo", "dirs": [bad_dir] }]
+            });
+            std::fs::write(&path, cfg.to_string()).unwrap();
+
+            let (table, warns) = load_with_warn_count(&path, Some(home));
+            assert_eq!(warns, 1, "expected 1 warning for {bad_dir}");
+            assert!(
+                table.check(&argv, Path::new(escaped_cwd)).is_err(),
+                "{bad_dir} must not allow {escaped_cwd}"
+            );
+            assert!(
+                table.check(&argv, Path::new("/etc/sub")).is_err(),
+                "{bad_dir} must not allow /etc/sub"
+            );
+        }
+
+        let mixed = dir.path().join("mixed_tilde.json");
+        std::fs::write(
+            &mixed,
+            r#"{
+                "rules": [{
+                    "program": "demo",
+                    "dirs": ["~//x", "~/"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let (table, warns) = load_with_warn_count(&mixed, Some(home));
+        assert_eq!(warns, 1);
+        assert_eq!(
+            table.check(&argv, Path::new("/x")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert_eq!(
+            table.check(&argv, Path::new("/")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert!(table.check(&argv, Path::new("/home/alice/proj")).is_ok());
     }
 }
