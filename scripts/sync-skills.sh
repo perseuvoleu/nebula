@@ -66,21 +66,6 @@ stamp_entry() {
   fi
   if [ -L "$1" ]; then
     stat_one "$1" "$2"
-  elif [ -d "$1" ] && { [ -d "$1/.git" ] || [ -f "$1/.git" ]; }; then
-    head=$(git -C "$1" rev-parse HEAD 2>/dev/null || echo none)
-    porcelain=$(git -C "$1" status --porcelain --untracked-files=normal 2>/dev/null || true)
-    if [ -n "$porcelain" ]; then
-      printf 'git\t%s\t%s\tdirty\n' "$2" "$head"
-      printf '%s\n' "$porcelain" | while IFS= read -r line; do
-        printf 'git-entry\t%s\t%s\n' "$2" "$line"
-        rel=${line#???}
-        if [ -e "$1/$rel" ] || [ -L "$1/$rel" ]; then
-          stat_one "$1/$rel" "$2/$rel"
-        fi
-      done
-    else
-      printf 'git\t%s\t%s\tclean\n' "$2" "$head"
-    fi
   elif [ -f "$1" ]; then
     stat_one "$1" "$2"
   elif [ -d "$1" ]; then

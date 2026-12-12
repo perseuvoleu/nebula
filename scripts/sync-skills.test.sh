@@ -175,5 +175,40 @@ else
   fail "--check after local git edit exited non-zero: $(cat "$tmp/out")"
 fi
 
+mkdir -p "$tmp/local/Projects/perseu-stack/newskill"
+echo "v1" >"$tmp/local/Projects/perseu-stack/newskill/SKILL.md"
+run testhost || fail "sync with untracked dir failed"
+echo "v2" >"$tmp/local/Projects/perseu-stack/newskill/SKILL.md"
+: >"$CALLS"
+if run --check testhost; then
+  grep -qx 'differ: stale' "$tmp/out" || fail "--check after edit inside untracked dir did not report differ: stale: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check untracked dir mismatch ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+else
+  fail "--check after edit inside untracked dir exited non-zero: $(cat "$tmp/out")"
+fi
+
+printf 'ignored.txt\n' >"$tmp/local/Projects/perseu-stack/.gitignore"
+echo "v1" >"$tmp/local/Projects/perseu-stack/ignored.txt"
+run testhost || fail "sync with gitignored file failed"
+echo "v2" >"$tmp/local/Projects/perseu-stack/ignored.txt"
+: >"$CALLS"
+if run --check testhost; then
+  grep -qx 'differ: stale' "$tmp/out" || fail "--check after edit to gitignored file did not report differ: stale: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check gitignored mismatch ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+else
+  fail "--check after edit to gitignored file exited non-zero: $(cat "$tmp/out")"
+fi
+
+run testhost || fail "re-sync before excluded-file test failed"
+mkdir -p "$tmp/local/Projects/perseu-stack/node_modules/pkg"
+echo "x" >"$tmp/local/Projects/perseu-stack/node_modules/pkg/index.js"
+: >"$CALLS"
+if run --check testhost; then
+  grep -qx 'differ: 0' "$tmp/out" || fail "--check after edit to rsync-excluded file did not report differ: 0: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check excluded file ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+else
+  fail "--check after edit to rsync-excluded file exited non-zero: $(cat "$tmp/out")"
+fi
+
 [ "$failures" -eq 0 ] || exit 1
 echo "sync-skills.test.sh: ok"
