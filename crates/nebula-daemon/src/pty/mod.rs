@@ -86,6 +86,8 @@ pub struct PtySession {
     kitty: Mutex<kitty::KittyScanner>,
     /// OSC protocol state (9;4 busy/idle, 7501 status), likewise fed from live output.
     protocols: Mutex<protocols::Protocols>,
+    /// The reader's vault patterns, for text decoded after redaction (7501 msg).
+    vault: Option<redact::Redactor>,
     killed: std::sync::atomic::AtomicBool,
 }
 
@@ -194,6 +196,7 @@ impl PtySession {
             last_size: Mutex::new((spec.cols, spec.rows)),
             kitty: Mutex::new(kitty::KittyScanner::new()),
             protocols: Mutex::new(protocols::Protocols::new(resume_token)),
+            vault: spec.redactor.clone(),
             feedback_interrupted: false.into(),
             last_client_input_at: i64::MIN.into(),
             client_input_count: 0.into(),
@@ -355,7 +358,11 @@ impl PtySession {
 
     /// The child's OSC 7501 status, or `None` while it holds no record.
     pub fn program_status(&self) -> Option<protocols::status::StatusView> {
-        self.protocols.lock().unwrap().status_view()
+        let mut view = self.protocols.lock().unwrap().status_view()?;
+        if let Some(vault) = &self.vault {
+            view.msg = view.msg.map(|msg| vault.redact_text(&msg));
+        }
+        Some(view)
     }
 
     /// Drains and returns queued OSC 7577 reports verified against this PTY's

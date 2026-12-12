@@ -4,6 +4,7 @@ use base64::Engine;
 /// Shorter values would match ordinary output.
 const MIN_VALUE_LEN: usize = 8;
 
+#[derive(Clone)]
 pub struct Redactor {
     patterns: Vec<(Vec<u8>, Vec<u8>)>,
     held: Vec<u8>,
@@ -37,15 +38,22 @@ impl Redactor {
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.held);
         buf.extend_from_slice(chunk);
-        self.scan(&buf, false)
+        let (out, held) = self.scan(&buf, false);
+        self.held = held;
+        out
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
         let buf = std::mem::take(&mut self.held);
-        self.scan(&buf, true)
+        self.scan(&buf, true).0
     }
 
-    fn scan(&mut self, buf: &[u8], eof: bool) -> Vec<u8> {
+    /// Redacts one complete string; never touches the stream's held bytes.
+    pub fn redact_text(&self, text: &str) -> String {
+        String::from_utf8_lossy(&self.scan(text.as_bytes(), true).0).into_owned()
+    }
+
+    fn scan(&self, buf: &[u8], eof: bool) -> (Vec<u8>, Vec<u8>) {
         let mut out = Vec::with_capacity(buf.len());
         let mut i = 0;
         while i < buf.len() {
@@ -61,8 +69,7 @@ impl Redactor {
                     .iter()
                     .any(|(value, _)| value.len() > rest.len() && value.starts_with(rest));
             if may_grow {
-                self.held = rest.to_vec();
-                return out;
+                return (out, rest.to_vec());
             }
             match full {
                 Some((value, label)) => {
@@ -75,7 +82,7 @@ impl Redactor {
                 }
             }
         }
-        out
+        (out, Vec::new())
     }
 }
 
