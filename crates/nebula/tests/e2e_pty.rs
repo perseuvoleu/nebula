@@ -9421,3 +9421,236 @@ async fn heartbeat_nudges_an_api_error_lead_only_once_the_provider_answers() {
     assert_eq!(action["last_action"]["outcome"], "sent");
     assert_eq!(action["last_action"]["attempts"], 4);
 }
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {dir:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A bare origin under `root` seeded with one commit, and a clone of it
+/// named `pusher` that test commits are pushed from.
+fn bare_origin(root: &Path, name: &str, seed: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let bare = root.join(format!("{name}.git"));
+    git_in(
+        root,
+        &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    let pusher = root.join(format!("{name}-pusher"));
+    let pusher_clone = clone_of(&bare, &pusher);
+    for (path, contents) in seed {
+        let file = pusher_clone.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, contents).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git_in(&pusher_clone, &["add", "."]);
+    git_in(&pusher_clone, &["commit", "-m", "seed"]);
+    git_in(&pusher_clone, &["push", "-u", "origin", "main"]);
+    (bare, pusher_clone)
+}
+
+fn clone_of(bare: &Path, dest: &Path) -> PathBuf {
+    git_in(
+        bare.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+    );
+    git_in(dest, &["config", "user.email", "test@nebula.dev"]);
+    git_in(dest, &["config", "user.name", "nebula-test"]);
+    dest.to_path_buf()
+}
+
+fn push_commit(pusher: &Path, file: &str) -> String {
+    commit_file(pusher, file, file);
+    git_in(pusher, &["push", "-q", "origin", "main"]);
+    git_in(pusher, &["rev-parse", "HEAD"])
+}
+
+async fn add_project(c: &mut UnixStream, repo: &Path, req_id: u64) -> nebula_core::Worktree {
+    write_frame(
+        c,
+        &ClientRequest::AddProject {
+            req_id,
+            path: repo.to_path_buf(),
+            name: None,
+            create_missing: false,
+            host: None,
+        },
+    )
+    .await
+    .unwrap();
+    let events = read_events_until(c, Duration::from_secs(5), |evs| {
+        find_ack(evs, req_id).is_some()
+            && evs.iter().any(|e| {
+                matches!(e, ServerEvent::EntityUpserted { entity: Entity::Worktree(w) }
+                    if w.is_main && w.path == repo)
+            })
+    })
+    .await;
+    events
+        .iter()
+        .find_map(|e| match e {
+            ServerEvent::EntityUpserted {
+                entity: Entity::Worktree(w),
+            } if w.is_main && w.path == repo => Some(w.clone()),
+            _ => None,
+        })
+        .expect("main worktree upsert")
+}
+
+fn checkout_ff(env: &TestEnv, args: &[&str]) -> std::process::Output {
+    nebula_cmd()
+        .args(["checkout", "ff", "--json"])
+        .args(args)
+        .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+        .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+        .output()
+        .unwrap()
+}
+
+fn ff_rows(out: &std::process::Output) -> Vec<serde_json::Value> {
+    assert!(
+        out.status.success(),
+        "checkout ff failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        report["host"].as_str().is_some_and(|h| !h.is_empty()),
+        "{report}"
+    );
+    report["results"].as_array().unwrap().clone()
+}
+
+fn ff_row<'a>(rows: &'a [serde_json::Value], project: &str) -> &'a serde_json::Value {
+    rows.iter()
+        .find(|r| r["project"] == project)
+        .unwrap_or_else(|| panic!("no row for {project}: {rows:?}"))
+}
+
+/// `nebula checkout ff` moves an idle, clean checkout to what origin gained,
+/// leaves dirty, busy and diverged checkouts exactly as they were, and says
+/// why for each.
+#[tokio::test]
+async fn checkout_ff_moves_safe_checkouts_and_refuses_the_rest() {
+    let env = TestEnv::new();
+    let root = env.tmp.path().canonicalize().unwrap();
+    let (bare, pusher) = bare_origin(&root, "origin", &[("README.md", "seed\n")]);
+    let [fresh, dirty, busy, diverged] =
+        ["fresh", "dirty", "busy", "diverged"].map(|name| clone_of(&bare, &root.join(name)));
+    let seeded = git_in(&fresh, &["rev-parse", "HEAD"]);
+
+    let fixture = root.join("waiting");
+    std::fs::write(&fixture, "wait\n").unwrap();
+    let replay = format!(
+        "{}/tests/replay/agent {}",
+        env!("CARGO_MANIFEST_DIR"),
+        fixture.display()
+    );
+    let mut daemon = env.spawn_daemon_with(&replay, &[]);
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    write_frame(&mut c, &ClientRequest::Subscribe)
+        .await
+        .unwrap();
+    let mut busy_wt = None;
+    for (i, repo) in [&fresh, &dirty, &busy, &diverged].into_iter().enumerate() {
+        let wt = add_project(&mut c, repo, 10 + i as u64).await;
+        if repo == &busy {
+            busy_wt = Some(wt);
+        }
+    }
+    create_agent_get_id(&mut c, &busy_wt.unwrap().id, "holder", 20).await;
+
+    std::fs::write(dirty.join("README.md"), "local edit\n").unwrap();
+    commit_file(&diverged, "local.txt", "local");
+    let diverged_head = git_in(&diverged, &["rev-parse", "HEAD"]);
+    let upstream = push_commit(&pusher, "upstream.txt");
+
+    let rows = ff_rows(&checkout_ff(&env, &[]));
+    let row = ff_row(&rows, "fresh");
+    assert_eq!(row["outcome"], "fast_forwarded", "{row}");
+    assert_eq!(row["branch"], "main", "{row}");
+    assert_eq!(row["from"], seeded.as_str(), "{row}");
+    assert_eq!(row["to"], upstream.as_str(), "{row}");
+    assert_eq!(git_in(&fresh, &["rev-parse", "HEAD"]), upstream);
+
+    for (project, reason, head) in [
+        ("dirty", "dirty", &seeded),
+        ("busy", "busy:holder", &seeded),
+        ("diverged", "diverged", &diverged_head),
+    ] {
+        let row = ff_row(&rows, project);
+        assert_eq!(row["outcome"], "refused", "{row}");
+        assert_eq!(row["reason"], reason, "{row}");
+        let path = root.join(project);
+        assert_eq!(
+            &git_in(&path, &["rev-parse", "HEAD"]),
+            head,
+            "{project} moved"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(dirty.join("README.md")).unwrap(),
+        "local edit\n"
+    );
+
+    let rows = ff_rows(&checkout_ff(&env, &["--repo", "fresh"]));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], "up_to_date", "{rows:?}");
+    assert_eq!(rows[0]["to"], upstream.as_str(), "{rows:?}");
+
+    let by_url = format!("file://{}", bare.display());
+    let rows = ff_rows(&checkout_ff(&env, &["--repo", &by_url]));
+    assert_eq!(rows.len(), 4, "every clone of that origin: {rows:?}");
+
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+    let out = checkout_ff(&env, &[]);
+    assert!(!out.status.success(), "no daemon must fail: {out:?}");
+}
+
+/// `--skills` adds the configured perseu-stack checkout and, once it moved,
+/// runs the repo's own link step.
+#[tokio::test]
+async fn checkout_ff_skills_fast_forwards_the_skills_repo_and_relinks() {
+    let env = TestEnv::new();
+    let root = env.tmp.path().canonicalize().unwrap();
+    let marker = root.join("linked");
+    let link = format!("#!/bin/sh\ngit rev-parse HEAD > {}\n", marker.display());
+    let (bare, pusher) = bare_origin(&root, "skills", &[("bin/link-skills", &link)]);
+    let skills = clone_of(&bare, &root.join("stack"));
+    env.write_config(&format!(r#"{{"skills_repo":"{}"}}"#, skills.display()));
+    let mut daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let upstream = push_commit(&pusher, "new-skill.md");
+
+    let rows = ff_rows(&checkout_ff(&env, &["--skills"]));
+    let row = ff_row(&rows, "perseu-stack");
+    assert_eq!(row["outcome"], "fast_forwarded", "{row}");
+    assert_eq!(row["to"], upstream.as_str(), "{row}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        upstream,
+        "link step ran on the new HEAD"
+    );
+
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+}
