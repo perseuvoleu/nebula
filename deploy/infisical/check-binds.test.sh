@@ -7,9 +7,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
 
+unset INFISICAL_BIND INFISICAL_PORT BIND
+
 expect() {
-  local name=$1 want=$2 file=$3 out got
-  out=$("$lint" "$file" 2>&1)
+  local name=$1 want=$2 out got
+  shift 2
+  out=$("$lint" "$@" 2>&1)
   got=$?
   if [ "$got" -ne "$want" ]; then
     failures=$((failures + 1))
@@ -116,6 +119,32 @@ services:
         host_ip: "${INFISICAL_BIND:-127.0.0.1}"
 YAML
 
+cat >"$tmp/compact-seq.yml" <<'YAML'
+services:
+  app:
+    image: nginx
+    ports:
+    - "8080:8080"
+YAML
+
+cat >"$tmp/multiline-flow.yml" <<'YAML'
+services:
+  app:
+    image: nginx
+    ports: [
+      "8080:8080"
+    ]
+YAML
+
+mkdir -p "$tmp/env-override"
+cp "$here/docker-compose.yml" "$tmp/env-override/docker-compose.yml"
+cat >"$tmp/env-override/.env" <<'ENV'
+ENCRYPTION_KEY=00000000000000000000000000000000
+AUTH_SECRET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+POSTGRES_PASSWORD=testpassword
+INFISICAL_BIND=0.0.0.0
+ENV
+
 expect "bare 8080:8080 is rejected" 1 "$tmp/bare-port.yml"
 expect "bare 8080 is rejected" 1 "$tmp/single-port.yml"
 expect "0.0.0.0 bind is rejected" 1 "$tmp/wildcard-v4.yml"
@@ -124,10 +153,17 @@ expect "env var with 0.0.0.0 default is rejected" 1 "$tmp/env-wildcard.yml"
 expect "env var without default is rejected" 1 "$tmp/env-no-default.yml"
 expect "long syntax without host_ip is rejected" 1 "$tmp/long-missing-ip.yml"
 expect "long syntax with 0.0.0.0 host_ip is rejected" 1 "$tmp/long-wildcard.yml"
+expect "compact sequence without host_ip is rejected" 1 "$tmp/compact-seq.yml"
+expect "multi-line flow without host_ip is rejected" 1 "$tmp/multiline-flow.yml"
+expect ".env INFISICAL_BIND=0.0.0.0 override is rejected" 1 "$tmp/env-override/docker-compose.yml"
+expect "--env-file INFISICAL_BIND=0.0.0.0 is rejected" 1 --env-file "$tmp/env-override/.env" "$here/docker-compose.yml"
 expect "explicit loopback bind passes" 0 "$tmp/good-loopback.yml"
 expect "tailnet, IPv6 loopback, and env loopback default pass" 0 "$tmp/good-tailnet-and-v6.yml"
 expect "long syntax with explicit host_ip passes" 0 "$tmp/good-long.yml"
-expect "shipped compose file passes" 0 "$here/docker-compose.yml"
+ENCRYPTION_KEY=00000000000000000000000000000000 \
+  AUTH_SECRET=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+  POSTGRES_PASSWORD=testpassword \
+  expect "shipped compose file passes" 0 "$here/docker-compose.yml"
 
 [ "$failures" -eq 0 ] || { echo "$failures failed"; exit 1; }
 echo "all passed"
