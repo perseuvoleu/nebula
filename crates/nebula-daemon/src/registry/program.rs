@@ -1,0 +1,420 @@
+//! OSC 7501 glue between the PTY layer and the entity tree: the read-time
+//! display merge and the debounced upsert. Nothing 7501-derived is stored.
+
+use super::Daemon;
+use crate::pty::protocols::{status::ProgramState, ProtocolChange};
+use crate::pty::PtySession;
+use nebula_core::{Agent, AgentStatus, Entity, ServerEvent, SessionRef, TerminalTab};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// At most one status upsert per session per window (the spec's rate limit).
+const UPSERT_DEBOUNCE: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+pub(super) struct ProgramHub {
+    upsert_scheduled: Mutex<HashSet<SessionRef>>,
+}
+
+/// A hook status on the tab wins; the 7501 view fills only an empty one.
+/// While a view exists it also hides the 9;4 busy bit.
+pub(super) fn decorate_terminal(t: &mut TerminalTab, s: Option<&PtySession>) {
+    let view = s.and_then(PtySession::program_status);
+    t.busy = view.is_none() && s.and_then(PtySession::progress_busy).unwrap_or(false);
+    let Some(view) = view else {
+        return;
+    };
+    if t.status.is_none() {
+        if let Some(status) = displayed_status(view.state) {
+            t.status = Some(status);
+            t.status_changed_at = view.changed_ms;
+        }
+    }
+    t.program_msg = view.msg;
+}
+
+/// An agent's status belongs to its hooks; 7501 adds only the message.
+pub(super) fn decorate_agent(a: &mut Agent, s: Option<&PtySession>) {
+    a.program_msg = s.and_then(PtySession::program_status).and_then(|v| v.msg);
+}
+
+fn displayed_status(state: ProgramState) -> Option<AgentStatus> {
+    match state {
+        ProgramState::Idle => None,
+        ProgramState::Working => Some(AgentStatus::Running),
+        ProgramState::Blocked => Some(AgentStatus::NeedsFeedback),
+        ProgramState::Done => Some(AgentStatus::Finished),
+        ProgramState::Error => Some(AgentStatus::Terminated),
+    }
+}
+
+impl Daemon {
+    /// Schedules one upsert per debounce window; the entity is built when the
+    /// timer fires, so the latest view wins.
+    pub(super) fn on_protocol_change(
+        self: &Arc<Self>,
+        session: &Arc<PtySession>,
+        change: ProtocolChange,
+    ) {
+        if !change.status
+            || !self
+                .program
+                .upsert_scheduled
+                .lock()
+                .unwrap()
+                .insert(session.sref.clone())
+        {
+            return;
+        }
+        let (daemon, session) = (self.clone(), session.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(UPSERT_DEBOUNCE).await;
+            daemon
+                .program
+                .upsert_scheduled
+                .lock()
+                .unwrap()
+                .remove(&session.sref);
+            if daemon.shutdown.is_cancelled() || !daemon.current_pty(&session) {
+                return;
+            }
+            let entity = match &session.sref {
+                SessionRef::Terminal(id) => daemon.terminal_entity(id).map(Entity::Terminal),
+                SessionRef::Agent(id) => daemon.agent_entity(id).map(Entity::Agent),
+            };
+            if let Ok(entity) = entity {
+                daemon.broadcast(ServerEvent::EntityUpserted { entity });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::pty::PtyEvent;
+
+    const BUILDING: &str = "Building";
+    const REPORT_WAIT: Duration = Duration::from_secs(5);
+
+    fn daemon() -> Arc<Daemon> {
+        let daemon = Daemon::with_overrides(
+            Arc::new(Store::open_in_memory().unwrap()),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+            DaemonOverrides::default(),
+        );
+        daemon
+            .store
+            .insert_project(&Project {
+                workspace_id: Default::default(),
+                id: ProjectId("p".into()),
+                name: "p".into(),
+                repo_path: std::env::temp_dir(),
+                sort_order: 0,
+                divider_after: false,
+                divider_label: None,
+                divider_before: false,
+                divider_before_label: None,
+                host: None,
+            })
+            .unwrap();
+        daemon
+            .store
+            .insert_worktree(&Worktree {
+                id: WorktreeId("wt".into()),
+                project_id: ProjectId("p".into()),
+                path: std::env::temp_dir(),
+                branch: "main".into(),
+                is_main: true,
+                created_from: None,
+                pinned: false,
+                for_branch: false,
+                sort_order: 0,
+            })
+            .unwrap();
+        daemon
+    }
+
+    fn terminal(daemon: &Daemon, id: &str) -> TerminalId {
+        let id = TerminalId(id.into());
+        daemon
+            .store
+            .insert_terminal(&TerminalTab {
+                id: id.clone(),
+                worktree_id: WorktreeId("wt".into()),
+                name: id.to_string(),
+                sort_order: 0,
+                alive: false,
+                branch: None,
+                busy: false,
+                status: None,
+                status_changed_at: 0,
+                program_msg: None,
+            })
+            .unwrap();
+        id
+    }
+
+    fn spawn(daemon: &Arc<Daemon>, sref: SessionRef, script: &str) -> Arc<PtySession> {
+        daemon
+            .spawn_session(
+                sref,
+                SpawnSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), script.into()],
+                    cwd: std::env::temp_dir(),
+                    env: Vec::new(),
+                    scrub_env: Vec::new(),
+                    redactor: None,
+                    cols: 80,
+                    rows: 24,
+                },
+            )
+            .unwrap()
+    }
+
+    fn report(state: &str) -> String {
+        format!(r"printf '\033]7501;state={state}:msg=QnVpbGRpbmc=\033\\';")
+    }
+
+    async fn terminal_upsert(
+        rx: &mut broadcast::Receiver<ServerEvent>,
+        id: &TerminalId,
+        want: impl Fn(&TerminalTab) -> bool,
+    ) -> TerminalTab {
+        tokio::time::timeout(REPORT_WAIT, async {
+            loop {
+                if let ServerEvent::EntityUpserted {
+                    entity: Entity::Terminal(t),
+                } = rx.recv().await.unwrap()
+                {
+                    if &t.id == id && want(&t) {
+                        return t;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no matching terminal upsert")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_terminal_7501_report_maps_each_state_onto_the_tab() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "states");
+        let mut rx = daemon.events.subscribe();
+        let script: String = ["working", "blocked", "done", "error", "idle"]
+            .iter()
+            .map(|s| format!("{} sleep 0.3;", report(s)))
+            .chain(["sleep 5".to_string()])
+            .collect();
+        let session = spawn(&daemon, SessionRef::Terminal(id.clone()), &script);
+        for want in [
+            Some(AgentStatus::Running),
+            Some(AgentStatus::NeedsFeedback),
+            Some(AgentStatus::Finished),
+            Some(AgentStatus::Terminated),
+            None,
+        ] {
+            let tab = terminal_upsert(&mut rx, &id, |t| {
+                t.status == want && t.program_msg.is_some()
+            })
+            .await;
+            assert_eq!(tab.program_msg.as_deref(), Some(BUILDING), "{want:?}");
+        }
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_status_on_the_same_tab_wins_over_7501() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "hooked");
+        daemon
+            .store
+            .set_terminal_status(&id, Some(AgentStatus::Finished))
+            .unwrap();
+        let mut rx = daemon.events.subscribe();
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!("{} sleep 5", report("working")),
+        );
+        let tab = terminal_upsert(&mut rx, &id, |t| t.program_msg.is_some()).await;
+        assert_eq!(tab.status, Some(AgentStatus::Finished));
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_7501_report_sets_only_its_program_msg() {
+        let daemon = daemon();
+        let id = AgentId("agent".into());
+        daemon
+            .store
+            .insert_agent(&Agent {
+                id: id.clone(),
+                worktree_id: WorktreeId("wt".into()),
+                name: "agent".into(),
+                status: AgentStatus::Finished,
+                archived: false,
+                archived_at: 0,
+                pinned: false,
+                kind: AgentKind::Claude,
+                model: None,
+                effort: None,
+                session_id: None,
+                sort_order: 0,
+                status_changed_at: 0,
+                alive: false,
+                branch: None,
+                spawned_by: None,
+                writer: false,
+                card_id: None,
+                role: None,
+                dispatch_id: None,
+                program_msg: None,
+                code_mode_off: false,
+            })
+            .unwrap();
+        let mut rx = daemon.events.subscribe();
+        let session = spawn(
+            &daemon,
+            SessionRef::Agent(id.clone()),
+            &format!(r"printf '\033]9;4;3;\007'; {} sleep 5", report("done")),
+        );
+        let agent = tokio::time::timeout(REPORT_WAIT, async {
+            loop {
+                if let ServerEvent::EntityUpserted {
+                    entity: Entity::Agent(a),
+                } = rx.recv().await.unwrap()
+                {
+                    if a.id == id && a.program_msg.is_some() {
+                        return a;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no agent upsert with a program_msg");
+        assert_eq!(agent.program_msg.as_deref(), Some(BUILDING));
+        assert_eq!(
+            agent.status,
+            AgentStatus::Running,
+            "the 9;4 busy edge drives the status; 7501 done does not"
+        );
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_7501_probe_reads_its_reply_before_the_da1_reply() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "probe");
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id),
+            r"stty raw -echo; printf '\033]7501;?\033\\\033[c'; head -c 15 | cat -v; printf '|'; printf '\033]7501;?\007\033[c'; head -c 15 | cat -v; printf '|end'",
+        );
+        let replies = r"^[]7501;?^[\^[[?6c|";
+        let deadline = Instant::now() + REPORT_WAIT;
+        loop {
+            let text = String::from_utf8_lossy(&session.snapshot(None).1).into_owned();
+            if text.ends_with("|end") {
+                assert_eq!(
+                    text.matches(replies).count(),
+                    2,
+                    "ST and BEL probes: {text:?}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "replies never arrived: {text:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_7501_view_suppresses_the_busy_bit_for_display() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "busy");
+        let mut rx = daemon.events.subscribe();
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!(
+                r"printf '\033]9;4;3;\007'; sleep 0.3; {} sleep 5",
+                report("working")
+            ),
+        );
+        terminal_upsert(&mut rx, &id, |t| t.busy).await;
+        let tab = terminal_upsert(&mut rx, &id, |t| t.status.is_some()).await;
+        assert_eq!(tab.status, Some(AgentStatus::Running));
+        assert!(!tab.busy, "9;4 busy is hidden while a 7501 view exists");
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lagged_watcher_reconciles_the_7501_view() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "lagged");
+        let mut rx = daemon.events.subscribe();
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!("{} sleep 5", report("working")),
+        );
+        let deadline = Instant::now() + REPORT_WAIT;
+        while session.snapshot(None).1.is_empty() {
+            assert!(Instant::now() < deadline, "the report never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while rx.try_recv().is_ok() {}
+        let (tx, lagged) = broadcast::channel(1);
+        for _ in 0..2 {
+            tx.send(PtyEvent::Output {
+                seq: 0,
+                data: Vec::new(),
+            })
+            .unwrap();
+        }
+        daemon.watch_for_exit(session.clone(), lagged);
+        let tab = terminal_upsert(&mut rx, &id, |_| true).await;
+        assert_eq!(tab.status, Some(AgentStatus::Running));
+        assert_eq!(tab.program_msg.as_deref(), Some(BUILDING));
+        drop(tx);
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burst_of_1000_reports_upserts_at_most_ten_times_a_second() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "burst");
+        let mut rx = daemon.events.subscribe();
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!(
+                r"i=0; while [ $i -lt 1000 ]; do {} i=$((i+1)); done; printf '\033]7501;state=done\033\\'; sleep 5",
+                report("working")
+            ),
+        );
+        let first = terminal_upsert(&mut rx, &id, |_| true).await;
+        let start = Instant::now();
+        let mut upserts = 1;
+        let mut last = first;
+        while last.status != Some(AgentStatus::Finished) {
+            last = terminal_upsert(&mut rx, &id, |_| true).await;
+            upserts += 1;
+        }
+        let ceiling = (start.elapsed().as_secs_f64() * 10.0).floor() as usize + 2;
+        assert!(
+            upserts <= ceiling,
+            "{upserts} upserts in {:?}",
+            start.elapsed()
+        );
+        session.kill();
+    }
+}

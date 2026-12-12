@@ -1,6 +1,8 @@
 //! The daemon's world: persisted entity tree + live PTY sessions, and the
 //! operations the IPC surface exposes over them.
 
+mod program;
+
 use crate::checkout_lock::CheckoutLocks;
 use crate::git;
 use crate::hooks::{self, HookEnv};
@@ -354,6 +356,7 @@ pub struct Daemon {
     pub(crate) board_link: crate::board_link::LinkSlot,
     /// On the board host: which hosts hold a report connection open.
     pub(crate) host_links: crate::board::HostLinks,
+    program: program::ProgramHub,
 }
 
 impl Daemon {
@@ -405,6 +408,7 @@ impl Daemon {
             relays: Mutex::new(HashMap::new()),
             board_link: Default::default(),
             host_links: Default::default(),
+            program: Default::default(),
         })
     }
 
@@ -1644,6 +1648,10 @@ impl Daemon {
                     continue;
                 }
                 a.alive = sessions.contains_key(&SessionRef::Agent(a.id.clone()));
+                program::decorate_agent(
+                    a,
+                    sessions.get(&SessionRef::Agent(a.id.clone())).map(|s| &**s),
+                );
             }
             for t in &mut terminals {
                 let sref = SessionRef::Terminal(t.id.clone());
@@ -1651,10 +1659,7 @@ impl Daemon {
                     continue;
                 }
                 t.alive = sessions.contains_key(&sref);
-                t.busy = sessions
-                    .get(&sref)
-                    .and_then(|s| s.progress_busy())
-                    .unwrap_or(false);
+                program::decorate_terminal(t, sessions.get(&sref).map(|s| &**s));
             }
         }
         Ok(ServerEvent::Snapshot {
@@ -1672,6 +1677,10 @@ impl Daemon {
     fn agent_entity(&self, id: &AgentId) -> Result<Agent> {
         let mut agent = self.store.get_agent(id)?.context("agent not found")?;
         agent.alive = self.is_alive(&SessionRef::Agent(id.clone()));
+        program::decorate_agent(
+            &mut agent,
+            self.session(&SessionRef::Agent(id.clone())).as_deref(),
+        );
         Ok(agent)
     }
 
@@ -1680,10 +1689,7 @@ impl Daemon {
         let sref = SessionRef::Terminal(id.clone());
         let sessions = self.sessions.lock().unwrap();
         term.alive = sessions.contains_key(&sref);
-        term.busy = sessions
-            .get(&sref)
-            .and_then(|s| s.progress_busy())
-            .unwrap_or(false);
+        program::decorate_terminal(&mut term, sessions.get(&sref).map(|s| &**s));
         Ok(term)
     }
 
@@ -4524,6 +4530,7 @@ impl Daemon {
                             }
                         }
                     },
+                    Ok(PtyEvent::Protocol(change)) => daemon.on_protocol_change(&session, change),
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // A fire-hosing child can push progress edges off the
@@ -4541,6 +4548,10 @@ impl Daemon {
                             }
                             _ => {}
                         }
+                        daemon.on_protocol_change(
+                            &session,
+                            crate::pty::protocols::ProtocolChange::ALL,
+                        );
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,

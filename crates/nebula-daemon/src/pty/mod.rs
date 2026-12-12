@@ -55,6 +55,8 @@ pub enum PtyEvent {
     Progress {
         busy: bool,
     },
+    /// The child's protocol state (OSC 7501) changed; read it off the session.
+    Protocol(protocols::ProtocolChange),
 }
 
 enum ReaderMsg {
@@ -82,7 +84,7 @@ pub struct PtySession {
     last_size: Mutex<(u16, u16)>,
     /// Kitty keyboard negotiation state, fed by the pump from live output.
     kitty: Mutex<kitty::KittyScanner>,
-    /// OSC protocol state (9;4 busy/idle), likewise fed from live output.
+    /// OSC protocol state (9;4 busy/idle, 7501 status), likewise fed from live output.
     protocols: Mutex<protocols::Protocols>,
     killed: std::sync::atomic::AtomicBool,
 }
@@ -344,6 +346,11 @@ impl PtySession {
     pub fn progress_busy(&self) -> Option<bool> {
         self.protocols.lock().unwrap().busy()
     }
+
+    /// The child's OSC 7501 status, or `None` while it holds no record.
+    pub fn program_status(&self) -> Option<protocols::status::StatusView> {
+        self.protocols.lock().unwrap().status_view()
+    }
 }
 
 /// PTY reads are blocking → dedicated thread per session. After EOF it reaps
@@ -395,6 +402,11 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
             return;
         }
         let effects = session.protocols.lock().unwrap().feed(pending);
+        if !effects.reply.is_empty() {
+            if let Err(e) = session.write_input(&effects.reply) {
+                tracing::warn!(error = %e, "OSC 7501 reply write failed");
+            }
+        }
         // Kitty keyboard negotiation rides in the output stream; nothing else
         // would ever answer the child's queries (tmux does the same).
         let actions = session.kitty.lock().unwrap().feed(pending);
@@ -415,6 +427,9 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
         if let Some(busy) = effects.busy_edge {
             tracing::debug!(session = ?session.sref, busy, "child progress state changed");
             let _ = session.events.send(PtyEvent::Progress { busy });
+        }
+        if effects.change != protocols::ProtocolChange::default() {
+            let _ = session.events.send(PtyEvent::Protocol(effects.change));
         }
     };
 

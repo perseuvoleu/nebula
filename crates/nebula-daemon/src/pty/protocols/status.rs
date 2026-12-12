@@ -299,7 +299,7 @@ pub struct StatusView {
     pub changed_ms: i64,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct RecordSet {
     records: BTreeMap<Option<RecordId>, Record>,
     next_seq: u64,
