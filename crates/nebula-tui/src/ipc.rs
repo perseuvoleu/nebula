@@ -2161,26 +2161,23 @@ impl Watch {
         })
     }
 
-    pub(crate) fn apply(&mut self, event: ServerEvent) -> Option<serde_json::Value> {
+    pub(crate) fn apply(&mut self, event: ServerEvent) -> Vec<serde_json::Value> {
         use nebula_core::{Entity, EntityId};
-        let removed = |id: &dyn std::fmt::Display| {
-            Some(serde_json::json!({"type": "removed", "id": id.to_string()}))
-        };
         match event {
             ServerEvent::EntityUpserted {
                 entity: Entity::Agent(agent),
             } => {
                 let was_shown = self.agent_shown(&agent.id);
                 let row = self.agent_row(&agent);
-                let id = agent.id.clone();
+                let id = agent.id.to_string();
                 match self.agents.iter_mut().find(|a| a.id == agent.id) {
                     Some(old) => *old = agent,
                     None => self.agents.push(agent),
                 }
                 match row {
-                    Some(row) => Some(serde_json::json!({"type": "agent", "agent": row})),
-                    None if was_shown => removed(&id),
-                    None => None,
+                    Some(row) => vec![serde_json::json!({"type": "agent", "agent": row})],
+                    None if was_shown => vec![removed_line(id)],
+                    None => vec![],
                 }
             }
             ServerEvent::EntityUpserted {
@@ -2192,6 +2189,8 @@ impl Watch {
                     None => self.worktrees.push(worktree),
                 }
                 row.map(|row| serde_json::json!({"type": "worktree", "worktree": row}))
+                    .into_iter()
+                    .collect()
             }
             ServerEvent::EntityUpserted {
                 entity: Entity::Project(project),
@@ -2200,56 +2199,85 @@ impl Watch {
                     Some(old) => *old = project,
                     None => self.projects.push(project),
                 }
-                None
+                vec![]
             }
             ServerEvent::StatusChanged {
                 agent,
                 status,
                 changed_at,
             } => {
-                let a = self.agents.iter_mut().find(|a| a.id == agent)?;
+                let Some(a) = self.agents.iter_mut().find(|a| a.id == agent) else {
+                    return vec![];
+                };
                 a.status = status;
                 a.status_changed_at = changed_at;
-                self.agent_shown(&agent).then(|| {
-                    serde_json::json!({
-                        "type": "status",
-                        "id": agent.to_string(),
-                        "status": status.as_str(),
-                        "changed_at": changed_at,
+                self.agent_shown(&agent)
+                    .then(|| {
+                        serde_json::json!({
+                            "type": "status",
+                            "id": agent.to_string(),
+                            "status": status.as_str(),
+                            "changed_at": changed_at,
+                        })
                     })
-                })
+                    .into_iter()
+                    .collect()
             }
             ServerEvent::EntityRemoved {
                 id: EntityId::Agent(id),
-            } => {
-                let was_shown = self.agent_shown(&id);
-                self.agents.retain(|a| a.id != id);
-                if was_shown {
-                    removed(&id)
-                } else {
-                    None
-                }
-            }
+            } => self.remove_agents(|a| a.id == id),
             ServerEvent::EntityRemoved {
                 id: EntityId::Worktree(id),
-            } => {
-                let was_shown = self.worktree_shown(&id);
-                self.worktrees.retain(|w| w.id != id);
-                if was_shown {
-                    removed(&id.0)
-                } else {
-                    None
-                }
-            }
+            } => self.remove_worktrees(|w| w.id == id),
             ServerEvent::EntityRemoved {
                 id: EntityId::Project(id),
             } => {
+                let lines = self.remove_worktrees(|w| w.project_id == id);
                 self.projects.retain(|p| p.id != id);
-                None
+                lines
             }
-            _ => None,
+            _ => vec![],
         }
     }
+
+    // The daemon announces only the removed parent; its children go with it.
+    fn remove_worktrees(
+        &mut self,
+        gone: impl Fn(&nebula_core::Worktree) -> bool,
+    ) -> Vec<serde_json::Value> {
+        let ids: Vec<_> = self
+            .worktrees
+            .iter()
+            .filter(|w| gone(w))
+            .map(|w| w.id.clone())
+            .collect();
+        let mut lines = self.remove_agents(|a| ids.contains(&a.worktree_id));
+        lines.extend(
+            ids.iter()
+                .filter(|id| self.worktree_shown(id))
+                .map(|id| removed_line(id.0.clone())),
+        );
+        self.worktrees.retain(|w| !ids.contains(&w.id));
+        lines
+    }
+
+    fn remove_agents(
+        &mut self,
+        gone: impl Fn(&nebula_core::Agent) -> bool,
+    ) -> Vec<serde_json::Value> {
+        let lines = self
+            .agents
+            .iter()
+            .filter(|a| gone(a) && self.agent_row(a).is_some())
+            .map(|a| removed_line(a.id.to_string()))
+            .collect();
+        self.agents.retain(|a| !gone(a));
+        lines
+    }
+}
+
+fn removed_line(id: String) -> serde_json::Value {
+    serde_json::json!({"type": "removed", "id": id})
 }
 
 /// `nebula events [--follow] --json [--active] [--project <name>|--all]`:
@@ -2275,7 +2303,7 @@ pub async fn events(
     } else {
         Some(resolve_project(&projects, &worktrees, &agents, project_flag.as_deref())?.id)
     };
-    let mut watch = Watch {
+    let watch = Watch {
         projects,
         worktrees,
         agents,
@@ -2285,28 +2313,40 @@ pub async fn events(
     if !print_line(&watch.snapshot(&version))? || !follow {
         return Ok(());
     }
-    let (stdin_tx, mut stdin_closed) = tokio::sync::oneshot::channel::<()>();
+    let (stdin_tx, stdin_closed) = tokio::sync::oneshot::channel::<()>();
     // A plain thread: a blocking stdin read would hold up tokio's shutdown.
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
         let _ = stdin_tx.send(());
     });
+    stream_deltas(conn, watch, stdin_closed, print_line).await
+}
+
+async fn stream_deltas(
+    conn: Connection,
+    mut watch: Watch,
+    mut stdin_closed: tokio::sync::oneshot::Receiver<()>,
+    mut emit: impl FnMut(&serde_json::Value) -> Result<bool>,
+) -> Result<()> {
+    let IpcChannels {
+        tx: _requests,
+        rx: mut events,
+    } = split_connection(conn);
     let period = Duration::from_secs(15);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     loop {
-        let line = tokio::select! {
-            frame = read_frame::<ServerEvent, _>(&mut conn.stream) => match frame? {
-                Some(event) => match watch.apply(event) {
-                    Some(line) => line,
-                    None => continue,
-                },
+        let lines = tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => watch.apply(event),
                 None => bail!("the nebula daemon closed the connection"),
             },
-            _ = ping.tick() => serde_json::json!({"type": "ping", "at": crate::app::now_ms()}),
+            _ = ping.tick() => vec![serde_json::json!({"type": "ping", "at": crate::app::now_ms()})],
             _ = &mut stdin_closed => return Ok(()),
         };
-        if !print_line(&line)? {
-            return Ok(());
+        for line in &lines {
+            if !emit(line)? {
+                return Ok(());
+            }
         }
     }
 }
@@ -2761,9 +2801,9 @@ mod tests {
         });
         assert_eq!(
             line,
-            Some(
+            vec![
                 serde_json::json!({"type": "status", "id": "a1", "status": "running", "changed_at": 1234})
-            )
+            ]
         );
         let snap = w.snapshot("v");
         assert_eq!(snap["agents"][0]["status"], "running");
@@ -2773,22 +2813,20 @@ mod tests {
     #[test]
     fn events_outside_the_scope_print_nothing() {
         let mut w = watch(Some("p1"), false);
-        assert_eq!(
-            w.apply(ServerEvent::StatusChanged {
+        assert!(w
+            .apply(ServerEvent::StatusChanged {
                 agent: AgentId("a3".into()),
                 status: nebula_core::AgentStatus::Running,
                 changed_at: 1,
-            }),
-            None
-        );
+            })
+            .is_empty());
         let mut renamed = watch_agent("a3", "w2", false);
         renamed.name = "elsewhere".into();
-        assert_eq!(
-            w.apply(ServerEvent::EntityUpserted {
+        assert!(w
+            .apply(ServerEvent::EntityUpserted {
                 entity: nebula_core::Entity::Agent(renamed)
-            }),
-            None
-        );
+            })
+            .is_empty());
     }
 
     #[test]
@@ -2800,7 +2838,7 @@ mod tests {
             .apply(ServerEvent::EntityUpserted {
                 entity: nebula_core::Entity::Agent(renamed),
             })
-            .unwrap();
+            .remove(0);
         assert_eq!(line["type"], "agent");
         assert_eq!(line["agent"]["id"], "a1");
         assert_eq!(line["agent"]["name"], "renamed");
@@ -2814,7 +2852,7 @@ mod tests {
             .apply(ServerEvent::EntityUpserted {
                 entity: nebula_core::Entity::Worktree(watch_worktree("w3", "p2")),
             })
-            .unwrap();
+            .remove(0);
         assert_eq!(line["type"], "worktree");
         assert_eq!(line["worktree"]["id"], "w3");
         assert_eq!(line["worktree"]["project"], "ops");
@@ -2826,26 +2864,24 @@ mod tests {
         let mut plain = watch(None, false);
         let line = plain
             .apply(ServerEvent::EntityUpserted { entity: archived() })
-            .unwrap();
+            .remove(0);
         assert_eq!(line["agent"]["archived"], true);
 
         let mut active = watch(None, true);
         assert_eq!(
             active.apply(ServerEvent::EntityUpserted { entity: archived() }),
-            Some(serde_json::json!({"type": "removed", "id": "a1"}))
+            vec![serde_json::json!({"type": "removed", "id": "a1"})]
         );
-        assert_eq!(
-            active.apply(ServerEvent::EntityUpserted { entity: archived() }),
-            None
-        );
-        assert_eq!(
-            active.apply(ServerEvent::StatusChanged {
+        assert!(active
+            .apply(ServerEvent::EntityUpserted { entity: archived() })
+            .is_empty());
+        assert!(active
+            .apply(ServerEvent::StatusChanged {
                 agent: AgentId("a1".into()),
                 status: nebula_core::AgentStatus::Running,
                 changed_at: 1,
-            }),
-            None
-        );
+            })
+            .is_empty());
     }
 
     #[test]
@@ -2856,14 +2892,76 @@ mod tests {
         };
         assert_eq!(
             w.apply(removed()),
-            Some(serde_json::json!({"type": "removed", "id": "a3"}))
+            vec![serde_json::json!({"type": "removed", "id": "a3"})]
         );
-        assert_eq!(w.apply(removed()), None);
+        assert!(w.apply(removed()).is_empty());
         assert_eq!(
             w.apply(ServerEvent::EntityRemoved {
                 id: nebula_core::EntityId::Worktree(nebula_core::WorktreeId("w2".into())),
             }),
-            Some(serde_json::json!({"type": "removed", "id": "w2"}))
+            vec![serde_json::json!({"type": "removed", "id": "w2"})]
         );
+    }
+
+    #[test]
+    fn removing_a_worktree_or_project_removes_its_shown_sessions_too() {
+        let removed = |id: &str| serde_json::json!({"type": "removed", "id": id});
+        let mut active = watch(None, true);
+        assert_eq!(
+            active.apply(ServerEvent::EntityRemoved {
+                id: nebula_core::EntityId::Worktree(nebula_core::WorktreeId("w1".into())),
+            }),
+            vec![removed("a1"), removed("w1")]
+        );
+
+        let mut plain = watch(None, false);
+        assert_eq!(
+            plain.apply(ServerEvent::EntityRemoved {
+                id: nebula_core::EntityId::Project(nebula_core::ProjectId("p2".into())),
+            }),
+            vec![removed("a3"), removed("w2")]
+        );
+        let snap = plain.snapshot("v");
+        assert_eq!(ids(&snap["agents"]), ["a1", "a2"]);
+        assert_eq!(ids(&snap["worktrees"]), ["w1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_split_across_a_ping_still_arrives_whole() {
+        use tokio::io::AsyncWriteExt;
+        let (client, mut daemon) = tokio::net::UnixStream::pair().unwrap();
+        let (_stdin_open, stdin_closed) = tokio::sync::oneshot::channel();
+        let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
+        let conn = Connection {
+            stream: client,
+            daemon_pid: 0,
+        };
+        tokio::spawn(stream_deltas(
+            conn,
+            watch(None, false),
+            stdin_closed,
+            move |line| Ok(tx.send(line.clone()).is_ok()),
+        ));
+        let mut frame = Vec::new();
+        write_frame(
+            &mut frame,
+            &ServerEvent::StatusChanged {
+                agent: AgentId("a1".into()),
+                status: nebula_core::AgentStatus::Running,
+                changed_at: 7,
+            },
+        )
+        .await
+        .unwrap();
+        let (head, tail) = frame.split_at(6);
+        daemon.write_all(head).await.unwrap();
+        assert_eq!(lines.recv().await.unwrap()["type"], "ping");
+        daemon.write_all(tail).await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.recv())
+            .await
+            .expect("the split frame never came out")
+            .expect("follow ended on the split frame");
+        assert_eq!(line["type"], "status");
+        assert_eq!(line["changed_at"], 7);
     }
 }
