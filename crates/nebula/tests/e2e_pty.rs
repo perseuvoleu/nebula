@@ -18,11 +18,12 @@ struct TestEnv {
 
 /// Session identity a test run inherits when started from inside a live
 /// nebula session; a test daemon must not carry it.
-const LIVE_SESSION_ENV: [&str; 4] = [
+const LIVE_SESSION_ENV: [&str; 5] = [
     "NEBULA_AGENT_ID",
     "NEBULA_API_URL",
     "NEBULA_API_TOKEN",
     "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
+    "OSC7577_TOKEN",
 ];
 
 /// The nebula binary with the caller's live-session identity removed, so a

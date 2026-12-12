@@ -4908,6 +4908,7 @@ pub fn scrubbed_env_names() -> Vec<String> {
         "NEBULA_API_URL".into(),
         "NEBULA_API_TOKEN".into(),
         "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE".into(),
+        "OSC7577_TOKEN".into(),
     ]
 }
 
