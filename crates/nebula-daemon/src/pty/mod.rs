@@ -55,7 +55,7 @@ pub enum PtyEvent {
     Progress {
         busy: bool,
     },
-    /// Per-PTY protocol state changed; readers pull current state from the session.
+    /// The child's protocol state (OSC 7501, OSC 7577) changed; read it off the session.
     Protocol(protocols::ProtocolChange),
 }
 
@@ -84,7 +84,7 @@ pub struct PtySession {
     last_size: Mutex<(u16, u16)>,
     /// Kitty keyboard negotiation state, fed by the pump from live output.
     kitty: Mutex<kitty::KittyScanner>,
-    /// OSC protocol state (9;4 busy/idle), likewise fed from live output.
+    /// OSC protocol state (9;4 busy/idle, 7501 status), likewise fed from live output.
     protocols: Mutex<protocols::Protocols>,
     killed: std::sync::atomic::AtomicBool,
 }
@@ -353,6 +353,11 @@ impl PtySession {
         self.protocols.lock().unwrap().busy()
     }
 
+    /// The child's OSC 7501 status, or `None` while it holds no record.
+    pub fn program_status(&self) -> Option<protocols::status::StatusView> {
+        self.protocols.lock().unwrap().status_view()
+    }
+
     pub fn take_resume_reports(&self) -> Vec<protocols::resume::VerifiedReport> {
         self.protocols.lock().unwrap().take_resume_reports()
     }
@@ -411,6 +416,11 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
             .lock()
             .unwrap()
             .feed(pending, crate::board::now_ms());
+        if !effects.reply.is_empty() {
+            if let Err(e) = session.write_input(&effects.reply) {
+                tracing::warn!(error = %e, "OSC 7501 reply write failed");
+            }
+        }
         // Kitty keyboard negotiation rides in the output stream; nothing else
         // would ever answer the child's queries (tmux does the same).
         let actions = session.kitty.lock().unwrap().feed(pending);

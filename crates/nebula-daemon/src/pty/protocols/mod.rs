@@ -6,7 +6,13 @@ pub mod status;
 use super::progress;
 use osc::{Frame, OscNum, OscScanner};
 use resume::{ResumeGate, ResumeToken, VerifiedReport};
+use status::{RecordSet, StatusView};
 
+const STATUS_REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
+
+/// What changed in a PTY's protocol state. Carries no data: readers pull the
+/// current state from the session, so a lagged receiver repairs itself with
+/// [`ProtocolChange::ALL`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProtocolChange {
     pub status: bool,
@@ -27,6 +33,8 @@ impl ProtocolChange {
 pub(crate) struct Effects {
     pub busy_edge: Option<bool>,
     pub change: ProtocolChange,
+    /// Bytes to write back to the child, before any other reply to the same chunk.
+    pub reply: Vec<u8>,
 }
 
 /// The one owner of a PTY's protocol state, fed from its live output.
@@ -35,6 +43,7 @@ pub(crate) struct Protocols {
     scanner: OscScanner,
     /// Last OSC 9;4 state the child advertised; `None` until it advertises one.
     busy: Option<bool>,
+    status: RecordSet,
     resume: Option<ResumeGate>,
 }
 
@@ -44,6 +53,7 @@ impl Protocols {
         Self {
             scanner: OscScanner::new(),
             busy: None,
+            status: RecordSet::new(),
             resume: resume.map(ResumeGate::new),
         }
     }
@@ -51,6 +61,10 @@ impl Protocols {
     /// The child's current busy state, or `None` if it never advertised one.
     pub fn busy(&self) -> Option<bool> {
         self.busy
+    }
+
+    pub fn status_view(&self) -> Option<StatusView> {
+        self.status.view()
     }
 
     pub fn take_resume_reports(&mut self) -> Vec<VerifiedReport> {
@@ -67,10 +81,10 @@ impl Protocols {
     /// a whole turn never lands in one chunk anyway.
     pub fn feed(&mut self, data: &[u8], now_ms: i64) -> Effects {
         let before = self.busy;
-        let busy = &mut self.busy;
-        let resume = &mut self.resume;
+        let (busy, records, resume) = (&mut self.busy, &mut self.status, &mut self.resume);
         let now_secs = u64::try_from(now_ms / 1000).unwrap_or(0);
         let mut change = ProtocolChange::default();
+        let mut reply = Vec::new();
         self.scanner.feed(data, |frame| match frame {
             Frame::Osc {
                 num: OscNum::Progress9,
@@ -78,6 +92,26 @@ impl Protocols {
             } => {
                 if let Some(b) = progress::parse_9_4(body) {
                     *busy = Some(b);
+                }
+            }
+            Frame::Osc {
+                num: OscNum::Status7501,
+                body: b"?",
+            } => reply.extend_from_slice(STATUS_REPLY),
+            Frame::Osc {
+                num: OscNum::Status7501,
+                body,
+            } => {
+                if let Some(op) = status::parse(body, now_ms) {
+                    change.status |= records.apply(op);
+                }
+            }
+            Frame::Osc {
+                num: OscNum::Prompt133,
+                body,
+            } => {
+                if body == b"A" || body.starts_with(b"A;") {
+                    change.status |= records.settle();
                 }
             }
             Frame::Osc {
@@ -90,11 +124,12 @@ impl Protocols {
                     }
                 }
             }
-            Frame::Ris => {}
+            Frame::Ris => change.status |= records.reset(),
         });
         Effects {
             busy_edge: if self.busy != before { self.busy } else { None },
             change,
+            reply,
         }
     }
 }
@@ -209,6 +244,21 @@ mod tests {
             "aborted, not dispatched"
         );
         assert_eq!(s.feed(b"\x1b]9;4;3;\x07", 0).busy_edge, Some(true));
+    }
+
+    #[test]
+    fn a_prompt_settles_working_and_a_reset_clears_everything() {
+        let mut s = Protocols::new(None);
+        s.feed(b"\x1b]7501;state=working\x1b\\", 0);
+        assert!(s.feed(b"\x1b]133;A\x07", 0).change.status);
+        assert!(s.status_view().is_none(), "OSC 133 A drops working");
+        s.feed(b"\x1b]7501;state=done\x1b\\", 0);
+        assert!(
+            !s.feed(b"\x1b]133;A\x07", 0).change.status,
+            "done survives a prompt"
+        );
+        assert!(s.feed(b"\x1bc", 0).change.status);
+        assert!(s.status_view().is_none(), "RIS removes every record");
     }
 
     #[test]

@@ -8,6 +8,8 @@ const MAX_NUM_DIGITS: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OscNum {
     Progress9,
+    Prompt133,
+    Status7501,
     Resume7577,
 }
 
@@ -15,6 +17,8 @@ impl OscNum {
     fn from_number(n: u32) -> Option<Self> {
         match n {
             9 => Some(Self::Progress9),
+            133 => Some(Self::Prompt133),
+            7501 => Some(Self::Status7501),
             7577 => Some(Self::Resume7577),
             _ => None,
         }
@@ -24,6 +28,8 @@ impl OscNum {
     const fn max_sequence(self) -> usize {
         match self {
             Self::Progress9 => 28,
+            Self::Prompt133 => 64,
+            Self::Status7501 => 4096,
             Self::Resume7577 => 4096,
         }
     }
