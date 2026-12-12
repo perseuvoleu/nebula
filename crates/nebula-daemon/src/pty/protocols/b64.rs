@@ -35,8 +35,8 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut out = Vec::with_capacity((data.len() / 4) * 3 + (data.len() % 4).saturating_sub(1));
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = data.as_chunks::<4>();
+    for chunk in chunks {
         let a = decode_val(chunk[0])?;
         let b = decode_val(chunk[1])?;
         let c = decode_val(chunk[2])?;
@@ -46,7 +46,7 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
         out.push((c << 6) | d);
     }
 
-    match chunks.remainder() {
+    match remainder {
         [] => {}
         [x, y] => {
             let a = decode_val(*x)?;

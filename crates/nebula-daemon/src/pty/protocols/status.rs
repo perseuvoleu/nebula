@@ -367,11 +367,7 @@ impl RecordSet {
         let mut cursor = id.cloned();
         while let Some(cur) = cursor {
             cursor = cur.parent();
-            if let Some(app) = self
-                .records
-                .get(&cursor)
-                .and_then(|rec| rec.app.as_deref())
-            {
+            if let Some(app) = self.records.get(&cursor).and_then(|rec| rec.app.as_deref()) {
                 return Some(app.to_string());
             }
         }
@@ -659,15 +655,15 @@ mod tests {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
-        let mut chunks = input.chunks_exact(3);
-        for c in &mut chunks {
+        let (chunks, remainder) = input.as_chunks::<3>();
+        for c in chunks {
             let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
             out.push(TABLE[((n >> 18) & 63) as usize] as char);
             out.push(TABLE[((n >> 12) & 63) as usize] as char);
             out.push(TABLE[((n >> 6) & 63) as usize] as char);
             out.push(TABLE[(n & 63) as usize] as char);
         }
-        match chunks.remainder() {
+        match remainder {
             [a] => {
                 let n = (*a as u32) << 16;
                 out.push(TABLE[((n >> 18) & 63) as usize] as char);
@@ -701,20 +697,29 @@ mod tests {
         let key_17 = format!("state=working:{}=1", "k".repeat(17));
         assert_eq!(parse(key_17.as_bytes(), 1), None);
 
-        let msg_2048 = b64_encode(&vec![b'a'; 2048]);
+        let msg_2048 = b64_encode(&[b'a'; 2048]);
         assert_eq!(msg_2048.len(), 2732);
         assert!(parse(format!("state=working:msg={msg_2048}").as_bytes(), 1).is_some());
-        let msg_2049 = b64_encode(&vec![b'a'; 2049]);
+        let msg_2049 = b64_encode(&[b'a'; 2049]);
         assert_eq!(msg_2049.len(), 2732);
-        assert_eq!(parse(format!("state=working:msg={msg_2049}").as_bytes(), 1), None);
+        assert_eq!(
+            parse(format!("state=working:msg={msg_2049}").as_bytes(), 1),
+            None
+        );
         let msg_2733 = "A".repeat(2733);
-        assert_eq!(parse(format!("state=working:msg={msg_2733}").as_bytes(), 1), None);
+        assert_eq!(
+            parse(format!("state=working:msg={msg_2733}").as_bytes(), 1),
+            None
+        );
 
-        let title_192 = b64_encode(&vec![b't'; 192]);
+        let title_192 = b64_encode(&[b't'; 192]);
         assert_eq!(title_192.len(), 256);
         assert!(parse(format!("state=working:title={title_192}").as_bytes(), 1).is_some());
-        let title_193 = b64_encode(&vec![b't'; 193]);
-        assert_eq!(parse(format!("state=working:title={title_193}").as_bytes(), 1), None);
+        let title_193 = b64_encode(&[b't'; 193]);
+        assert_eq!(
+            parse(format!("state=working:title={title_193}").as_bytes(), 1),
+            None
+        );
 
         let app_32 = format!("state=working:app={}", "a".repeat(32));
         assert!(parse(app_32.as_bytes(), 1).is_some());
