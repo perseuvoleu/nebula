@@ -354,14 +354,15 @@ pub fn run_agent_list(
     runtime()?.block_on(ipc::agent_list(project, all, active, worktree))
 }
 
-/// `nebula agent watch` — the session tree as a JSON Lines stream.
-pub fn run_agent_watch(
+/// `nebula events` — the session tree as a JSON Lines snapshot or stream.
+pub fn run_events(
     project: Option<String>,
     all: bool,
     active: bool,
+    follow: bool,
     version: String,
 ) -> Result<()> {
-    runtime()?.block_on(ipc::agent_watch(project, all, active, version))
+    runtime()?.block_on(ipc::events(project, all, active, follow, version))
 }
 
 /// `nebula agent show` — one session's full JSON row.

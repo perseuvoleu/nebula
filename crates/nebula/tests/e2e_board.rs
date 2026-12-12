@@ -4939,11 +4939,11 @@ fn reading_a_pending_decision_does_not_retry_its_copy() {
 }
 
 #[test]
-fn agent_watch_streams_list_rows_and_removes_archived_sessions_under_active() {
+fn events_follow_streams_list_rows_and_removes_archived_sessions_under_active() {
     let env = board_env();
     env.make_repo();
     let mut watch = Command::new(env!("CARGO_BIN_EXE_nebula"))
-        .args(["agent", "watch", "--json", "--all", "--active"])
+        .args(["events", "--follow", "--json", "--all", "--active"])
         .env("NEBULA_RUNTIME_DIR", env.runtime_dir())
         .env("NEBULA_DATA_DIR", env.data_dir())
         .env_remove("NEBULA_AGENT_ID")
@@ -4965,7 +4965,7 @@ fn agent_watch_streams_list_rows_and_removes_archived_sessions_under_active() {
     let next_where = |what: &str, hit: &dyn Fn(&Value) -> bool| loop {
         let line = rx
             .recv_timeout(Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("agent watch printed no {what} line"));
+            .unwrap_or_else(|_| panic!("events --follow printed no {what} line"));
         if hit(&line) {
             return line;
         }
@@ -4994,8 +4994,39 @@ fn agent_watch_streams_list_rows_and_removes_archived_sessions_under_active() {
     }
     assert!(
         exited.is_some_and(|status| status.success()),
-        "agent watch did not exit 0 on stdin EOF: {exited:?}"
+        "events --follow did not exit 0 on stdin EOF: {exited:?}"
     );
+}
+
+#[test]
+fn events_without_follow_prints_one_snapshot_and_exits() {
+    let env = board_env();
+    env.make_repo();
+    spawn_agent(&env, &["--name", "listed"]);
+    let out = env.cli(&["events", "--json", "--all"], None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "snapshot");
+    let ids = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&lines[0]["agents"]),
+        ids(&env.json(&["agent", "list", "--all"]))
+    );
+    assert_eq!(lines[0]["agents"][0]["name"], "listed");
+
+    let gone = env.cli(&["agent", "watch", "--json", "--all"], None);
+    assert!(!gone.status.success(), "agent watch still runs");
 }
 
 #[test]

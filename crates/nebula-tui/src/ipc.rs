@@ -2252,14 +2252,16 @@ impl Watch {
     }
 }
 
-/// `nebula agent watch --json [--active] [--project <name>|--all]`: contract
-/// C1 of the fleet-infra spec. A snapshot line, then one JSON line per
-/// delta in scope and a ping every 15 s. Exits 0 when stdin closes or
-/// stdout's reader goes away, with an error when the daemon link drops.
-pub async fn agent_watch(
+/// `nebula events [--follow] --json [--active] [--project <name>|--all]`:
+/// contract C1 of the fleet-infra spec. A snapshot line; with `follow`, then
+/// one JSON line per delta in scope and a ping every 15 s. Exits 0 when stdin
+/// closes or stdout's reader goes away, with an error when the daemon link
+/// drops.
+pub async fn events(
     project_flag: Option<String>,
     all: bool,
     active: bool,
+    follow: bool,
     version: String,
 ) -> Result<()> {
     let sock = paths::socket_path();
@@ -2280,7 +2282,7 @@ pub async fn agent_watch(
         scope,
         active,
     };
-    if !print_line(&watch.snapshot(&version))? {
+    if !print_line(&watch.snapshot(&version))? || !follow {
         return Ok(());
     }
     let (stdin_tx, mut stdin_closed) = tokio::sync::oneshot::channel::<()>();
