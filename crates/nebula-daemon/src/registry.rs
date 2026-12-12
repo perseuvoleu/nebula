@@ -6922,10 +6922,23 @@ mod tests {
         daemon.apply_hook_event(&child, HookEvent::Stop, None);
         tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
         std::fs::write(tmp.path().join("flush"), "").unwrap();
+        let log = tmp.path().join("received");
+        let typed = || {
+            let received = std::fs::read(&log).unwrap_or_default();
+            let filler = received.iter().take_while(|&&b| b == b'x').count();
+            String::from_utf8_lossy(&received[filler..]).into_owned()
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cut = typed();
         tokio::time::sleep(PARENT_WAKE_WINDOW * 3).await;
-        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        let later = typed();
         daemon.kill_all();
-        assert_eq!(received.matches("[nebula]").count(), 1, "{received}");
+        let wake = wake_line(&[edge("child", AgentStatus::Finished, None)]);
+        assert!(
+            !cut.is_empty() && cut.len() < wake.len() && wake.starts_with(&cut),
+            "{cut:?} is not a strict prefix of {wake:?}"
+        );
+        assert_eq!(later, cut);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
