@@ -153,9 +153,11 @@ fn decode_lower_hex_32(hex: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
-        let hi = lower_hex_nibble(pair[0])?;
-        let lo = lower_hex_nibble(pair[1])?;
+    let (pairs, rem) = hex.as_chunks::<2>();
+    debug_assert!(rem.is_empty());
+    for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = lower_hex_nibble(hi_b)?;
+        let lo = lower_hex_nibble(lo_b)?;
         *slot = (hi << 4) | lo;
     }
     Some(out)
@@ -202,8 +204,7 @@ fn is_valid_key(key: &[u8]) -> bool {
 
 fn is_valid_value(val: &[u8]) -> bool {
     val.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
     })
 }
 
@@ -394,18 +395,18 @@ fn decode_b64(input: &[u8]) -> Result<Vec<u8>, RejectReason> {
     }
 
     let mut out = Vec::with_capacity((data.len() * 3) / 4);
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        let a = b64_val(chunk[0]).ok_or(RejectReason::Base64)?;
-        let b = b64_val(chunk[1]).ok_or(RejectReason::Base64)?;
-        let c = b64_val(chunk[2]).ok_or(RejectReason::Base64)?;
-        let d = b64_val(chunk[3]).ok_or(RejectReason::Base64)?;
+    let (chunks, remainder) = data.as_chunks::<4>();
+    for &[c0, c1, c2, c3] in chunks {
+        let a = b64_val(c0).ok_or(RejectReason::Base64)?;
+        let b = b64_val(c1).ok_or(RejectReason::Base64)?;
+        let c = b64_val(c2).ok_or(RejectReason::Base64)?;
+        let d = b64_val(c3).ok_or(RejectReason::Base64)?;
         out.push((a << 2) | (b >> 4));
         out.push((b << 4) | (c >> 2));
         out.push((c << 6) | d);
     }
 
-    match chunks.remainder() {
+    match remainder {
         [] => {}
         [c0, c1] => {
             let a = b64_val(*c0).ok_or(RejectReason::Base64)?;
@@ -523,7 +524,10 @@ mod tests {
     fn spec_invalid_examples_ignored_and_rejected() {
         let mut gate = spec_gate();
 
-        let bad_mac = format!("pid=74877:time={SPEC_NOW}:argv=bnZpbQ==:mac={}", "0".repeat(64));
+        let bad_mac = format!(
+            "pid=74877:time={SPEC_NOW}:argv=bnZpbQ==:mac={}",
+            "0".repeat(64)
+        );
         assert!(!gate.feed(bad_mac.as_bytes(), SPEC_NOW));
 
         let no_mac = format!("pid=74877:time={SPEC_NOW}:argv=bnZpbQ==");
@@ -565,7 +569,9 @@ mod tests {
             }]
         );
 
-        let rel_cwd = sign(&format!("pid=74877:time={SPEC_NOW}:argv=bnZpbQ==:cwd=cHJvamVjdA=="));
+        let rel_cwd = sign(&format!(
+            "pid=74877:time={SPEC_NOW}:argv=bnZpbQ==:cwd=cHJvamVjdA=="
+        ));
         assert!(gate.feed(&rel_cwd, SPEC_NOW));
         assert_eq!(
             gate.take(),
@@ -576,7 +582,9 @@ mod tests {
             }]
         );
 
-        let need_later = sign(&format!("pid=74877:time={SPEC_NOW}:argv=bnZpbQ==:need=later"));
+        let need_later = sign(&format!(
+            "pid=74877:time={SPEC_NOW}:argv=bnZpbQ==:need=later"
+        ));
         assert!(gate.feed(&need_later, SPEC_NOW));
         assert_eq!(
             gate.take(),
@@ -586,5 +594,245 @@ mod tests {
                 body: Err(RejectReason::NeedUnsupported),
             }]
         );
+    }
+
+    #[test]
+    fn ignored_query_mac_position_hex_case_and_skew() {
+        let mut gate = spec_gate();
+
+        assert!(!gate.feed(b"?", SPEC_NOW));
+
+        let valid = sign(&format!("pid=74877:time={SPEC_NOW}:clear=1"));
+        let valid_str = String::from_utf8(valid).unwrap();
+        let (prefix, mac_hex) = valid_str.rsplit_once(":mac=").unwrap();
+
+        let upper_mac = format!("{prefix}:mac={}", mac_hex.to_ascii_uppercase());
+        assert!(!gate.feed(upper_mac.as_bytes(), SPEC_NOW));
+
+        let mac_middle = format!("pid=74877:mac={mac_hex}:time={SPEC_NOW}:clear=1");
+        assert!(!gate.feed(mac_middle.as_bytes(), SPEC_NOW));
+
+        let past_61 = sign(&format!("pid=74877:time={}:clear=1", SPEC_NOW - 61));
+        assert!(!gate.feed(&past_61, SPEC_NOW));
+
+        let future_61 = sign(&format!("pid=74877:time={}:clear=1", SPEC_NOW + 61));
+        assert!(!gate.feed(&future_61, SPEC_NOW));
+
+        let overflow_time = sign("pid=74877:time=99999999999999999999999999:clear=1");
+        assert!(!gate.feed(&overflow_time, SPEC_NOW));
+
+        assert!(gate.take().is_empty());
+
+        let past_60 = sign(&format!("pid=74877:time={}:clear=1", SPEC_NOW - 60));
+        assert!(gate.feed(&past_60, SPEC_NOW));
+        let future_60 = sign(&format!("pid=74878:time={}:clear=1", SPEC_NOW + 60));
+        assert!(gate.feed(&future_60, SPEC_NOW));
+        assert_eq!(gate.take().len(), 2);
+    }
+
+    #[test]
+    fn rejected_cases_preserve_owner_pid() {
+        let mut gate = spec_gate();
+
+        let cases: &[(&str, RejectReason)] = &[
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==:clear=1",
+                RejectReason::ArgvAndClear,
+            ),
+            ("pid=10:time=1795543200:argv=", RejectReason::BadValue),
+            (
+                "pid=10:time=1795543200:argv=,bnZpbQ==",
+                RejectReason::BadValue,
+            ),
+            (
+                "pid=10:time=1795543200:argv=Li9ydW4uc2g=",
+                RejectReason::RelativePath,
+            ),
+            (
+                "pid=10:time=1795543200:argv=YmluL2Zvbw==",
+                RejectReason::RelativePath,
+            ),
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==:cwd=cHJvamVjdA==",
+                RejectReason::RelativePath,
+            ),
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==:cwd=",
+                RejectReason::RelativePath,
+            ),
+            (
+                "pid=10:time=1795543200:argv=LWZvbw==",
+                RejectReason::BadValue,
+            ),
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==:need=later",
+                RejectReason::NeedUnsupported,
+            ),
+            ("pid=10:time=1795543200:argv=bnZpbQ=", RejectReason::Base64),
+            ("pid=10:time=1795543200:argv=LVM==", RejectReason::Base64),
+            ("pid=10:time=1795543200:argv=bnZpbR==", RejectReason::Base64),
+            ("pid=10:time=1795543200:argv=//8=", RejectReason::Utf8),
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==,YQpi",
+                RejectReason::ControlChar,
+            ),
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==,woA=",
+                RejectReason::ControlChar,
+            ),
+            ("pid=10:time=1795543200:clear=0", RejectReason::BadValue),
+            (
+                "pid=10:time=1795543200:argv=bnZpbQ==:argv=bGF6eWdpdA==",
+                RejectReason::DuplicateKey,
+            ),
+            (
+                "badpair:pid=10:time=1795543200:clear=1",
+                RejectReason::Malformed,
+            ),
+            ("pid=10:time=1795543200", RejectReason::MissingKey),
+        ];
+
+        for &(prefix, expected_reason) in cases {
+            let report = sign(prefix);
+            assert!(
+                gate.feed(&report, SPEC_NOW),
+                "prefix should be queued: {prefix}"
+            );
+            assert_eq!(
+                gate.take(),
+                vec![VerifiedReport {
+                    pid: Some(10),
+                    time: SPEC_NOW,
+                    body: Err(expected_reason),
+                }],
+                "unexpected result for {prefix}"
+            );
+        }
+
+        let missing_pid = sign("time=1795543200:clear=1");
+        assert!(gate.feed(&missing_pid, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: None,
+                time: SPEC_NOW,
+                body: Err(RejectReason::MissingKey),
+            }]
+        );
+
+        let huge_pid = sign("pid=4294967296:time=1795543200:clear=1");
+        assert!(gate.feed(&huge_pid, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: None,
+                time: SPEC_NOW,
+                body: Err(RejectReason::BadValue),
+            }]
+        );
+    }
+
+    #[test]
+    fn valid_variants_unpadded_b64_empty_nonfirst_arg_unknown_key_and_64_args() {
+        let mut gate = spec_gate();
+
+        let unpadded_and_empty =
+            sign("time=1795543200:future=123:need=pid,argv:pid=42:argv=bnZpbQ,,LVM");
+        assert!(gate.feed(&unpadded_and_empty, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: Some(42),
+                time: SPEC_NOW,
+                body: Ok(ReportBody::Argv {
+                    argv: vec!["nvim".to_owned(), String::new(), "-S".to_owned()],
+                    cwd: None,
+                }),
+            }]
+        );
+
+        let abs_prog = sign("pid=42:time=1795543200:argv=L3Vzci9iaW4vbnZpbQ==");
+        assert!(gate.feed(&abs_prog, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: Some(42),
+                time: SPEC_NOW,
+                body: Ok(ReportBody::Argv {
+                    argv: vec!["/usr/bin/nvim".to_owned()],
+                    cwd: None,
+                }),
+            }]
+        );
+
+        let args_64 = vec!["YQ=="; 64].join(",");
+        let ok_64 = sign(&format!("pid=42:time={SPEC_NOW}:argv={args_64}"));
+        assert!(gate.feed(&ok_64, SPEC_NOW));
+        let taken = gate.take();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            taken[0].body,
+            Ok(ReportBody::Argv {
+                argv: vec!["a".to_owned(); 64],
+                cwd: None,
+            })
+        );
+
+        let args_65 = vec!["YQ=="; 65].join(",");
+        let err_65 = sign(&format!("pid=42:time={SPEC_NOW}:argv={args_65}"));
+        assert!(gate.feed(&err_65, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: Some(42),
+                time: SPEC_NOW,
+                body: Err(RejectReason::TooManyArgs),
+            }]
+        );
+    }
+
+    #[test]
+    fn coalescing_keeps_newest_per_pid_up_to_16() {
+        let mut gate = spec_gate();
+
+        let first = sign(&format!("pid=100:time={SPEC_NOW}:argv=bnZpbQ=="));
+        let second = sign(&format!("pid=100:time={}:clear=1", SPEC_NOW + 1));
+        assert!(gate.feed(&first, SPEC_NOW));
+        assert!(gate.feed(&second, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: Some(100),
+                time: SPEC_NOW + 1,
+                body: Ok(ReportBody::Clear),
+            }]
+        );
+        assert!(gate.take().is_empty());
+
+        for pid in 1..=20u32 {
+            let msg = sign(&format!("pid={pid}:time={SPEC_NOW}:clear=1"));
+            assert!(gate.feed(&msg, SPEC_NOW));
+        }
+        let taken = gate.take();
+        let pids: Vec<Option<u32>> = taken.iter().map(|r| r.pid).collect();
+        assert_eq!(pids.len(), 16);
+        assert_eq!(pids, (5..=20u32).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn token_alphabet_length_uniqueness_and_redacted_debug() {
+        let t1 = ResumeToken::generate();
+        let t2 = ResumeToken::generate();
+
+        for token in [&t1, &t2] {
+            let val = token.env_value();
+            assert_eq!(val.len(), 32);
+            assert!(val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+            let dbg = format!("{token:?}");
+            assert!(!dbg.contains(val), "Debug leaked token: {dbg}");
+        }
+        assert_ne!(t1.env_value(), t2.env_value());
     }
 }
