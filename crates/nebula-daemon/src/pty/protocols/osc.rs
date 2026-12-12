@@ -10,6 +10,7 @@ pub(crate) enum OscNum {
     Progress9,
     Prompt133,
     Status7501,
+    Resume7577,
 }
 
 impl OscNum {
@@ -18,6 +19,7 @@ impl OscNum {
             9 => Some(Self::Progress9),
             133 => Some(Self::Prompt133),
             7501 => Some(Self::Status7501),
+            7577 => Some(Self::Resume7577),
             _ => None,
         }
     }
@@ -28,6 +30,7 @@ impl OscNum {
             Self::Progress9 => 28,
             Self::Prompt133 => 64,
             Self::Status7501 => 4096,
+            Self::Resume7577 => 4096,
         }
     }
 }
@@ -250,5 +253,23 @@ mod tests {
             scan(&mut s, b"\x1b]9;4;3\x1b\x1b]9;4;0\x07"),
             vec![progress(b"4;0")]
         );
+    }
+
+    #[test]
+    fn osc_7577_dispatches_up_to_4096_byte_whole_sequence_cap() {
+        let mut s = OscScanner::new();
+        let body_at_cap = "a".repeat(4096 - "\x1b]7577;".len() - "\x1b\\".len());
+        let at_cap = format!("\x1b]7577;{body_at_cap}\x1b\\");
+        assert_eq!(at_cap.len(), 4096);
+        assert_eq!(
+            scan(&mut s, at_cap.as_bytes()),
+            vec![Seen::Osc(OscNum::Resume7577, body_at_cap.into_bytes())]
+        );
+
+        let body_over = "a".repeat(4096 - "\x1b]7577;".len() - "\x1b\\".len() + 1);
+        let over = format!("\x1b]7577;{body_over}\x1b\\");
+        assert_eq!(over.len(), 4097);
+        assert_eq!(scan(&mut s, over.as_bytes()), vec![]);
+        assert_eq!(scan(&mut s, b"\x1b]9;4;0;\x07"), vec![progress(b"4;0;")]);
     }
 }
