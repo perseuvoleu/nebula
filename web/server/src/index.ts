@@ -22,6 +22,7 @@ import { nextRunAt, Scheduler, scheduleError } from "./scheduler";
 import { browserWebsocket, mountBrowserRoutes, upgradeBrowserWs, type BrowserWsData } from "./browser";
 import { ScreenHub, type ScreenFrame } from "./screen-hub";
 import { BadTerminal, TERMINAL_NAME, Terminals } from "./terminals";
+import { mcpConfigFromEnv, mountMcp, type McpConfig } from "./mcp";
 
 async function body<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
   const raw = await c.req.json().catch(() => ({}));
@@ -34,7 +35,7 @@ const notFound = (what: string) => new HTTPException(404, { res: Response.json({
 
 const apiUrl = () => process.env.NH_PUBLIC_URL ?? `http://127.0.0.1:${process.env.NH_PORT ?? 4310}`;
 
-export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]>; fleet?: Fleet; terminals?: Terminals } = {}) {
+export function createApp(store: Store, storage: Storage, opts: { token?: string; staticDir?: string; bots?: Bots; notifier?: Notifier; hostSessions?: HostSessions; allowlist?: Allowlist; projects?: () => Promise<string[]>; fleet?: Fleet; terminals?: Terminals; mcp?: McpConfig } = {}) {
   const app = new Hono();
   const notifier = opts.notifier ?? new Notifier(store, pushSender(store));
   const allowlist = opts.allowlist ?? legacyAllowlist();
@@ -615,8 +616,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
     return c.json({ ok: true, id: a.id, host: a.host, output: await fleet.remove(a) });
   });
 
-  api.post("/spawn", async (c) => {
-    const input = await body(c, S.SpawnRequest);
+  const spawnAgent = async (input: z.infer<typeof S.SpawnRequest>): Promise<{ status: 200 | 502 | 503; body: Record<string, unknown> }> => {
     const target = await fleet.hostName(input.host);
     const remote = target !== await fleet.localName() ? target : undefined;
     if (remote) await hostSessions.assertOnline(remote);
@@ -640,11 +640,15 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       const updated = store.patchNode(n.id, { session_id: sessionId, session_host: remote ?? "local",
         data_json: { ...n.data_json, session } });
       fleet.forget();
-      return c.json({ card: store.getCard(k.id), node: updated, session: { project: input.project ?? null, ...session, host: target } });
+      return { status: 200, body: { card: store.getCard(k.id), node: updated, session: { project: input.project ?? null, ...session, host: target } } };
     } catch (err) {
       const failed = store.patchNode(n.id, { status: "failed", summary: String((err as Error).message).slice(0, 300) });
-      return c.json({ card: k, node: failed, session: null, error: (err as Error).message }, err instanceof HostOffline ? 503 : 502);
+      return { status: err instanceof HostOffline ? 503 : 502, body: { card: k, node: failed, session: null, error: (err as Error).message } };
     }
+  };
+  api.post("/spawn", async (c) => {
+    const r = await spawnAgent(await body(c, S.SpawnRequest));
+    return c.json(r.body, r.status);
   });
 
   api.post("/sessions/:id/send", async (c) => {
@@ -657,6 +661,31 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
   });
 
   app.route("/api/v1", api);
+
+  const resolveAgent = async (ref: string) => {
+    const a = await fleet.resolve(ref);
+    if (!a) throw new Error(`agent ${ref} not found`);
+    return a;
+  };
+  mountMcp(app, opts.mcp ?? mcpConfigFromEnv(), {
+    agents: async (f) => (await fleet.snapshot(f)).agents,
+    resolve: resolveAgent,
+    read: async (a, lines) => (await fleet.read(a, lines)).output,
+    send: async (a, text) => {
+      const { agent, output } = await fleet.send(a, text);
+      screenHub.poke(agent.id);
+      return output;
+    },
+    approve: async (a) => {
+      const output = await fleet.approve(a);
+      screenHub.poke(a.id);
+      return output;
+    },
+    wait: (rows, timeoutS, any) => fleet.wait(rows, { timeoutS, any }),
+    spawn: spawnAgent,
+    search: (q, project) => store.search({ q, project, limit: 20 }),
+    notify: (title, text) => { notifier.notify({ kind: "bot", title, body: text }); },
+  });
 
   let usageCache: { data: unknown; at: number } | null = null;
   let usageInFlight: Promise<unknown> | null = null;

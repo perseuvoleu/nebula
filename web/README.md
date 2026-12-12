@@ -444,6 +444,34 @@ On leaseweb also restore `nebula-web.env.bak-pre-33`, point the drop-in back at 
 1df2ca59b7aaea1fc536811c6dacc04c1b17b69f, `systemctl --user daemon-reload` and start `nebula-web`. Cards, artifacts and
 decisions made after the upgrade are lost with the database copy.
 
+## Grok MCP
+
+The Nebula Home server (`web/server`) serves a remote MCP endpoint for Grok Bot at `/mcp`
+(POST/GET/DELETE, stateless Streamable HTTP, JSON responses). Grok sends a static header,
+`Authorization: Bearer <MCP_GROK_TOKEN>`; `NH_API_TOKEN` is not accepted there. Cloudflare Access
+in front of `/mcp` is configured at the edge.
+
+| Env var | Meaning |
+| --- | --- |
+| `MCP_GROK_TOKEN` | The bearer token. Unset: `/mcp` answers 404. Wrong token: 401. |
+| `MCP_GROK_PROJECTS` | Comma list of projects `spawn` and `agent_send` may touch; `*` or unset means all. |
+| `GROK_R2_BUCKET` | Grok's own bucket. Unset: the files tools are not offered. It must not be `R2_BUCKET`. |
+| `GROK_R2_ENDPOINT`, `GROK_R2_ACCESS_KEY_ID`, `GROK_R2_SECRET_ACCESS_KEY` | Optional; default to the `R2_*` values. |
+
+Calls are limited to 120 a minute (429 beyond), and each tool call logs one `mcp.grok` JSON line
+(tool, path or agent ref, bytes, ok/error), never contents or the token.
+
+Tools:
+
+- Files: `files_list`, `files_read` (text up to 200 KB, images up to 5 MB, other files as a link),
+  `files_write`, `files_upload` (base64 or https url, 20 MB, png jpeg webp gif heic pdf txt md csv
+  json xml), `files_mkdir`, `files_move` (files and folders), `files_delete` (moves to
+  `.trash/<timestamp>/`; a 30-day R2 lifecycle rule on `.trash/` empties it), `files_share_link`
+  (presigned, at most 1 hour). Writes refuse to replace a file unless `overwrite` is true.
+- Nebula: `agents_list`, `agent_read`, `agent_send`, `agent_approve`, `agent_wait` (at most 300 s),
+  `spawn`, `search`, `notify`. Every `spawn` and `agent_send` pushes a "Grok: …" notification.
+  Terminals, deletes, archives, bots and memory edits are not exposed.
+
 ## Delivery semantics and limitations
 
 POSTs are never retried or queued. A timeout or lost connection can happen *after* the daemon

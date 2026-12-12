@@ -11,10 +11,11 @@
     "test": "bun test"
   },
   "dependencies": {
-    "hono": "^4.10.0",
-    "zod": "^4.1.0",
+    "@modelcontextprotocol/server": "2.5.0",
     "croner": "^11.0.1",
-    "web-push": "^3.6.7"
+    "hono": "^4.10.0",
+    "web-push": "^3.6.7",
+    "zod": "^4.1.0"
   },
   "devDependencies": {
     "@types/bun": "latest",
