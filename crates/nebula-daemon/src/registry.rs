@@ -1676,11 +1676,9 @@ impl Daemon {
 
     fn agent_entity(&self, id: &AgentId) -> Result<Agent> {
         let mut agent = self.store.get_agent(id)?.context("agent not found")?;
-        agent.alive = self.is_alive(&SessionRef::Agent(id.clone()));
-        program::decorate_agent(
-            &mut agent,
-            self.session(&SessionRef::Agent(id.clone())).as_deref(),
-        );
+        let session = self.session(&SessionRef::Agent(id.clone()));
+        agent.alive = session.is_some();
+        program::decorate_agent(&mut agent, session.as_deref());
         Ok(agent)
     }
 

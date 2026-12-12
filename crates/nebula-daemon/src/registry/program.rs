@@ -76,7 +76,7 @@ impl Daemon {
                 .lock()
                 .unwrap()
                 .remove(&session.sref);
-            if daemon.shutdown.is_cancelled() || !daemon.current_pty(&session) {
+            if daemon.shutdown.is_cancelled() {
                 return;
             }
             let entity = match &session.sref {
@@ -93,6 +93,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::{ProtocolChange, UPSERT_DEBOUNCE};
     use crate::pty::PtyEvent;
 
     const BUILDING: &str = "Building";
@@ -385,6 +386,61 @@ mod tests {
         assert_eq!(tab.status, Some(AgentStatus::Running));
         assert_eq!(tab.program_msg.as_deref(), Some(BUILDING));
         drop(tx);
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replacement_pty_reports_while_the_old_one_is_debounced() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "replaced");
+        let sref = SessionRef::Terminal(id.clone());
+        let mut rx = daemon.events.subscribe();
+        let old = spawn(&daemon, sref.clone(), "sleep 5");
+        daemon.on_protocol_change(&old, ProtocolChange::ALL);
+        let new = spawn(&daemon, sref, &format!("{} sleep 5", report("working")));
+        let tab = terminal_upsert(&mut rx, &id, |t| t.status.is_some()).await;
+        assert_eq!(tab.status, Some(AgentStatus::Running));
+        new.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_tab_shows_no_7501_status_or_message() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "dead");
+        let mut rx = daemon.events.subscribe();
+        spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!("{} exit 0", report("working")),
+        );
+        terminal_upsert(&mut rx, &id, |t| !t.alive).await;
+        tokio::time::sleep(UPSERT_DEBOUNCE * 3).await;
+        let tab = daemon.terminal_entity(&id).unwrap();
+        assert_eq!((tab.status, tab.program_msg), (None, None));
+        while let Ok(ev) = rx.try_recv() {
+            if let ServerEvent::EntityUpserted {
+                entity: Entity::Terminal(t),
+            } = ev
+            {
+                assert_eq!((t.status, t.program_msg), (None, None), "late upsert");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_7501_upsert_fires_after_shutdown() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "shutdown");
+        let mut rx = daemon.events.subscribe();
+        let session = spawn(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!("{} sleep 5", report("working")),
+        );
+        daemon.on_protocol_change(&session, ProtocolChange::ALL);
+        daemon.shutdown.cancel();
+        let upsert = tokio::time::timeout(UPSERT_DEBOUNCE * 5, rx.recv()).await;
+        assert!(upsert.is_err(), "upsert after shutdown: {upsert:?}");
         session.kill();
     }
 
