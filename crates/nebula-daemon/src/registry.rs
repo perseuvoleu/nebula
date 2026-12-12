@@ -1009,14 +1009,19 @@ impl Daemon {
         }
     }
 
-    /// Settle the unsettled edges: the finishes of children that own an open
-    /// queue are dropped, since such a lead keeps working on its own. Edges
-    /// arriving meanwhile stay unsettled for their own window.
+    /// Settle the unsettled edges: a child's newer transition replaces its
+    /// settled edge, and the finishes of children that own an open queue are
+    /// dropped, since such a lead keeps working on its own. Edges arriving
+    /// meanwhile stay unsettled for their own window.
     async fn settle_wake_batch(self: &Arc<Self>, parent: &AgentId) -> Settled {
         let fresh = {
             let mut batches = self.parent_batches.lock().unwrap();
             let batch = batches.get_mut(parent).unwrap();
-            batch.edges.split_off(batch.settled)
+            let fresh = batch.edges.split_off(batch.settled);
+            let newer: HashSet<_> = fresh.iter().map(|e| &e.id).collect();
+            batch.edges.retain(|e| !newer.contains(&e.id));
+            batch.settled = batch.edges.len();
+            fresh
         };
         let fresh = self.filter_quiet_finishes(fresh).await;
         let mut batches = self.parent_batches.lock().unwrap();
@@ -7024,6 +7029,25 @@ mod tests {
         daemon.kill_all();
         assert!(!resumed, "a parent was resumed for quiet finishes only");
         assert_eq!(scans.load(SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_finishing_quietly_after_asking_for_help_withdraws_the_request() {
+        let (tmp, daemon, lead, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let sublead = seed_child(&daemon, &lead, "sublead");
+        look_up_open_queues(&daemon, |_, finished| finished.clone());
+        daemon.apply_hook_event(&lead, HookEvent::PermissionRequest, None);
+        daemon.apply_hook_event(&sublead, HookEvent::PermissionRequest, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.apply_hook_event(&sublead, HookEvent::UserPromptSubmit, None);
+        daemon.apply_hook_event(&sublead, HookEvent::Stop, None);
+        daemon.apply_hook_event(&lead, HookEvent::UserPromptSubmit, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW * 2).await;
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_session(&pty.sref);
+        assert_eq!(received, "");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
