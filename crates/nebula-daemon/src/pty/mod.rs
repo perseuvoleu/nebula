@@ -207,8 +207,8 @@ impl PtySession {
         });
 
         let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
-        spawn_reader_thread(reader, child, redactor, tx);
-        tokio::spawn(pump(session.clone(), rx));
+        spawn_reader_thread(reader, child, tx);
+        tokio::spawn(pump(session.clone(), redactor, rx));
         Ok((session, receiver))
     }
 
@@ -373,12 +373,10 @@ impl PtySession {
 }
 
 /// PTY reads are blocking → dedicated thread per session. After EOF it reaps
-/// the child to get the exit code. Redaction runs here so no unmasked byte
-/// reaches the pump, the ring or a client.
+/// the child to get the exit code.
 fn spawn_reader_thread(
     mut reader: Box<dyn Read + Send>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
-    mut redactor: Option<redact::Redactor>,
     tx: mpsc::Sender<ReaderMsg>,
 ) {
     std::thread::Builder::new()
@@ -390,19 +388,13 @@ fn spawn_reader_thread(
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let data = match redactor.as_mut() {
-                            Some(r) => r.feed(&buf[..n]),
-                            None => buf[..n].to_vec(),
-                        };
-                        if !data.is_empty() && tx.blocking_send(ReaderMsg::Data(data)).is_err() {
+                        if tx
+                            .blocking_send(ReaderMsg::Data(buf[..n].to_vec()))
+                            .is_err()
+                        {
                             break;
                         }
                     }
-                }
-            }
-            if let Some(held) = redactor.as_mut().map(redact::Redactor::finish) {
-                if !held.is_empty() {
-                    let _ = tx.blocking_send(ReaderMsg::Data(held));
                 }
             }
             let exit_code = child.wait().ok().map(|st| st.exit_code() as i32);
@@ -413,10 +405,31 @@ fn spawn_reader_thread(
 
 /// Drains the reader channel: append to the ring (always — detach is free),
 /// coalesce bursts, broadcast to whoever is attached.
-async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
+async fn pump(
+    session: Arc<PtySession>,
+    mut redactor: Option<redact::Redactor>,
+    mut rx: mpsc::Receiver<ReaderMsg>,
+) {
     let mut pending: Vec<u8> = Vec::new();
 
-    let flush = |session: &PtySession, pending: &mut Vec<u8>| {
+    let emit_output = |session: &PtySession, output: Vec<u8>| {
+        if output.is_empty() {
+            return;
+        }
+        let seq = session.ring.lock().unwrap().append(&output);
+        let _ = session.events.send(PtyEvent::Output { seq, data: output });
+    };
+
+    let finish_redactor = |session: &PtySession, redactor: &mut Option<redact::Redactor>| {
+        if let Some(held) = redactor.as_mut().map(redact::Redactor::finish) {
+            emit_output(session, held);
+        }
+    };
+
+    let flush = |session: &PtySession,
+                 pending: &mut Vec<u8>,
+                 redactor: &mut Option<redact::Redactor>,
+                 release_short_held: bool| {
         if pending.is_empty() {
             return;
         }
@@ -438,11 +451,17 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
                 tracing::warn!(error = %e, "kitty/DA reply write failed");
             }
         }
-        let seq = session.ring.lock().unwrap().append(pending);
-        let _ = session.events.send(PtyEvent::Output {
-            seq,
-            data: std::mem::take(pending),
-        });
+        let raw = std::mem::take(pending);
+        let mut output = match redactor.as_mut() {
+            Some(r) => r.feed(&raw),
+            None => raw,
+        };
+        if release_short_held {
+            if let Some(r) = redactor.as_mut() {
+                output.extend(r.flush_short_held());
+            }
+        }
+        emit_output(session, output);
         if let Some(flags) = actions.flags_changed {
             tracing::debug!(session = ?session.sref, flags, "child kitty flags changed");
             let _ = session.events.send(PtyEvent::KittyFlags { flags });
@@ -458,36 +477,62 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
 
     'outer: loop {
         if pending.is_empty() {
-            match rx.recv().await {
+            let msg = if redactor
+                .as_ref()
+                .is_some_and(redact::Redactor::has_short_held)
+            {
+                match tokio::time::timeout(COALESCE_HOLD, rx.recv()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        if let Some(r) = redactor.as_mut() {
+                            emit_output(&session, r.flush_short_held());
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                rx.recv().await
+            };
+            match msg {
                 Some(ReaderMsg::Data(d)) => pending.extend_from_slice(&d),
                 Some(ReaderMsg::Eof { exit_code }) => {
+                    finish_redactor(&session, &mut redactor);
                     let _ = session.events.send(PtyEvent::Exited { exit_code });
                     break;
                 }
-                None => break,
+                None => {
+                    finish_redactor(&session, &mut redactor);
+                    break;
+                }
             }
         }
         // Coalesce until the deadline or the size cap; the deadline is fixed
         // at the first pending byte so continuous streams still flush on time.
         let deadline = tokio::time::Instant::now() + COALESCE_HOLD;
+        let mut timed_out = false;
         while pending.len() < COALESCE_BYTES {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(ReaderMsg::Data(d)) => pending.extend_from_slice(&d),
                     Some(ReaderMsg::Eof { exit_code }) => {
-                        flush(&session, &mut pending);
+                        flush(&session, &mut pending, &mut redactor, false);
+                        finish_redactor(&session, &mut redactor);
                         let _ = session.events.send(PtyEvent::Exited { exit_code });
                         break 'outer;
                     }
                     None => {
-                        flush(&session, &mut pending);
+                        flush(&session, &mut pending, &mut redactor, false);
+                        finish_redactor(&session, &mut redactor);
                         break 'outer;
                     }
                 },
-                _ = tokio::time::sleep_until(deadline) => break,
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
             }
         }
-        flush(&session, &mut pending);
+        flush(&session, &mut pending, &mut redactor, timed_out);
     }
     tracing::info!(session = ?session.sref, "pty pump ended");
 }
@@ -781,5 +826,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_pty_flushes_held_token_prefix_byte_within_coalesce_deadline() {
+        if skip_if_root("terminal_pty_flushes_held_token_prefix_byte_within_coalesce_deadline") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("tok");
+        let script = format!(
+            "printf '%s' \"$OSC7577_TOKEN\" > {}; printf 'X%.1s' \"$OSC7577_TOKEN\"; sleep 3",
+            token_file.display()
+        );
+        let (session, mut events) = PtySession::spawn_watched(
+            SessionRef::Terminal(nebula_core::TerminalId("flush-prefix".into())),
+            SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: None,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+
+        let arrived = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if let Ok(token) = std::fs::read_to_string(&token_file) {
+                    if token.len() == 32 {
+                        let expected = format!("X{}", &token[..1]);
+                        let (_, bytes) = session.snapshot(None);
+                        if String::from_utf8_lossy(&bytes).contains(&expected) {
+                            return;
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(20), events.recv()).await;
+            }
+        })
+        .await;
+
+        let (_, snapshot) = session.snapshot(None);
+        if let Some(watchdog) = session.kill() {
+            let _ = tokio::task::spawn_blocking(move || watchdog.join()).await;
+        }
+        arrived.unwrap_or_else(|_| {
+            panic!(
+                "held token-prefix byte did not reach ring within deadline; ring={:?}",
+                String::from_utf8_lossy(&snapshot)
+            )
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn da1_query_ending_in_held_redactor_byte_is_answered_without_more_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply_file = dir.path().join("da1");
+        let script = format!(
+            "stty -echo -icanon min 1 time 0; printf '\\033[c'; dd bs=5 count=1 2>/dev/null > {}",
+            reply_file.display()
+        );
+        let (session, mut events) = PtySession::spawn_watched(
+            SessionRef::Terminal(nebula_core::TerminalId("da1-held".into())),
+            SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: redact::Redactor::new(&[("SECRET".into(), "c-secret-0123456789".into())]),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+
+        let exited = tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        })
+        .await;
+
+        if exited.is_err() {
+            if let Some(watchdog) = session.kill() {
+                let _ = tokio::task::spawn_blocking(move || watchdog.join()).await;
+            }
+            panic!("DA1 query ending in held byte was not answered without more output");
+        }
+        assert_eq!(std::fs::read(&reply_file).unwrap(), b"\x1b[?6c");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_pty_queues_signed_7577_report_with_base64_token_argv() {
+        if skip_if_root("terminal_pty_queues_signed_7577_report_with_base64_token_argv") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("tok");
+        let now_secs = (crate::board::now_ms() / 1000) as u64;
+        let script = format!(
+            "printf '%s' \"$OSC7577_TOKEN\" > {}; \
+             sha256_hex() {{ if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{{print $1}}'; else sha256sum | awk '{{print $1}}'; fi; }}; \
+             b64_tok=$(printf '%s' \"$OSC7577_TOKEN\" | base64 | tr -d '\\r\\n'); \
+             prefix=\"pid=42:time={now_secs}:argv=cGk=,$b64_tok\"; \
+             mac=$(printf '%s:%s' \"$prefix\" \"$OSC7577_TOKEN\" | sha256_hex); \
+             printf '\\033]7577;%s:mac=%s\\033\\\\' \"$prefix\" \"$mac\"",
+            token_file.display()
+        );
+        let (session, mut events) = {
+            let _lock = crate::test_env::lock();
+            PtySession::spawn_watched(
+                SessionRef::Terminal(nebula_core::TerminalId("b64-7577".into())),
+                SpawnSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), script],
+                    cwd: std::env::temp_dir(),
+                    env: Vec::new(),
+                    scrub_env: Vec::new(),
+                    redactor: None,
+                    cols: 80,
+                    rows: 24,
+                },
+            )
+            .unwrap()
+        };
+
+        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        let reports = session.take_resume_reports();
+        assert_eq!(
+            reports.len(),
+            1,
+            "signed 7577 report with base64(token) in argv was dropped"
+        );
+        assert_eq!(reports[0].pid, Some(42));
+        assert_eq!(
+            reports[0].body,
+            Ok(protocols::resume::ReportBody::Argv {
+                argv: vec!["pi".into(), token.clone()],
+                cwd: None,
+            })
+        );
+
+        let (_, snapshot) = session.snapshot(None);
+        let text = String::from_utf8_lossy(&snapshot);
+        assert!(!text.contains(&token), "token leaked into ring: {text:?}");
+        assert!(
+            text.contains("[REDACTED:OSC7577_TOKEN]"),
+            "base64(token) in output was not redacted: {text:?}"
+        );
     }
 }

@@ -20,6 +20,8 @@ impl Redactor {
         })
     }
 
+    /// Appends patterns for `secrets`, leaving existing patterns and any held
+    /// tail untouched. Values shorter than [`MIN_VALUE_LEN`] are ignored.
     pub fn extend(&mut self, secrets: &[(String, String)]) {
         Self::push_patterns(&mut self.patterns, secrets);
     }
@@ -51,6 +53,18 @@ impl Redactor {
     pub fn finish(&mut self) -> Vec<u8> {
         let buf = std::mem::take(&mut self.held);
         self.scan(&buf, true)
+    }
+
+    pub(crate) fn has_short_held(&self) -> bool {
+        !self.held.is_empty() && self.held.len() < MIN_VALUE_LEN
+    }
+
+    pub(crate) fn flush_short_held(&mut self) -> Vec<u8> {
+        if self.has_short_held() {
+            self.finish()
+        } else {
+            Vec::new()
+        }
     }
 
     fn scan(&mut self, buf: &[u8], eof: bool) -> Vec<u8> {
