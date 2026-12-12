@@ -13,6 +13,18 @@ impl Redactor {
     /// None when no injected value reaches [`MIN_VALUE_LEN`].
     pub fn new(secrets: &[(String, String)]) -> Option<Self> {
         let mut patterns = Vec::new();
+        Self::push_patterns(&mut patterns, secrets);
+        (!patterns.is_empty()).then_some(Self {
+            patterns,
+            held: Vec::new(),
+        })
+    }
+
+    pub fn extend(&mut self, secrets: &[(String, String)]) {
+        Self::push_patterns(&mut self.patterns, secrets);
+    }
+
+    fn push_patterns(patterns: &mut Vec<(Vec<u8>, Vec<u8>)>, secrets: &[(String, String)]) {
         for (key, value) in secrets {
             if value.len() < MIN_VALUE_LEN {
                 continue;
@@ -26,10 +38,6 @@ impl Redactor {
             patterns.push((value.as_bytes().to_vec(), label.clone()));
             patterns.push((encoded, label));
         }
-        (!patterns.is_empty()).then_some(Self {
-            patterns,
-            held: Vec::new(),
-        })
     }
 
     /// Redacts one read. Holds back only a tail that is still the start of

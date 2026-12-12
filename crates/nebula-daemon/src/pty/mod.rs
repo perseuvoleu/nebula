@@ -166,8 +166,14 @@ impl PtySession {
         cmd.env_remove("OSC7577_TOKEN");
         let resume_token = gets_resume_token(&sref, unsafe { nix::libc::geteuid() })
             .then(protocols::resume::ResumeToken::generate);
+        let mut redactor = spec.redactor;
         if let Some(token) = &resume_token {
             cmd.env("OSC7577_TOKEN", token.env_value());
+            let pair = [("OSC7577_TOKEN".to_string(), token.env_value().to_string())];
+            match redactor.as_mut() {
+                Some(r) => r.extend(&pair),
+                None => redactor = redact::Redactor::new(&pair),
+            }
         }
 
         let child = pair
@@ -201,7 +207,7 @@ impl PtySession {
         });
 
         let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
-        spawn_reader_thread(reader, child, spec.redactor, tx);
+        spawn_reader_thread(reader, child, redactor, tx);
         tokio::spawn(pump(session.clone(), rx));
         Ok((session, receiver))
     }
@@ -505,8 +511,10 @@ mod tests {
         var: &'static str,
         daemon_val: Option<&str>,
     ) -> String {
-        let script = format!("printf 'VAL:%s:END\\n' \"${{{var}:-}}\"");
-        let (session, mut events) = {
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("val");
+        let script = format!("printf '%s' \"${{{var}:-}}\" > {}", out_file.display());
+        let (_session, mut events) = {
             let _guard = daemon_val.map(|val| crate::test_env::EnvGuard::set(var, val));
             let _lock = daemon_val.is_none().then(crate::test_env::lock);
             PtySession::spawn_watched(
@@ -525,16 +533,7 @@ mod tests {
             .unwrap()
         };
         while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
-        let (_, bytes) = session.snapshot(None);
-        let text = String::from_utf8_lossy(&bytes);
-        let after = text
-            .split_once("VAL:")
-            .map(|(_, r)| r)
-            .unwrap_or_else(|| panic!("missing VAL: marker in {text:?}"));
-        after
-            .split_once(":END")
-            .map(|(v, _)| v.to_owned())
-            .unwrap_or_else(|| panic!("missing :END marker in {text:?}"))
+        std::fs::read_to_string(&out_file).unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -623,12 +622,14 @@ mod tests {
         if skip_if_root("terminal_pty_queues_valid_7577_report_and_ignores_stale_report") {
             return;
         }
-        use sha2::{Digest, Sha256};
 
-        let script = "stty -echo; printf 'TOK:%s:END\\n' \"$OSC7577_TOKEN\"; \
-                      while IFS= read -r line; do \
-                          [ \"$line\" = QUIT ] && break; \
-                          printf '\\033]7577;%s\\033\\\\' \"$line\"; \
+        let script = "stty -echo; \
+                      sha256_hex() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'; else sha256sum | awk '{print $1}'; fi; }; \
+                      printf 'READY\\n'; \
+                      while IFS= read -r prefix; do \
+                          [ \"$prefix\" = QUIT ] && break; \
+                          mac=$(printf '%s:%s' \"$prefix\" \"$OSC7577_TOKEN\" | sha256_hex); \
+                          printf '\\033]7577;%s:mac=%s\\033\\\\' \"$prefix\" \"$mac\"; \
                       done";
         let (session, mut events) = {
             let _lock = crate::test_env::lock();
@@ -648,40 +649,21 @@ mod tests {
             .unwrap()
         };
 
-        let token = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let (_, bytes) = session.snapshot(None);
-                let text = String::from_utf8_lossy(&bytes);
-                if let Some(tok) = text
-                    .split_once("TOK:")
-                    .and_then(|(_, r)| r.split_once(":END"))
-                    .map(|(v, _)| v.to_owned())
-                {
-                    return tok;
+                if String::from_utf8_lossy(&bytes).contains("READY") {
+                    return;
                 }
                 let _ = events.recv().await;
             }
         })
         .await
-        .expect("timed out waiting for token");
-
-        let sign = |ts: u64| {
-            let prefix = format!("pid=42:time={ts}:argv=cGk=");
-            let mut hasher = Sha256::new();
-            hasher.update(prefix.as_bytes());
-            hasher.update(b":");
-            hasher.update(token.as_bytes());
-            let mac: String = hasher
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            format!("{prefix}:mac={mac}")
-        };
+        .expect("timed out waiting for shell ready");
 
         let now_secs = (crate::board::now_ms() / 1000) as u64;
         session
-            .write_input(format!("{}\n", sign(now_secs)).as_bytes())
+            .write_input(format!("pid=42:time={now_secs}:argv=cGk=\n").as_bytes())
             .unwrap();
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -707,8 +689,9 @@ mod tests {
             })
         );
 
+        let stale_secs = now_secs - 61;
         session
-            .write_input(format!("{}\nQUIT\n", sign(now_secs - 61)).as_bytes())
+            .write_input(format!("pid=42:time={stale_secs}:argv=cGk=\nQUIT\n").as_bytes())
             .unwrap();
         while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
         assert!(session.take_resume_reports().is_empty());
@@ -722,5 +705,78 @@ mod tests {
         assert!(!gets_resume_token(&term, 0));
         assert!(!gets_resume_token(&agent, 1000));
         assert!(!gets_resume_token(&agent, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_pty_redacts_its_own_token_even_without_vault_redactor() {
+        if skip_if_root("terminal_pty_redacts_its_own_token_even_without_vault_redactor") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("tok");
+        let vault_secret = "vault-secret-0123456789";
+
+        for (id, redactor) in [
+            ("redact-tok-novault", None),
+            (
+                "redact-tok-vault",
+                redact::Redactor::new(&[("API_KEY".into(), vault_secret.into())]),
+            ),
+        ] {
+            let script = format!(
+                "printf '%s' \"$OSC7577_TOKEN\" > {}; printf 'tok=%s vault=%s\\n' \"$OSC7577_TOKEN\" '{vault_secret}'",
+                token_file.display()
+            );
+            let has_vault = redactor.is_some();
+            let (session, mut events) = PtySession::spawn_watched(
+                SessionRef::Terminal(nebula_core::TerminalId(id.into())),
+                SpawnSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), script],
+                    cwd: std::env::temp_dir(),
+                    env: Vec::new(),
+                    scrub_env: Vec::new(),
+                    redactor,
+                    cols: 80,
+                    rows: 24,
+                },
+            )
+            .unwrap();
+
+            let mut streamed = Vec::new();
+            loop {
+                match events.recv().await {
+                    Ok(PtyEvent::Output { data, .. }) => streamed.extend_from_slice(&data),
+                    Ok(PtyEvent::Exited { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+
+            let token = std::fs::read_to_string(&token_file).unwrap();
+            assert_eq!(token.len(), 32, "{id}: expected 32-char token");
+
+            let (_, snapshot) = session.snapshot(None);
+            for (label, bytes) in [("stream", &streamed), ("snapshot", &snapshot)] {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(
+                    !text.contains(&token),
+                    "{id} ({label}): token leaked into PTY output: {text:?}"
+                );
+                assert!(
+                    text.contains("tok=[REDACTED:OSC7577_TOKEN]"),
+                    "{id} ({label}): missing redaction marker in {text:?}"
+                );
+                if has_vault {
+                    assert!(
+                        !text.contains(vault_secret),
+                        "{id} ({label}): vault secret leaked: {text:?}"
+                    );
+                    assert!(
+                        text.contains("vault=[REDACTED:API_KEY]"),
+                        "{id} ({label}): missing vault redaction marker in {text:?}"
+                    );
+                }
+            }
+        }
     }
 }
