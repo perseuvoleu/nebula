@@ -4122,7 +4122,9 @@ impl Daemon {
             cmd_override,
             initial_prompt,
         );
-        let mut env = self.hook_env_pairs(&agent.id.to_string());
+        let vault = self.vault_injection(worktree);
+        let mut env = vault.env;
+        env.extend(self.hook_env_pairs(&agent.id.to_string()));
         if agent.code_mode_off {
             env.push(("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE".into(), "0".into()));
         }
@@ -4141,8 +4143,8 @@ impl Daemon {
             args,
             cwd: worktree.path.clone(),
             env,
-            scrub_env: scrubbed_env_names(),
-            redactor: None,
+            scrub_env: [scrubbed_env_names(), vault.scrub_env].concat(),
+            redactor: vault.redactor,
             cols,
             rows,
         };
@@ -4235,19 +4237,33 @@ impl Daemon {
         // The hook env carries a `term:`-prefixed id: an agent CLI run by
         // hand inside this shell reports through the same globally-installed
         // hooks, and the daemon routes those onto the terminal's status.
-        let hook_env =
-            self.hook_env_pairs(&format!("{TERMINAL_HOOK_PREFIX}{}", terminal.id.as_str()));
+        let vault = self.vault_injection(worktree);
+        let mut env = vault.env;
+        env.extend(self.hook_env_pairs(&format!("{TERMINAL_HOOK_PREFIX}{}", terminal.id.as_str())));
         let spec = SpawnSpec {
             program: user_shell(),
             args: vec!["-l".into()],
             cwd: worktree.path.clone(),
-            env: hook_env,
-            scrub_env: scrubbed_env_names(),
-            redactor: None,
+            env,
+            scrub_env: [scrubbed_env_names(), vault.scrub_env].concat(),
+            redactor: vault.redactor,
             cols,
             rows,
         };
         self.spawn_session(SessionRef::Terminal(terminal.id.clone()), spec)
+    }
+
+    /// Vault env for a session in this worktree, keyed by its project's
+    /// name. Placed before the hook env so a vault key never shadows NEBULA_*.
+    fn vault_injection(&self, worktree: &Worktree) -> crate::secrets::Injection {
+        let cfg = crate::config::Config::load().secrets;
+        if !cfg.enabled {
+            return Default::default();
+        }
+        match self.store.get_project(&worktree.project_id) {
+            Ok(Some(project)) => crate::secrets::for_project(&cfg, &project.name),
+            _ => Default::default(),
+        }
     }
 
     /// The hook env every nebula-spawned PTY gets: who it is and where to

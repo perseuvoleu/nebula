@@ -39,6 +39,8 @@ pub struct Config {
     /// How many writers this host should run at once; unset reports only
     /// the live count.
     pub writer_slots: Option<u32>,
+    /// Session env from a secrets vault; off by default (docs/specs/secrets.md).
+    pub secrets: crate::secrets::SecretsConfig,
 }
 
 impl Default for Config {
@@ -51,6 +53,7 @@ impl Default for Config {
             auto_archive_after: DEFAULT_AUTO_ARCHIVE_AFTER.into(),
             board: None,
             writer_slots: None,
+            secrets: Default::default(),
         }
     }
 }
