@@ -1210,7 +1210,9 @@ impl Daemon {
         let confirmed = async {
             loop {
                 if !self.current_pty(pty) {
-                    return Err(Undelivered::Superseded);
+                    return Err(Undelivered::Enter(anyhow::anyhow!(
+                        "session PTY stopped after the Enter"
+                    )));
                 }
                 let current = self
                     .store
@@ -6700,6 +6702,40 @@ mod tests {
             r#"[nebula] worker "child" finished"#,
         )
         .await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_whose_parent_exits_after_the_enter_is_not_typed_again() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let script = agent_dir.path().join("agent.sh");
+        std::fs::write(
+            &script,
+            "stty -echo\nprintf '❯ '\nIFS= read -r l\nprintf '%s\\n' \"$l\" >> \"$(dirname \"$0\")/received\"\n",
+        )
+        .unwrap();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: Some(format!("/bin/sh {}", script.display())),
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .ensure_session(&SessionRef::Agent(lead.clone()), 80, 24)
+            .unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received_path = agent_dir.path().join("received");
+        log_shows(&received_path, r#"[nebula] worker "child" finished"#).await;
+        tokio::time::sleep(PARENT_WAKE_WINDOW * 3 + Duration::from_secs(5)).await;
+        let received = std::fs::read_to_string(&received_path).unwrap();
         daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
     }
