@@ -9,6 +9,7 @@ pub mod codec;
 pub mod crashlog;
 pub mod entities;
 pub mod envfiles;
+pub mod git_env;
 pub mod heartbeat;
 pub mod host;
 pub mod ids;
@@ -17,6 +18,9 @@ pub mod paths;
 pub mod protocol;
 pub mod relay_status;
 pub mod remote;
+
+#[cfg(test)]
+scrub_git_env_before_main!();
 
 pub use entities::*;
 pub use ids::*;

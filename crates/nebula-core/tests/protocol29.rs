@@ -1,6 +1,8 @@
 //! Protocol-29 fixtures from findl 3c6621e; fields use positional MessagePack.
 use nebula_core::ClientRequest;
 
+nebula_core::scrub_git_env_before_main!();
+
 #[test]
 fn protocol29_requests_preserve_findl_wire_fields() {
     let fixtures: &[(&[u8], &str)] = &[

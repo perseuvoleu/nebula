@@ -1,5 +1,7 @@
 use std::process::Command;
 
+nebula_core::scrub_git_env_before_main!();
+
 #[test]
 fn preview_status_fails_closed_without_a_host_policy() {
     let result = Command::new(env!("CARGO_BIN_EXE_nebula"))

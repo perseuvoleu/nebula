@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+nebula_core::scrub_git_env_before_main!();
+
 struct TestEnv {
     tmp: tempfile::TempDir,
     runtime_dir: PathBuf,
@@ -3353,6 +3355,109 @@ async fn add_project_creates_missing_dir_and_inits() {
 
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon);
+}
+
+/// A bare repo standing in for the repository a git hook or `git rebase -x`
+/// exports through GIT_DIR.
+fn decoy_git_dir(tmp: &Path) -> PathBuf {
+    let decoy = tmp.join("decoy.git");
+    let ok = std::process::Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(&decoy)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git init --bare decoy failed");
+    decoy
+}
+
+/// Every path under `dir` with its contents: a stray git command adds
+/// objects, refs, worktrees or config lines, and any of those changes this.
+fn tree_fingerprint(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The incident this guards: run under `git rebase -x` in a linked worktree,
+/// the test git helpers inherited GIT_DIR and committed, branched and pushed
+/// in the real repository. Reruns a test that inits, commits, branches and
+/// adds worktrees, with GIT_* pointing at a decoy, and checks the decoy.
+#[test]
+fn git_helpers_ignore_an_inherited_git_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let decoy = decoy_git_dir(tmp.path());
+    let before = tree_fingerprint(&decoy);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["external_worktrees_are_adopted_and_dropped", "--exact"])
+        .env("GIT_DIR", &decoy)
+        .env("GIT_WORK_TREE", tmp.path())
+        .env("GIT_INDEX_FILE", decoy.join("index"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        tree_fingerprint(&decoy) == before,
+        "the test reached the inherited GIT_DIR:\n{stdout}"
+    );
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "rerun failed:\n{stdout}"
+    );
+}
+
+/// A daemon started from a git hook inherits its GIT_DIR; its own git calls
+/// (here the `git init` of a new project) still act on the project.
+#[tokio::test]
+async fn daemon_git_ignores_an_inherited_git_dir() {
+    let env = TestEnv::new();
+    let decoy = decoy_git_dir(env.tmp.path());
+    let before = tree_fingerprint(&decoy);
+    let decoy_env = decoy.to_string_lossy().into_owned();
+    let mut daemon = env.spawn_daemon_with("/bin/sh", &[("GIT_DIR", &decoy_env)]);
+
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let new_dir = env.tmp.path().join("brand-new-project");
+    write_frame(
+        &mut c,
+        &ClientRequest::AddProject {
+            req_id: 1,
+            path: new_dir.clone(),
+            name: None,
+            create_missing: true,
+            host: None,
+        },
+    )
+    .await
+    .unwrap();
+    let events = read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        find_ack(evs, 1).is_some()
+    })
+    .await;
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+
+    assert!(
+        tree_fingerprint(&decoy) == before,
+        "the daemon's git reached the inherited GIT_DIR"
+    );
+    assert!(
+        matches!(find_ack(&events, 1), Some(ServerEvent::Ack { .. })),
+        "AddProject failed: {events:#?}"
+    );
+    assert!(new_dir.join(".git").is_dir(), "git init ran in the new dir");
 }
 
 /// Subscribe + AddProject boilerplate; returns the main worktree row.

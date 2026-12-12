@@ -3,6 +3,9 @@
     reason = "clippy.toml bans sleeps and wall clock in integration tests only; product code waits and times by design"
 )]
 
+#[cfg(test)]
+nebula_core::scrub_git_env_before_main!();
+
 pub mod app;
 pub mod artifact_cli;
 pub mod board_cli;

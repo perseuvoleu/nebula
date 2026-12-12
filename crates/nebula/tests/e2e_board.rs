@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
+nebula_core::scrub_git_env_before_main!();
+
 const LIVE_SESSION_ENV: [&str; 4] = [
     "NEBULA_AGENT_ID",
     "NEBULA_API_URL",

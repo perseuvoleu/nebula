@@ -8,6 +8,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+nebula_core::scrub_git_env_before_main!();
+
 fn create_agent(card: Option<&str>, role: Option<Role>, dispatch: Option<&str>) -> ClientRequest {
     ClientRequest::CreateAgent {
         req_id: 7,

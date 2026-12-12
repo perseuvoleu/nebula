@@ -1140,6 +1140,9 @@ enum WorkspaceCommand {
     Rename { name: String, new_name: String },
 }
 
+#[cfg(test)]
+nebula_core::scrub_git_env_before_main!();
+
 fn main() -> Result<()> {
     nebula_core::build_id::set(env!("NEBULA_BUILD_ID"));
     let cli = Cli::parse();
@@ -1147,6 +1150,9 @@ fn main() -> Result<()> {
         Some(Command::Status { json }) => nebula_tui::run_heartbeat_status(json),
         Some(Command::Preview(args)) => preview::run(args),
         Some(Command::Daemon { foreground }) => {
+            // Sessions and worktrees span every project; a GIT_DIR from the
+            // shell that started the daemon would point them all at one repo.
+            nebula_core::git_env::scrub();
             init_daemon_logging(foreground)?;
             log_fatal(
                 nebula_daemon::run_daemon(),
