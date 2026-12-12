@@ -100,30 +100,51 @@ pub const SSH_BATCH_OPTS: [&str; 10] = [
     "ControlPersist=60",
 ];
 
-/// Returns [`SSH_BATCH_OPTS`] after ensuring the nebula-owned ControlPath
-/// directory exists with mode 0700.
+const SSH_PLAIN_BATCH_OPTS_LEN: usize = 4;
+
+/// Returns [`SSH_BATCH_OPTS`] when the nebula-owned ControlPath directory
+/// exists, is owned by the current euid, and has mode 0700; falls back to
+/// plain batch options (without ControlMaster) otherwise.
 pub fn ssh_batch_opts() -> &'static [&'static str] {
-    ensure_ssh_control_dir();
-    &SSH_BATCH_OPTS
+    let dir = crate::paths::ssh_control_dir();
+    ssh_batch_opts_for(&dir, crate::paths::effective_uid())
 }
 
-pub fn ensure_ssh_control_dir() {
-    static READY: OnceLock<()> = OnceLock::new();
-    READY.get_or_init(|| {
-        let dir = crate::paths::ssh_control_dir();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let _ = std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir);
+fn ensure_ssh_control_dir_at(dir: &Path, expected_uid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                meta.file_type().is_dir()
+                    && meta.uid() == expected_uid
+                    && (meta.mode() & 0o7777) == 0o700
+            }
+            Err(_) => false,
         }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::create_dir_all(&dir);
-        }
-    });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_uid;
+        std::fs::create_dir_all(dir).is_ok()
+    }
+}
+
+fn ssh_batch_opts_for(dir: &Path, expected_uid: u32) -> &'static [&'static str] {
+    if ensure_ssh_control_dir_at(dir, expected_uid) {
+        &SSH_BATCH_OPTS
+    } else {
+        &SSH_BATCH_OPTS[..SSH_PLAIN_BATCH_OPTS_LEN]
+    }
+}
+
+pub fn ensure_ssh_control_dir() -> bool {
+    let dir = crate::paths::ssh_control_dir();
+    ensure_ssh_control_dir_at(&dir, crate::paths::effective_uid())
 }
 
 /// `program` + argv for `git -C root args…`, run wherever `root` lives:
@@ -215,5 +236,92 @@ mod tests {
             "parent is not covered"
         );
         assert!(is_remote(Path::new("/remote/repo")));
+    }
+
+    struct TempPath(PathBuf);
+
+    impl TempPath {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("nebula-remote-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_batch_opts_recreates_removed_control_dir() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempPath::new("recreate");
+        let uid = crate::paths::effective_uid();
+
+        let opts = ssh_batch_opts_for(&dir.0, uid);
+        assert_eq!(opts, &SSH_BATCH_OPTS);
+        assert!(dir.0.is_dir());
+
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        assert!(!dir.0.exists());
+
+        let opts = ssh_batch_opts_for(&dir.0, uid);
+        assert_eq!(opts, &SSH_BATCH_OPTS);
+        let meta = std::fs::symlink_metadata(&dir.0).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_batch_opts_falls_back_when_control_dir_mode_is_not_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempPath::new("bad-mode");
+        let uid = crate::paths::effective_uid();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = ssh_batch_opts_for(&dir.0, uid);
+        assert_eq!(opts, &["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_batch_opts_falls_back_when_control_dir_owner_differs() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = TempPath::new("bad-owner");
+        let uid = crate::paths::effective_uid();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir.0)
+            .unwrap();
+
+        let opts = ssh_batch_opts_for(&dir.0, uid.wrapping_add(1));
+        assert_eq!(opts, &["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_batch_opts_falls_back_when_control_path_is_symlink() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        let target = TempPath::new("symlink-target");
+        let link = TempPath::new("symlink");
+        let uid = crate::paths::effective_uid();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&target.0)
+            .unwrap();
+        symlink(&target.0, &link.0).unwrap();
+
+        let opts = ssh_batch_opts_for(&link.0, uid);
+        assert_eq!(opts, &["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
     }
 }
