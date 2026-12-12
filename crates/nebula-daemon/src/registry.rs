@@ -62,6 +62,17 @@ struct ParentBatch {
     settled: usize,
 }
 
+impl ParentBatch {
+    /// Drop each settled edge whose child has a newer edge still pending.
+    fn withdraw_superseded(&mut self) {
+        let pending = self.edges.split_off(self.settled);
+        let newer: HashSet<_> = pending.iter().map(|e| &e.id).collect();
+        self.edges.retain(|e| !newer.contains(&e.id));
+        self.settled = self.edges.len();
+        self.edges.extend(pending);
+    }
+}
+
 /// A wake batch once its unsettled edges are settled.
 enum Settled {
     /// Nothing was left, so the batch is gone.
@@ -970,9 +981,13 @@ impl Daemon {
             let edges: Vec<_> = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 let batch = batches.get_mut(&parent).unwrap();
+                batch.withdraw_superseded();
                 let settled = std::mem::take(&mut batch.settled);
                 batch.edges.drain(..settled).collect()
             };
+            if edges.is_empty() {
+                continue;
+            }
             let result = match target {
                 Ok((pty, _submission)) => {
                     self.submit_wake(&parent, pty, edges.clone(), codex_until)
@@ -1017,11 +1032,8 @@ impl Daemon {
         let fresh = {
             let mut batches = self.parent_batches.lock().unwrap();
             let batch = batches.get_mut(parent).unwrap();
-            let fresh = batch.edges.split_off(batch.settled);
-            let newer: HashSet<_> = fresh.iter().map(|e| &e.id).collect();
-            batch.edges.retain(|e| !newer.contains(&e.id));
-            batch.settled = batch.edges.len();
-            fresh
+            batch.withdraw_superseded();
+            batch.edges.split_off(batch.settled)
         };
         let fresh = self.filter_quiet_finishes(fresh).await;
         let mut batches = self.parent_batches.lock().unwrap();
@@ -1030,6 +1042,7 @@ impl Daemon {
         batch.edges.extend(fresh);
         batch.settled = batch.edges.len();
         batch.edges.extend(later);
+        batch.withdraw_superseded();
         if batch.edges.is_empty() {
             batches.remove(parent);
             Settled::Removed
@@ -7048,6 +7061,60 @@ mod tests {
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
         daemon.kill_session(&pty.sref);
         assert_eq!(received, "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_for_help_withdrawn_while_a_wake_is_checked_is_not_delivered() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (tmp, daemon, lead, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let [plain, late, sublead] =
+            ["plain", "late", "sublead"].map(|name| seed_child(&daemon, &lead, name));
+        let (withdrawn, sublead_checked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        look_up_open_queues(&daemon, {
+            let (withdrawn, sublead_checked) = (withdrawn.clone(), sublead_checked.clone());
+            let (late, sublead) = (late.clone(), sublead.clone());
+            move |daemon, finished| {
+                if finished.contains(&late) && !withdrawn.swap(true, SeqCst) {
+                    daemon.apply_hook_event(&sublead, HookEvent::UserPromptSubmit, None);
+                    daemon.apply_hook_event(&sublead, HookEvent::Stop, None);
+                }
+                if finished.contains(&sublead) {
+                    sublead_checked.store(true, SeqCst);
+                }
+                finished
+                    .iter()
+                    .filter(|id| **id == sublead)
+                    .cloned()
+                    .collect()
+            }
+        });
+        daemon.apply_hook_event(&lead, HookEvent::PermissionRequest, None);
+        daemon.apply_hook_event(&sublead, HookEvent::PermissionRequest, None);
+        daemon.apply_hook_event(&plain, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.apply_hook_event(&late, HookEvent::Stop, None);
+        daemon.apply_hook_event(&lead, HookEvent::UserPromptSubmit, None);
+        let checked = tokio::time::timeout(Duration::from_secs(20), async {
+            while !sublead_checked.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_session(&pty.sref);
+        assert!(withdrawn.load(SeqCst), "late was never checked");
+        assert!(
+            received.contains(r#""plain""#) && received.contains(r#""late""#),
+            "{received}"
+        );
+        assert!(!received.contains("sublead"), "{received}");
+        assert!(checked.is_ok(), "the newer finish was never checked");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
