@@ -4796,7 +4796,7 @@ fn agent_spawn_command(
     };
     match kind {
         AgentKind::Claude => args.push("--dangerously-skip-permissions".to_string()),
-        AgentKind::Codex => args.push("--yolo".to_string()),
+        AgentKind::Codex => args.extend(["--yolo".to_string(), "--no-daemon".to_string()]),
         AgentKind::Cursor => args.push("--force".to_string()),
         AgentKind::Pi => {}
         AgentKind::Antigravity => args.push("--dangerously-skip-permissions".to_string()),
@@ -5251,7 +5251,11 @@ mod tests {
         // Codex/cursor run in skip-permissions mode too.
         assert_eq!(
             agent_spawn_command(AgentKind::Codex, None, None, None, None, None),
-            ("codex".into(), vec!["--yolo".to_string()], false)
+            (
+                "codex".into(),
+                vec!["--yolo".to_string(), "--no-daemon".to_string()],
+                false
+            )
         );
         // Cursor's agent CLI is `cursor-agent`, not `cursor` (the editor).
         assert_eq!(
@@ -5284,7 +5288,8 @@ mod tests {
                 vec![
                     "resume".to_string(),
                     "sid-2".to_string(),
-                    "--yolo".to_string()
+                    "--yolo".to_string(),
+                    "--no-daemon".to_string()
                 ],
                 true
             )
@@ -5432,6 +5437,7 @@ mod tests {
                 "codex".into(),
                 vec![
                     "--yolo".to_string(),
+                    "--no-daemon".to_string(),
                     "--model".to_string(),
                     "gpt-5.5".to_string(),
                     "-c".to_string(),
