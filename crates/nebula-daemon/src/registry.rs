@@ -100,8 +100,7 @@ enum Settled {
 }
 
 #[cfg(test)]
-type OpenQueueLookup =
-    Arc<dyn Fn(&Arc<Daemon>, &HashSet<AgentId>) -> HashSet<AgentId> + Send + Sync>;
+type OpenQueueProbe = Arc<dyn Fn(&Arc<Daemon>, &HashSet<AgentId>) + Send + Sync>;
 
 fn settles(status: AgentStatus) -> bool {
     matches!(
@@ -355,9 +354,9 @@ pub struct Daemon {
     status_delivery: Mutex<()>,
     agent_lifecycle: Mutex<HashMap<AgentId, std::sync::Weak<Mutex<()>>>>,
     parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
-    /// Stands in for a wake's open-queue lookup, so a test can act while it runs.
+    /// Runs as a wake's open-queue lookup starts, so a test can act while it runs.
     #[cfg(test)]
-    open_queue_lookup: Mutex<Option<OpenQueueLookup>>,
+    open_queue_probe: Mutex<Option<OpenQueueProbe>>,
     sessions: Mutex<HashMap<SessionRef, Arc<PtySession>>>,
     pty_watchdogs: Mutex<Vec<std::thread::JoinHandle<()>>>,
     status_machines: Mutex<HashMap<AgentId, AgentStatusMachine>>,
@@ -439,7 +438,7 @@ impl Daemon {
             agent_lifecycle: Mutex::default(),
             parent_batches: Mutex::new(HashMap::new()),
             #[cfg(test)]
-            open_queue_lookup: Mutex::new(None),
+            open_queue_probe: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             pty_watchdogs: Mutex::default(),
             status_machines: Mutex::new(HashMap::new()),
@@ -1094,8 +1093,8 @@ impl Daemon {
         finished: &HashSet<AgentId>,
     ) -> Result<HashSet<AgentId>> {
         #[cfg(test)]
-        if let Some(lookup) = self.open_queue_lookup.lock().unwrap().clone() {
-            return Ok(lookup(self, finished));
+        if let Some(probe) = self.open_queue_probe.lock().unwrap().clone() {
+            probe(self, finished);
         }
         crate::heartbeat::open_queue_owners(self, finished)
     }
@@ -6975,33 +6974,46 @@ mod tests {
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
-    fn look_up_open_queues(
+    fn probe_open_queues(
         daemon: &Daemon,
-        lookup: impl Fn(&Arc<Daemon>, &HashSet<AgentId>) -> HashSet<AgentId> + Send + Sync + 'static,
+        probe: impl Fn(&Arc<Daemon>, &HashSet<AgentId>) + Send + Sync + 'static,
     ) {
-        *daemon.open_queue_lookup.lock().unwrap() = Some(Arc::new(lookup));
+        *daemon.open_queue_probe.lock().unwrap() = Some(Arc::new(probe));
+    }
+
+    fn open_queue(root: &Path, lead: &AgentId) {
+        let effort = root.join(".scratch").join(lead.as_str());
+        std::fs::create_dir_all(&effort).unwrap();
+        std::fs::write(
+            effort.join("orchestration.md"),
+            format!("Queue: open\nSession: {}\n", lead.as_str()),
+        )
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_finish_arriving_while_a_wake_is_checked_waits_for_its_own_check() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let (tmp, daemon, lead, pty) =
             heartbeat_session("stty raw -echo; printf ready; exec cat > received");
         screen_until(&pty, |s| s.contains("ready")).await;
         let [plain, late, sublead] =
             ["plain", "late", "sublead"].map(|name| seed_child(&daemon, &lead, name));
-        let scans = Arc::new(AtomicUsize::new(0));
-        look_up_open_queues(&daemon, {
-            let (scans, sublead) = (scans.clone(), sublead.clone());
+        open_queue(tmp.path(), &sublead);
+        let (arrived, sublead_checked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        probe_open_queues(&daemon, {
+            let (arrived, sublead_checked) = (arrived.clone(), sublead_checked.clone());
+            let (late, sublead) = (late.clone(), sublead.clone());
             move |daemon, finished| {
-                if scans.fetch_add(1, SeqCst) == 1 {
+                if finished.contains(&late) && !arrived.swap(true, SeqCst) {
                     daemon.apply_hook_event(&sublead, HookEvent::Stop, None);
                 }
-                finished
-                    .iter()
-                    .filter(|id| **id == sublead)
-                    .cloned()
-                    .collect()
+                if finished.contains(&sublead) {
+                    sublead_checked.store(true, SeqCst);
+                }
             }
         });
         daemon.apply_hook_event(&lead, HookEvent::PermissionRequest, None);
@@ -7010,7 +7022,7 @@ mod tests {
         daemon.apply_hook_event(&late, HookEvent::Stop, None);
         daemon.apply_hook_event(&lead, HookEvent::UserPromptSubmit, None);
         let checked_alone = tokio::time::timeout(Duration::from_secs(20), async {
-            while scans.load(SeqCst) < 3 {
+            while !sublead_checked.load(SeqCst) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -7018,6 +7030,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
         daemon.kill_session(&pty.sref);
+        assert!(arrived.load(SeqCst), "late was never checked");
         assert!(
             received.contains(r#""plain""#) && received.contains(r#""late""#),
             "{received}"
@@ -7043,14 +7056,16 @@ mod tests {
             .set_agent_status(&lead, AgentStatus::Finished)
             .unwrap();
         let [first, second] = ["first", "second"].map(|name| seed_child(&daemon, &lead, name));
+        open_queue(&wt.path, &first);
+        open_queue(&wt.path, &second);
         let scans = Arc::new(AtomicUsize::new(0));
-        look_up_open_queues(&daemon, {
-            let scans = scans.clone();
+        probe_open_queues(&daemon, {
+            let (scans, first) = (scans.clone(), first.clone());
             move |daemon, finished| {
-                if scans.fetch_add(1, SeqCst) == 0 {
+                scans.fetch_add(1, SeqCst);
+                if finished.contains(&first) {
                     daemon.apply_hook_event(&second, HookEvent::Stop, None);
                 }
-                finished.clone()
             }
         });
         daemon.apply_hook_event(&first, HookEvent::Stop, None);
@@ -7067,7 +7082,7 @@ mod tests {
             heartbeat_session("stty raw -echo; printf ready; exec cat > received");
         screen_until(&pty, |s| s.contains("ready")).await;
         let sublead = seed_child(&daemon, &lead, "sublead");
-        look_up_open_queues(&daemon, |_, finished| finished.clone());
+        open_queue(tmp.path(), &sublead);
         daemon.apply_hook_event(&lead, HookEvent::PermissionRequest, None);
         daemon.apply_hook_event(&sublead, HookEvent::PermissionRequest, None);
         tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
@@ -7088,11 +7103,12 @@ mod tests {
         screen_until(&pty, |s| s.contains("ready")).await;
         let [plain, late, sublead] =
             ["plain", "late", "sublead"].map(|name| seed_child(&daemon, &lead, name));
+        open_queue(tmp.path(), &sublead);
         let (withdrawn, sublead_checked) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
-        look_up_open_queues(&daemon, {
+        probe_open_queues(&daemon, {
             let (withdrawn, sublead_checked) = (withdrawn.clone(), sublead_checked.clone());
             let (late, sublead) = (late.clone(), sublead.clone());
             move |daemon, finished| {
@@ -7103,11 +7119,6 @@ mod tests {
                 if finished.contains(&sublead) {
                     sublead_checked.store(true, SeqCst);
                 }
-                finished
-                    .iter()
-                    .filter(|id| **id == sublead)
-                    .cloned()
-                    .collect()
             }
         });
         daemon.apply_hook_event(&lead, HookEvent::PermissionRequest, None);
