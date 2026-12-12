@@ -73,6 +73,22 @@ impl ParentBatch {
     }
 }
 
+/// Ends a client write even when it unwinds, so a held heartbeat never sees
+/// a write that no longer runs.
+struct ClientWrite<'a> {
+    daemon: &'a Daemon,
+    pty: &'a PtySession,
+}
+
+impl Drop for ClientWrite<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _delivery = self.daemon.status_delivery.lock().unwrap();
+        self.pty.last_client_input_at.store(epoch_ms(), Relaxed);
+        self.pty.client_writes.fetch_sub(1, Relaxed);
+    }
+}
+
 /// A wake batch once its unsettled edges are settled.
 enum Settled {
     /// Nothing was left, so the batch is gone.
@@ -1516,12 +1532,13 @@ impl Daemon {
             })
         };
         if let Some(pty) = pty {
-            let written = pty.write_input(data);
-            {
-                let _delivery = self.status_delivery.lock().unwrap();
-                pty.last_client_input_at.store(epoch_ms(), Relaxed);
-                pty.client_writes.fetch_sub(1, Relaxed);
-            }
+            let written = {
+                let _writing = ClientWrite {
+                    daemon: self,
+                    pty: &pty,
+                };
+                pty.write_input(data)
+            };
             written?;
             crate::server::note_submitted(session, data);
         }
