@@ -1083,6 +1083,17 @@ mod tests {
     }
 
     #[test]
+    fn a_pty_death_before_the_first_turn_terminates_only_a_spawned_agent() {
+        let ended = HookEvent::SessionEnded { exit_code: Some(1) };
+        let mut opened = AgentStatusMachine::new(AgentStatus::Fresh, None);
+        assert!(opened.handle(ended.clone(), None, t0()).is_empty());
+        assert_eq!(opened.status(), AgentStatus::Fresh);
+        let mut spawned = AgentStatusMachine::new(AgentStatus::Fresh, None).spawned(true);
+        let fx = spawned.handle(ended, None, t0());
+        assert_eq!(status_of(&fx), Some(AgentStatus::Terminated));
+    }
+
+    #[test]
     fn pty_exit_when_already_finished_keeps_finished() {
         let mut m = AgentStatusMachine::new(AgentStatus::Fresh, None);
         let now = t0();

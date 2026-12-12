@@ -6885,6 +6885,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_child_parked_before_its_first_turn_does_not_wake_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon
+            .store
+            .set_agent_status(&child, AgentStatus::Fresh)
+            .unwrap();
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "exec sleep 60");
+        daemon.publish_session_end(&child_session, SessionEnd::Parked);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_all();
+        assert_eq!(agent_row(&daemon, &child).status, AgentStatus::Disconnected);
+        assert_eq!(received, "", "woke the parent for a child that never ran");
+    }
+
+    #[tokio::test]
     async fn a_wake_skips_a_child_that_started_again_before_delivery() {
         let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
         let child = seed_child(&daemon, &lead, "child");
