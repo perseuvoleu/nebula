@@ -129,19 +129,29 @@ const PROBE: &str = concat!(
     "else echo tailscale=no; fi; true"
 );
 
+// `curl … | sh` exits 0 when the download fails, so the installer is staged in
+// a file and only a complete download runs. Expands to a string literal for concat!.
+macro_rules! staged_install {
+    () => {
+        "(i=$(mktemp) && trap \"rm -f $i\" EXIT && curl -fsSL -o \"$i\" \"$1\" && sh \"$i\")"
+    };
+}
+
 // The key goes from stdin into a 0600 file that `tailscale up` reads via
 // `file:`, so it never sits in a process's argv.
 const TAILSCALE_UP: &str = concat!(
     "set -e; umask 077; IFS= read -r key; ",
     "s=; [ \"$(id -u)\" = 0 ] || s=\"sudo -n\"; ",
-    "command -v tailscale >/dev/null 2>&1 || curl -fsSL \"$1\" | sh; ",
+    "command -v tailscale >/dev/null 2>&1 || ",
+    staged_install!(),
+    "; ",
     "f=$(mktemp); trap \"rm -f $f\" EXIT; printf %s \"$key\" >\"$f\"; key=; ",
     "$s tailscale up --auth-key=\"file:$f\" --ssh --hostname=\"$2\" ${3:+--advertise-tags=\"$3\"}"
 );
 
 const INSTALL: &str = concat!(
     "set -e; export PATH=\"$HOME/.local/bin:$PATH\"; ",
-    "curl -fsSL \"$1\" | sh"
+    staged_install!()
 );
 
 fn parse_probe(out: &str) -> Probe {
@@ -685,6 +695,37 @@ mod tests {
             remote.contains("--auth-key=\"file:$f\""),
             "tailscale up must read the key from a file: {remote}"
         );
+    }
+
+    fn run_install(url: &str, tmpdir: &Path) -> std::process::ExitStatus {
+        Command::new("sh")
+            .args(["-c", INSTALL, "nebula-host", url])
+            .env("TMPDIR", tmpdir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_installer_download_fails_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = format!("file://{}/missing.sh", dir.path().display());
+        assert!(!run_install(&missing, dir.path()).success());
+    }
+
+    #[test]
+    fn a_downloaded_installer_runs_and_leaves_no_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("tmp");
+        std::fs::create_dir(&staging).unwrap();
+        let marker = dir.path().join("ran");
+        let script = dir.path().join("install.sh");
+        std::fs::write(&script, format!("touch {}\n", marker.display())).unwrap();
+        let url = format!("file://{}", script.display());
+        assert!(run_install(&url, &staging).success());
+        assert!(marker.exists(), "installer did not run");
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
 
     #[test]
