@@ -673,6 +673,7 @@ export function createApp(store: Store, storage: Storage, opts: { token?: string
       screenHub.poke(a.id);
       return output;
     },
+    archive: (a, unarchive) => fleet.archive(a, unarchive),
     wait: (rows, timeoutS, any) => fleet.wait(rows, { timeoutS, any }),
     spawn: spawnAgent,
     search: (q, project) => store.search({ q, project, limit: 20 }),

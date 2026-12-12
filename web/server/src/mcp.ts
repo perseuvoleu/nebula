@@ -13,7 +13,7 @@ export interface AuditLine { tool: string; ref?: string; bytes?: number; ok: boo
 
 export interface McpConfig {
   token?: string;
-  /** Projects spawn and agent_send may touch; "*" is all. */
+  /** Projects spawn, agent_send, agent_approve and agent_archive may touch; "*" is all. */
   projects: string[] | "*";
   bucket: Bucket | null;
   fetch?: Fetch;
@@ -30,6 +30,7 @@ export interface NebulaOps {
   read(a: AgentRow, lines?: number): Promise<string>;
   send(a: AgentRow, text: string): Promise<string>;
   approve(a: AgentRow): Promise<string>;
+  archive(a: AgentRow, unarchive: boolean): Promise<string>;
   wait(agents: AgentRow[], timeoutS: number, any: boolean): Promise<AgentRow[]>;
   spawn(input: SpawnRequest): Promise<{ status: number; body: Record<string, unknown> }>;
   search(q: string, project?: string): unknown[];
@@ -174,6 +175,16 @@ function buildServer(cfg: McpConfig, ops: NebulaOps): McpServer {
       guard(agent.project);
       const output = await ops.approve(agent);
       ops.notify(`Grok: approve ${agent.name || agent.id}`, `${agent.project}@${agent.host}`);
+      return json({ ok: true, id: agent.id, output });
+    });
+  tool("agent_archive", "Archive an agent (hide it from lists), or bring it back with unarchive=true.",
+    { ref: z.string().min(1), unarchive: z.boolean().default(false) },
+    async (a, audit) => {
+      audit.ref = a.ref;
+      const agent = await ops.resolve(a.ref);
+      guard(agent.project);
+      const output = await ops.archive(agent, a.unarchive);
+      ops.notify(`Grok: ${a.unarchive ? "unarchive" : "archive"} ${agent.name || agent.id}`, `${agent.project}@${agent.host}`);
       return json({ ok: true, id: agent.id, output });
     });
   tool("agent_wait", "Wait until the agents finish or need input (all of them, or any with any=true).",

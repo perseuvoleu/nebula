@@ -76,7 +76,7 @@ describe("/mcp round trip", () => {
     expect(init.result.serverInfo.name).toBeTruthy();
     const list = (await (await rpc(app, "tools/list")).json()) as { result: { tools: { name: string }[] } };
     const names = list.result.tools.map((t) => t.name).sort();
-    expect(names).toEqual(["agent_approve", "agent_read", "agent_send", "agent_wait", "agents_list", "card_tree", "cards_list", "files_delete",
+    expect(names).toEqual(["agent_approve", "agent_archive", "agent_read", "agent_send", "agent_wait", "agents_list", "card_tree", "cards_list", "files_delete",
       "files_list", "files_mkdir", "files_move", "files_read", "files_share_link", "files_upload", "files_write", "home_context",
       "memories_list", "node_get", "notifications_list", "notify", "search", "spawn"]);
   });
@@ -178,6 +178,26 @@ describe("/mcp nebula guards", () => {
     expect(result.isError).toBeFalsy();
     expect(fleetCalls).toContainEqual(["agent", "key", "--project", "nebula", "01NEBULA", "Enter"]);
     expect(pushes.map((p) => p.title)).toEqual(["Grok: approve neb"]);
+  });
+});
+
+describe("/mcp agent_archive", () => {
+  test("outside MCP_GROK_PROJECTS is refused, archives nothing and sends no push", async () => {
+    const result = await call(appWith({ projects: ["nebula"] }), "agent_archive", { ref: "01BANK" });
+    expect(result.isError).toBe(true);
+    expect(fleetCalls.some((a) => a[1] === "archive")).toBe(false);
+    expect(pushes).toEqual([]);
+    expect(audit[0]).toMatchObject({ tool: "agent_archive", ref: "01BANK", ok: false });
+  });
+
+  test.each([
+    { unarchive: false, verb: "archive" }, { unarchive: true, verb: "unarchive" },
+  ])("inside MCP_GROK_PROJECTS runs agent $verb and notifies the owner", async ({ unarchive, verb }) => {
+    const result = await call(appWith({ projects: ["nebula"] }), "agent_archive", { ref: "01NEBULA", unarchive });
+    expect(result.isError).toBeFalsy();
+    expect(fleetCalls).toContainEqual(["agent", verb, "--project", "nebula", "--", "01NEBULA"]);
+    expect(pushes.map((p) => p.title)).toEqual([`Grok: ${verb} neb`]);
+    expect(audit.at(-1)).toMatchObject({ tool: "agent_archive", ref: "01NEBULA", ok: true });
   });
 });
 

@@ -454,7 +454,7 @@ in front of `/mcp` is configured at the edge.
 | Env var | Meaning |
 | --- | --- |
 | `MCP_GROK_TOKEN` | The bearer token. Unset: `/mcp` answers 404. Wrong token: 401. |
-| `MCP_GROK_PROJECTS` | Comma list of projects `spawn` and `agent_send` may touch; `*` or unset means all. |
+| `MCP_GROK_PROJECTS` | Comma list of projects `spawn`, `agent_send`, `agent_approve` and `agent_archive` may touch; `*` or unset means all. |
 | `GROK_R2_BUCKET` | Grok's own bucket. Unset: the files tools are not offered. It must not be `R2_BUCKET`. |
 | `GROK_R2_ENDPOINT`, `GROK_R2_ACCESS_KEY_ID`, `GROK_R2_SECRET_ACCESS_KEY` | Optional; default to the `R2_*` values. |
 
@@ -468,9 +468,10 @@ Tools:
   json xml), `files_mkdir`, `files_move` (files and folders), `files_delete` (moves to
   `.trash/<timestamp>/`; a 30-day R2 lifecycle rule on `.trash/` empties it), `files_share_link`
   (presigned, at most 1 hour). Writes refuse to replace a file unless `overwrite` is true.
-- Nebula: `agents_list`, `agent_read`, `agent_send`, `agent_approve`, `agent_wait` (at most 300 s),
-  `spawn`, `search`, `notify`. Every `spawn` and `agent_send` pushes a "Grok: …" notification.
-  Terminals, deletes, archives, bots and memory edits are not exposed.
+- Nebula: `agents_list`, `agent_read`, `agent_send`, `agent_approve`, `agent_archive` (`unarchive: true`
+  restores), `agent_wait` (at most 300 s), `spawn`, `search`, `notify`. Every `spawn`, `agent_send`,
+  `agent_approve` and `agent_archive` pushes a "Grok: …" notification. Terminals, deletes, bots and
+  memory edits are not exposed.
 - Nebula Home, read-only: `home_context`, `cards_list`, `card_tree`, `node_get` (body, children, and an
   absolute grant link for artifact nodes), `memories_list`, `notifications_list`. The only Home write is `notify`.
 
