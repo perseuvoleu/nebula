@@ -76,7 +76,7 @@ async fn git_with_input(repo: &Path, args: &[&str], input: &str) -> Result<Strin
 async fn ssh_run(repo: &Path, words: &[&str]) -> Result<()> {
     let host = nebula_core::remote::host_for(repo)
         .ok_or_else(|| anyhow!("{} is not a remote checkout", repo.display()))?;
-    let mut argv: Vec<String> = nebula_core::remote::SSH_BATCH_OPTS
+    let mut argv: Vec<String> = nebula_core::remote::ssh_batch_opts()
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -95,7 +95,7 @@ async fn ssh_run(repo: &Path, words: &[&str]) -> Result<()> {
 /// `$HOME` on `host`, for expanding a `~/…` spelling in `nebula add
 /// host:~/repo` — only the remote shell knows it.
 pub async fn remote_home(host: &str) -> Result<PathBuf> {
-    let mut argv: Vec<String> = nebula_core::remote::SSH_BATCH_OPTS
+    let mut argv: Vec<String> = nebula_core::remote::ssh_batch_opts()
         .iter()
         .map(|s| s.to_string())
         .collect();

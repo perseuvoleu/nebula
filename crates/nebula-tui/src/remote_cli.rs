@@ -83,7 +83,7 @@ pub(crate) fn ssh(host: &str, script: &str, tty: bool) -> Result<String> {
     if tty {
         cmd.arg("-t");
     }
-    cmd.args(nebula_core::remote::SSH_BATCH_OPTS);
+    cmd.args(nebula_core::remote::ssh_batch_opts());
     cmd.args(["--", host]);
     cmd.arg(with_remote_path(script));
     if tty {

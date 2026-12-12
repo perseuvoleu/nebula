@@ -85,8 +85,46 @@ pub fn join_quoted<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 /// Options every non-interactive ssh hop uses: no password prompts (a
-/// daemon has no tty to answer them on), a bounded connect wait.
-pub const SSH_BATCH_OPTS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+/// daemon has no tty to answer them on), a bounded connect wait, and a
+/// shared ControlMaster socket under a short nebula-owned dir.
+pub const SSH_BATCH_OPTS: [&str; 10] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPath=/tmp/nebula-ssh-%i/%C",
+    "-o",
+    "ControlPersist=60",
+];
+
+/// Returns [`SSH_BATCH_OPTS`] after ensuring the nebula-owned ControlPath
+/// directory exists with mode 0700.
+pub fn ssh_batch_opts() -> &'static [&'static str] {
+    ensure_ssh_control_dir();
+    &SSH_BATCH_OPTS
+}
+
+pub fn ensure_ssh_control_dir() {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        let dir = crate::paths::ssh_control_dir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+    });
+}
 
 /// `program` + argv for `git -C root args…`, run wherever `root` lives:
 /// locally as-is, or as one quoted command line under `ssh host`.
@@ -101,7 +139,7 @@ pub fn git_command(root: &Path, args: &[&str]) -> (String, Vec<String>) {
         Some(host) => {
             let mut words = vec!["git", "-C", &root_str];
             words.extend(args.iter().copied());
-            let mut argv: Vec<String> = SSH_BATCH_OPTS.iter().map(|s| s.to_string()).collect();
+            let mut argv: Vec<String> = ssh_batch_opts().iter().map(|s| s.to_string()).collect();
             argv.extend(["--".to_string(), host, join_quoted(words)]);
             ("ssh".into(), argv)
         }
@@ -160,6 +198,12 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPath=/tmp/nebula-ssh-%i/%C",
+                "-o",
+                "ControlPersist=60",
                 "--",
                 "findl",
                 "'git' '-C' '/remote/repo/sub dir' 'log' '-1'"
