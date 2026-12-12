@@ -4729,7 +4729,7 @@ pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
-fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
+pub(crate) fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
