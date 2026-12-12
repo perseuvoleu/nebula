@@ -1,4 +1,4 @@
-//! \`nebula host add|list\`: enrol a machine over ssh (tailnet, nebula, mise,
+//! `nebula host add|list`: enrol a machine over ssh (tailnet, nebula, mise,
 //! a Nebula Home registry row) and read that registry back.
 //!
 //! One read-only probe decides which steps already hold, so a second run only
@@ -92,7 +92,6 @@ struct Probe {
     arch: String,
     nebula_version: Option<String>,
     mise: bool,
-    tailscale_installed: bool,
     tailscale_running: bool,
     tailnet_name: Option<String>,
 }
@@ -158,7 +157,6 @@ fn parse_probe(out: &str) -> Probe {
             "arch" => probe.arch = value.to_string(),
             "nebula" => probe.nebula_version = value.split_whitespace().nth(1).map(str::to_string),
             "mise" => probe.mise = value == "yes",
-            "tailscale" => probe.tailscale_installed = value == "yes",
             _ => {}
         }
     }
@@ -593,7 +591,6 @@ mod tests {
         Probe {
             nebula_version: Some("0.6.0".into()),
             mise: true,
-            tailscale_installed: true,
             tailscale_running: true,
             tailnet_name: Some("test1.example.ts.net".into()),
             ..fresh()
@@ -614,17 +611,16 @@ mod tests {
                 arch: "aarch64".into(),
                 nebula_version: Some("0.6.0".into()),
                 mise: true,
-                tailscale_installed: true,
                 tailscale_running: true,
                 tailnet_name: Some("box.tail1.ts.net".into()),
             }
         );
         let bare = parse_probe("os=Linux\narch=x86_64\nnebula=\nmise=no\ntailscale=no\n");
         assert_eq!(bare.nebula_version, None);
-        assert!(!bare.mise && !bare.tailscale_installed && !bare.tailscale_running);
+        assert!(!bare.mise && !bare.tailscale_running);
         let logged_out =
             parse_probe("tailscale=yes\n--tailscale-status--\n{\"BackendState\":\"NeedsLogin\"}\n");
-        assert!(logged_out.tailscale_installed && !logged_out.tailscale_running);
+        assert!(!logged_out.tailscale_running);
     }
 
     #[test]
