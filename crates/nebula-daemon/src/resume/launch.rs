@@ -5,10 +5,12 @@ const SH_FAMILY: [&str; 5] = ["sh", "bash", "zsh", "dash", "ksh"];
 /// The argv reaches the program as positional parameters, so it is never
 /// parsed as shell source. `/usr/bin/env` looks the program up on PATH, past
 /// any alias, function or builtin of that name (`command` would still run
-/// the `eval` builtin). The INT trap keeps the launcher alive through a
+/// the `eval` builtin). `\command` keeps an rc alias or function named
+/// `/usr/bin/env` from replacing it. The INT trap keeps the launcher alive
+/// through a
 /// Ctrl-C without job control, and exec resets it, so the program and the
 /// login shell after it get the default handler.
-const SH_SRC: &str = r#"trap : INT; /usr/bin/env -- "$@"; exec "${SHELL:-/bin/sh}" -l"#;
+const SH_SRC: &str = r#"trap : INT; \command /usr/bin/env -- "$@"; exec "${SHELL:-/bin/sh}" -l"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -114,6 +116,8 @@ mod tests {
             let rc = r#"function probe { echo FUNCTION; }
 function eval { [ "$1" = "printf EVALED" ] && echo FUNCTION; }
 alias probe='echo ALIAS'
+function /usr/bin/env { echo HIJACKED; }
+alias /usr/bin/env='echo HIJACKED' 2>/dev/null
 "#;
             for name in [
                 ".zshenv",

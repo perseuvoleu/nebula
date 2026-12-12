@@ -188,6 +188,9 @@ impl ResumeBook {
         let file = {
             let mut entries = self.entries.lock().unwrap();
             let entry = entries.get_mut(id)?;
+            if !matches!(entry, Entry::Pending(_)) {
+                return None;
+            }
             let Entry::Pending(file) =
                 std::mem::replace(entry, Entry::Live(TerminalFile::default()))
             else {
@@ -204,7 +207,7 @@ impl ResumeBook {
             return None;
         }
         let cwd = if record.cwd.is_dir() {
-            record.cwd
+            crate::registry::canonical_or_raw(&record.cwd)
         } else if record.cwd_from_report {
             return None;
         } else {
@@ -802,5 +805,43 @@ mod tests {
             || true,
         );
         assert_eq!(b.on_disk(), None);
+    }
+
+    #[test]
+    fn a_symlinked_cwd_is_judged_where_it_points() {
+        let b = Book::new();
+        let base = std::fs::canonicalize(b._tmp.path()).unwrap();
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir(&allowed).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let link = allowed.join("proj");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        std::fs::write(
+            b._tmp.path().join("resume.json"),
+            format!(
+                r#"{{"rules":[{{"program":"{TOOL}","dirs":["{}"]}}]}}"#,
+                allowed.display()
+            ),
+        )
+        .unwrap();
+        let book = pending(&b, vec![stored(1, vec![TOOL.into()], &link, true)]);
+        assert_eq!(book.take_launch(&b.id, &base), None);
+    }
+
+    #[test]
+    fn a_live_record_survives_a_reattach_and_is_swept_once_its_owner_exits() {
+        let b = Book::new();
+        let pid = b.probe.chain(1, (5, 0));
+        b.accept(pi(pid, 50));
+        assert_eq!(b.book.take_launch(&b.id, b._tmp.path()), None);
+        assert_eq!(b.times(), [(pid, 50)], "a re-attach leaves the live record");
+        b.probe.kill(pid);
+        b.book.sweep_at(0);
+        b.book.sweep_at(OWNER_EXIT_GRACE_MS + 1);
+        assert_eq!(b.on_disk(), None, "swept after the grace");
+        let restarted = ResumeBook::with_probe(b._tmp.path(), b.probe.clone());
+        restarted.load(|_| true);
+        assert_eq!(restarted.take_launch(&b.id, b._tmp.path()), None);
     }
 }
