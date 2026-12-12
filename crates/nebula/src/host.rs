@@ -536,6 +536,12 @@ struct HostRow {
     role: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default, rename = "projects")]
+    _projects: Vec<String>,
+    #[serde(rename = "added_at")]
+    _added_at: f64,
+    #[serde(rename = "updated_at")]
+    _updated_at: f64,
 }
 
 #[derive(Deserialize)]
@@ -805,20 +811,47 @@ mod tests {
         assert!(registry.put_host("box", &json!({"ssh": "box"})).is_err());
     }
 
+    const SERVER_ROW: &str = r#"{"alias":"box","ssh":"box","tailnet_name":null,"os":"linux","arch":"x86_64","role":null,"tags":[],"nebula_version":"0.21.0","projects":[],"added_at":1765497600000,"updated_at":1765497600000}"#;
+    const INCOMPLETE_ROW: &str = r#"{"alias":"box","ssh":"box"}"#;
+    const MISTYPED_ROW: &str = r#"{"alias":"box","ssh":"box","tags":[],"projects":3,"added_at":1765497600000,"updated_at":true}"#;
+
     #[test]
     fn a_registration_answered_with_its_row_succeeds() {
-        let registry = serve_once(
-            "200 OK",
-            "application/json",
-            r#"{"alias":"box","ssh":"box","added_at":"2026-12-12T00:00:00Z","updated_at":"2026-12-12T00:00:00Z"}"#,
-        );
+        let registry = serve_once("200 OK", "application/json", SERVER_ROW);
         registry.put_host("box", &json!({"ssh": "box"})).unwrap();
     }
 
     #[test]
+    fn a_registration_answered_with_an_incomplete_or_mistyped_row_fails() {
+        for row in [INCOMPLETE_ROW, MISTYPED_ROW] {
+            let registry = serve_once("200 OK", "application/json", row);
+            assert!(
+                registry.put_host("box", &json!({"ssh": "box"})).is_err(),
+                "accepted {row}"
+            );
+        }
+    }
+
+    #[test]
     fn a_host_list_in_the_registry_shape_succeeds() {
-        let registry = serve_once("200 OK", "application/json", r#"{"hosts":[]}"#);
+        let registry = serve_once(
+            "200 OK",
+            "application/json",
+            &format!(r#"{{"hosts":[{SERVER_ROW}]}}"#),
+        );
         list(registry, true).unwrap();
+    }
+
+    #[test]
+    fn a_host_list_with_an_incomplete_or_mistyped_row_fails() {
+        for row in [INCOMPLETE_ROW, MISTYPED_ROW] {
+            let registry = serve_once(
+                "200 OK",
+                "application/json",
+                &format!(r#"{{"hosts":[{row}]}}"#),
+            );
+            assert!(list(registry, true).is_err(), "accepted {row}");
+        }
     }
 
     #[test]
