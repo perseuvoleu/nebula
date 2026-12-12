@@ -328,6 +328,7 @@ pub struct Daemon {
     /// How long a line waits out a running codex turn before it is typed anyway.
     codex_turn_wait: Duration,
     agent_cmd_override: Option<String>,
+    secrets_override: Option<crate::secrets::SecretsConfig>,
     /// Warm agent CLIs awaiting adoption, at most one per (worktree, kind).
     prewarmed: Mutex<HashMap<(WorktreeId, AgentKind), PrewarmEntry>>,
     /// Cached `command -v` results per CLI so a missing binary doesn't get
@@ -395,6 +396,7 @@ impl Daemon {
             stop_deadline: overrides.stop_deadline,
             codex_turn_wait: overrides.codex_turn_wait,
             agent_cmd_override: overrides.agent_cmd,
+            secrets_override: overrides.secrets,
             prewarmed: Mutex::new(HashMap::new()),
             cli_probes: Mutex::new(HashMap::new()),
             attach_counts: Mutex::new(HashMap::new()),
@@ -4283,7 +4285,9 @@ impl Daemon {
             cmd_override,
             initial_prompt,
         );
-        let mut env = self.hook_env_pairs(&agent.id.to_string());
+        let vault = self.vault_injection(worktree);
+        let mut env = vault.env;
+        env.extend(self.hook_env_pairs(&agent.id.to_string()));
         if agent.code_mode_off {
             env.push(("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE".into(), "0".into()));
         }
@@ -4302,7 +4306,8 @@ impl Daemon {
             args,
             cwd: worktree.path.clone(),
             env,
-            scrub_env: scrubbed_env_names(),
+            scrub_env: [scrubbed_env_names(), vault.scrub_env].concat(),
+            redactor: vault.redactor,
             cols,
             rows,
         };
@@ -4395,18 +4400,34 @@ impl Daemon {
         // The hook env carries a `term:`-prefixed id: an agent CLI run by
         // hand inside this shell reports through the same globally-installed
         // hooks, and the daemon routes those onto the terminal's status.
-        let hook_env =
-            self.hook_env_pairs(&format!("{TERMINAL_HOOK_PREFIX}{}", terminal.id.as_str()));
+        let vault = self.vault_injection(worktree);
+        let mut env = vault.env;
+        env.extend(self.hook_env_pairs(&format!("{TERMINAL_HOOK_PREFIX}{}", terminal.id.as_str())));
         let spec = SpawnSpec {
             program: user_shell(),
             args: vec!["-l".into()],
             cwd: worktree.path.clone(),
-            env: hook_env,
-            scrub_env: scrubbed_env_names(),
+            env,
+            scrub_env: [scrubbed_env_names(), vault.scrub_env].concat(),
+            redactor: vault.redactor,
             cols,
             rows,
         };
         self.spawn_session(SessionRef::Terminal(terminal.id.clone()), spec)
+    }
+
+    /// Vault env for a session in this worktree, keyed by its project's
+    /// name. Placed before the hook env so a vault key never shadows NEBULA_*.
+    fn vault_injection(&self, worktree: &Worktree) -> crate::secrets::Injection {
+        let cfg = self
+            .secrets_override
+            .clone()
+            .unwrap_or_else(|| crate::config::Config::load().secrets);
+        if !cfg.enabled {
+            return Default::default();
+        }
+        let project = self.store.get_project(&worktree.project_id).ok().flatten();
+        crate::secrets::for_project(&cfg, project.as_ref().map(|p| p.name.as_str()))
     }
 
     /// The hook env every nebula-spawned PTY gets: who it is and where to
@@ -4706,6 +4727,8 @@ pub struct DaemonOverrides {
     pub stop_deadline: Duration,
     /// Spawned, split on whitespace, in place of every agent CLI.
     pub agent_cmd: Option<String>,
+    /// Used in place of config.json's `secrets`.
+    pub secrets: Option<crate::secrets::SecretsConfig>,
     /// A missed codex Stop must not hold a wake, and the PTY's submission lock, forever.
     pub codex_turn_wait: Duration,
 }
@@ -4715,6 +4738,7 @@ impl Default for DaemonOverrides {
         Self {
             stop_deadline: crate::pty::STOP_DEADLINE,
             agent_cmd: None,
+            secrets: None,
             codex_turn_wait: Duration::from_secs(600),
         }
     }
@@ -6489,6 +6513,7 @@ mod tests {
                 cwd: cwd.to_path_buf(),
                 env: Vec::new(),
                 scrub_env: Vec::new(),
+                redactor: None,
                 cols: 80,
                 rows: 24,
             },
@@ -7374,6 +7399,39 @@ mod tests {
             report.checkpoints[0].last_action.as_ref().unwrap().outcome,
             ActionOutcome::Partial { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn with_the_vault_on_an_unmapped_session_drops_the_infisical_bootstrap_vars() {
+        std::env::set_var("INFISICAL_NEBULA_SCRUB_PROBE", "bootstrap");
+        let mut seen = Vec::new();
+        for enabled in [false, true] {
+            let (_tmp, _repo, daemon, _pid, primary) =
+                primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                    agent_cmd: Some("env".into()),
+                    secrets: Some(crate::secrets::SecretsConfig {
+                        enabled,
+                        ..Default::default()
+                    }),
+                    ..DaemonOverrides::default()
+                }))
+                .await;
+            seed_agent(&daemon, "lead", primary.id.as_str(), None);
+            let pty = daemon
+                .ensure_session(&SessionRef::Agent(AgentId("lead".into())), 80, 24)
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let text = loop {
+                let text = String::from_utf8_lossy(&pty.snapshot(None).1).into_owned();
+                if text.contains("NEBULA_AGENT_ID=") || std::time::Instant::now() > deadline {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert!(text.contains("NEBULA_AGENT_ID="), "{text:?}");
+            seen.push((enabled, text.contains("INFISICAL_NEBULA_SCRUB_PROBE")));
+        }
+        assert_eq!(seen, [(false, true), (true, false)]);
     }
 
     #[tokio::test]
