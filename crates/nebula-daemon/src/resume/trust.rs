@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
 
 #[derive(Debug, Clone)]
 pub struct TrustTable {
@@ -64,12 +66,68 @@ fn builtin_pi_rule() -> Rule {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ResumeFileConfig {
+    #[serde(default)]
+    drop_flags: Option<Vec<String>>,
+    #[serde(default)]
+    rules: Vec<RuleConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleConfig {
+    #[serde(default)]
+    name: Option<String>,
+    program: String,
+    #[serde(default)]
+    dirs: Vec<String>,
+    #[serde(default)]
+    drop_flags: Vec<String>,
+}
+
 impl TrustTable {
     pub fn load() -> Self {
-        Self::default()
+        let path = nebula_core::paths::config_path().with_file_name("resume.json");
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::load_from(&path, home.as_deref())
     }
 
-    pub fn check(&self, argv: &[String], _cwd: &Path) -> Result<ResumeCommand, Untrusted> {
+    pub fn load_from(path: &Path, home: Option<&Path>) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(cfg) = serde_json::from_str::<ResumeFileConfig>(&raw) else {
+            return Self::default();
+        };
+        let mut table = Self::default();
+        if let Some(flags) = cfg.drop_flags {
+            table.drop_flags = flags;
+        }
+        for r in cfg.rules {
+            if r.program.is_empty() {
+                continue;
+            }
+            let name = r.name.unwrap_or_else(|| r.program.clone());
+            let dirs = r
+                .dirs
+                .iter()
+                .map(|d| expand_tilde(d, home))
+                .collect();
+            table.rules.push(Rule {
+                name,
+                program: r.program,
+                shape: Shape::AnyArgs {
+                    drop_flags: r.drop_flags,
+                },
+                dirs,
+            });
+        }
+        table
+    }
+
+    pub fn check(&self, argv: &[String], cwd: &Path) -> Result<ResumeCommand, Untrusted> {
         let Some(program) = argv.first() else {
             return Err(Untrusted::NoRule);
         };
@@ -85,7 +143,7 @@ impl TrustTable {
             if rule.program != *program {
                 continue;
             }
-            match check_rule(rule, argv, &self.drop_flags) {
+            match check_rule(rule, argv, cwd, &self.drop_flags) {
                 Ok(cmd) => return Ok(cmd),
                 Err(err) => {
                     if err_priority(err) > err_priority(best_err) {
@@ -98,6 +156,33 @@ impl TrustTable {
     }
 }
 
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if raw == "~" {
+        if let Some(h) = home {
+            return h.to_path_buf();
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn dir_matches(prefix: &Path, cwd: &Path) -> bool {
+    if !prefix.is_absolute() || has_parent_dir(prefix) {
+        return false;
+    }
+    if !cwd.is_absolute() || has_parent_dir(cwd) {
+        return false;
+    }
+    cwd.starts_with(prefix)
+}
+
 fn err_priority(err: Untrusted) -> u8 {
     match err {
         Untrusted::NoRule => 0,
@@ -107,7 +192,12 @@ fn err_priority(err: Untrusted) -> u8 {
     }
 }
 
-fn check_rule(rule: &Rule, argv: &[String], _table_drop_flags: &[String]) -> Result<ResumeCommand, Untrusted> {
+fn check_rule(
+    rule: &Rule,
+    argv: &[String],
+    cwd: &Path,
+    _table_drop_flags: &[String],
+) -> Result<ResumeCommand, Untrusted> {
     match &rule.shape {
         Shape::Fixed(matchers) => {
             if argv.len() < matchers.len() {
@@ -121,12 +211,23 @@ fn check_rule(rule: &Rule, argv: &[String], _table_drop_flags: &[String]) -> Res
             if argv.len() > matchers.len() {
                 return Err(Untrusted::ExtraArgument);
             }
+            if !rule.dirs.is_empty() && !rule.dirs.iter().any(|p| dir_matches(p, cwd)) {
+                return Err(Untrusted::DirNotAllowed);
+            }
             Ok(ResumeCommand {
                 rule: rule.name.clone(),
                 argv: argv.to_vec(),
             })
         }
-        Shape::AnyArgs { .. } => Err(Untrusted::NoRule),
+        Shape::AnyArgs { .. } => {
+            if !rule.dirs.is_empty() && !rule.dirs.iter().any(|p| dir_matches(p, cwd)) {
+                return Err(Untrusted::DirNotAllowed);
+            }
+            Ok(ResumeCommand {
+                rule: rule.name.clone(),
+                argv: argv.to_vec(),
+            })
+        }
     }
 }
 
@@ -197,6 +298,58 @@ mod tests {
         assert_eq!(
             table.check(&args(&["./pi", "--session", uuid]), cwd),
             Err(Untrusted::RelativeProgram)
+        );
+    }
+
+    #[test]
+    fn user_rule_dir_prefixes_match_components_expand_tilde_and_reject_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "rules": [
+                    { "name": "claude", "program": "claude", "dirs": ["~/code", "/code"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let table = TrustTable::load_from(&path, Some(Path::new("/home/alice")));
+        let argv = args(&["claude", "--resume", "abc"]);
+
+        let ok_home = table
+            .check(&argv, Path::new("/home/alice/code/proj"))
+            .expect("under ~/code");
+        assert_eq!(ok_home.rule, "claude");
+        assert_eq!(ok_home.argv, argv);
+
+        assert!(table.check(&argv, Path::new("/home/alice/code")).is_ok());
+        assert!(table.check(&argv, Path::new("/code/proj")).is_ok());
+
+        assert_eq!(
+            table.check(&argv, Path::new("/code2")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert_eq!(
+            table.check(&argv, Path::new("/code2/proj")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert_eq!(
+            table.check(&argv, Path::new("/home/alice/code2/proj")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert_eq!(
+            table.check(&argv, Path::new("/code/../etc")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert_eq!(
+            table.check(&argv, Path::new("/code/sub/../other")),
+            Err(Untrusted::DirNotAllowed)
+        );
+        assert_eq!(
+            table.check(&argv, Path::new("/home/alice/code/../secrets")),
+            Err(Untrusted::DirNotAllowed)
         );
     }
 }
