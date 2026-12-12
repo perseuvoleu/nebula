@@ -89,7 +89,7 @@ fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
 fn has_prompt(row: &str) -> bool {
     row.trim_start()
         .strip_prefix(['❯', '›', '>'])
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// A restarted agent has displayed a prompt on its cursor row.
@@ -1099,6 +1099,7 @@ impl Daemon {
         let mut screens = pty.screen_updates();
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
+        let mut prompts = self.collect_events.subscribe();
         let before = write(true)?
             .context("feedback interrupted the submission")
             .map_err(Undelivered::Enter)?;
@@ -1118,6 +1119,12 @@ impl Daemon {
                         || current.status_changed_at != before.status_changed_at)
                 {
                     return Ok(());
+                }
+                while let Ok(event) = prompts.try_recv() {
+                    if matches!(event, crate::collect::CollectEvent::Prompt(agent) if &agent == id)
+                    {
+                        return Ok(());
+                    }
                 }
                 if let Some(screen) = screens.changed() {
                     let pending = input_contains(screen, line);
@@ -6548,6 +6555,34 @@ mod tests {
         .await
         .unwrap();
         daemon.kill_session(&pty.sref);
+    }
+
+    #[tokio::test]
+    async fn a_line_a_running_agent_accepts_is_confirmed_by_its_prompt_hook() {
+        let (tmp, daemon, id, pty) =
+            heartbeat_session("stty -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let log = tmp.path().join("received");
+        let (result, ()) = tokio::join!(
+            daemon.submit_line(&id, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                log_shows(&log, "wake\n").await;
+                daemon.apply_hook_event(&id, HookEvent::UserPromptSubmit, None);
+            }
+        );
+        daemon.kill_session(&pty.sref);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn a_claude_prompt_drawn_with_a_no_break_space_holds_the_wrapped_line() {
+        let line = "[nebula] worker \"reviewer of the wake path\" finished — nebula agent read 01M9MR2R1XKRHWX1QCGJ8BNVVN";
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process("❯\u{a0}".as_bytes());
+        assert!(at_prompt(parser.screen()), "an empty NBSP prompt");
+        let (head, tail) = line.split_at(70);
+        parser.process(format!("{head}\r\n  {tail}").as_bytes());
+        assert!(input_contains(parser.screen(), line));
     }
 
     #[tokio::test]
