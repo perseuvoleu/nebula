@@ -140,7 +140,12 @@ impl ResumeGate {
     }
 
     fn enqueue(&mut self, report: VerifiedReport) {
-        self.pending.retain(|existing| existing.pid != report.pid);
+        if let Some(pos) = self.pending.iter().position(|e| e.pid == report.pid) {
+            if self.pending[pos].time > report.time {
+                return;
+            }
+            self.pending.remove(pos);
+        }
         if self.pending.len() >= MAX_PENDING {
             self.pending.remove(0);
         }
@@ -817,6 +822,42 @@ mod tests {
         let pids: Vec<Option<u32>> = taken.iter().map(|r| r.pid).collect();
         assert_eq!(pids.len(), 16);
         assert_eq!(pids, (5..=20u32).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn coalescing_keeps_latest_time_per_pid() {
+        let mut gate = spec_gate();
+
+        let newer = sign(&format!("pid=7:time={}:argv=bGF6eWdpdA==", SPEC_NOW + 5));
+        let earlier = sign(&format!("pid=7:time={SPEC_NOW}:argv=bnZpbQ=="));
+        assert!(gate.feed(&newer, SPEC_NOW));
+        assert!(gate.feed(&earlier, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: Some(7),
+                time: SPEC_NOW + 5,
+                body: Ok(ReportBody::Argv {
+                    argv: vec!["lazygit".to_owned()],
+                    cwd: None,
+                }),
+            }]
+        );
+
+        let tie_second = sign(&format!("pid=7:time={}:argv=bnZpbQ==", SPEC_NOW + 5));
+        assert!(gate.feed(&newer, SPEC_NOW));
+        assert!(gate.feed(&tie_second, SPEC_NOW));
+        assert_eq!(
+            gate.take(),
+            vec![VerifiedReport {
+                pid: Some(7),
+                time: SPEC_NOW + 5,
+                body: Ok(ReportBody::Argv {
+                    argv: vec!["nvim".to_owned()],
+                    cwd: None,
+                }),
+            }]
+        );
     }
 
     #[test]
