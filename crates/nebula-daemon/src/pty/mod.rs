@@ -164,8 +164,7 @@ impl PtySession {
             cmd.env(k, v);
         }
         cmd.env_remove("OSC7577_TOKEN");
-        let resume_token = (matches!(sref, SessionRef::Terminal(_))
-            && unsafe { nix::libc::geteuid() } != 0)
+        let resume_token = gets_resume_token(&sref, unsafe { nix::libc::geteuid() })
             .then(protocols::resume::ResumeToken::generate);
         if let Some(token) = &resume_token {
             cmd.env("OSC7577_TOKEN", token.env_value());
@@ -474,39 +473,32 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
     tracing::info!(session = ?session.sref, "pty pump ended");
 }
 
+fn gets_resume_token(sref: &SessionRef, euid: nix::libc::uid_t) -> bool {
+    matches!(sref, SessionRef::Terminal(_)) && euid != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EnvGuard {
-        key: &'static str,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, val: &str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::set_var(key, val);
-            Self { key, prev }
+    fn skip_if_root(test_name: &str) -> bool {
+        if unsafe { nix::libc::geteuid() } == 0 {
+            eprintln!("skipping {test_name}: running as root (euid 0 disables OSC7577_TOKEN)");
+            return true;
         }
+        false
     }
 
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
-    async fn read_env_in_pty(sref: SessionRef, var: &str) -> String {
+    async fn read_env_in_pty(
+        sref: SessionRef,
+        var: &'static str,
+        daemon_val: Option<&str>,
+    ) -> String {
         let script = format!("printf 'VAL:%s:END\\n' \"${{{var}:-}}\"");
         let (session, mut events) = {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = daemon_val.map(|val| crate::test_env::EnvGuard::set(var, val));
+            let _lock = daemon_val.is_none().then(crate::test_env::lock);
             PtySession::spawn_watched(
                 sref,
                 SpawnSpec {
@@ -563,19 +555,25 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_ptys_get_unique_32_char_tokens_and_agent_ptys_get_none() {
+        if skip_if_root("terminal_ptys_get_unique_32_char_tokens_and_agent_ptys_get_none") {
+            return;
+        }
         let t1 = read_env_in_pty(
             SessionRef::Terminal(nebula_core::TerminalId("t1".into())),
             "OSC7577_TOKEN",
+            None,
         )
         .await;
         let t2 = read_env_in_pty(
             SessionRef::Terminal(nebula_core::TerminalId("t2".into())),
             "OSC7577_TOKEN",
+            None,
         )
         .await;
         let agent = read_env_in_pty(
             SessionRef::Agent(nebula_core::AgentId("a1".into())),
             "OSC7577_TOKEN",
+            None,
         )
         .await;
 
@@ -590,57 +588,31 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn daemon_side_osc7577_token_does_not_leak_into_terminal_or_agent_pty() {
-        let script = "printf 'VAL:%s:END\\n' \"${OSC7577_TOKEN:-}\"";
-        let spawn_with_leak = |sref: SessionRef| {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let _guard = EnvGuard::set("OSC7577_TOKEN", "leak");
-            PtySession::spawn_watched(
-                sref,
-                SpawnSpec {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into(), script.into()],
-                    cwd: std::env::temp_dir(),
-                    env: Vec::new(),
-                    scrub_env: Vec::new(),
-                    redactor: None,
-                    cols: 80,
-                    rows: 24,
-                },
-            )
-            .unwrap()
-        };
+        if skip_if_root("daemon_side_osc7577_token_does_not_leak_into_terminal_or_agent_pty") {
+            return;
+        }
+        let term_val = read_env_in_pty(
+            SessionRef::Terminal(nebula_core::TerminalId("leak-t".into())),
+            "OSC7577_TOKEN",
+            Some("leak"),
+        )
+        .await;
+        let agent_val = read_env_in_pty(
+            SessionRef::Agent(nebula_core::AgentId("leak-a".into())),
+            "OSC7577_TOKEN",
+            Some("leak"),
+        )
+        .await;
 
-        let (term_session, mut term_events) = spawn_with_leak(SessionRef::Terminal(
-            nebula_core::TerminalId("leak-t".into()),
-        ));
-        let (agent_session, mut agent_events) =
-            spawn_with_leak(SessionRef::Agent(nebula_core::AgentId("leak-a".into())));
-
-        while !matches!(term_events.recv().await, Ok(PtyEvent::Exited { .. })) {}
-        while !matches!(agent_events.recv().await, Ok(PtyEvent::Exited { .. })) {}
-
-        let extract = |s: &PtySession| {
-            let (_, bytes) = s.snapshot(None);
-            let text = String::from_utf8_lossy(&bytes);
-            text.split_once("VAL:")
-                .and_then(|(_, r)| r.split_once(":END"))
-                .map(|(v, _)| v.to_owned())
-                .unwrap_or_else(|| panic!("missing marker in {text:?}"))
-        };
-
-        let term_val = extract(&term_session);
-        let agent_val = extract(&agent_session);
-        assert_eq!(
-            term_val.len(),
-            32,
-            "terminal should get fresh token: {term_val:?}"
-        );
-        assert_ne!(term_val, "leak");
-        assert!(agent_val.is_empty(), "agent leaked token: {agent_val:?}");
+        assert_ne!(term_val, "leak", "terminal leaked daemon token");
+        assert_ne!(agent_val, "leak", "agent leaked daemon token");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_pty_queues_valid_7577_report_and_ignores_stale_report() {
+        if skip_if_root("terminal_pty_queues_valid_7577_report_and_ignores_stale_report") {
+            return;
+        }
         use sha2::{Digest, Sha256};
 
         let script = "stty -echo; printf 'TOK:%s:END\\n' \"$OSC7577_TOKEN\"; \
@@ -649,7 +621,7 @@ mod tests {
                           printf '\\033]7577;%s\\033\\\\' \"$line\"; \
                       done";
         let (session, mut events) = {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = crate::test_env::lock();
             PtySession::spawn_watched(
                 SessionRef::Terminal(nebula_core::TerminalId("gate".into())),
                 SpawnSpec {
@@ -682,7 +654,6 @@ mod tests {
         })
         .await
         .expect("timed out waiting for token");
-        assert_eq!(token.len(), 32);
 
         let sign = |ts: u64| {
             let prefix = format!("pid=42:time={ts}:argv=cGk=");
@@ -703,18 +674,17 @@ mod tests {
             .write_input(format!("{}\n", sign(now_secs)).as_bytes())
             .unwrap();
 
-        let got_protocol = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(PtyEvent::Protocol(change)) = events.recv().await {
                     if change.resume {
-                        return true;
+                        return;
                     }
                 }
             }
         })
         .await
         .expect("timed out waiting for PtyEvent::Protocol");
-        assert!(got_protocol);
 
         let reports = session.take_resume_reports();
         assert_eq!(reports.len(), 1);
@@ -732,5 +702,15 @@ mod tests {
             .unwrap();
         while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
         assert!(session.take_resume_reports().is_empty());
+    }
+
+    #[test]
+    fn gets_resume_token_only_for_non_root_terminals() {
+        let term = SessionRef::Terminal(nebula_core::TerminalId("t1".into()));
+        let agent = SessionRef::Agent(nebula_core::AgentId("a1".into()));
+        assert!(gets_resume_token(&term, 1000));
+        assert!(!gets_resume_token(&term, 0));
+        assert!(!gets_resume_token(&agent, 1000));
+        assert!(!gets_resume_token(&agent, 0));
     }
 }

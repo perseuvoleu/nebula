@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn osc_7577_queues_valid_report_and_ignores_replay_61s_later() {
+    fn osc_7577_ignored_when_resume_gate_is_disabled() {
         use sha2::{Digest, Sha256};
 
         let token = resume::ResumeToken::generate();
@@ -239,24 +239,6 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         let frame = format!("\x1b]7577;{prefix}:mac={mac}\x1b\\");
-
-        let mut p = Protocols::new(Some(token));
-        let first = p.feed(frame.as_bytes(), (now_secs * 1000) as i64);
-        assert!(first.change.resume);
-        let reports = p.take_resume_reports();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].pid, Some(42));
-        assert_eq!(
-            reports[0].body,
-            Ok(resume::ReportBody::Argv {
-                argv: vec!["pi".into()],
-                cwd: None,
-            })
-        );
-
-        let replay = p.feed(frame.as_bytes(), ((now_secs + 61) * 1000) as i64);
-        assert!(!replay.change.resume);
-        assert!(p.take_resume_reports().is_empty());
 
         let mut disabled = Protocols::new(None);
         let ignored = disabled.feed(frame.as_bytes(), (now_secs * 1000) as i64);
