@@ -189,10 +189,13 @@ pub fn parse(body: &[u8], now_ms: i64) -> Option<Op> {
         if key.len() > MAX_KEY_BYTES {
             return None;
         }
-        if key.is_empty()
-            || !key.iter().all(u8::is_ascii_lowercase)
-            || !val.iter().all(|&b| is_value_byte(b))
-        {
+        if key.is_empty() || !key.iter().all(u8::is_ascii_lowercase) {
+            continue;
+        }
+        if !val.iter().all(|&b| is_value_byte(b)) {
+            if key == b"id" {
+                return None;
+            }
             continue;
         }
 
@@ -635,6 +638,8 @@ mod tests {
     fn bad_id_is_ignored_leaving_root_untouched() {
         let mut set = RecordSet::new();
         apply_raw(&mut set, b"state=working:app=cargo", 1);
+        apply_raw(&mut set, b"state=working:id=worker", 1);
+        let worker_id = RecordId::parse(b"worker").expect("valid worker id");
 
         for bad in [
             b"state=error:id=".as_slice(),
@@ -643,12 +648,34 @@ mod tests {
             b"state=error:id=foo//bar",
             b"state=error:id=foo,bar",
             b"state=error:id=foo=bar",
+            b"state=error:id=job#1",
+            b"state=error:id=a!b",
+            b"state=error:id=a b",
+            "state=error:id=café".as_bytes(),
+            b"state=clear:id=job#1",
         ] {
-            assert_eq!(parse(bad, 2), None, "expected None for {:?}", bad);
+            if let Some(op) = parse(bad, 2) {
+                set.apply(op);
+            }
+            assert_eq!(set.len(), 2, "bad id mutated record count: {:?}", bad);
+            let root = set.get(None).expect("root");
+            assert_eq!(
+                root.state,
+                ProgramState::Working,
+                "bad id overwrote root state: {:?}",
+                bad
+            );
+            assert_eq!(
+                root.updated_ms, 1,
+                "bad id overwrote root timestamp: {:?}",
+                bad
+            );
+            assert!(
+                set.get(Some(&worker_id)).is_some(),
+                "bad id cleared worker record: {:?}",
+                bad
+            );
         }
-
-        assert_eq!(set.len(), 1);
-        assert_eq!(set.get(None).expect("root").state, ProgramState::Working);
     }
 
     fn b64_encode(input: &[u8]) -> String {
