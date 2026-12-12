@@ -1774,17 +1774,11 @@ async fn a_lead_reopening_its_queue_preserves_the_wake_held_for_feedback() {
     handshake(&mut c).await;
     let worktree = add_project_get_main_worktree(&mut c, &repo).await;
     let parent = create_agent_get_id(&mut c, &worktree.id, "parent", 2).await;
-    let other = create_agent_get_id(&mut c, &worktree.id, "other", 3).await;
     let lines = env.tmp.path().join("consumed");
-    let other_lines = env.tmp.path().join("other-lines");
     record_lead_lines(&mut c, &parent, &lines).await;
-    record_lead_lines(&mut c, &other, &other_lines).await;
     let lead = spawn_wake_child(&env, &parent, "sublead");
-    let timer = spawn_wake_child(&env, &other, "timer");
-    for id in [&lead, &timer] {
-        attach_agent(&mut c, id).await;
-        emit_progress(&mut c, id, "3", Running).await;
-    }
+    attach_agent(&mut c, &lead).await;
+    emit_progress(&mut c, &lead, "3", Running).await;
     let env_file = env.tmp.path().join("agent.env");
     write_frame(
         &mut c,
@@ -1815,8 +1809,18 @@ async fn a_lead_reopening_its_queue_preserves_the_wake_held_for_feedback() {
     )).await;
     write_checkpoint(&repo, "blocked", "sublead");
     emit_progress(&mut c, &lead, "0", Finished).await;
-    emit_progress(&mut c, &timer, "0", Finished).await;
-    consumed_lines(&other_lines, 1).await;
+    let eligible = poll_until(Duration::from_secs(10), async || {
+        std::fs::read_to_string(env.daemon_log())
+            .ok()?
+            .lines()
+            .any(|l| l.contains("parent wake eligible") && l.contains(parent.as_str()))
+            .then_some(())
+    })
+    .await;
+    assert!(
+        eligible.is_some(),
+        "the parent's wake was never found eligible"
+    );
     assert!(std::fs::read(&lines).unwrap().is_empty());
     write_checkpoint(&repo, "open", "sublead");
     hook_parent("UserPromptSubmit").await;
