@@ -1,5 +1,5 @@
 #!/bin/sh
-# nebula-sync-skills [--check [--deep]] [host]  — push the agent skills/config to a remote box.
+# nebula-sync-skills [--check [--deep]] <host>  — push the agent skills/config to a remote box.
 # --check changes nothing: it compares a local digest against the remote stamp
 # (`differ: 0` or `differ: stale`, falling back to full cksum when no stamp exists).
 # --check --deep always runs the full content cksum manifest (`differ: N`).
@@ -29,7 +29,15 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-host="${1:-findl}"
+if [ -n "$deep" ] && [ -z "$check" ]; then
+  echo "--deep needs --check" >&2
+  exit 2
+fi
+if [ $# -ne 1 ] || [ -z "$1" ]; then
+  echo "usage: nebula-sync-skills [--check [--deep]] <host>" >&2
+  exit 2
+fi
+host="$1"
 stamp_path='.agents/.sync-stamp'
 # .system is Codex's own bundled skills: each machine's Codex rewrites it at startup.
 excl="--exclude node_modules --exclude .git --exclude .DS_Store --exclude .system"
