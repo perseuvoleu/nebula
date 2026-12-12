@@ -1400,9 +1400,12 @@ impl Daemon {
     /// (`reap_prewarmed` owns those). A reaped session revives on the next
     /// attach or prewarm; agents resume their conversation.
     pub fn reap_idle_sessions(self: &Arc<Self>) {
-        let Some(timeout) = crate::config::Config::load().session_idle_timeout() else {
-            return;
-        };
+        if let Some(timeout) = crate::config::Config::load().session_idle_timeout() {
+            self.reap_sessions_idle_for(timeout);
+        }
+    }
+
+    fn reap_sessions_idle_for(self: &Arc<Self>, timeout: Duration) {
         let sessions: Vec<(SessionRef, Arc<PtySession>)> = self
             .sessions
             .lock()
@@ -1441,6 +1444,7 @@ impl Daemon {
                                 AgentStatus::Running | AgentStatus::NeedsFeedback
                             )
                             || agent_has_command_child(&session)
+                            || self.awaits_children(id)
                     }
                     // Row vanished mid-sweep: its delete kills the PTY anyway.
                     None => true,
@@ -1460,6 +1464,15 @@ impl Daemon {
                 self.broadcast(ServerEvent::EntityUpserted { entity });
             }
         }
+    }
+
+    /// A parent with a live child must stay up for the child's wake.
+    fn awaits_children(&self, id: &AgentId) -> bool {
+        self.store.child_revisions(id).is_ok_and(|children| {
+            children.values().any(|(_, status, archived)| {
+                !archived && matches!(status, AgentStatus::Fresh | AgentStatus::Running)
+            })
+        })
     }
 
     /// The worktree a session's row lives under; None when the row is gone
@@ -6478,6 +6491,30 @@ mod tests {
         daemon.kill_all();
         assert!(resumed, "the parent session was not resumed");
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_until_its_children_settle() {
+        for unsettled in [AgentStatus::Fresh, AgentStatus::Running] {
+            let (_tmp, daemon, lead, pty) = heartbeat_session("exec sleep 60");
+            daemon
+                .store
+                .set_agent_status(&lead, AgentStatus::Finished)
+                .unwrap();
+            let child = seed_child(&daemon, &lead, "child");
+            daemon.store.set_agent_status(&child, unsettled).unwrap();
+            daemon.reap_sessions_idle_for(Duration::ZERO);
+            let spared = daemon.is_alive(&pty.sref);
+            daemon
+                .store
+                .set_agent_status(&child, AgentStatus::Finished)
+                .unwrap();
+            daemon.reap_sessions_idle_for(Duration::ZERO);
+            let reaped = !daemon.is_alive(&pty.sref);
+            daemon.kill_all();
+            assert!(spared, "reaped with a {unsettled:?} child");
+            assert!(reaped, "spared once the child finished");
+        }
     }
 
     #[tokio::test]
