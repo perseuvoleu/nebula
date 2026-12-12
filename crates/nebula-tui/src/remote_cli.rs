@@ -551,6 +551,33 @@ fn git_sync_line(ssh_bin: &std::path::Path, host: &str, path: &str) -> String {
     }
 }
 
+fn git_common_dirs(ssh_bin: &std::path::Path, host: &str, paths: &[String]) -> Vec<String> {
+    let quoted: Vec<String> = paths
+        .iter()
+        .map(|p| nebula_core::remote::ssh_quote(p))
+        .collect();
+    let script = format!(
+        "for p in {}; do git -C \"$p\" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo; done",
+        quoted.join(" ")
+    );
+    let out = ssh_with_bin(ssh_bin, host, &script, false).unwrap_or_default();
+    let dirs: Vec<&str> = out.lines().map(str::trim).collect();
+    if dirs.len() != paths.len() {
+        return vec![String::new(); paths.len()];
+    }
+    paths
+        .iter()
+        .zip(dirs)
+        .map(|(path, dir)| {
+            if dir.is_empty() {
+                path.clone()
+            } else {
+                dir.to_string()
+            }
+        })
+        .collect()
+}
+
 fn parse_sync_hosts(spec: &str) -> Vec<String> {
     let mut hosts = Vec::new();
     for part in spec.split(',') {
@@ -659,22 +686,24 @@ fn sync_one_host(
         ),
     }
 
-    let checkouts: Vec<(String, String)> = {
+    let paths: Vec<String> = {
         let projects = projects_on(snap, host);
-        snap.1
-            .iter()
-            .filter_map(|w| {
-                let p = projects.iter().find(|p| p.id == w.project_id)?;
-                Some((
-                    p.repo_path.to_string_lossy().into_owned(),
-                    w.path.to_string_lossy().into_owned(),
-                ))
-            })
-            .collect()
+        let mut paths: Vec<String> = Vec::new();
+        for w in &snap.1 {
+            let path = w.path.to_string_lossy().into_owned();
+            if projects.iter().any(|p| p.id == w.project_id) && !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
     };
-    if checkouts.is_empty() {
+    if paths.is_empty() {
         lines.push(format!("git: no remote checkouts on {host}"));
     } else {
+        let checkouts: Vec<(String, String)> = git_common_dirs(ssh_bin, host, &paths)
+            .into_iter()
+            .zip(paths)
+            .collect();
         lines.extend(sync_checkouts_with(
             ssh_bin,
             host,
@@ -1178,7 +1207,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 shift
+case "$*" in
+  *rev-parse*)
+    printf '%s' "$*" | grep -o "'[^']*'" | tr -d "'" | while read -r p; do
+      echo "/srv/$(basename "${{p%-wt*}}")/.git"
+    done
+    exit 0 ;;
+esac
 repo=$(printf '%s' "$*" | sed -E "s/.*git -C '([^']+)'.*/\1/")
+echo "$repo" >>"$state/visits"
 group=$(basename "${{repo%-wt*}}")
 lock() {{ while ! mkdir "$state/lock" 2>/dev/null; do sleep 0.005; done; }}
 unlock() {{ rmdir "$state/lock"; }}
@@ -1228,7 +1265,7 @@ echo "ok"
         };
         let projects = vec![
             project("a", "/srv/app-a", "one"),
-            project("a-again", "/srv/app-a", "two"),
+            project("a-wt1-root", "/srv/app-a-wt1", "two"),
             project("b", "/srv/app-b", "one"),
         ];
         let paths = [
@@ -1237,7 +1274,10 @@ echo "ok"
             ("b", "/srv/app-b"),
             ("a", "/srv/app-a-wt2"),
             ("b", "/srv/app-b-wt1"),
-            ("a-again", "/srv/app-a-wt3"),
+            ("a-wt1-root", "/srv/app-a"),
+            ("a-wt1-root", "/srv/app-a-wt1"),
+            ("a-wt1-root", "/srv/app-a-wt2"),
+            ("a-wt1-root", "/srv/app-a-wt3"),
             ("b", "/srv/app-b-wt2"),
         ];
         let worktrees = paths.iter().map(|(p, path)| worktree(p, path)).collect();
@@ -1256,10 +1296,25 @@ echo "ok"
             .parse()
             .unwrap();
         assert_eq!(max_active, 2, "the two repos should sync side by side");
+        let mut unique: Vec<&str> = Vec::new();
+        for (_, path) in paths {
+            if !unique.contains(&path) {
+                unique.push(path);
+            }
+        }
+        let mut visits: Vec<String> = std::fs::read_to_string(state.join("visits"))
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        visits.sort();
+        let mut once: Vec<String> = unique.iter().map(|p| p.to_string()).collect();
+        once.sort();
+        assert_eq!(visits, once, "each checkout should sync exactly once");
         let git: Vec<&String> = lines.iter().filter(|l| l.starts_with("git ")).collect();
-        let expected: Vec<String> = paths
+        let expected: Vec<String> = unique
             .iter()
-            .map(|(_, path)| format!("git {path}: ok"))
+            .map(|path| format!("git {path}: ok"))
             .collect();
         assert_eq!(git, expected.iter().collect::<Vec<_>>());
     }
