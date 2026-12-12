@@ -926,7 +926,10 @@ impl Daemon {
             let row = self.store.get_agent(session)?.context("missing session")?;
             anyhow::ensure!(!row.archived, "session archived");
             anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
-            if row.status != AgentStatus::NeedsFeedback {
+            // Enter typed into codex mid-turn leaves the line in its composer;
+            // its Stop is authoritative, so wait for the turn to end.
+            let mid_codex_turn = row.kind == AgentKind::Codex && row.status == AgentStatus::Running;
+            if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn {
                 return Ok(());
             }
             loop {
@@ -6583,6 +6586,40 @@ mod tests {
         let (head, tail) = line.split_at(70);
         parser.process(format!("{head}\r\n  {tail}").as_bytes());
         assert!(input_contains(parser.screen(), line));
+    }
+
+    #[tokio::test]
+    async fn a_wake_to_a_codex_parent_mid_turn_waits_for_its_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = test_daemon();
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        seed_agent(&daemon, "lead", "w", None);
+        let lead = AgentId("lead".into());
+        daemon
+            .store
+            .board_transaction(|tx| {
+                tx.execute("UPDATE agents SET kind = 'codex' WHERE id = 'lead'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let sref = SessionRef::Agent(lead.clone());
+        spawn_live(
+            &daemon,
+            sref.clone(),
+            tmp.path(),
+            "stty -echo; exec cat > received",
+        );
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let log = tmp.path().join("received");
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let typed_mid_turn = std::fs::read_to_string(&log).unwrap_or_default();
+        daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+        let received = log_shows(&log, r#"[nebula] worker "child" finished"#).await;
+        daemon.kill_session(&sref);
+        assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        assert_eq!(received.lines().count(), 1, "{received}");
     }
 
     #[tokio::test]
