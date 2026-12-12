@@ -3322,6 +3322,7 @@ impl Daemon {
             card_id: link.card,
             role: link.role,
             dispatch_id: link.dispatch,
+            program_msg: None,
             code_mode_off,
         };
         self.store
@@ -3471,6 +3472,7 @@ impl Daemon {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         };
         self.spawn_agent_session(&agent, &worktree, 80, 24)?;
@@ -4152,6 +4154,7 @@ impl Daemon {
             status: None,
             status_changed_at: 0,
             branch: Some(worktree.branch.clone()),
+            program_msg: None,
         };
         self.store.insert_terminal(&terminal)?;
         self.spawn_terminal_session(&terminal, &worktree, 80, 24)?;
@@ -5690,6 +5693,7 @@ mod tests {
                 card_id: None,
                 role: None,
                 dispatch_id: None,
+                program_msg: None,
                 code_mode_off: false,
             })
             .unwrap();
@@ -5708,6 +5712,7 @@ mod tests {
                 busy: false,
                 status: None,
                 status_changed_at: 0,
+                program_msg: None,
             })
             .unwrap();
     }
@@ -5838,6 +5843,7 @@ mod tests {
                     card_id: None,
                     role: None,
                     dispatch_id: None,
+                    program_msg: None,
                     code_mode_off: false,
                 },
                 true,
@@ -10444,6 +10450,7 @@ exec sleep 60
                     card_id: None,
                     role: None,
                     dispatch_id: None,
+                    program_msg: None,
                     code_mode_off: false,
                 })
                 .unwrap();

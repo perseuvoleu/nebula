@@ -1286,6 +1286,7 @@ impl Store {
                 .unwrap()
                 .and_then(|r| Role::parse(&r)),
             dispatch_id: r.get::<_, Option<String>>(19).unwrap().map(DispatchId),
+            program_msg: None,
             code_mode_off: r.get::<_, i64>(16).unwrap() != 0,
         }))
     }
@@ -1309,6 +1310,7 @@ impl Store {
                 .and_then(|s| AgentStatus::parse(&s)),
             status_changed_at: r.get(5).unwrap(),
             branch: r.get(6).unwrap(),
+            program_msg: None,
         }))
     }
 
@@ -1406,6 +1408,7 @@ impl Store {
                     card_id: r.get::<_, Option<String>>(17)?.map(TodoId),
                     role: r.get::<_, Option<String>>(18)?.and_then(|r| Role::parse(&r)),
                     dispatch_id: r.get::<_, Option<String>>(19)?.map(DispatchId),
+                    program_msg: None,
                     code_mode_off: r.get::<_, i64>(16)? != 0,
                 })
             })?
@@ -1424,6 +1427,7 @@ impl Store {
                     status: r.get::<_, Option<String>>(4)?.and_then(|s| AgentStatus::parse(&s)),
                     status_changed_at: r.get(5)?,
                     branch: r.get(6)?,
+                    program_msg: None,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1503,6 +1507,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         };
         store.insert_agent(&agent).unwrap();
@@ -1527,6 +1532,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         };
         store.insert_agent(&codex_agent).unwrap();
@@ -1551,6 +1557,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         };
         store.insert_agent(&cursor_agent).unwrap();
@@ -2260,6 +2267,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         };
 
@@ -2343,6 +2351,7 @@ mod tests {
                 busy: false,
                 status: None,
                 status_changed_at: 0,
+                program_msg: None,
             })
             .unwrap();
 
@@ -2395,6 +2404,7 @@ mod tests {
                 busy: false,
                 status: None,
                 status_changed_at: 0,
+                program_msg: None,
             })
             .unwrap();
         assert_eq!(store.get_terminal(&tid).unwrap().unwrap().status, None);
@@ -2481,6 +2491,7 @@ mod tests {
                     card_id: None,
                     role: None,
                     dispatch_id: None,
+                    program_msg: None,
                     code_mode_off: false,
                 })
                 .unwrap();

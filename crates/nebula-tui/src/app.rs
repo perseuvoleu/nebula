@@ -4743,6 +4743,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         });
         let template = app.tree.agents[0].clone();
@@ -4762,6 +4763,7 @@ mod tests {
             busy: false,
             status: None,
             status_changed_at: 0,
+            program_msg: None,
         });
         app.pull_requests
             .insert(wt.clone(), Some(pr("https://a.dev/spec")));
@@ -4802,6 +4804,7 @@ mod tests {
                 card_id: None,
                 role: None,
                 dispatch_id: None,
+                program_msg: None,
                 code_mode_off: false,
             });
         }
@@ -4815,6 +4818,7 @@ mod tests {
             busy: false,
             status: None,
             status_changed_at: 0,
+            program_msg: None,
         });
         app.pull_requests
             .insert(worktree.clone(), Some(pr("https://a.dev/spec")));
@@ -4934,6 +4938,7 @@ mod tests {
                 card_id: None,
                 role: None,
                 dispatch_id: None,
+                program_msg: None,
                 code_mode_off: false,
             });
         }
@@ -5053,6 +5058,7 @@ mod tests {
             status: None,
             status_changed_at: 0,
             branch: None,
+            program_msg: None,
         });
         let mut archived = agent_on("archived", &main, None);
         archived.archived = true;
@@ -5123,6 +5129,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         }
     }
@@ -5175,6 +5182,7 @@ mod tests {
                 busy: false,
                 status: None,
                 status_changed_at: 0,
+                program_msg: None,
             });
         }
         (app, local, remote_id)
@@ -5659,6 +5667,7 @@ mod tests {
             status: None,
             status_changed_at: 0,
             branch: branch.map(str::to_owned),
+            program_msg: None,
         }
     }
 
@@ -5860,6 +5869,7 @@ mod tests {
             card_id: None,
             role: None,
             dispatch_id: None,
+            program_msg: None,
             code_mode_off: false,
         });
 
