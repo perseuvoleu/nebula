@@ -96,10 +96,14 @@ impl Daemon {
 mod tests {
     use super::super::*;
     use super::{ProtocolChange, UPSERT_DEBOUNCE};
+    use crate::pty::redact::Redactor;
     use crate::pty::PtyEvent;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const BUILDING: &str = "Building";
+    const VAULT_VALUE: &str = "vault-secret-0123456789";
     const REPORT_WAIT: Duration = Duration::from_secs(5);
 
     fn daemon() -> Arc<Daemon> {
@@ -196,6 +200,15 @@ mod tests {
     }
 
     fn spawn(daemon: &Arc<Daemon>, sref: SessionRef, script: &str) -> Arc<PtySession> {
+        spawn_with(daemon, sref, script, None)
+    }
+
+    fn spawn_with(
+        daemon: &Arc<Daemon>,
+        sref: SessionRef,
+        script: &str,
+        redactor: Option<Redactor>,
+    ) -> Arc<PtySession> {
         daemon
             .spawn_session(
                 sref,
@@ -205,12 +218,23 @@ mod tests {
                     cwd: std::env::temp_dir(),
                     env: Vec::new(),
                     scrub_env: Vec::new(),
-                    redactor: None,
+                    redactor,
                     cols: 80,
                     rows: 24,
                 },
             )
             .unwrap()
+    }
+
+    fn vault() -> Option<Redactor> {
+        Redactor::new(&[("API_KEY".into(), VAULT_VALUE.into())])
+    }
+
+    fn report_msg(msg: &str) -> String {
+        format!(
+            r"printf '\033]7501;state=working:msg={}\033\\';",
+            STANDARD.encode(msg)
+        )
     }
 
     fn report(state: &str) -> String {
@@ -314,6 +338,80 @@ mod tests {
             AgentStatus::Running,
             "the 9;4 busy edge drives the status; 7501 done does not"
         );
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vault_value_in_a_terminal_7501_msg_is_redacted_in_the_upsert_and_snapshot() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "vault");
+        let mut rx = daemon.events.subscribe();
+        let session = spawn_with(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!("{} sleep 5", report_msg(&format!("Job: {VAULT_VALUE}"))),
+            vault(),
+        );
+        let tab = terminal_upsert(&mut rx, &id, |t| t.program_msg.is_some()).await;
+        assert_eq!(tab.program_msg.as_deref(), Some("Job: [REDACTED:API_KEY]"));
+        let ServerEvent::Snapshot { terminals, .. } = daemon.snapshot().unwrap() else {
+            panic!("snapshot() returned another event");
+        };
+        let row = terminals.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(row.program_msg.as_deref(), Some("Job: [REDACTED:API_KEY]"));
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vault_value_in_an_agent_7501_msg_is_redacted_in_the_upsert_and_snapshot() {
+        let daemon = daemon();
+        let id = agent(&daemon);
+        let mut rx = daemon.events.subscribe();
+        let session = spawn_with(
+            &daemon,
+            SessionRef::Agent(id.clone()),
+            &format!("{} sleep 5", report_msg(&format!("Job: {VAULT_VALUE}"))),
+            vault(),
+        );
+        let agent = tokio::time::timeout(REPORT_WAIT, async {
+            loop {
+                if let ServerEvent::EntityUpserted {
+                    entity: Entity::Agent(a),
+                } = rx.recv().await.unwrap()
+                {
+                    if a.id == id && a.program_msg.is_some() {
+                        return a;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no agent upsert with a program_msg");
+        assert_eq!(
+            agent.program_msg.as_deref(),
+            Some("Job: [REDACTED:API_KEY]")
+        );
+        let ServerEvent::Snapshot { agents, .. } = daemon.snapshot().unwrap() else {
+            panic!("snapshot() returned another event");
+        };
+        let row = agents.iter().find(|a| a.id == id).unwrap();
+        assert_eq!(row.program_msg.as_deref(), Some("Job: [REDACTED:API_KEY]"));
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ordinary_7501_msg_is_unchanged_under_a_vault() {
+        let daemon = daemon();
+        let id = terminal(&daemon, "vault-plain");
+        let mut rx = daemon.events.subscribe();
+        let session = spawn_with(
+            &daemon,
+            SessionRef::Terminal(id.clone()),
+            &format!("{} sleep 5", report("working")),
+            vault(),
+        );
+        let tab = terminal_upsert(&mut rx, &id, |t| t.program_msg.is_some()).await;
+        assert_eq!(tab.program_msg.as_deref(), Some(BUILDING));
         session.kill();
     }
 
