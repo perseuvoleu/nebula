@@ -40,29 +40,30 @@ fn root_path() -> String {
     "/".into()
 }
 
-/// What a spawn adds to its `SpawnSpec`. Empty while the vault is off; once
-/// on, every spawn scrubs the bootstrap vars and a mapped project gets its env.
+/// What a spawn adds to its `SpawnSpec`: empty unless the vault is on and
+/// the project is mapped.
 #[derive(Default)]
 pub struct Injection {
     pub env: Vec<(String, String)>,
-    pub scrub_env: Vec<String>,
     pub redactor: Option<Redactor>,
+}
+
+/// The daemon's `INFISICAL_*` names, which no child gets, whatever the
+/// secrets config says or whether it parses.
+pub fn bootstrap_env_names() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with(BOOTSTRAP_PREFIX))
+        .collect()
 }
 
 pub fn for_project(cfg: &SecretsConfig, project: Option<&str>) -> Injection {
     if !cfg.enabled {
         return Injection::default();
     }
-    let scrub_env = std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| name.starts_with(BOOTSTRAP_PREFIX))
-        .collect();
     let Some((project, mapping)) = project.and_then(|name| Some((name, cfg.projects.get(name)?)))
     else {
-        return Injection {
-            scrub_env,
-            ..Injection::default()
-        };
+        return Injection::default();
     };
     let env = match fetch(cfg, mapping) {
         Ok(env) => {
@@ -78,7 +79,6 @@ pub fn for_project(cfg: &SecretsConfig, project: Option<&str>) -> Injection {
     Injection {
         redactor: Redactor::new(&env),
         env,
-        scrub_env,
     }
 }
 
@@ -129,7 +129,7 @@ fn fetch(cfg: &SecretsConfig, mapping: &ProjectSecrets) -> Result<Vec<(String, S
         .flat_map(|i| i.secrets)
         .chain(own)
     {
-        if !secret.secret_value_hidden {
+        if !secret.secret_value_hidden && !secret.secret_key.starts_with(BOOTSTRAP_PREFIX) {
             env.insert(secret.secret_key, secret.secret_value);
         }
     }
@@ -318,8 +318,8 @@ mod tests {
                     let reply = if line.starts_with("POST /api/v1/auth/universal-auth/login ") {
                         r#"{"accessToken":"tok-1","expiresIn":7200,"accessTokenMaxTTL":43200,"tokenType":"Bearer"}"#
                     } else if line.starts_with("GET /api/v4/secrets?") {
-                        r#"{"secrets":[{"secretKey":"DB_URL","secretValue":"postgres://u:pw@db/app"},{"secretKey":"SHARED","secretValue":"from-own-path"}],
-                            "imports":[{"secretPath":"/","environment":"dev","secrets":[{"secretKey":"SHARED","secretValue":"from-import"},{"secretKey":"IMPORTED","secretValue":"imported-value-1"}]}]}"#
+                        r#"{"secrets":[{"secretKey":"DB_URL","secretValue":"postgres://u:pw@db/app"},{"secretKey":"SHARED","secretValue":"from-own-path"},{"secretKey":"INFISICAL_TOKEN","secretValue":"vault-held-token"}],
+                            "imports":[{"secretPath":"/","environment":"dev","secrets":[{"secretKey":"SHARED","secretValue":"from-import"},{"secretKey":"IMPORTED","secretValue":"imported-value-1"},{"secretKey":"INFISICAL_API_URL","secretValue":"http://elsewhere"}]}]}"#
                     } else {
                         ""
                     };
@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mapped_project_gets_its_vault_env_through_one_cached_login() {
+    fn a_mapped_project_gets_its_vault_env_minus_infisical_names_through_one_cached_login() {
         let server = FakeInfisical::start();
         let dir = tempfile::tempdir().unwrap();
         let cfg = config(&server.url, &identity_file(dir.path(), 0o600), true);
@@ -471,8 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn flag_off_changes_nothing_and_an_unmapped_project_only_loses_the_bootstrap_vars() {
-        std::env::set_var("INFISICAL_NEBULA_SCRUB_PROBE", "bootstrap");
+    fn flag_off_or_an_unmapped_project_gets_no_vault_env_and_no_request() {
         let server = FakeInfisical::start();
         let dir = tempfile::tempdir().unwrap();
         let identity = identity_file(dir.path(), 0o600);
@@ -483,7 +482,6 @@ mod tests {
         ] {
             let injection = for_project(&cfg, Some("repo"));
             assert!(injection.env.is_empty());
-            assert!(injection.scrub_env.is_empty());
             assert!(injection.redactor.is_none());
         }
         let enabled = config(&server.url, &identity, true);
@@ -491,13 +489,6 @@ mod tests {
             let injection = for_project(&enabled, project);
             assert!(injection.env.is_empty());
             assert!(injection.redactor.is_none());
-            assert!(
-                injection
-                    .scrub_env
-                    .contains(&"INFISICAL_NEBULA_SCRUB_PROBE".to_string()),
-                "{project:?}: {:?}",
-                injection.scrub_env
-            );
         }
         assert!(server.seen().is_empty());
     }

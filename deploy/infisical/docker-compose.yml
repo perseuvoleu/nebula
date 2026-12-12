@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-infisical}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the --env-file}
       POSTGRES_DB: ${POSTGRES_DB:-infisical}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -43,9 +43,9 @@ services:
       NODE_ENV: production
       TELEMETRY_ENABLED: "false"
       SITE_URL: ${SITE_URL:-http://127.0.0.1:8080}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env}
-      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
-      DB_CONNECTION_URI: postgres://${POSTGRES_USER:-infisical}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-infisical}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in the --env-file}
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in the --env-file}
+      DB_CONNECTION_URI: postgres://${POSTGRES_USER:-infisical}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the --env-file}@postgres:5432/${POSTGRES_DB:-infisical}
       REDIS_URL: redis://redis:6379
     networks:
       - infisical

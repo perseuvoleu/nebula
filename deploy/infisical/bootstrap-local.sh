@@ -4,6 +4,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$here/../.." && pwd)
 
+"$here/check-binds.sh" --env-file "${INFISICAL_ENV_FILE:-$HOME/.config/infisical/infisical.env}"
+
 INFISICAL_URL="${INFISICAL_URL:-http://127.0.0.1:8080}"
 OUT_FILE="${OUT_FILE:-$repo_root/.scratch/fleet-infra/infisical-local.env}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@nebula.local}"
