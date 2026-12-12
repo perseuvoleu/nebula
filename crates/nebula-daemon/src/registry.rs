@@ -57,6 +57,9 @@ struct WakeEdge {
 struct ParentBatch {
     deadline: tokio::time::Instant,
     edges: Vec<WakeEdge>,
+    /// Leading edges whose eligibility was settled when their batch closed,
+    /// so a queue reopened while the wake waits does not drop them.
+    settled: usize,
 }
 
 fn settles(status: AgentStatus) -> bool {
@@ -905,6 +908,7 @@ impl Daemon {
             .or_insert_with(|| ParentBatch {
                 deadline: tokio::time::Instant::now(),
                 edges: Vec::new(),
+                settled: 0,
             });
         if batch.edges.is_empty() {
             batch.deadline = tokio::time::Instant::now() + PARENT_WAKE_WINDOW;
@@ -921,6 +925,9 @@ impl Daemon {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
+            if !self.settle_wake_batch(&parent).await {
+                return;
+            }
             let pty = self.wake_session(&parent).await;
             let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
             let target = match &pty {
@@ -932,9 +939,14 @@ impl Daemon {
                 }
                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
+            if !self.settle_wake_batch(&parent).await {
+                return;
+            }
             let edges = {
                 let mut batches = self.parent_batches.lock().unwrap();
-                std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
+                let batch = batches.get_mut(&parent).unwrap();
+                batch.settled = 0;
+                std::mem::take(&mut batch.edges)
             };
             let result = match target {
                 Ok((pty, _submission)) => {
@@ -951,6 +963,7 @@ impl Daemon {
                     let mut batches = self.parent_batches.lock().unwrap();
                     let batch = batches.get_mut(&parent).unwrap();
                     let mut retry = edges;
+                    batch.settled = retry.len();
                     retry.append(&mut batch.edges);
                     batch.edges = retry;
                     batch.deadline =
@@ -969,6 +982,53 @@ impl Daemon {
                 return;
             }
         }
+    }
+
+    /// Drop the unsettled finishes of children that own an open queue: such a
+    /// lead keeps working on its own. False when the batch was left empty and
+    /// removed.
+    async fn settle_wake_batch(self: &Arc<Self>, parent: &AgentId) -> bool {
+        let fresh = {
+            let mut batches = self.parent_batches.lock().unwrap();
+            let batch = batches.get_mut(parent).unwrap();
+            let settled = batch.settled;
+            batch.edges.split_off(settled)
+        };
+        let fresh = self.filter_quiet_finishes(fresh).await;
+        let mut batches = self.parent_batches.lock().unwrap();
+        let batch = batches.get_mut(parent).unwrap();
+        let mut later = batch.edges.split_off(batch.settled);
+        batch.edges.extend(fresh);
+        batch.settled = batch.edges.len();
+        batch.edges.append(&mut later);
+        if batch.edges.is_empty() {
+            batches.remove(parent);
+            return false;
+        }
+        true
+    }
+
+    async fn filter_quiet_finishes(self: &Arc<Self>, mut edges: Vec<WakeEdge>) -> Vec<WakeEdge> {
+        let last: HashMap<_, _> = edges.iter().map(|e| (&e.id, e.status)).collect();
+        let finished: HashSet<_> = last
+            .into_iter()
+            .filter(|(_, status)| *status == AgentStatus::Finished)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if finished.is_empty() {
+            return edges;
+        }
+        let daemon = self.clone();
+        let owners = tokio::task::spawn_blocking(move || {
+            crate::heartbeat::open_queue_owners(&daemon, &finished)
+        })
+        .await;
+        match owners {
+            Ok(Ok(owners)) => edges.retain(|e| !owners.contains(&e.id)),
+            Ok(Err(e)) => tracing::warn!(error = %e, "could not read open queues for a wake"),
+            Err(e) => tracing::warn!(error = %e, "open queue lookup for a wake panicked"),
+        }
+        edges
     }
 
     /// A failed wake is tried again while its parent is unarchived and the

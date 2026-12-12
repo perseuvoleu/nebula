@@ -3,7 +3,7 @@ use crate::registry::Daemon;
 use crate::wake::Wake;
 use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue, TriggerReason};
 use nebula_core::{Agent, AgentId, AgentStatus, Project, ProjectId, SessionRef, Worktree};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, BufRead};
@@ -222,6 +222,42 @@ fn observe(
     (report, inputs)
 }
 
+/// Finished children that heartbeat resolves as owners of open local checkpoints.
+pub(crate) fn open_queue_owners(
+    daemon: &Daemon,
+    finished: &HashSet<AgentId>,
+) -> anyhow::Result<HashSet<AgentId>> {
+    let (projects, trees, agents, _) = daemon.store.load_tree()?;
+    let owners: HashMap<_, _> = trees.iter().map(|t| (&t.id, &t.project_id)).collect();
+    let projects_with_finishes: HashSet<_> = agents
+        .iter()
+        .filter(|a| finished.contains(&a.id))
+        .filter_map(|a| owners.get(&a.worktree_id).copied())
+        .collect();
+    if projects_with_finishes.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let files = discover(&projects, &trees, &mut Vec::new(), &daemon.shutdown);
+    Ok(files
+        .into_iter()
+        .filter_map(|(path, candidates)| {
+            if !candidates
+                .iter()
+                .any(|c| projects_with_finishes.contains(&c.project.id))
+            {
+                return None;
+            }
+            let (header, _) = read_checkpoint(&path).ok()??;
+            if header.queue != Some(Queue::Open) {
+                return None;
+            }
+            let (_, agent) =
+                resolve_session(header.session.as_deref()?, &candidates, &owners, &agents).ok()?;
+            finished.contains(&agent.id).then(|| agent.id.clone())
+        })
+        .collect())
+}
+
 pub(crate) fn current_state(daemon: &Daemon, agent: &Agent) -> CheckpointState {
     classify(
         agent,
@@ -373,6 +409,25 @@ fn resolve<'a, T>(
         .ok_or("session not found")
 }
 
+fn resolve_session<'a, 'b>(
+    name: &str,
+    candidates: &'a [Candidate<'b>],
+    owners: &HashMap<&nebula_core::WorktreeId, &ProjectId>,
+    agents: &'a [Agent],
+) -> Result<(&'a Candidate<'b>, &'a Agent), &'static str> {
+    let matches = agents.iter().filter_map(|a| {
+        if a.id.as_str() != name && a.name != name {
+            return None;
+        }
+        let owner = owners.get(&a.worktree_id)?;
+        candidates
+            .iter()
+            .find(|c| &c.project.id == *owner)
+            .map(|c| (c, a))
+    });
+    resolve(matches)
+}
+
 fn children_running<S: Screen>(
     lead: &AgentId,
     agents: &[Agent],
@@ -393,11 +448,7 @@ fn observe_file<S: Screen>(
     session: &impl Fn(&AgentId) -> Option<S>,
     now: u64,
 ) -> io::Result<Option<Checkpoint>> {
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::other("expected regular file"));
-    }
-    let Some(header) = read_header(path)? else {
+    let Some((header, metadata)) = read_checkpoint(path)? else {
         return Ok(None);
     };
     let modified_ms = millis(metadata.modified()?);
@@ -412,17 +463,7 @@ fn observe_file<S: Screen>(
     let mut session_id = None;
     let mut children = 0;
     if let Some(name) = &header.session {
-        let matches = agents.iter().filter_map(|a| {
-            if a.id.as_str() != name && &a.name != name {
-                return None;
-            }
-            let owner = owners.get(&a.worktree_id)?;
-            candidates
-                .iter()
-                .find(|c| &c.project.id == *owner)
-                .map(|c| (c, a))
-        });
-        match resolve(matches) {
+        match resolve_session(name, candidates, owners, agents) {
             Ok((owner, agent)) => {
                 candidate = owner;
                 session_id = Some(agent.id.clone());
@@ -460,6 +501,14 @@ struct Header {
     session: Option<String>,
     reason: Option<String>,
     warnings: Vec<String>,
+}
+
+fn read_checkpoint(path: &Path) -> io::Result<Option<(Header, fs::Metadata)>> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected regular file"));
+    }
+    Ok(read_header(path)?.map(|header| (header, metadata)))
 }
 
 fn read_header(path: &Path) -> io::Result<Option<Header>> {
