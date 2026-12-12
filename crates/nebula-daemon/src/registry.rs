@@ -1042,8 +1042,10 @@ impl Daemon {
                 }
                 // Started again since the edge was queued: its next
                 // settle queues a fresh edge.
-                Some(child) if child.status != edge.status => {
-                    tracing::info!(%parent, child = %edge.id, status = %child.status.as_str(), "omitting a child no longer settled from wake")
+                Some(child)
+                    if matches!(child.status, AgentStatus::Fresh | AgentStatus::Running) =>
+                {
+                    tracing::info!(%parent, child = %edge.id, status = %child.status.as_str(), "omitting a child that started again from wake")
                 }
                 Some(_) => visible.push(edge),
                 None => {
@@ -6895,6 +6897,19 @@ mod tests {
         let received = log_shows(&log, r#""child" finished"#).await;
         daemon.kill_all();
         assert_eq!(stale, "", "woke the parent for a child that runs again");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test]
+    async fn a_finished_child_parked_before_delivery_still_wakes_its_parent() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let child = seed_child(&daemon, &lead, "child");
+        let child_session = SessionRef::Agent(child.clone());
+        spawn_live(&daemon, child_session.clone(), tmp.path(), "exec sleep 60");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        daemon.publish_session_end(&child_session, SessionEnd::Parked);
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
