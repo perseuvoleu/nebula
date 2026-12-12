@@ -38,7 +38,11 @@ const SAVED_SCREEN_LINES: usize = 200;
 
 const PARENT_WAKE_WINDOW: Duration = Duration::from_secs(2);
 const RESUMED_PROMPT_WAIT: Duration = Duration::from_secs(30);
+/// Further attempts at a wake that failed before its line was typed, each
+/// after twice the previous backoff, starting at the batching window.
+const WAKE_RETRIES: u32 = 3;
 
+#[derive(Clone)]
 struct WakeEdge {
     id: AgentId,
     name: String,
@@ -899,6 +903,7 @@ impl Daemon {
     }
 
     async fn flush_parent_batches(self: &Arc<Self>, parent: AgentId) {
+        let mut failures = 0;
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
@@ -918,11 +923,27 @@ impl Daemon {
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
             };
             let result = match target {
-                Ok((pty, _submission)) => self.submit_wake(&parent, pty, edges, codex_until).await,
+                Ok((pty, _submission)) => {
+                    self.submit_wake(&parent, pty, edges.clone(), codex_until)
+                        .await
+                }
                 Err(error) => Err(error),
             };
-            if let Err(e) = result {
-                tracing::warn!(%parent, error = %e, "parent wake dropped");
+            match result {
+                Ok(()) => failures = 0,
+                Err(e) if failures < WAKE_RETRIES && self.wake_retryable(&parent, &e) => {
+                    failures += 1;
+                    tracing::warn!(%parent, error = %e, attempt = failures, "parent wake failed, retrying");
+                    let mut batches = self.parent_batches.lock().unwrap();
+                    let batch = batches.get_mut(&parent).unwrap();
+                    let mut retry = edges;
+                    retry.append(&mut batch.edges);
+                    batch.edges = retry;
+                    batch.deadline =
+                        tokio::time::Instant::now() + PARENT_WAKE_WINDOW * 2u32.pow(failures - 1);
+                    continue;
+                }
+                Err(e) => tracing::warn!(%parent, error = %e, "parent wake dropped"),
             }
             let mut batches = self.parent_batches.lock().unwrap();
             if batches[&parent].edges.is_empty() {
@@ -930,6 +951,22 @@ impl Daemon {
                 return;
             }
         }
+    }
+
+    /// A failed wake is tried again while its parent is unarchived, unless
+    /// its line was already typed: a second copy would stack in the input.
+    fn wake_retryable(&self, parent: &AgentId, error: &anyhow::Error) -> bool {
+        let typed = matches!(
+            error.downcast_ref::<Undelivered>(),
+            Some(Undelivered::Enter(_) | Undelivered::Unconfirmed | Undelivered::Attached)
+        );
+        !typed
+            && self
+                .store
+                .get_agent(parent)
+                .ok()
+                .flatten()
+                .is_some_and(|p| !p.archived)
     }
 
     /// The parent's PTY, resuming a reaped or parked one the way `nebula
@@ -1514,6 +1551,7 @@ impl Daemon {
                             )
                             || agent_has_command_child(&session)
                             || self.awaits_children(id)
+                            || self.parent_batches.lock().unwrap().contains_key(id)
                     }
                     // Row vanished mid-sweep: its delete kills the PTY anyway.
                     None => true,
@@ -6605,6 +6643,54 @@ mod tests {
         let spared = daemon.is_alive(&pty.sref);
         daemon.kill_all();
         spared
+    }
+
+    #[tokio::test]
+    async fn the_idle_reaper_spares_a_parent_with_a_wake_on_its_way() {
+        let (tmp, daemon, lead, pty) = heartbeat_session("stty -echo; exec cat > received");
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        daemon.reap_sessions_idle_for(Duration::ZERO);
+        let spared = daemon.is_alive(&pty.sref);
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        daemon.kill_all();
+        assert!(spared, "reaped inside the wake window");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_whose_parent_stops_before_delivery_is_retried() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let sref = SessionRef::Agent(lead.clone());
+        daemon.ensure_session(&sref, 80, 24).unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.kill_session(&sref);
+        daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
     }
 
     #[tokio::test]
