@@ -345,8 +345,24 @@ pub fn run_diagram(op: diagram_cli::DiagramOp) -> Result<()> {
 
 pub use diagram_cli::DiagramOp;
 
-pub fn run_agent_list(project: Option<String>, all: bool, worktree: Option<String>) -> Result<()> {
-    runtime()?.block_on(ipc::agent_list(project, all, worktree))
+pub fn run_agent_list(
+    project: Option<String>,
+    all: bool,
+    active: bool,
+    worktree: Option<String>,
+) -> Result<()> {
+    runtime()?.block_on(ipc::agent_list(project, all, active, worktree))
+}
+
+/// `nebula events` — the session tree as a JSON Lines snapshot or stream.
+pub fn run_events(
+    project: Option<String>,
+    all: bool,
+    active: bool,
+    follow: bool,
+    version: String,
+) -> Result<()> {
+    runtime()?.block_on(ipc::events(project, all, active, follow, version))
 }
 
 /// `nebula agent show` — one session's full JSON row.

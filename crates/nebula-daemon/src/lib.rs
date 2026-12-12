@@ -22,6 +22,7 @@ mod rag_copy;
 pub mod registry;
 pub mod relay;
 pub mod resume;
+pub mod secrets;
 pub mod server;
 pub mod status;
 pub mod store;

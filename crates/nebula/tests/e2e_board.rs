@@ -4939,6 +4939,97 @@ fn reading_a_pending_decision_does_not_retry_its_copy() {
 }
 
 #[test]
+fn events_follow_streams_list_rows_and_removes_archived_sessions_under_active() {
+    let env = board_env();
+    env.make_repo();
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_nebula"))
+        .args(["events", "--follow", "--json", "--all", "--active"])
+        .env("NEBULA_RUNTIME_DIR", env.runtime_dir())
+        .env("NEBULA_DATA_DIR", env.data_dir())
+        .env_remove("NEBULA_AGENT_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = std::io::BufReader::new(watch.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(stdout) {
+            let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next_where = |what: &str, hit: &dyn Fn(&Value) -> bool| loop {
+        let line = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("events --follow printed no {what} line"));
+        if hit(&line) {
+            return line;
+        }
+    };
+
+    let snapshot = next_where("snapshot", &|l| l["type"] == "snapshot");
+    assert_eq!(snapshot["agents"], Value::Array(vec![]));
+    assert_eq!(snapshot["worktrees"][0]["project"], "repo");
+
+    let spawned = json_of(spawn_agent(&env, &["--name", "watched"]), &["agent", "new"]);
+    let id = spawned["id"].clone();
+    let upsert = next_where("agent", &|l| l["type"] == "agent" && l["agent"]["id"] == id);
+    let listed = env.json(&["agent", "list", "--project", "repo"]);
+    let keys = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&upsert["agent"]), keys(&listed[0]));
+    assert_eq!(upsert["agent"]["name"], "watched");
+
+    let archived = env.cli(&["agent", "archive", "watched", "--project", "repo"], None);
+    assert!(archived.status.success(), "{}", stderr(&archived));
+    next_where("removed", &|l| l["type"] == "removed" && l["id"] == id);
+
+    drop(watch.stdin.take());
+    let exited = poll_until(Duration::from_secs(5), || watch.try_wait().unwrap());
+    if exited.is_none() {
+        let _ = watch.kill();
+    }
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "events --follow did not exit 0 on stdin EOF: {exited:?}"
+    );
+}
+
+#[test]
+fn events_without_follow_prints_one_snapshot_and_exits() {
+    let env = board_env();
+    env.make_repo();
+    spawn_agent(&env, &["--name", "listed"]);
+    let out = env.cli(&["events", "--json", "--all"], None);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "snapshot");
+    let ids = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&lines[0]["agents"]),
+        ids(&env.json(&["agent", "list", "--all"]))
+    );
+    assert_eq!(lines[0]["agents"][0]["name"], "listed");
+
+    let gone = env.cli(&["agent", "watch", "--json", "--all"], None);
+    assert!(!gone.status.success(), "agent watch still runs");
+}
+
+#[test]
 fn kill_stops_a_hung_rag_copy() {
     let mut env = rag_board(Some("rag-hang"), &[]);
     decide(&env, None, &["Copy published files", "--project", "repo"]);

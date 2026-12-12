@@ -3,6 +3,7 @@
     reason = "clippy.toml bans sleeps and wall clock in integration tests only; product code waits and times by design"
 )]
 
+mod host;
 mod preview;
 mod ssh;
 mod upgrade;
@@ -141,6 +142,29 @@ enum Command {
         #[command(subcommand)]
         command: AgentCommand,
     },
+    /// The sessions and worktrees as JSON Lines: a snapshot line of
+    /// `agent list` and `worktree list` rows, then with --follow agent,
+    /// worktree, status and removed lines as they change, and a ping every
+    /// 15 s. Every line has a `type`; readers must ignore types they do not
+    /// know, since new ones join this stream. With --follow it exits 0 when
+    /// stdin closes, nonzero when the daemon connection drops.
+    Events {
+        /// Keep streaming after the snapshot line.
+        #[arg(long)]
+        follow: bool,
+        /// Project name (default: the calling session's project).
+        #[arg(long)]
+        project: Option<String>,
+        /// Every project, not just one.
+        #[arg(long)]
+        all: bool,
+        /// Leave archived sessions out; archiving one prints `removed`.
+        #[arg(long)]
+        active: bool,
+        /// Accepted for symmetry with the board verbs; the output is JSON anyway.
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagrams for this checkout: self-contained HTML pages in
     /// `.scratch/diagrams/`, shown inside the TUI with ⌘X. Agents create
     /// them with `new`, edit the file, then `open` it for the user.
@@ -256,6 +280,8 @@ enum Command {
         #[arg(long)]
         worktree: Option<String>,
     },
+    /// Enrol machines into the fleet and list the Nebula Home host registry.
+    Host(host::Args),
     /// Open nebula on a remote host over ssh (installs it there if missing).
     Ssh {
         /// ssh destination, passed verbatim (e.g. user@server).
@@ -493,6 +519,9 @@ enum AgentCommand {
         /// Every project, not just one.
         #[arg(long)]
         all: bool,
+        /// Leave archived sessions out.
+        #[arg(long)]
+        active: bool,
         /// Only sessions on this worktree (branch, directory name, or
         /// "root"/"primary" for the primary checkout).
         #[arg(long)]
@@ -1253,8 +1282,9 @@ fn main() -> Result<()> {
             AgentCommand::List {
                 project,
                 all,
+                active,
                 worktree,
-            } => nebula_tui::run_agent_list(project, all, worktree),
+            } => nebula_tui::run_agent_list(project, all, active, worktree),
             AgentCommand::Show { name, project } => nebula_tui::run_agent_show(name, project),
             AgentCommand::Read {
                 name,
@@ -1624,6 +1654,22 @@ fn main() -> Result<()> {
                 RemoteCommand::Restart => nebula_tui::RemoteOp::Restart,
             },
         ),
+        Some(Command::Events {
+            follow,
+            project,
+            all,
+            active,
+            json: _,
+        }) => nebula_tui::run_events(
+            project,
+            all,
+            active,
+            follow,
+            <Cli as clap::CommandFactory>::command()
+                .render_version()
+                .trim_end()
+                .to_string(),
+        ),
         Some(Command::Rag(args)) => nebula_rag::cli::run(args),
         Some(Command::Collect {
             selector,
@@ -1682,6 +1728,7 @@ fn main() -> Result<()> {
                 worktree,
             })
         }
+        Some(Command::Host(args)) => host::run(args),
         Some(Command::Ssh { host, path }) => ssh::run_ssh(&host, path.as_deref()),
         Some(Command::Upgrade { force }) => upgrade::run_upgrade(force),
         Some(Command::Proxy { connect_only }) => nebula_tui::run_proxy(connect_only),

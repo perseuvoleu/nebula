@@ -1198,6 +1198,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "nebula-core",
  "nix 0.31.3",
  "portable-pty",
