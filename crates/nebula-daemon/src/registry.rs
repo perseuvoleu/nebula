@@ -41,6 +41,8 @@ const RESUMED_PROMPT_WAIT: Duration = Duration::from_secs(30);
 /// Further attempts at a wake that failed before its line was typed, each
 /// after twice the previous backoff, starting at the batching window.
 const WAKE_RETRIES: u32 = 3;
+/// How often a wait on a session re-reads it: a killed PTY sends no event.
+const PTY_RECHECK: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct WakeEdge {
@@ -1007,6 +1009,7 @@ impl Daemon {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => bail!("daemon shutting down"),
                     _ = tokio::time::sleep_until(codex_until), if mid_codex_turn => break,
+                    _ = tokio::time::sleep(PTY_RECHECK) => break,
                     event = events.recv() => match event {
                         Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == session => break,
                         Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == session => break,
@@ -6685,7 +6688,10 @@ mod tests {
         daemon.apply_hook_event(&child, HookEvent::Stop, None);
         tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
         daemon.kill_session(&sref);
-        daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
         let received = log_shows(
             &agent_dir.path().join("received"),
             r#"[nebula] worker "child" finished"#,
