@@ -292,8 +292,12 @@ fn args_allowed(args: &[String], keep_flags: &[KeepFlag]) -> bool {
             let takes_value = keep_flags
                 .iter()
                 .any(|flag| !flag.name.is_empty() && arg == &flag.name && flag.takes_value);
-            if takes_value && args.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
-                i += 2;
+            if takes_value {
+                match args.get(i + 1) {
+                    Some(next) if next.starts_with('-') => return false,
+                    Some(_) => i += 2,
+                    None => i += 1,
+                }
             } else {
                 i += 1;
             }
@@ -554,6 +558,19 @@ mod tests {
             table.check(&args(&["claude", "--verbose", "positional"]), cwd),
             Err(Untrusted::ExtraArgument)
         );
+        assert_eq!(
+            table.check(&args(&["claude", "--model", "--resume", "do-anything"]), cwd),
+            Err(Untrusted::ExtraArgument)
+        );
+        assert_eq!(
+            table.check(&args(&["claude", "--model", "--verbose"]), cwd),
+            Err(Untrusted::ExtraArgument)
+        );
+        let trailing_value_flag = args(&["claude", "--model"]);
+        let cmd = table
+            .check(&trailing_value_flag, cwd)
+            .expect("trailing value flag trusted");
+        assert_eq!(cmd.argv, trailing_value_flag);
     }
 
     fn load_with_warn_count(path: &Path, home: Option<&Path>) -> (TrustTable, usize) {
