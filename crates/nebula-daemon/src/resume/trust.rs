@@ -559,7 +559,10 @@ mod tests {
             Err(Untrusted::ExtraArgument)
         );
         assert_eq!(
-            table.check(&args(&["claude", "--model", "--resume", "do-anything"]), cwd),
+            table.check(
+                &args(&["claude", "--model", "--resume", "do-anything"]),
+                cwd
+            ),
             Err(Untrusted::ExtraArgument)
         );
         assert_eq!(
