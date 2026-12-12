@@ -22,10 +22,9 @@ ENV_FILE=~/.config/infisical/infisical.env
    INFISICAL_PORT=8080
    SITE_URL=http://100.x.y.z:8080
    ```
-3. Verify the compose file before starting:
+3. Start the stack with `up.sh`, which runs `check-binds.sh` on the same env file and starts the stack only when the check passes:
    ```bash
-   ./check-binds.sh --env-file "$ENV_FILE" docker-compose.yml
-   docker compose --env-file "$ENV_FILE" up -d
+   INFISICAL_ENV_FILE="$ENV_FILE" ./up.sh
    ```
 4. Confirm the host socket is bound only to the tailnet IP (never `0.0.0.0` or `::`):
    ```bash
@@ -79,7 +78,7 @@ This layout matches Nebula daemon's secret provider config (ticket 02):
 3. Pull and recreate:
    ```bash
    docker compose --env-file "$ENV_FILE" pull infisical
-   docker compose --env-file "$ENV_FILE" up -d
+   INFISICAL_ENV_FILE="$ENV_FILE" ./up.sh
    ```
 4. Check health and migrations:
    ```bash
@@ -90,7 +89,7 @@ This layout matches Nebula daemon's secret provider config (ticket 02):
 ## Local End-to-End Test Stack
 
 ```bash
-docker compose --env-file "$ENV_FILE" -f deploy/infisical/docker-compose.yml up -d
+INFISICAL_ENV_FILE="$ENV_FILE" deploy/infisical/up.sh
 INFISICAL_ENV_FILE="$ENV_FILE" deploy/infisical/bootstrap-local.sh
 ```
 
