@@ -1000,9 +1000,11 @@ impl Daemon {
             return Ok(());
         }
         let line = wake_line(&visible);
-        Ok(self
-            .submit_locked(parent, pty, &line, FeedbackPolicy::Wait, Gate::Open)
-            .await?)
+        self.submit_locked(parent, pty, &line, FeedbackPolicy::Wait, Gate::Open)
+            .await?;
+        let children = visible.iter().map(|e| &e.id).collect::<HashSet<_>>().len();
+        tracing::info!(%parent, children, "parent wake delivered");
+        Ok(())
     }
 
     /// Submit one printable line to the specified PTY, checking feedback before each frame.
