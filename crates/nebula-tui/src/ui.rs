@@ -15,6 +15,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Display-only attach state, shared by both pane renderers.
 fn draw_startup_preview(f: &mut Frame, term: &mut crate::app::AttachedTerm, area: Rect) -> bool {
@@ -4100,16 +4102,18 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect) {
                     + remote.as_ref().map_or(0, |s| s.content.chars().count())
                     + usize::from(attached),
             );
-            let name = truncate(&name, room);
+            let name = truncate_width(&name, room);
             let program_msg = match session {
                 SessionRow::Agent(agent) => agent.program_msg.as_deref(),
                 SessionRow::Terminal(terminal) => terminal.program_msg.as_deref(),
                 SessionRow::Link(_) => None,
             };
-            let msg_room = room.saturating_sub(name.chars().count());
+            let msg_room = room.saturating_sub(name.width() + " · ".width());
             let program_msg = program_msg
-                .filter(|_| msg_room > " · ".chars().count())
-                .map(|msg| truncate(&format!(" · {msg}"), msg_room));
+                .filter(|msg| msg.trim().width() > 0)
+                .map(|msg| truncate_width(msg, msg_room))
+                .filter(|msg| msg != "…")
+                .map(|msg| format!(" · {msg}"));
             let mut spans = vec![rail, Span::styled(guides, guide)];
             spans.push(glyph);
             if let Some(detail) = detail {
@@ -5504,6 +5508,24 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Like [`truncate`], in terminal columns, cutting only between graphemes.
+fn truncate_width(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for grapheme in s.graphemes(true) {
+        used += grapheme.width();
+        if used >= max {
+            break;
+        }
+        out.push_str(grapheme);
+    }
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5828,8 +5850,17 @@ mod tests {
         assert_eq!(bg(1, 5), Color::Reset, "below the panel");
     }
 
-    fn sidebar_with_program_msgs(width: u16) -> (Vec<String>, Vec<Vec<Color>>, Theme) {
-        let mut app = host_project_app(&[None]);
+    type Msgs<'a> = &'a [(&'a str, Option<&'a str>)];
+
+    fn sidebar_with_program_msgs(
+        width: u16,
+        host: Option<&str>,
+        terminals: Msgs,
+        agents: Msgs,
+        attached: Option<&str>,
+    ) -> (Vec<String>, Vec<Vec<Color>>, Theme) {
+        let height = 40;
+        let mut app = host_project_app(&[host]);
         let project_id = app.tree.projects[0].id.clone();
         let wt = nebula_core::WorktreeId("main".into());
         app.tree.worktrees.push(nebula_core::Worktree {
@@ -5843,19 +5874,11 @@ mod tests {
             for_branch: false,
             sort_order: 0,
         });
-        let long = "Compiling nebula-tui and a very long tail of other crates";
-        for (i, (name, msg)) in [
-            ("shell", Some("Building")),
-            ("longsh", Some(long)),
-            ("plainsh", None),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, (name, msg)) in terminals.iter().enumerate() {
             app.tree.terminals.push(nebula_core::TerminalTab {
-                id: nebula_core::TerminalId(name.into()),
+                id: nebula_core::TerminalId((*name).into()),
                 worktree_id: wt.clone(),
-                name: name.into(),
+                name: (*name).into(),
                 sort_order: i as i64,
                 alive: true,
                 busy: false,
@@ -5865,14 +5888,11 @@ mod tests {
                 program_msg: msg.map(str::to_owned),
             });
         }
-        for (i, (name, msg)) in [("agentmsg", Some("Reviewing")), ("agentplain", None)]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, (name, msg)) in agents.iter().enumerate() {
             app.tree.agents.push(nebula_core::Agent {
-                id: nebula_core::AgentId(name.into()),
+                id: nebula_core::AgentId((*name).into()),
                 worktree_id: wt.clone(),
-                name: name.into(),
+                name: (*name).into(),
                 status: AgentStatus::Fresh,
                 archived: false,
                 archived_at: 0,
@@ -5894,39 +5914,64 @@ mod tests {
                 code_mode_off: false,
             });
         }
+        app.term = attached.map(|name| {
+            crate::app::AttachedTerm::new(
+                SessionRef::Terminal(nebula_core::TerminalId(name.into())),
+                40,
+                10,
+            )
+        });
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|f| draw_worktrees(f, &mut app, f.area()))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let lines = (0..30)
-            .map(|y| {
-                (0..width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect();
-        let colors = (0..30)
-            .map(|y| (0..width).map(|x| buffer[(x, y)].fg).collect())
-            .collect();
+        let mut lines = Vec::new();
+        let mut colors = Vec::new();
+        for y in 0..height {
+            let (mut line, mut fg, mut x) = (String::new(), Vec::new(), 0);
+            while x < width {
+                let cell = &buffer[(x, y)];
+                line.push_str(cell.symbol());
+                fg.push(cell.fg);
+                x += cell.symbol().width().max(1) as u16;
+            }
+            lines.push(line);
+            colors.push(fg);
+        }
         (lines, colors, app.theme)
+    }
+
+    fn shown_text(line: &str) -> &str {
+        line.trim_end_matches([' ', '│', '▀', '▐'])
+    }
+
+    fn sidebar_row<'a>(lines: &'a [String], name: &str) -> (usize, &'a str) {
+        lines
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.split(|c: char| !c.is_alphanumeric()).any(|w| w == name))
+            .map(|(y, l)| (y, l.as_str()))
+            .unwrap_or_else(|| panic!("no row for {name}: {lines:#?}"))
     }
 
     #[test]
     fn sidebar_session_rows_show_their_program_msg_dim_after_the_name() {
-        let width = 44;
-        let (lines, colors, th) = sidebar_with_program_msgs(width);
-        let shown_text = |l: &str| l.trim_end_matches([' ', '│', '▀']).to_string();
-        let row = |name: &str| {
-            lines
-                .iter()
-                .position(|l| l.contains(&format!("{name} ")))
-                .unwrap_or_else(|| panic!("no row for {name}: {lines:#?}"))
-        };
+        let long = "Compiling nebula-tui and a very long tail of other crates";
+        let (lines, colors, th) = sidebar_with_program_msgs(
+            44,
+            None,
+            &[
+                ("shell", Some("Building")),
+                ("longsh", Some(long)),
+                ("plainsh", None),
+            ],
+            &[("agentmsg", Some("Reviewing")), ("agentplain", None)],
+            Some("shell"),
+        );
         for (name, msg) in [("shell", "Building"), ("agentmsg", "Reviewing")] {
-            let y = row(name);
-            let line = &lines[y];
+            let (y, line) = sidebar_row(&lines, name);
             let shown = format!("{name} · {msg}");
             assert!(shown_text(line).ends_with(&shown), "{line:?}");
             let end = shown_text(line).chars().count();
@@ -5936,20 +5981,98 @@ mod tests {
                 "{name}: {msg_colors:?}"
             );
         }
-        let y = row("longsh");
-        let line = lines[y].clone();
+        let (y, line) = sidebar_row(&lines, "shell");
+        let name_start = line.chars().position(|c| c == 's').unwrap();
+        assert_ne!(th.text, th.dim);
+        assert_eq!(
+            colors[y][name_start], th.text,
+            "the attached row's name is bright, its msg stays dim"
+        );
+        let (_, line) = sidebar_row(&lines, "longsh");
         assert!(line.contains("longsh · Compiling"), "{line:?}");
         assert!(
-            shown_text(&line).ends_with('…'),
+            shown_text(line).ends_with('…'),
             "long msg truncates at the edge: {line:?}"
         );
         for name in ["plainsh", "agentplain"] {
-            let line = &lines[row(name)];
+            let (_, line) = sidebar_row(&lines, name);
             assert!(
                 shown_text(line).ends_with(name),
                 "no msg, no suffix: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_program_msg_truncates_by_display_width_and_keeps_the_remote_badge() {
+        use unicode_width::UnicodeWidthChar;
+        let msgs = [
+            ("cjk", "ビルド中テスト実行ビルド中テスト実行"),
+            ("emoji", "⚠\u{fe0f} 🚀🚀🚀🚀 deploying 🚀🚀🚀🚀 everything"),
+            ("nfd", "Cafe\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}"),
+        ];
+        let terminals: Vec<_> = msgs.iter().map(|(n, m)| (*n, Some(*m))).collect();
+        let (lines, _, _) = sidebar_with_program_msgs(30, Some("findl"), &terminals, &[], None);
+        for (name, msg) in msgs {
+            let (_, line) = sidebar_row(&lines, name);
+            assert!(
+                shown_text(line).ends_with(" @findl"),
+                "{name}: the msg fits its columns and leaves the badge: {line:?}"
+            );
+            let shown = shown_text(line)
+                .split_once(&format!("{name} · "))
+                .and_then(|(_, rest)| rest.split_once('…'))
+                .map(|(kept, _)| kept)
+                .unwrap_or_else(|| panic!("{name}: msg not truncated: {line:?}"));
+            assert!(
+                !shown.is_empty() && msg.starts_with(shown),
+                "{name}: {shown:?}"
+            );
+            assert!(
+                msg[shown.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.width() != Some(0)),
+                "{name}: the cut keeps combining marks with their base: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_hides_a_blank_program_msg() {
+        let (lines, _, _) = sidebar_with_program_msgs(
+            44,
+            None,
+            &[
+                ("emptysh", Some("")),
+                ("spacesh", Some("   ")),
+                ("zwspsh", Some("\u{200b}")),
+            ],
+            &[("blankagent", Some(" "))],
+            None,
+        );
+        for name in ["emptysh", "spacesh", "zwspsh", "blankagent"] {
+            let (_, line) = sidebar_row(&lines, name);
+            assert!(shown_text(line).ends_with(name), "{name}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn sidebar_shows_a_program_msg_only_when_a_column_of_it_fits() {
+        let names: Vec<String> = (25..=40).map(|n| "a".repeat(n)).collect();
+        let terminals: Vec<_> = names
+            .iter()
+            .map(|n| (n.as_str(), Some("Building")))
+            .collect();
+        let (lines, _, _) = sidebar_with_program_msgs(44, None, &terminals, &[], None);
+        assert!(
+            lines.iter().all(|l| !l.contains(" · …")),
+            "a bare separator and ellipsis: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains(" · B…")),
+            "the narrowest msg keeps one column: {lines:#?}"
+        );
     }
 
     /// A theme with surfaces separates the three panels by tone: no rule
