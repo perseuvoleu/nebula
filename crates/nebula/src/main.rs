@@ -201,7 +201,7 @@ enum Command {
     /// The host-side view of remote projects: what runs on a server, its
     /// nebula, orphaned agent processes; sync skills and checkouts; upgrade.
     Remote {
-        /// ssh destination (an alias from ~/.ssh/config works).
+        /// ssh destination, or comma-separated hosts for `sync` (an alias from ~/.ssh/config works).
         host: String,
         #[command(subcommand)]
         command: RemoteCommand,

@@ -81,7 +81,7 @@ pub fn push(
         return Ok(Pushed::default());
     }
     let remote = remote_repo.to_string_lossy();
-    let mut ssh_base: Vec<String> = super::remote::SSH_BATCH_OPTS
+    let mut ssh_base: Vec<String> = super::remote::ssh_batch_opts()
         .iter()
         .map(|s| s.to_string())
         .collect();
