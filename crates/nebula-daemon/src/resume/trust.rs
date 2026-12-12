@@ -5,7 +5,6 @@ use serde::Deserialize;
 #[derive(Debug, Clone)]
 pub struct TrustTable {
     rules: Vec<Rule>,
-    drop_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +18,13 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shape {
     Fixed(Vec<Matcher>),
-    AnyArgs { drop_flags: Vec<String> },
+    AllowFlags(Vec<KeepFlag>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepFlag {
+    pub name: String,
+    pub takes_value: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,16 +47,10 @@ pub enum Untrusted {
     RelativeProgram,
 }
 
-pub const DEFAULT_DROP_FLAGS: &[&str] = &["--dangerously-skip-permissions"];
-
 impl Default for TrustTable {
     fn default() -> Self {
         Self {
             rules: vec![builtin_pi_rule()],
-            drop_flags: DEFAULT_DROP_FLAGS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
         }
     }
 }
@@ -72,8 +71,6 @@ fn builtin_pi_rule() -> Rule {
 #[derive(Debug, Deserialize)]
 struct ResumeFileConfig {
     #[serde(default)]
-    drop_flags: Option<Vec<String>>,
-    #[serde(default)]
     rules: Vec<RuleConfig>,
 }
 
@@ -85,7 +82,36 @@ struct RuleConfig {
     #[serde(default)]
     dirs: Vec<String>,
     #[serde(default)]
-    drop_flags: Vec<String>,
+    keep_flags: Vec<KeepFlagConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum KeepFlagConfig {
+    Name(String),
+    Spec(KeepFlagSpec),
+}
+
+#[derive(Debug, Deserialize)]
+struct KeepFlagSpec {
+    name: String,
+    #[serde(default)]
+    takes_value: bool,
+}
+
+impl From<KeepFlagConfig> for KeepFlag {
+    fn from(cfg: KeepFlagConfig) -> Self {
+        match cfg {
+            KeepFlagConfig::Name(name) => Self {
+                name,
+                takes_value: false,
+            },
+            KeepFlagConfig::Spec(spec) => Self {
+                name: spec.name,
+                takes_value: spec.takes_value,
+            },
+        }
+    }
 }
 
 impl TrustTable {
@@ -114,21 +140,17 @@ impl TrustTable {
             }
         };
         let mut table = Self::default();
-        if let Some(flags) = cfg.drop_flags {
-            table.drop_flags = flags;
-        }
         for r in cfg.rules {
             if r.program.is_empty() {
                 continue;
             }
             let name = r.name.unwrap_or_else(|| r.program.clone());
             let dirs = r.dirs.iter().map(|d| expand_tilde(d, home)).collect();
+            let keep_flags = r.keep_flags.into_iter().map(KeepFlag::from).collect();
             table.rules.push(Rule {
                 name,
                 program: r.program,
-                shape: Shape::AnyArgs {
-                    drop_flags: r.drop_flags,
-                },
+                shape: Shape::AllowFlags(keep_flags),
                 dirs,
             });
         }
@@ -151,7 +173,7 @@ impl TrustTable {
             if rule.program != *program {
                 continue;
             }
-            match check_rule(rule, argv, cwd, &self.drop_flags) {
+            match check_rule(rule, argv, cwd) {
                 Ok(cmd) => return Ok(cmd),
                 Err(err) => {
                     if err_priority(err) > err_priority(best_err) {
@@ -204,12 +226,7 @@ fn err_priority(err: Untrusted) -> u8 {
     }
 }
 
-fn check_rule(
-    rule: &Rule,
-    argv: &[String],
-    cwd: &Path,
-    table_drop_flags: &[String],
-) -> Result<ResumeCommand, Untrusted> {
+fn check_rule(rule: &Rule, argv: &[String], cwd: &Path) -> Result<ResumeCommand, Untrusted> {
     match &rule.shape {
         Shape::Fixed(matchers) => {
             if argv.len() < matchers.len() {
@@ -231,36 +248,52 @@ fn check_rule(
                 argv: argv.to_vec(),
             })
         }
-        Shape::AnyArgs { drop_flags } => {
+        Shape::AllowFlags(keep_flags) => {
+            if !args_allowed(&argv[1..], keep_flags) {
+                return Err(Untrusted::ExtraArgument);
+            }
             if !dir_allowed(&rule.dirs, cwd) {
                 return Err(Untrusted::DirNotAllowed);
             }
-            let mut filtered = Vec::with_capacity(argv.len());
-            filtered.push(argv[0].clone());
-            for arg in &argv[1..] {
-                if !is_dropped_flag(arg, table_drop_flags, drop_flags) {
-                    filtered.push(arg.clone());
-                }
-            }
             Ok(ResumeCommand {
                 rule: rule.name.clone(),
-                argv: filtered,
+                argv: argv.to_vec(),
             })
         }
     }
 }
 
-fn is_dropped_flag(arg: &str, table_flags: &[String], rule_flags: &[String]) -> bool {
-    table_flags
-        .iter()
-        .chain(rule_flags.iter())
-        .filter(|f| !f.is_empty())
-        .any(|flag| {
-            arg == flag
-                || arg
-                    .strip_prefix(flag.as_str())
+fn args_allowed(args: &[String], keep_flags: &[KeepFlag]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let exact = keep_flags
+            .iter()
+            .any(|flag| !flag.name.is_empty() && arg == &flag.name);
+        if exact {
+            let takes_value = keep_flags
+                .iter()
+                .any(|flag| !flag.name.is_empty() && arg == &flag.name && flag.takes_value);
+            if takes_value && args.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let eq = keep_flags.iter().any(|flag| {
+            !flag.name.is_empty()
+                && arg
+                    .strip_prefix(flag.name.as_str())
                     .is_some_and(|rest| rest.starts_with('='))
-        })
+        });
+        if eq {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 impl Matcher {
@@ -341,7 +374,12 @@ mod tests {
             &path,
             r#"{
                 "rules": [
-                    { "name": "claude", "program": "claude", "dirs": ["~/code", "/code"] }
+                    {
+                        "name": "claude",
+                        "program": "claude",
+                        "dirs": ["~/code", "/code"],
+                        "keep_flags": [{ "name": "--resume", "takes_value": true }]
+                    }
                 ]
             }"#,
         )
@@ -386,68 +424,118 @@ mod tests {
     }
 
     #[test]
-    fn dropped_flags_strip_both_bare_and_equals_forms() {
+    fn allowlist_rejects_unlisted_flags_and_accepts_kept_flags() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resume.json");
         std::fs::write(
             &path,
             r#"{
                 "rules": [
-                    { "name": "tool", "program": "tool", "drop_flags": ["--f"] }
+                    {
+                        "name": "claude",
+                        "program": "claude",
+                        "keep_flags": [{ "name": "--resume", "takes_value": true }]
+                    }
                 ]
             }"#,
         )
         .unwrap();
 
         let table = TrustTable::load_from(&path, None);
-        let cmd = table
-            .check(
-                &args(&["tool", "--f", "--keep", "--f=v", "--foo", "--foo=bar"]),
-                Path::new("/tmp"),
-            )
-            .expect("tool trusted");
-        assert_eq!(cmd.argv, args(&["tool", "--keep", "--foo", "--foo=bar"]));
+        let cwd = Path::new("/tmp");
+
+        for rejected in [
+            &["claude", "--dangerously-skip-permissions"][..],
+            &["claude", "--yolo"][..],
+            &["claude", "--permission-mode", "bypassPermissions"][..],
+            &["claude", "--allow-dangerously-skip-permissions"][..],
+            &["claude", "--resume", "--dangerously-skip-permissions"][..],
+            &["claude", "--resume=abc", "extra"][..],
+            &["claude", "--resumefoo"][..],
+        ] {
+            assert_eq!(
+                table.check(&args(rejected), cwd),
+                Err(Untrusted::ExtraArgument),
+                "expected Untrusted for {rejected:?}"
+            );
+        }
+
+        for accepted in [
+            &["claude"][..],
+            &["claude", "--resume"][..],
+            &["claude", "--resume=abc"][..],
+            &["claude", "--resume", "abc"][..],
+        ] {
+            let expected = args(accepted);
+            let cmd = table
+                .check(&expected, cwd)
+                .unwrap_or_else(|e| panic!("expected Ok for {accepted:?}, got {e:?}"));
+            assert_eq!(cmd.rule, "claude");
+            assert_eq!(cmd.argv, expected);
+        }
     }
 
     #[test]
-    fn dangerously_skip_permissions_dropped_by_default_and_kept_with_empty_drop_flags() {
+    fn keep_flags_with_value_requires_all_present_flags_to_be_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let default_path = dir.path().join("default.json");
-        std::fs::write(&default_path, r#"{ "rules": [{ "program": "claude" }] }"#).unwrap();
-
-        let table = TrustTable::load_from(&default_path, None);
-        let cmd = table
-            .check(
-                &args(&[
-                    "claude",
-                    "--dangerously-skip-permissions",
-                    "--dangerously-skip-permissions=true",
-                    "--resume",
-                    "abc",
-                ]),
-                Path::new("/tmp"),
-            )
-            .expect("claude trusted");
-        assert_eq!(cmd.argv, args(&["claude", "--resume", "abc"]));
-
-        let keep_path = dir.path().join("keep.json");
+        let model_only = dir.path().join("model_only.json");
         std::fs::write(
-            &keep_path,
-            r#"{ "drop_flags": [], "rules": [{ "program": "claude" }] }"#,
+            &model_only,
+            r#"{
+                "rules": [
+                    {
+                        "program": "claude",
+                        "keep_flags": [{ "name": "--model", "takes_value": true }]
+                    }
+                ]
+            }"#,
         )
         .unwrap();
 
-        let table = TrustTable::load_from(&keep_path, None);
-        let argv = args(&[
-            "claude",
-            "--dangerously-skip-permissions",
-            "--resume",
-            "abc",
-        ]);
-        let cmd = table
-            .check(&argv, Path::new("/tmp"))
-            .expect("claude trusted");
+        let cwd = Path::new("/tmp");
+        let table = TrustTable::load_from(&model_only, None);
+        assert_eq!(
+            table.check(&args(&["claude", "--model", "opus", "--resume", "x"]), cwd),
+            Err(Untrusted::ExtraArgument)
+        );
+        let model_cmd = table
+            .check(&args(&["claude", "--model", "opus"]), cwd)
+            .expect("model only trusted");
+        assert_eq!(model_cmd.argv, args(&["claude", "--model", "opus"]));
+
+        let both = dir.path().join("both.json");
+        std::fs::write(
+            &both,
+            r#"{
+                "rules": [
+                    {
+                        "program": "claude",
+                        "keep_flags": [
+                            { "name": "--model", "takes_value": true },
+                            { "name": "--resume", "takes_value": true },
+                            "--verbose"
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let table = TrustTable::load_from(&both, None);
+        let argv = args(&["claude", "--model", "opus", "--resume", "x"]);
+        let cmd = table.check(&argv, cwd).expect("model and resume trusted");
         assert_eq!(cmd.argv, argv);
+
+        let bare_and_eq = args(&["claude", "--verbose", "--verbose=1", "--model=opus"]);
+        let cmd = table
+            .check(&bare_and_eq, cwd)
+            .expect("bare and equals forms trusted");
+        assert_eq!(cmd.argv, bare_and_eq);
+
+        assert_eq!(
+            table.check(&args(&["claude", "--verbose", "positional"]), cwd),
+            Err(Untrusted::ExtraArgument)
+        );
     }
 
     #[test]
