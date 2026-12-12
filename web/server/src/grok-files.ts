@@ -12,7 +12,7 @@ const resolveAll: Resolve = async (host) => (await lookup(host, { all: true, ver
 const v4Blocked = (ip: string) => {
   const [a = 0, b = 0] = ip.split(".").map(Number);
   return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
 };
 
 const hextets = (ip: string): number[] => {
@@ -34,10 +34,14 @@ const v6Blocked = (ip: string) => {
   const zeroTo = (n: number) => h.slice(0, n).every((x) => x === 0);
   if (zeroTo(6) && (h[6] !== 0 || h[7]! > 1)) return v4Blocked(`${h[6]! >> 8}.${h[6]! & 255}.${h[7]! >> 8}.${h[7]! & 255}`);
   if (zeroTo(5) && h[5] === 0xffff) return v4Blocked(`${h[6]! >> 8}.${h[6]! & 255}.${h[7]! >> 8}.${h[7]! & 255}`);
-  return zeroTo(7) || (h[0]! & 0xfe00) === 0xfc00 || (h[0]! & 0xffc0) === 0xfe80;
+  const nat64 = h[0] === 0x64 && h[1] === 0xff9b && (h[2] === 1 || h.slice(2, 6).every((x) => x === 0));
+  const translated = zeroTo(4) && h[4] === 0xffff && h[5] === 0;
+  return zeroTo(7) || nat64 || translated || h[0] === 0x2002 || (h[0]! & 0xfe00) === 0xfc00 || (h[0]! & 0xffc0) === 0xfe80
+    || (h[0]! & 0xffc0) === 0xfec0 || (h[0]! & 0xff00) === 0xff00;
 };
 
-/** True for loopback, private, link-local, CGNAT, ULA and unspecified addresses, IPv4-mapped forms included. */
+/** True for loopback, private, link-local, CGNAT, ULA, site-local, benchmark, multicast, reserved and unspecified addresses,
+ * and for the IPv6 forms that can carry an IPv4 one (mapped, translated, NAT64, 6to4). */
 export const ipBlocked = (ip: string) => (isIP(ip) === 4 ? v4Blocked(ip) : isIP(ip) === 6 ? v6Blocked(ip) : true);
 
 export interface ListPage { folders: string[]; files: { key: string; size: number; modified: string }[]; cursor?: string }
@@ -219,6 +223,7 @@ export class GrokFiles {
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const u = URL.canParse(current) ? new URL(current) : null;
       if (u?.protocol !== "https:") throw new FilesError("url must be https");
+      if (u.port) throw new FilesError("url must use port 443");
       await this.refusePrivate(u.hostname.replace(/^\[|\]$/g, ""));
       const res = await this.fetchImpl(u, { redirect: "manual", signal: AbortSignal.timeout(60_000) });
       const location = res.headers.get("location");
@@ -284,7 +289,8 @@ export function grokBucketFromEnv(env: Record<string, string | undefined> = proc
   const accessKeyId = env.GROK_R2_ACCESS_KEY_ID ?? env.R2_ACCESS_KEY_ID;
   const secretAccessKey = env.GROK_R2_SECRET_ACCESS_KEY ?? env.R2_SECRET_ACCESS_KEY;
   if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) return null;
-  if (bucket === env.R2_BUCKET && endpoint === env.R2_ENDPOINT) {
+  const origin = (e?: string) => (e && URL.canParse(e) ? new URL(e).origin : e?.replace(/\/+$/, ""));
+  if (bucket === env.R2_BUCKET && origin(endpoint) === origin(env.R2_ENDPOINT)) {
     console.error("GROK_R2_BUCKET names the Nebula Home bucket; Grok files tools stay off");
     return null;
   }

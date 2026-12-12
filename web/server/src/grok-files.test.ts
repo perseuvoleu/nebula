@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { FilesError, GrokFiles, ipBlocked, normalizePath, type Fetch, type Resolve } from "./grok-files";
+import { FilesError, GrokFiles, grokBucketFromEnv, ipBlocked, normalizePath, type Fetch, type Resolve } from "./grok-files";
 import { FakeBucket } from "./fake-bucket";
 
 const publicDns: Resolve = async () => ["93.184.216.34"];
@@ -116,6 +116,9 @@ describe("files tools", () => {
     "https://192.168.1.1/x.pdf", "https://169.254.169.254/x.pdf", "https://100.64.0.1/x.pdf", "https://0.0.0.0/x.pdf",
     "https://2130706433/x.pdf", "https://[::1]/x.pdf", "https://[::]/x.pdf", "https://[fd00::1]/x.pdf", "https://[fc12::1]/x.pdf",
     "https://[fe80::1]/x.pdf", "https://[::ffff:127.0.0.1]/x.pdf", "https://[::ffff:a00:1]/x.pdf", "https://[::127.0.0.1]/x.pdf",
+    "https://[64:ff9b::7f00:1]/x.pdf", "https://[64:ff9b:1::1]/x.pdf", "https://[::ffff:0:7f00:1]/x.pdf", "https://[2002:7f00:1::1]/x.pdf",
+    "https://[fec0::1]/x.pdf", "https://[ff02::1]/x.pdf", "https://224.0.0.1/x.pdf", "https://239.255.255.250/x.pdf",
+    "https://240.0.0.1/x.pdf", "https://255.255.255.255/x.pdf", "https://198.18.0.1/x.pdf", "https://198.19.255.255/x.pdf",
   ])("upload by url refuses the local or private address %s without fetching it", async (url) => {
     let fetched = 0;
     const { files } = setup(async () => { fetched++; return new Response("x"); });
@@ -135,12 +138,23 @@ describe("files tools", () => {
     expect(bucket.objects.size).toBe(0);
   });
 
+  test("upload by url refuses a port other than 443 without fetching it", async () => {
+    let fetched = 0;
+    const { files } = setup(async () => { fetched++; return new Response(null, { status: 302, headers: { location: "https://cdn.example:8443/x.pdf" } }); });
+    await expect(files.upload("x.pdf", { url: "https://cdn.example:8443/x.pdf" })).rejects.toThrow(FilesError);
+    expect(fetched).toBe(0);
+    await expect(files.upload("x.pdf", { url: "https://cdn.example/x.pdf" })).rejects.toThrow(FilesError);
+    expect(fetched).toBe(1);
+  });
+
   test("upload by url stores a file from a public host", async () => {
     const { files, bucket } = setup(async () => new Response("%PDF", { headers: { "content-type": "application/pdf" } }));
     await files.upload("ok.pdf", { url: "https://cdn.example/ok.pdf" });
     expect(bucket.objects.get("ok.pdf")).toMatchObject({ type: "application/pdf" });
     expect(ipBlocked("2606:4700::1111")).toBe(false);
     expect(ipBlocked("8.8.8.8")).toBe(false);
+    expect(ipBlocked("198.20.0.1")).toBe(false);
+    expect(ipBlocked("223.255.255.255")).toBe(false);
   });
 
   test("share_link presigns an existing file with a capped ttl", async () => {
@@ -148,5 +162,16 @@ describe("files tools", () => {
     await files.write("a.md", "a");
     expect(await files.shareLink("a.md", 600)).toEqual({ url: "https://r2.test/a.md?ttl=600", expires_in: 600 });
     await expect(files.shareLink("missing.md", 60)).rejects.toThrow(FilesError);
+  });
+});
+
+describe("grokBucketFromEnv", () => {
+  const shared = { R2_BUCKET: "nebula-home", R2_ENDPOINT: "https://acct.r2.cloudflarestorage.com", R2_ACCESS_KEY_ID: "k", R2_SECRET_ACCESS_KEY: "s" };
+  test.each(["https://acct.r2.cloudflarestorage.com/", "HTTPS://ACCT.r2.cloudflarestorage.com", "https://acct.r2.cloudflarestorage.com:443"])(
+    "stays off when GROK_R2_ENDPOINT %s is the Nebula Home endpoint written differently", (endpoint) => {
+      expect(grokBucketFromEnv({ ...shared, GROK_R2_BUCKET: "nebula-home", GROK_R2_ENDPOINT: endpoint })).toBeNull();
+    });
+  test("opens a different bucket on the same endpoint", () => {
+    expect(grokBucketFromEnv({ ...shared, GROK_R2_BUCKET: "grok" })).not.toBeNull();
   });
 });
