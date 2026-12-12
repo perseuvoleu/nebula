@@ -364,6 +364,9 @@ impl PtySession {
         self.protocols.lock().unwrap().status_view()
     }
 
+    /// Drains and returns queued OSC 7577 reports verified against this PTY's
+    /// token. A returned `VerifiedReport` may carry a rejected `body` and has
+    /// not yet been process-tree or trust-table checked.
     pub fn take_resume_reports(&self) -> Vec<protocols::resume::VerifiedReport> {
         self.protocols.lock().unwrap().take_resume_reports()
     }
