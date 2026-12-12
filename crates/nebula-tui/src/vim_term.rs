@@ -291,28 +291,10 @@ mod tests {
 
     #[tokio::test]
     async fn osc7577_token_does_not_leak_into_vim_term() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        struct EnvGuard {
-            prev: Option<std::ffi::OsString>,
-        }
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                match &self.prev {
-                    Some(v) => std::env::set_var("OSC7577_TOKEN", v),
-                    None => std::env::remove_var("OSC7577_TOKEN"),
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut term = {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let _guard = EnvGuard {
-                prev: std::env::var_os("OSC7577_TOKEN"),
-            };
-            std::env::set_var("OSC7577_TOKEN", "leak");
+            let _guard = crate::test_env::EnvGuard::set("OSC7577_TOKEN", "leak");
             VimTerm::spawn_cmd(
                 "/bin/sh",
                 &[
