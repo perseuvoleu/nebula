@@ -95,11 +95,20 @@ impl TrustTable {
     }
 
     pub fn load_from(path: &Path, home: Option<&Path>) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                tracing::warn!("ignoring unreadable {}: {err}", path.display());
+                return Self::default();
+            }
         };
-        let Ok(cfg) = serde_json::from_str::<ResumeFileConfig>(&raw) else {
-            return Self::default();
+        let cfg = match serde_json::from_str::<ResumeFileConfig>(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!("ignoring malformed {}: {err}", path.display());
+                return Self::default();
+            }
         };
         let mut table = Self::default();
         if let Some(flags) = cfg.drop_flags {
@@ -433,5 +442,53 @@ mod tests {
         let argv = args(&["claude", "--dangerously-skip-permissions", "--resume", "abc"]);
         let cmd = table.check(&argv, Path::new("/tmp")).expect("claude trusted");
         assert_eq!(cmd.argv, argv);
+    }
+
+    #[test]
+    fn malformed_file_returns_builtins_and_emits_one_warning() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct WarnCounter(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("resume.json");
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+
+        let warns = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warns)));
+
+        let table = tracing::subscriber::with_default(subscriber, || {
+            TrustTable::load_from(&bad_path, None)
+        });
+
+        assert_eq!(warns.load(Ordering::SeqCst), 1);
+
+        let uuid = "015d3962-6f9e-45c3-92bc-c7cef5068215";
+        let argv = args(&["pi", "--session", uuid]);
+        assert!(table.check(&argv, Path::new("/tmp")).is_ok());
+
+        let missing_warns = Arc::new(AtomicUsize::new(0));
+        let missing_sub =
+            tracing_subscriber::registry().with(WarnCounter(Arc::clone(&missing_warns)));
+        let missing_table = tracing::subscriber::with_default(missing_sub, || {
+            TrustTable::load_from(&dir.path().join("absent.json"), None)
+        });
+        assert_eq!(missing_warns.load(Ordering::SeqCst), 0);
+        assert!(missing_table.check(&argv, Path::new("/tmp")).is_ok());
     }
 }
