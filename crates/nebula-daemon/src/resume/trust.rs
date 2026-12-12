@@ -48,7 +48,10 @@ impl Default for TrustTable {
     fn default() -> Self {
         Self {
             rules: vec![builtin_pi_rule()],
-            drop_flags: DEFAULT_DROP_FLAGS.iter().map(|s| (*s).to_string()).collect(),
+            drop_flags: DEFAULT_DROP_FLAGS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
 }
@@ -119,11 +122,7 @@ impl TrustTable {
                 continue;
             }
             let name = r.name.unwrap_or_else(|| r.program.clone());
-            let dirs = r
-                .dirs
-                .iter()
-                .map(|d| expand_tilde(d, home))
-                .collect();
+            let dirs = r.dirs.iter().map(|d| expand_tilde(d, home)).collect();
             table.rules.push(Rule {
                 name,
                 program: r.program,
@@ -192,6 +191,10 @@ fn dir_matches(prefix: &Path, cwd: &Path) -> bool {
     cwd.starts_with(prefix)
 }
 
+fn dir_allowed(dirs: &[PathBuf], cwd: &Path) -> bool {
+    dirs.is_empty() || dirs.iter().any(|p| dir_matches(p, cwd))
+}
+
 fn err_priority(err: Untrusted) -> u8 {
     match err {
         Untrusted::NoRule => 0,
@@ -220,7 +223,7 @@ fn check_rule(
             if argv.len() > matchers.len() {
                 return Err(Untrusted::ExtraArgument);
             }
-            if !rule.dirs.is_empty() && !rule.dirs.iter().any(|p| dir_matches(p, cwd)) {
+            if !dir_allowed(&rule.dirs, cwd) {
                 return Err(Untrusted::DirNotAllowed);
             }
             Ok(ResumeCommand {
@@ -229,7 +232,7 @@ fn check_rule(
             })
         }
         Shape::AnyArgs { drop_flags } => {
-            if !rule.dirs.is_empty() && !rule.dirs.iter().any(|p| dir_matches(p, cwd)) {
+            if !dir_allowed(&rule.dirs, cwd) {
                 return Err(Untrusted::DirNotAllowed);
             }
             let mut filtered = Vec::with_capacity(argv.len());
@@ -410,11 +413,7 @@ mod tests {
     fn dangerously_skip_permissions_dropped_by_default_and_kept_with_empty_drop_flags() {
         let dir = tempfile::tempdir().unwrap();
         let default_path = dir.path().join("default.json");
-        std::fs::write(
-            &default_path,
-            r#"{ "rules": [{ "program": "claude" }] }"#,
-        )
-        .unwrap();
+        std::fs::write(&default_path, r#"{ "rules": [{ "program": "claude" }] }"#).unwrap();
 
         let table = TrustTable::load_from(&default_path, None);
         let cmd = table
@@ -439,8 +438,15 @@ mod tests {
         .unwrap();
 
         let table = TrustTable::load_from(&keep_path, None);
-        let argv = args(&["claude", "--dangerously-skip-permissions", "--resume", "abc"]);
-        let cmd = table.check(&argv, Path::new("/tmp")).expect("claude trusted");
+        let argv = args(&[
+            "claude",
+            "--dangerously-skip-permissions",
+            "--resume",
+            "abc",
+        ]);
+        let cmd = table
+            .check(&argv, Path::new("/tmp"))
+            .expect("claude trusted");
         assert_eq!(cmd.argv, argv);
     }
 
