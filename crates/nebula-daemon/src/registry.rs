@@ -58,6 +58,15 @@ fn settles(status: AgentStatus) -> bool {
     )
 }
 
+/// Enter typed into codex mid-turn leaves the line in its composer; its Stop
+/// is authoritative, so a line waits the turn out, though never past
+/// `codex_until`: a missed Stop must not hold it forever.
+fn mid_codex_turn(row: &Agent, codex_until: tokio::time::Instant) -> bool {
+    row.kind == AgentKind::Codex
+        && row.status == AgentStatus::Running
+        && tokio::time::Instant::now() < codex_until
+}
+
 fn input_contains(screen: &vt100::Screen, line: &str) -> bool {
     let rows: Vec<_> = screen.rows(0, screen.size().1).collect();
     let compact = |text: &str| {
@@ -310,6 +319,8 @@ pub struct Daemon {
     /// Makes a writer spawn's holder check and its row insert one step.
     writer_claims: tokio::sync::Mutex<()>,
     stop_deadline: Duration,
+    /// How long a line waits out a running codex turn before it is typed anyway.
+    codex_turn_wait: Duration,
     agent_cmd_override: Option<String>,
     /// Warm agent CLIs awaiting adoption, at most one per (worktree, kind).
     prewarmed: Mutex<HashMap<(WorktreeId, AgentKind), PrewarmEntry>>,
@@ -376,6 +387,7 @@ impl Daemon {
             checkout_locks: CheckoutLocks::default(),
             writer_claims: tokio::sync::Mutex::new(()),
             stop_deadline: overrides.stop_deadline,
+            codex_turn_wait: overrides.codex_turn_wait,
             agent_cmd_override: overrides.agent_cmd,
             prewarmed: Mutex::new(HashMap::new()),
             cli_probes: Mutex::new(HashMap::new()),
@@ -891,10 +903,11 @@ impl Daemon {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
             let pty = self.wake_session(&parent).await;
+            let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
             let target = match &pty {
                 Ok(pty) => {
                     let submission = pty.submission.lock().await;
-                    self.ready_session(&parent, pty)
+                    self.ready_session(&parent, pty, codex_until)
                         .await
                         .map(|()| (pty, submission))
                 }
@@ -905,7 +918,7 @@ impl Daemon {
                 std::mem::take(&mut batches.get_mut(&parent).unwrap().edges)
             };
             let result = match target {
-                Ok((pty, _submission)) => self.submit_wake(&parent, pty, edges).await,
+                Ok((pty, _submission)) => self.submit_wake(&parent, pty, edges, codex_until).await,
                 Err(error) => Err(error),
             };
             if let Err(e) = result {
@@ -938,21 +951,25 @@ impl Daemon {
         Ok(pty)
     }
 
-    async fn ready_session(&self, session: &AgentId, pty: &Arc<PtySession>) -> Result<()> {
+    async fn ready_session(
+        &self,
+        session: &AgentId,
+        pty: &Arc<PtySession>,
+        codex_until: tokio::time::Instant,
+    ) -> Result<()> {
         let mut events = self.events.subscribe();
         loop {
             let row = self.store.get_agent(session)?.context("missing session")?;
             anyhow::ensure!(!row.archived, "session archived");
             anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
-            // Enter typed into codex mid-turn leaves the line in its composer;
-            // its Stop is authoritative, so wait for the turn to end.
-            let mid_codex_turn = row.kind == AgentKind::Codex && row.status == AgentStatus::Running;
+            let mid_codex_turn = mid_codex_turn(&row, codex_until);
             if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn {
                 return Ok(());
             }
             loop {
                 tokio::select! {
                     _ = self.shutdown.cancelled() => bail!("daemon shutting down"),
+                    _ = tokio::time::sleep_until(codex_until), if mid_codex_turn => break,
                     event = events.recv() => match event {
                         Ok(ServerEvent::StatusChanged { agent, .. }) if &agent == session => break,
                         Ok(ServerEvent::EntityUpserted { entity: Entity::Agent(a) }) if &a.id == session => break,
@@ -971,6 +988,7 @@ impl Daemon {
         parent: &AgentId,
         pty: &Arc<PtySession>,
         edges: Vec<WakeEdge>,
+        codex_until: tokio::time::Instant,
     ) -> Result<()> {
         let mut visible = Vec::new();
         for edge in edges {
@@ -1000,8 +1018,15 @@ impl Daemon {
             return Ok(());
         }
         let line = wake_line(&visible);
-        self.submit_locked(parent, pty, &line, FeedbackPolicy::Wait, Gate::Open)
-            .await?;
+        self.submit_locked(
+            parent,
+            pty,
+            &line,
+            FeedbackPolicy::Wait,
+            Gate::Open,
+            codex_until,
+        )
+        .await?;
         let children = visible.iter().map(|e| &e.id).collect::<HashSet<_>>().len();
         tracing::info!(%parent, children, "parent wake delivered");
         Ok(())
@@ -1035,7 +1060,9 @@ impl Daemon {
                 .map_err(|_| Undelivered::Superseded)?,
             FeedbackPolicy::Wait => pty.submission.lock().await,
         };
-        self.submit_locked(id, pty, line, feedback, gate().map_err(Undelivered::Text)?)
+        let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
+        let gate = gate().map_err(Undelivered::Text)?;
+        self.submit_locked(id, pty, line, feedback, gate, codex_until)
             .await
     }
 
@@ -1053,6 +1080,7 @@ impl Daemon {
         line: &str,
         feedback: FeedbackPolicy,
         gate: Gate,
+        codex_until: tokio::time::Instant,
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
         if !line.chars().all(|c| line_character(&c)) {
@@ -1080,7 +1108,9 @@ impl Daemon {
             if row.archived {
                 return Err(failed(anyhow::anyhow!("session archived")));
             }
-            if row.status == AgentStatus::NeedsFeedback {
+            if row.status == AgentStatus::NeedsFeedback
+                || (!enter && mid_codex_turn(&row, codex_until))
+            {
                 return Ok(None);
             }
             if enter && pty.feedback_interrupted.load(Relaxed) {
@@ -1124,7 +1154,7 @@ impl Daemon {
             if feedback == FeedbackPolicy::Skip {
                 return Err(Undelivered::Superseded);
             }
-            self.ready_session(id, pty)
+            self.ready_session(id, pty, codex_until)
                 .await
                 .map_err(Undelivered::Text)?;
         }
@@ -4617,6 +4647,8 @@ pub struct DaemonOverrides {
     pub stop_deadline: Duration,
     /// Spawned, split on whitespace, in place of every agent CLI.
     pub agent_cmd: Option<String>,
+    /// A missed codex Stop must not hold a wake, and the PTY's submission lock, forever.
+    pub codex_turn_wait: Duration,
 }
 
 impl Default for DaemonOverrides {
@@ -4624,6 +4656,7 @@ impl Default for DaemonOverrides {
         Self {
             stop_deadline: crate::pty::STOP_DEADLINE,
             agent_cmd: None,
+            codex_turn_wait: Duration::from_secs(600),
         }
     }
 }
@@ -6619,11 +6652,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_to_a_codex_parent_mid_turn_waits_for_its_stop() {
-        let tmp = tempfile::tempdir().unwrap();
         let daemon = test_daemon();
-        seed_projects(&daemon, &["p"]);
-        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
-        seed_agent(&daemon, "lead", "w", None);
+        let (tmp, lead, pty) = running_codex_lead(&daemon);
+        let sref = pty.sref.clone();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let log = tmp.path().join("received");
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let typed_mid_turn = std::fs::read_to_string(&log).unwrap_or_default();
+        daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+        let received = log_shows(&log, r#"[nebula] worker "child" finished"#).await;
+        daemon.kill_session(&sref);
+        assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    fn running_codex_lead(daemon: &Arc<Daemon>) -> (tempfile::TempDir, AgentId, Arc<PtySession>) {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_projects(daemon, &["p"]);
+        seed_worktree(daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        seed_agent(daemon, "lead", "w", None);
         let lead = AgentId("lead".into());
         daemon
             .store
@@ -6634,20 +6682,45 @@ mod tests {
             .unwrap();
         let sref = SessionRef::Agent(lead.clone());
         spawn_live(
-            &daemon,
+            daemon,
             sref.clone(),
             tmp.path(),
             "stty -echo; exec cat > received",
         );
+        let pty = daemon.session(&sref).unwrap();
+        (tmp, lead, pty)
+    }
+
+    #[tokio::test]
+    async fn a_line_to_a_codex_agent_mid_turn_waits_for_its_stop() {
+        let daemon = test_daemon();
+        let (tmp, lead, pty) = running_codex_lead(&daemon);
+        let log = tmp.path().join("received");
+        let (_, (typed_mid_turn, received)) = tokio::join!(
+            daemon.submit_line(&lead, &pty, "wake", FeedbackPolicy::Wait),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let typed_mid_turn = std::fs::read_to_string(&log).unwrap_or_default();
+                daemon.apply_hook_event(&lead, HookEvent::Stop, None);
+                (typed_mid_turn, log_shows(&log, "wake\n").await)
+            }
+        );
+        daemon.kill_session(&pty.sref);
+        assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        assert_eq!(received, "wake\n");
+    }
+
+    #[tokio::test]
+    async fn a_wake_to_a_codex_parent_whose_turn_never_ends_is_typed_after_the_cap() {
+        let daemon = test_daemon_with(DaemonOverrides {
+            codex_turn_wait: Duration::from_secs(1),
+            ..DaemonOverrides::default()
+        });
+        let (tmp, lead, pty) = running_codex_lead(&daemon);
         let child = seed_child(&daemon, &lead, "child");
         daemon.apply_hook_event(&child, HookEvent::Stop, None);
-        let log = tmp.path().join("received");
-        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
-        let typed_mid_turn = std::fs::read_to_string(&log).unwrap_or_default();
-        daemon.apply_hook_event(&lead, HookEvent::Stop, None);
-        let received = log_shows(&log, r#"[nebula] worker "child" finished"#).await;
-        daemon.kill_session(&sref);
-        assert_eq!(typed_mid_turn, "", "typed into the running turn");
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        daemon.kill_session(&pty.sref);
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
@@ -8262,6 +8335,7 @@ exec sleep 60
             primary_with_feat_on(test_daemon_with(DaemonOverrides {
                 stop_deadline: Duration::from_millis(1500),
                 agent_cmd: agent,
+                ..DaemonOverrides::default()
             }))
             .await;
 
@@ -8309,6 +8383,7 @@ exec sleep 60
             primary_with_feat_on(test_daemon_with(DaemonOverrides {
                 stop_deadline: Duration::from_millis(1500),
                 agent_cmd: agent,
+                ..DaemonOverrides::default()
             }))
             .await;
         let warm = warm_pid(&daemon, &primary.id).await;
@@ -8357,6 +8432,7 @@ exec sleep 60
             primary_with_feat_on(test_daemon_with(DaemonOverrides {
                 stop_deadline: Duration::from_millis(1500),
                 agent_cmd: agent,
+                ..DaemonOverrides::default()
             }))
             .await;
         let fail_write = |on: bool| {
