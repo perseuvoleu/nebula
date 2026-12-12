@@ -62,6 +62,20 @@ struct ParentBatch {
     settled: usize,
 }
 
+/// A wake batch once its unsettled edges are settled.
+enum Settled {
+    /// Nothing was left, so the batch is gone.
+    Removed,
+    /// Only edges that arrived during the check, each waiting for its window.
+    Waiting,
+    /// A nonempty settled prefix to deliver.
+    Ready,
+}
+
+#[cfg(test)]
+type OpenQueueLookup =
+    Arc<dyn Fn(&Arc<Daemon>, &HashSet<AgentId>) -> HashSet<AgentId> + Send + Sync>;
+
 fn settles(status: AgentStatus) -> bool {
     matches!(
         status,
@@ -314,6 +328,9 @@ pub struct Daemon {
     status_delivery: Mutex<()>,
     agent_lifecycle: Mutex<HashMap<AgentId, std::sync::Weak<Mutex<()>>>>,
     parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
+    /// Stands in for a wake's open-queue lookup, so a test can act while it runs.
+    #[cfg(test)]
+    open_queue_lookup: Mutex<Option<OpenQueueLookup>>,
     sessions: Mutex<HashMap<SessionRef, Arc<PtySession>>>,
     pty_watchdogs: Mutex<Vec<std::thread::JoinHandle<()>>>,
     status_machines: Mutex<HashMap<AgentId, AgentStatusMachine>>,
@@ -394,6 +411,8 @@ impl Daemon {
             status_delivery: Mutex::new(()),
             agent_lifecycle: Mutex::default(),
             parent_batches: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            open_queue_lookup: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
             pty_watchdogs: Mutex::default(),
             status_machines: Mutex::new(HashMap::new()),
@@ -910,8 +929,10 @@ impl Daemon {
                 edges: Vec::new(),
                 settled: 0,
             });
-        if batch.edges.is_empty() {
-            batch.deadline = tokio::time::Instant::now() + PARENT_WAKE_WINDOW;
+        if batch.edges.len() == batch.settled {
+            batch.deadline = batch
+                .deadline
+                .max(tokio::time::Instant::now() + PARENT_WAKE_WINDOW);
         }
         batch.edges.push(edge);
         if start {
@@ -925,8 +946,10 @@ impl Daemon {
         loop {
             let deadline = self.parent_batches.lock().unwrap()[&parent].deadline;
             tokio::time::sleep_until(deadline).await;
-            if !self.settle_wake_batch(&parent).await {
-                return;
+            match self.settle_wake_batch(&parent).await {
+                Settled::Removed => return,
+                Settled::Waiting => continue,
+                Settled::Ready => tracing::info!(%parent, "parent wake eligible"),
             }
             let pty = self.wake_session(&parent).await;
             let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
@@ -939,14 +962,16 @@ impl Daemon {
                 }
                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
-            if !self.settle_wake_batch(&parent).await {
-                return;
+            match self.settle_wake_batch(&parent).await {
+                Settled::Removed => return,
+                Settled::Waiting => continue,
+                Settled::Ready => {}
             }
-            let edges = {
+            let edges: Vec<_> = {
                 let mut batches = self.parent_batches.lock().unwrap();
                 let batch = batches.get_mut(&parent).unwrap();
-                batch.settled = 0;
-                std::mem::take(&mut batch.edges)
+                let settled = std::mem::take(&mut batch.settled);
+                batch.edges.drain(..settled).collect()
             };
             let result = match target {
                 Ok((pty, _submission)) => {
@@ -984,28 +1009,30 @@ impl Daemon {
         }
     }
 
-    /// Drop the unsettled finishes of children that own an open queue: such a
-    /// lead keeps working on its own. False when the batch was left empty and
-    /// removed.
-    async fn settle_wake_batch(self: &Arc<Self>, parent: &AgentId) -> bool {
+    /// Settle the unsettled edges: the finishes of children that own an open
+    /// queue are dropped, since such a lead keeps working on its own. Edges
+    /// arriving meanwhile stay unsettled for their own window.
+    async fn settle_wake_batch(self: &Arc<Self>, parent: &AgentId) -> Settled {
         let fresh = {
             let mut batches = self.parent_batches.lock().unwrap();
             let batch = batches.get_mut(parent).unwrap();
-            let settled = batch.settled;
-            batch.edges.split_off(settled)
+            batch.edges.split_off(batch.settled)
         };
         let fresh = self.filter_quiet_finishes(fresh).await;
         let mut batches = self.parent_batches.lock().unwrap();
         let batch = batches.get_mut(parent).unwrap();
-        let mut later = batch.edges.split_off(batch.settled);
+        let later = batch.edges.split_off(batch.settled);
         batch.edges.extend(fresh);
         batch.settled = batch.edges.len();
-        batch.edges.append(&mut later);
+        batch.edges.extend(later);
         if batch.edges.is_empty() {
             batches.remove(parent);
-            return false;
+            Settled::Removed
+        } else if batch.settled == 0 {
+            Settled::Waiting
+        } else {
+            Settled::Ready
         }
-        true
     }
 
     async fn filter_quiet_finishes(self: &Arc<Self>, mut edges: Vec<WakeEdge>) -> Vec<WakeEdge> {
@@ -1019,16 +1046,24 @@ impl Daemon {
             return edges;
         }
         let daemon = self.clone();
-        let owners = tokio::task::spawn_blocking(move || {
-            crate::heartbeat::open_queue_owners(&daemon, &finished)
-        })
-        .await;
+        let owners = tokio::task::spawn_blocking(move || daemon.open_queue_owners(&finished)).await;
         match owners {
             Ok(Ok(owners)) => edges.retain(|e| !owners.contains(&e.id)),
             Ok(Err(e)) => tracing::warn!(error = %e, "could not read open queues for a wake"),
             Err(e) => tracing::warn!(error = %e, "open queue lookup for a wake panicked"),
         }
         edges
+    }
+
+    fn open_queue_owners(
+        self: &Arc<Self>,
+        finished: &HashSet<AgentId>,
+    ) -> Result<HashSet<AgentId>> {
+        #[cfg(test)]
+        if let Some(lookup) = self.open_queue_lookup.lock().unwrap().clone() {
+            return Ok(lookup(self, finished));
+        }
+        crate::heartbeat::open_queue_owners(self, finished)
     }
 
     /// A failed wake is tried again while its parent is unarchived and the
@@ -6903,6 +6938,92 @@ mod tests {
         let received = std::fs::read_to_string(&received_path).unwrap();
         daemon.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    fn look_up_open_queues(
+        daemon: &Daemon,
+        lookup: impl Fn(&Arc<Daemon>, &HashSet<AgentId>) -> HashSet<AgentId> + Send + Sync + 'static,
+    ) {
+        *daemon.open_queue_lookup.lock().unwrap() = Some(Arc::new(lookup));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finish_arriving_while_a_wake_is_checked_waits_for_its_own_check() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (tmp, daemon, lead, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        let [plain, late, sublead] =
+            ["plain", "late", "sublead"].map(|name| seed_child(&daemon, &lead, name));
+        let scans = Arc::new(AtomicUsize::new(0));
+        look_up_open_queues(&daemon, {
+            let (scans, sublead) = (scans.clone(), sublead.clone());
+            move |daemon, finished| {
+                if scans.fetch_add(1, SeqCst) == 1 {
+                    daemon.apply_hook_event(&sublead, HookEvent::Stop, None);
+                }
+                finished
+                    .iter()
+                    .filter(|id| **id == sublead)
+                    .cloned()
+                    .collect()
+            }
+        });
+        daemon.apply_hook_event(&lead, HookEvent::PermissionRequest, None);
+        daemon.apply_hook_event(&plain, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.apply_hook_event(&late, HookEvent::Stop, None);
+        daemon.apply_hook_event(&lead, HookEvent::UserPromptSubmit, None);
+        let checked_alone = tokio::time::timeout(Duration::from_secs(20), async {
+            while scans.load(SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_session(&pty.sref);
+        assert!(
+            received.contains(r#""plain""#) && received.contains(r#""late""#),
+            "{received}"
+        );
+        assert!(!received.contains("sublead"), "{received}");
+        assert!(checked_alone.is_ok(), "the late finish was never checked");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiet_finishes_arriving_during_their_check_leave_a_parked_parent_parked() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (_agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let [first, second] = ["first", "second"].map(|name| seed_child(&daemon, &lead, name));
+        let scans = Arc::new(AtomicUsize::new(0));
+        look_up_open_queues(&daemon, {
+            let scans = scans.clone();
+            move |daemon, finished| {
+                if scans.fetch_add(1, SeqCst) == 0 {
+                    daemon.apply_hook_event(&second, HookEvent::Stop, None);
+                }
+                finished.clone()
+            }
+        });
+        daemon.apply_hook_event(&first, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW * 3).await;
+        let resumed = daemon.session(&SessionRef::Agent(lead.clone())).is_some();
+        daemon.kill_all();
+        assert!(!resumed, "a parent was resumed for quiet finishes only");
+        assert_eq!(scans.load(SeqCst), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
