@@ -1,7 +1,9 @@
 use super::b64;
 use std::collections::BTreeMap;
 
-const MAX_BODY_BYTES: usize = 4096;
+const MAX_SEQUENCE_BYTES: usize = 4096;
+const MAX_FRAMING_BYTES: usize = b"\x1b]7501;\x1b\\".len();
+const MAX_BODY_BYTES: usize = MAX_SEQUENCE_BYTES - MAX_FRAMING_BYTES;
 const MAX_KEY_BYTES: usize = 16;
 const MAX_MSG_ENCODED: usize = 2732;
 const MAX_MSG_DECODED: usize = 2048;
@@ -712,12 +714,13 @@ mod tests {
 
     #[test]
     fn limits_discard_whole_report() {
-        let pad_4096 = format!("state=working:x={}", "a".repeat(4096 - 16));
-        assert_eq!(pad_4096.len(), 4096);
-        assert!(parse(pad_4096.as_bytes(), 1).is_some());
-        let pad_4097 = format!("state=working:x={}", "a".repeat(4097 - 16));
-        assert_eq!(pad_4097.len(), 4097);
-        assert_eq!(parse(pad_4097.as_bytes(), 1), None);
+        let max_body = 4096 - 9;
+        let pad_at_limit = format!("state=working:x={}", "a".repeat(max_body - 16));
+        assert_eq!(pad_at_limit.len(), 4087);
+        assert!(parse(pad_at_limit.as_bytes(), 1).is_some());
+        let pad_over_limit = format!("state=working:x={}", "a".repeat(max_body + 1 - 16));
+        assert_eq!(pad_over_limit.len(), 4088);
+        assert_eq!(parse(pad_over_limit.as_bytes(), 1), None);
 
         let key_16 = format!("state=working:{}=1", "k".repeat(16));
         assert!(parse(key_16.as_bytes(), 1).is_some());
