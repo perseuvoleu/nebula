@@ -8,6 +8,7 @@ pub mod artifact_cli;
 pub mod board_cli;
 pub mod branch_name;
 pub mod branches;
+pub mod checkout_ff;
 pub mod collect_cli;
 pub mod completion;
 pub mod config;
@@ -267,6 +268,11 @@ pub fn run_worktree_checkout(
     stop_busy: bool,
 ) -> Result<()> {
     runtime()?.block_on(ipc::worktree_checkout(branch, project, stop_busy))
+}
+
+/// `nebula checkout ff` — fast-forward this host's idle, clean checkouts.
+pub fn run_checkout_ff(repo: Option<String>, skills: bool, json: bool) -> Result<()> {
+    runtime()?.block_on(checkout_ff::run(repo, skills, json))
 }
 
 /// `nebula switch` — a branch's checkout (made if missing), and the calling
