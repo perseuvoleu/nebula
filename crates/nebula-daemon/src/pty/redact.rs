@@ -19,6 +19,10 @@ impl Redactor {
             }
             let label = format!("[REDACTED:{key}]").into_bytes();
             let encoded = STANDARD_NO_PAD.encode(value).into_bytes();
+            if value.contains('\n') {
+                let onlcr = value.replace('\n', "\r\n").into_bytes();
+                patterns.push((onlcr, label.clone()));
+            }
             patterns.push((value.as_bytes().to_vec(), label.clone()));
             patterns.push((encoded, label));
         }
@@ -173,6 +177,15 @@ mod tests {
         assert!(Redactor::new(&[("PORT".into(), "5432".into())]).is_none());
         let mut r = redactor(&[("PORT", "5432"), ("API_TOKEN", TOKEN)]);
         assert_eq!(run(&mut r, &[b"port 5432"]), "port 5432");
+    }
+
+    #[test]
+    fn a_multiline_value_is_replaced_in_the_ptys_crlf_form_even_split_at_the_newline() {
+        let mut r = redactor(&[("CERT", "first-line-secret\nsecond-line-secret")]);
+        let shown = b"x first-line-secret\r\nsecond-line-secret y";
+        let cut = shown.iter().position(|b| *b == b'\r').unwrap() + 1;
+        let out = run(&mut r, &[&shown[..cut], &shown[cut..]]);
+        assert_eq!(out, "x [REDACTED:CERT] y");
     }
 
     #[test]

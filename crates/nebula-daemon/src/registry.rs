@@ -4306,7 +4306,7 @@ impl Daemon {
             args,
             cwd: worktree.path.clone(),
             env,
-            scrub_env: [scrubbed_env_names(), vault.scrub_env].concat(),
+            scrub_env: scrubbed_env_names(),
             redactor: vault.redactor,
             cols,
             rows,
@@ -4408,7 +4408,7 @@ impl Daemon {
             args: vec!["-l".into()],
             cwd: worktree.path.clone(),
             env,
-            scrub_env: [scrubbed_env_names(), vault.scrub_env].concat(),
+            scrub_env: scrubbed_env_names(),
             redactor: vault.redactor,
             cols,
             rows,
@@ -4901,14 +4901,16 @@ fn login_shell_wrap(shell: &str, program: &str, args: &[String]) -> (String, Vec
 /// Env vars that must never leak into plain terminals (and are re-set
 /// explicitly for agent PTYs). The Code Mode switch is inherited from
 /// whichever session auto-started the daemon, so nebula sets it only for
-/// `--no-code-mode` agents.
+/// `--no-code-mode` agents. The vault bootstrap vars go too, always.
 pub fn scrubbed_env_names() -> Vec<String> {
-    vec![
+    let mut names = vec![
         "NEBULA_AGENT_ID".into(),
         "NEBULA_API_URL".into(),
         "NEBULA_API_TOKEN".into(),
         "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE".into(),
-    ]
+    ];
+    names.extend(crate::secrets::bootstrap_env_names());
+    names
 }
 
 #[cfg(test)]
@@ -7402,13 +7404,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_the_vault_on_an_unmapped_session_drops_the_infisical_bootstrap_vars() {
+    async fn every_spawned_child_loses_the_infisical_bootstrap_vars_with_the_vault_on_or_off() {
         std::env::set_var("INFISICAL_NEBULA_SCRUB_PROBE", "bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("flags");
+        std::fs::write(
+            &script,
+            "echo probe=${INFISICAL_NEBULA_SCRUB_PROBE+present}, agent=${NEBULA_AGENT_ID+present}, end",
+        )
+        .unwrap();
         let mut seen = Vec::new();
         for enabled in [false, true] {
             let (_tmp, _repo, daemon, _pid, primary) =
                 primary_with_feat_on(test_daemon_with(DaemonOverrides {
-                    agent_cmd: Some("env".into()),
+                    agent_cmd: Some(format!("sh {}", script.display())),
                     secrets: Some(crate::secrets::SecretsConfig {
                         enabled,
                         ..Default::default()
@@ -7423,15 +7432,18 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let text = loop {
                 let text = String::from_utf8_lossy(&pty.snapshot(None).1).into_owned();
-                if text.contains("NEBULA_AGENT_ID=") || std::time::Instant::now() > deadline {
+                if text.contains(", end") || std::time::Instant::now() > deadline {
                     break text;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
-            assert!(text.contains("NEBULA_AGENT_ID="), "{text:?}");
-            seen.push((enabled, text.contains("INFISICAL_NEBULA_SCRUB_PROBE")));
+            assert!(
+                text.contains("agent=present,"),
+                "vault {enabled}: no flags line"
+            );
+            seen.push((enabled, text.contains("probe=present,")));
         }
-        assert_eq!(seen, [(false, true), (true, false)]);
+        assert_eq!(seen, [(false, false), (true, false)]);
     }
 
     #[tokio::test]
