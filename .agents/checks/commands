@@ -22,4 +22,5 @@ cargo fmt --check
 [deploy/infisical/**,.agents/checks/commands] bash deploy/infisical/check-binds.test.sh
 [scripts/ts-mint-authkey.sh,scripts/ts-mint-authkey.test.sh,.agents/checks/commands] sh scripts/ts-mint-authkey.test.sh
 [scripts/host-add-e2e.sh,.agents/checks/commands] sh -n scripts/host-add-e2e.sh
+[scripts/resume-7577-e2e.sh,.agents/checks/commands] bash -n scripts/resume-7577-e2e.sh
 [AGENTS.md,.agents/context-budget.json,.agents/skills/**,crates/nebula-daemon/src/hooks/**,crates/nebula-daemon/examples/hook_lines.rs,.agents/checks/commands] $HOME/Projects/perseu-stack/bin/context-budget check
