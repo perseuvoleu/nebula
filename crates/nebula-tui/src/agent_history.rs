@@ -421,14 +421,19 @@ impl Builder {
     fn finish(mut self, turn_open: Option<bool>) -> History {
         // Codex reuses a call_id for the AgentMessage a question tool emits;
         // the cursor and clients key items by id, so later copies get a suffix.
-        let mut seen = HashMap::<String, usize>::new();
+        let mut emitted = std::collections::HashSet::<String>::new();
         for item in &mut self.items {
             let id = item.id().to_string();
-            let n = seen.entry(id.clone()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                item.set_id(format!("{id}#{n}"));
+            let mut unique = id.clone();
+            let mut n = 1;
+            while emitted.contains(&unique) {
+                n += 1;
+                unique = format!("{id}#{n}");
             }
+            if unique != id {
+                item.set_id(unique.clone());
+            }
+            emitted.insert(unique);
         }
         let cut_before = match turn_open {
             Some(false) => self.items.len(),
@@ -1628,6 +1633,17 @@ mod tests {
         assert_eq!(seen.len(), 4, "{seen:?}");
         let unique: std::collections::HashSet<_> = seen.iter().collect();
         assert_eq!(unique.len(), 4, "{seen:?}");
+    }
+
+    #[test]
+    fn a_generated_suffix_never_collides_with_a_literal_id() {
+        let mut b = Builder::default();
+        for id in ["x", "x", "x#2", "x"] {
+            b.text(id.into(), Role::User, "same", None);
+        }
+        let h = b.finish(Some(false));
+        let ids: Vec<_> = h.items.iter().map(|i| i.id().to_string()).collect();
+        assert_eq!(ids, ["x", "x#2", "x#2#2", "x#3"]);
     }
 
     #[test]
