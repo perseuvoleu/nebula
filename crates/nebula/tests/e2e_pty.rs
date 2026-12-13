@@ -2243,6 +2243,20 @@ async fn a_child_settling_on_a_host_wakes_its_local_parent() {
     .output()
     .unwrap();
     assert!(read.status.success(), "{read:?}");
+    let listed = nebula_cmd()
+        .args(["worktree", "list", "--all"])
+        .env("NEBULA_RUNTIME_DIR", &s.env.runtime_dir)
+        .env("NEBULA_DATA_DIR", s.env.tmp.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    let hosts: Vec<&serde_json::Value> = rows.iter().map(|r| &r["host"]).collect();
+    assert!(
+        hosts.contains(&&serde_json::json!("testhost"))
+            && hosts.contains(&&serde_json::Value::Null),
+        "worktree list does not say which host owns each checkout: {rows:?}"
+    );
 }
 
 /// A settle the viewer missed while its relay was down arrives only inside

@@ -2178,6 +2178,7 @@ fn worktree_row(
         .collect();
     serde_json::json!({
         "project": project.name,
+        "host": project.host,
         "branch": w.branch,
         "path": w.path.display().to_string(),
         "is_main": w.is_main,
