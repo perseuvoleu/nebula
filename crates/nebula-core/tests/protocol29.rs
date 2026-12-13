@@ -153,6 +153,23 @@ fn heartbeat_status_round_trips_on_its_own_request() {
 }
 
 #[test]
+fn daemon_info_round_trips_on_its_own_request() {
+    let request = serde_json::json!({"GetDaemonInfo": {"req_id": 7}});
+    let decoded: ClientRequest = serde_json::from_value(request.clone()).unwrap();
+    let decoded: ClientRequest =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&decoded).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    let reply = serde_json::json!({"DaemonInfo": {"req_id": 7, "info": {
+        "daemon_build": "abc1234", "capabilities": ["parent_wake", "held_wakes"],
+        "held_wakes": [{"lead_id": "lead", "child_id": "w", "child": "worker", "status": "finished",
+            "project": null, "changed_at_ms": 8}]}}});
+    let decoded: nebula_core::ServerEvent = serde_json::from_value(reply.clone()).unwrap();
+    let decoded: nebula_core::ServerEvent =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&decoded).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+}
+
+#[test]
 fn heartbeat_frames_from_a_daemon_without_trailing_fields_decode() {
     use nebula_core::heartbeat::{Checkpoint, HeartbeatReport};
     let report: HeartbeatReport = rmp_serde::from_slice(&rmp_serde::to_vec(&(3u64, 7u64)).unwrap())

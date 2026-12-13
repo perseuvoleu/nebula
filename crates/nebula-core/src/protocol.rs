@@ -572,6 +572,13 @@ pub enum ClientRequest {
     },
 
     Shutdown,
+
+    /// The daemon's build, capabilities and held wakes. Answered by
+    /// `ServerEvent::DaemonInfo`; a daemon that predates it closes the
+    /// connection.
+    GetDaemonInfo {
+        req_id: u64,
+    },
 }
 
 /// CLI options of a safe worktree removal.
@@ -740,5 +747,11 @@ pub enum ServerEvent {
     ArtifactLocated {
         req_id: u64,
         path: PathBuf,
+    },
+
+    /// Reply to `ClientRequest::GetDaemonInfo`.
+    DaemonInfo {
+        req_id: u64,
+        info: crate::heartbeat::DaemonInfo,
     },
 }

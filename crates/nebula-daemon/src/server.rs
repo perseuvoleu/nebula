@@ -362,6 +362,17 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                         })
                     })
                 }
+                ClientRequest::GetDaemonInfo { req_id } => {
+                    let info = nebula_core::heartbeat::DaemonInfo {
+                        daemon_build: nebula_core::build_id::get().to_owned(),
+                        capabilities: nebula_core::heartbeat::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                        held_wakes: daemon.held_wakes(),
+                    };
+                    let _ = out_tx.send(ServerEvent::DaemonInfo { req_id, info }).await;
+                }
                 ClientRequest::GetHeartbeatStatus { req_id } => {
                     let report = daemon.heartbeat.report();
                     let _ = out_tx.send(ServerEvent::HeartbeatStatus { req_id, report }).await;

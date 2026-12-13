@@ -1,6 +1,6 @@
 //! Cached local orchestration status. All timestamps are Unix milliseconds.
 
-use crate::{AgentId, ProjectId};
+use crate::{AgentId, AgentStatus, ProjectId};
 use serde::{Deserialize, Serialize};
 
 /// The most recent completed pass. Before boot discovery, pass_count is zero.
@@ -31,6 +31,52 @@ pub struct HeartbeatReport {
     pub worker_actions: Vec<WorkerAction>,
     /// The daemon acts on open queues; a ticket-09 daemon's frame decodes as false.
     pub acting: bool,
+}
+
+/// What a daemon is and holds, read with `GetDaemonInfo` beside the
+/// heartbeat report so that report keeps the wire shape older clients
+/// decode. An older daemon closes the connection on the request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonInfo {
+    /// Build id of the daemon that answered.
+    pub daemon_build: String,
+    /// What this daemon does, from [`CAPABILITIES`], so a client checks a
+    /// behaviour instead of inferring it from a version or the wire protocol.
+    pub capabilities: Vec<String>,
+    /// Child outcomes not yet delivered to their lead.
+    pub held_wakes: Vec<HeldWake>,
+}
+
+/// Behaviours a daemon advertises in `GetDaemonInfo`:
+/// - `parent_wake`: a settled local child types one line into its lead.
+/// - `relayed_wake`: so does a child settling on a relayed host.
+/// - `heartbeat_actions`: the heartbeat continues, restarts and nudges the
+///   sessions of open checkpoints.
+/// - `lead_hold`: the idle reaper keeps a lead with a running child or a
+///   queued wake.
+/// - `held_wakes`: a queued wake survives a daemon restart, and a relayed
+///   one waits for its host to reconnect.
+pub const CAPABILITIES: &[&str] = &[
+    "parent_wake",
+    "relayed_wake",
+    "heartbeat_actions",
+    "lead_hold",
+    "held_wakes",
+];
+
+/// A settled child its lead has not heard about yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldWake {
+    pub lead_id: AgentId,
+    pub child_id: AgentId,
+    /// The child's session name.
+    pub child: String,
+    pub status: AgentStatus,
+    /// The child's project when it differs from the lead's.
+    pub project: Option<String>,
+    /// When the child settled.
+    pub changed_at_ms: i64,
 }
 
 /// A local worker's most recent heartbeat intervention.

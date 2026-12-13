@@ -2,7 +2,7 @@ use crate::ipc::{handshake, try_connect, IncompatibleProtocol};
 use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::heartbeat::{
-    ActionOutcome, CheckpointState, HeartbeatReport, NetworkState, Queue,
+    ActionOutcome, CheckpointState, DaemonInfo, HeartbeatReport, NetworkState, Queue,
 };
 use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
 use std::fmt::Write;
@@ -12,17 +12,54 @@ const NO_HEARTBEAT: &str = "this daemon has no heartbeat; upgrade and restart it
 
 /// Print the latest completed observation on this host.
 pub fn run_heartbeat_status(json: bool) -> Result<()> {
-    let report = super::runtime()?.block_on(read_report())?;
+    let runtime = super::runtime()?;
+    let report = runtime.block_on(read_report())?;
+    let info = runtime.block_on(read_info());
     if json {
-        println!("{}", serde_json::to_string(&report)?);
+        #[derive(serde::Serialize)]
+        struct Status<'a> {
+            #[serde(flatten)]
+            report: &'a HeartbeatReport,
+            #[serde(flatten)]
+            info: Option<&'a DaemonInfo>,
+        }
+        let status = Status {
+            report: &report,
+            info: info.as_ref(),
+        };
+        println!("{}", serde_json::to_string(&status)?);
     } else {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        print!("{}", report_text(&report, now));
+        print!("{}", report_text(&report, info.as_ref(), now));
     }
     Ok(())
+}
+
+/// The daemon's build, capabilities and held wakes; None from a daemon that
+/// predates `GetDaemonInfo` (it closes the connection) or any failure.
+async fn read_info() -> Option<DaemonInfo> {
+    let stream = try_connect(&nebula_core::paths::socket_path()).await.ok()?;
+    let mut conn = handshake(stream).await.ok()?;
+    write_frame(
+        &mut conn.stream,
+        &ClientRequest::GetDaemonInfo { req_id: 1 },
+    )
+    .await
+    .ok()?;
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_frame::<ServerEvent, _>(&mut conn.stream),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    match reply {
+        Some(ServerEvent::DaemonInfo { req_id: 1, info }) => Some(info),
+        _ => None,
+    }
 }
 
 /// The footer's read: any failure, an older daemon included, is no report.
@@ -112,7 +149,7 @@ fn clock(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
-fn report_text(report: &HeartbeatReport, now: u64) -> String {
+fn report_text(report: &HeartbeatReport, info: Option<&DaemonInfo>, now: u64) -> String {
     let at = |ms: u64| format!("{} ({} ago)", clock(ms), span(now.saturating_sub(ms)));
     let label = |t: Option<u64>| t.map(at).unwrap_or_else(|| "none".into());
     let mut out = String::new();
@@ -194,8 +231,31 @@ fn report_text(report: &HeartbeatReport, now: u64) -> String {
             );
         }
     }
+    for held in info.map(|i| i.held_wakes.as_slice()).unwrap_or_default() {
+        let _ = writeln!(
+            out,
+            "held wake  lead {}  \"{}\" {} ({})",
+            held.lead_id,
+            held.child,
+            held.status.as_str(),
+            at(u64::try_from(held.changed_at_ms).unwrap_or(0)),
+        );
+    }
     for error in &report.errors {
         let _ = writeln!(out, "scan error  {error}");
+    }
+    match info {
+        Some(info) => {
+            let _ = writeln!(
+                out,
+                "daemon {}  capabilities {}",
+                info.daemon_build,
+                info.capabilities.join(" ")
+            );
+        }
+        None => {
+            let _ = writeln!(out, "daemon predates capability reports");
+        }
     }
     let _ = writeln!(
         out,
@@ -242,7 +302,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let text = report_text(&report, now);
+        let text = report_text(&report, None, now);
         let malformed = text
             .lines()
             .find(|l| l.starts_with("malformed"))
@@ -257,6 +317,37 @@ mod tests {
     }
 
     #[test]
+    fn status_text_names_each_held_wake_and_the_daemons_capabilities() {
+        let now = 1_764_931_200_000;
+        let report = HeartbeatReport::default();
+        let info = DaemonInfo {
+            daemon_build: "abc1234".into(),
+            capabilities: vec!["parent_wake".into(), "held_wakes".into()],
+            held_wakes: vec![nebula_core::heartbeat::HeldWake {
+                lead_id: nebula_core::AgentId("01LEAD".into()),
+                child_id: nebula_core::AgentId("01CHILD".into()),
+                child: "worker one".into(),
+                status: nebula_core::AgentStatus::Finished,
+                project: None,
+                changed_at_ms: now as i64 - 120_000,
+            }],
+        };
+        let text = report_text(&report, Some(&info), now);
+        let line = text
+            .lines()
+            .find(|l| l.contains("01LEAD"))
+            .unwrap_or_else(|| panic!("{text}"));
+        for part in ["\"worker one\"", "finished", "(2m ago)"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(
+            text.contains("daemon abc1234  capabilities parent_wake held_wakes"),
+            "{text}"
+        );
+        assert!(report_text(&report, None, now).contains("daemon predates capability reports"));
+    }
+
+    #[test]
     fn status_text_shows_sleep_and_network_wait_as_durations() {
         let now = 1_764_931_200_000;
         let report = HeartbeatReport {
@@ -266,7 +357,7 @@ mod tests {
             network_wait_ms: Some(125_000),
             ..Default::default()
         };
-        let text = report_text(&report, now);
+        let text = report_text(&report, None, now);
         let line = text
             .lines()
             .find(|l| l.contains("slept"))
@@ -331,7 +422,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let text = report_text(&report, now);
+        let text = report_text(&report, None, now);
         let lines: Vec<&str> = text.lines().collect();
         let open: Vec<usize> = ["repo/a ", "repo/c ", "repo/e "]
             .iter()

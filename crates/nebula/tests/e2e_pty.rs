@@ -1438,6 +1438,37 @@ fn spawn_wake_child(
     serde_json::from_value(created["id"].clone()).unwrap()
 }
 
+#[tokio::test]
+async fn status_reports_the_daemons_build_and_capabilities() {
+    let env = TestEnv::new();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let out = nebula_cmd()
+        .args(["status", "--json"])
+        .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+        .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let capabilities = status["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        capabilities.contains(&serde_json::json!("held_wakes")),
+        "{status}"
+    );
+    assert!(
+        status["daemon_build"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty()),
+        "{status}"
+    );
+    assert_eq!(status["held_wakes"], serde_json::json!([]), "{status}");
+}
+
 /// A worker mid-turn when its daemon dies is swept to disconnected by the
 /// next daemon, which tells the worker's lead.
 #[tokio::test]

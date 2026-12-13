@@ -1000,6 +1000,27 @@ impl Daemon {
         self.schedule_wake(parent, edge);
     }
 
+    /// Every lead's held wakes, for `GetDaemonInfo`.
+    pub(crate) fn held_wakes(&self) -> Vec<nebula_core::heartbeat::HeldWake> {
+        match self.store.held_wakes() {
+            Ok(held) => held
+                .into_iter()
+                .map(|(lead, edge)| nebula_core::heartbeat::HeldWake {
+                    lead_id: lead,
+                    child_id: edge.id,
+                    child: edge.name,
+                    status: edge.status,
+                    project: edge.project,
+                    changed_at_ms: edge.changed_at,
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read held wakes");
+                Vec::new()
+            }
+        }
+    }
+
     fn release_wakes(&self, parent: &AgentId, edges: &[WakeEdge]) {
         if let Err(e) = self.store.release_wakes(parent, edges) {
             tracing::warn!(%parent, error = %e, "could not release parent wakes");
