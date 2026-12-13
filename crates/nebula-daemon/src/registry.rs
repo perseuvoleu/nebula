@@ -1815,6 +1815,12 @@ impl Daemon {
         Ok(())
     }
 
+    /// Deliver a key a client wants acknowledged (`agent key`), whole or not at all.
+    pub(crate) fn acknowledged_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
+        let pty = self.session(session).context("Session has no live PTY")?;
+        crate::server::write_acknowledged(&pty, session, data)
+    }
+
     pub fn session(&self, sref: &SessionRef) -> Option<Arc<PtySession>> {
         self.sessions.lock().unwrap().get(sref).cloned()
     }
@@ -9246,7 +9252,7 @@ while True:
     data = os.read(0, 65536)
     open('input', 'ab').write(data)
     if mode == 'lag':
-        time.sleep(0.3)
+        time.sleep(0.1)
     if data.startswith(b'\x1b[200~'):
         line += b'[Pasted text #1 +2 lines]' if mode == 'chip' else data[6:-6]
         draw()
@@ -9254,6 +9260,9 @@ while True:
     for b in data:
         if b == 13 and swallow:
             swallow -= 1
+            draw()
+        elif b == 21:
+            line = b''
             draw()
         elif b == 13 and mode == 'exit':
             sys.exit(1)
@@ -9277,8 +9286,9 @@ while True:
     /// `swallow` Enters and repaints it, the way Codex keeps an Enter it reads as
     /// part of a typed burst; `echo` off shows nothing typed; `mode` `slow` takes
     /// two seconds to repaint after a submit, `hide` only hides the cursor for
-    /// those two seconds, `lag` echoes 300 ms late, `bare` draws no prompt
+    /// those two seconds, `lag` echoes 100 ms late, `bare` draws no prompt
     /// marker, `exit` ends on Enter, `chip` shows a paste as a placeholder;
+    /// Ctrl-U clears the input;
     /// `draft` is text already in the input.
     fn composer_session(
         swallow: usize,
@@ -9378,6 +9388,62 @@ while True:
         daemon.kill_session(&pty.sref);
         assert!(again.starts_with("nothing pending"), "{again}");
         assert_eq!(received(&tmp, "input"), "hello\r\x01");
+    }
+
+    async fn input_until(tmp: &tempfile::TempDir, done: impl Fn(&str) -> bool) {
+        while !done(&received(tmp, "input")) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_a_user_replaces_while_a_send_waits_is_never_submitted_as_the_send() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "chip", "");
+        composer_ready(&pty).await;
+        let user = async {
+            input_until(&tmp, |i| i.ends_with('\r')).await;
+            daemon.client_input(&pty.sref, b"\x15").unwrap();
+            screen_until(&pty, |s| !s.contains("Pasted")).await;
+            daemon
+                .client_input(&pty.sref, b"\x1b[200~new\x1b[201~")
+                .unwrap();
+        };
+        let (first, ()) =
+            tokio::join!(send_kind(&daemon, &id, &pty, "one\ntwo", true, false), user);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let again = send_kind(&daemon, &id, &pty, "one\ntwo", true, true).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(first, "unconfirmed");
+        assert!(again.starts_with("nothing pending"), "{again}");
+        assert_eq!(received(&tmp, "submitted"), "");
+    }
+
+    #[tokio::test]
+    async fn a_user_clearing_the_input_after_the_enter_is_no_sign_the_cli_took_it() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "submit", "");
+        composer_ready(&pty).await;
+        let user = async {
+            input_until(&tmp, |i| i.ends_with('\r')).await;
+            daemon.client_input(&pty.sref, b"\x15").unwrap();
+        };
+        let (kind, ()) = tokio::join!(send_kind(&daemon, &id, &pty, "hello", false, false), user);
+        daemon.kill_session(&pty.sref);
+        assert_eq!(kind, "unconfirmed");
+        assert_eq!(received(&tmp, "submitted"), "");
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_key_after_an_unconfirmed_send_leaves_nothing_to_resubmit() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "submit", "");
+        composer_ready(&pty).await;
+        let first = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        assert_eq!(first, "unconfirmed");
+        daemon.acknowledged_input(&pty.sref, b"\x1b").unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let again = send_kind(&daemon, &id, &pty, "hello", false, true).await;
+        daemon.kill_session(&pty.sref);
+        assert!(again.starts_with("nothing pending"), "{again}");
+        assert_eq!(received(&tmp, "input"), "hello\r\x1b");
     }
 
     #[tokio::test]

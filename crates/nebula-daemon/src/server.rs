@@ -299,11 +299,9 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 }
                 ClientRequest::InputAcknowledged { req_id, id, project, data } => {
                     let session = SessionRef::Agent(id.clone());
-                    let result = daemon.validate_agent_project(&id, &project).and_then(|_| {
-                        daemon.session(&session)
-                            .ok_or_else(|| anyhow::anyhow!("Session has no live PTY"))
-                            .and_then(|s| write_acknowledged(&s, &session, &data))
-                    });
+                    let result = daemon
+                        .validate_agent_project(&id, &project)
+                        .and_then(|_| daemon.acknowledged_input(&session, &data));
                     reply(&out_tx, req_id, result.map(|_| None)).await;
                 }
                 ClientRequest::SubmitLine { req_id, id, project, text, resubmit } => {

@@ -8,7 +8,7 @@
 use super::{epoch_ms, has_prompt, Daemon};
 use crate::pty::{PendingSend, PtySession};
 use anyhow::Context;
-use nebula_core::{Agent, AgentId, AgentStatus, SendText};
+use nebula_core::{Agent, AgentId, AgentKind, AgentStatus, SendText};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,7 +62,7 @@ pub(crate) enum NotSent {
 /// cell it draws as its own cursor. With no box found, a selectable menu
 /// anywhere on screen (`› 1. Update now`) reads as other text, so a send
 /// never presses Enter on a menu option.
-pub(crate) fn read_draft(screen: &vt100::Screen) -> Option<String> {
+pub(crate) fn read_draft(screen: &vt100::Screen, _kind: AgentKind) -> Option<String> {
     let (rows, cols) = screen.size();
     let lines: Vec<String> = (0..rows)
         .map(|row| input_cells(screen, row, cols))
@@ -200,6 +200,14 @@ fn shows(draft: &str, text: &SendText) -> bool {
     chip || (rest.is_empty() && !want.is_empty())
 }
 
+/// What a send owns the input at: the client input generation it started
+/// on, and the CLI it reads the input of.
+#[derive(Clone, Copy)]
+struct Owner {
+    generation: u64,
+    kind: AgentKind,
+}
+
 /// Which write of a send is being checked: before typing nothing is lost by
 /// stopping, after typing the message stays in the input unconfirmed.
 #[derive(Clone, Copy, PartialEq)]
@@ -230,9 +238,14 @@ impl Daemon {
             ));
         };
         pty.feedback_interrupted.store(false, Relaxed);
+        let kind = self
+            .store
+            .get_agent(id)
+            .map_err(NotSent::Failed)?
+            .map_or(AgentKind::Claude, |a| a.kind);
         let baseline = self.settled_keys(pty, deadline).await?;
         let mut screens = pty.screen_updates();
-        let draft = screens.changed().and_then(read_draft);
+        let draft = screens.changed().and_then(|s| read_draft(s, kind));
         let pending = {
             let mut slot = pty.pending_send.lock().unwrap();
             if slot
@@ -278,7 +291,7 @@ impl Daemon {
                 Some(_) => Some(
                     tokio::time::timeout(SHOWN_WAIT, async {
                         loop {
-                            if let Some(d) = screens.changed().and_then(read_draft) {
+                            if let Some(d) = screens.changed().and_then(|s| read_draft(s, kind)) {
                                 if shows(&d, text) {
                                     return d;
                                 }
@@ -305,12 +318,15 @@ impl Daemon {
                 &mut screens,
                 &mut current,
                 shown.as_deref(),
-                baseline,
+                Owner {
+                    generation: baseline,
+                    kind,
+                },
             )
             .await;
         if let (Err(NotSent::Unconfirmed(_)), Some(shown)) = (&outcome, shown) {
             if let Some(screen) = screens.changed() {
-                current = read_draft(screen);
+                current = read_draft(screen, kind);
             }
             if current.as_ref() == Some(&shown) {
                 *pty.pending_send.lock().unwrap() = Some(PendingSend {
@@ -355,11 +371,11 @@ impl Daemon {
         screens: &mut crate::pty::ScreenUpdates<'_>,
         current: &mut Option<String>,
         shown: Option<&str>,
-        baseline: u64,
+        owner: Owner,
     ) -> Result<(), NotSent> {
         if let Some(shown) = shown {
             if let Some(screen) = screens.changed() {
-                *current = read_draft(screen);
+                *current = read_draft(screen, owner.kind);
             }
             if current.as_deref() != Some(shown) {
                 return Err(NotSent::Unconfirmed(
@@ -368,7 +384,7 @@ impl Daemon {
             }
         }
         let mut prompts = self.collect_events.subscribe();
-        let before = self.write_owned(id, pty, b"\r", baseline, Write::Enter)?;
+        let before = self.write_owned(id, pty, b"\r", owner.generation, Write::Enter)?;
         let taken = async {
             loop {
                 if !self.current_pty(pty) {
@@ -395,7 +411,7 @@ impl Daemon {
                     }
                 }
                 if let Some(screen) = screens.changed() {
-                    *current = read_draft(screen);
+                    *current = read_draft(screen, owner.kind);
                     if current.as_deref() == Some("") {
                         return Ok(());
                     }
@@ -473,49 +489,67 @@ mod tests {
     #[test]
     fn a_dim_placeholder_and_codex_idle_animation_read_as_an_empty_input() {
         let codex = screen("\u{2801}   \u{2808}\r\n\x1b[1m\u{203a}\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m  \x1b[38;5;8m\u{2808}\x1b[39m\r\n  \u{2810}\x1b[2;3H");
-        assert_eq!(read_draft(codex.screen()).as_deref(), Some(""));
+        assert_eq!(
+            read_draft(codex.screen(), AgentKind::Claude).as_deref(),
+            Some("")
+        );
         let claude = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} \x1b[2mTry \"fix lint errors\"\x1b[0m\r\n\u{2500}\u{2500}\u{2500}\x1b[2;3H");
-        assert_eq!(read_draft(claude.screen()).as_deref(), Some(""));
+        assert_eq!(
+            read_draft(claude.screen(), AgentKind::Claude).as_deref(),
+            Some("")
+        );
     }
 
     #[test]
     fn a_draft_reads_whole_across_the_rows_a_cli_wraps_it_onto() {
         let codex = screen("\u{203a} word0 word1 word2\r\n  word3 tail-end");
         assert_eq!(
-            read_draft(codex.screen()).as_deref(),
+            read_draft(codex.screen(), AgentKind::Claude).as_deref(),
             Some("word0 word1 word2\nword3 tail-end")
         );
         let pi = screen("\u{2500}\u{2500}\u{2500}\u{2500}\r\nword0 word1 word2\r\nword3 tail-end\r\n\u{2500}\u{2500}\u{2500}\u{2500}\x1b[3;15H");
         assert_eq!(
-            read_draft(pi.screen()).as_deref(),
+            read_draft(pi.screen(), AgentKind::Pi).as_deref(),
             Some("word0 word1 word2\nword3 tail-end")
         );
         let empty_pi = screen(
             "\u{2500}\u{2500}\u{2500}\u{2500}\r\n\r\n\u{2500}\u{2500}\u{2500}\u{2500}\x1b[2;1H",
         );
-        assert_eq!(read_draft(empty_pi.screen()).as_deref(), Some(""));
+        assert_eq!(
+            read_draft(empty_pi.screen(), AgentKind::Pi).as_deref(),
+            Some("")
+        );
     }
 
     #[test]
     fn codex_keeping_an_enter_as_a_new_line_still_shows_the_same_draft() {
         let kept = screen("\u{203a} say only OK\r\n  ");
-        assert_eq!(read_draft(kept.screen()).as_deref(), Some("say only OK"));
+        assert_eq!(
+            read_draft(kept.screen(), AgentKind::Claude).as_deref(),
+            Some("say only OK")
+        );
     }
 
     #[test]
     fn a_shell_running_the_submitted_line_has_no_input_box() {
         let running = screen("sh-3.2$ sleep 5\r\n");
-        assert_eq!(read_draft(running.screen()), None);
+        assert_eq!(read_draft(running.screen(), AgentKind::Claude), None);
         let back = screen("sh-3.2$ status?\r\nsh: status?: command not found\r\nsh-3.2$ ");
-        assert_eq!(read_draft(back.screen()).as_deref(), Some(""));
+        assert_eq!(
+            read_draft(back.screen(), AgentKind::Claude).as_deref(),
+            Some("")
+        );
     }
 
     #[test]
     fn a_menu_or_another_draft_is_not_this_message() {
         let menu = screen("\u{276f} 1. Yes\r\n  2. No\x1b[1;3H");
-        assert_eq!(read_draft(menu.screen()).as_deref(), Some("1. Yes\n2. No"));
+        assert_eq!(
+            read_draft(menu.screen(), AgentKind::Claude).as_deref(),
+            Some("1. Yes\n2. No")
+        );
         let other = screen("\u{203a} do not deploy");
-        let draft = read_draft(other.screen()).unwrap();
+        let draft = read_draft(other.screen(), AgentKind::Claude).unwrap();
         assert!(!shows(&draft, &SendText::Typed("deploy".into())));
         assert!(shows(&draft, &SendText::Typed("do  not deploy".into())));
     }
@@ -559,33 +593,39 @@ mod tests {
 
     #[test]
     fn idle_pi_under_its_update_banner_reads_as_an_empty_input() {
-        assert_eq!(read_draft(pi(PI_IDLE, "").screen()).as_deref(), Some(""));
         assert_eq!(
-            read_draft(pi(PI_IDLE, PARKED).screen()).as_deref(),
+            read_draft(pi(PI_IDLE, "").screen(), AgentKind::Pi).as_deref(),
             Some("")
         );
-        let typed = read_draft(pi(PI_TYPED, PARKED).screen()).unwrap();
+        assert_eq!(
+            read_draft(pi(PI_IDLE, PARKED).screen(), AgentKind::Pi).as_deref(),
+            Some("")
+        );
+        let typed = read_draft(pi(PI_TYPED, PARKED).screen(), AgentKind::Pi).unwrap();
         assert!(shows(&typed, &SendText::Typed("hello there".into())));
         let mut fresh = vt100::Parser::new(24, 80, 0);
         fresh.process(&PI_FRESH[..FRESH_IDLE]);
-        assert_eq!(read_draft(fresh.screen()).as_deref(), Some(""));
+        assert_eq!(
+            read_draft(fresh.screen(), AgentKind::Pi).as_deref(),
+            Some("")
+        );
         fresh.process(&PI_FRESH[FRESH_IDLE..]);
-        let typed = read_draft(fresh.screen()).unwrap();
+        let typed = read_draft(fresh.screen(), AgentKind::Pi).unwrap();
         assert!(shows(&typed, &SendText::Typed("hello there".into())));
     }
 
     #[test]
     fn a_draft_reads_whole_across_its_empty_rows() {
-        let pasted = read_draft(pi(PI.len(), PARKED).screen()).unwrap();
+        let pasted = read_draft(pi(PI.len(), PARKED).screen(), AgentKind::Pi).unwrap();
         assert!(shows(
             &pasted,
             &SendText::Pasted("hello thereline one\n\nline three".into())
         ));
         let foreign = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\r\n  foreign draft\r\n\u{2500}\u{2500}\u{2500}\x1b[2;3H");
-        let draft = read_draft(foreign.screen()).unwrap();
+        let draft = read_draft(foreign.screen(), AgentKind::Claude).unwrap();
         assert!(draft.contains("foreign draft"), "{draft:?}");
         let paragraphs = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} first part\r\n\r\n  second part\r\n\u{2500}\u{2500}\u{2500}\x1b[4;14H");
-        let draft = read_draft(paragraphs.screen()).unwrap();
+        let draft = read_draft(paragraphs.screen(), AgentKind::Claude).unwrap();
         assert!(shows(
             &draft,
             &SendText::Pasted("first part\n\nsecond part".into())
@@ -595,7 +635,7 @@ mod tests {
     #[test]
     fn a_numbered_menu_away_from_the_cursor_is_not_an_empty_input() {
         let update = screen("  Update available \u{b7} 0.177.3 -> 0.177.4\r\n \r\n\u{203a} 1. Update now\r\n  2. Skip\r\n  3. Skip until next version\r\n \r\n  enter continue \u{b7} esc skip\x1b[?25l");
-        let draft = read_draft(update.screen());
+        let draft = read_draft(update.screen(), AgentKind::Claude);
         assert!(
             draft
                 .as_deref()
@@ -604,7 +644,7 @@ mod tests {
         );
         let mut sign_in = vt100::Parser::new(24, 80, 0);
         sign_in.process(include_bytes!("fixtures/codex-0.177.4-sign-in.bin"));
-        let draft = read_draft(sign_in.screen());
+        let draft = read_draft(sign_in.screen(), AgentKind::Claude);
         assert!(
             draft.as_deref().is_some_and(|d| d.contains("1. Sign in")),
             "{draft:?}"
@@ -612,9 +652,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pi_draft_keeps_a_leading_quote_mark_since_pi_draws_no_prompt_marker() {
+        let quoted = screen("\u{2500}\u{2500}\u{2500}\r\n> quoted instruction\r\n\u{2500}\u{2500}\u{2500}\x1b[2;21H");
+        let draft = read_draft(quoted.screen(), AgentKind::Pi).unwrap();
+        assert!(shows(
+            &draft,
+            &SendText::Typed("> quoted instruction".into())
+        ));
+        let foreign = screen("\u{2500}\u{2500}\u{2500}\r\n> \r\n\u{2500}\u{2500}\u{2500}\x1b[2;3H");
+        assert_eq!(
+            read_draft(foreign.screen(), AgentKind::Pi).as_deref(),
+            Some(">")
+        );
+        let claude =
+            screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\u{2500}\u{2500}\u{2500}\x1b[2;3H");
+        assert_eq!(
+            read_draft(claude.screen(), AgentKind::Claude).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn a_quoted_list_in_the_output_is_not_a_menu() {
+        let quoted = screen("> 1. One\r\n> 2. Two\r\n\r\ninput: ");
+        assert_eq!(read_draft(quoted.screen(), AgentKind::Codex), None);
+    }
+
+    #[test]
     fn a_token_the_cli_breaks_across_rows_still_shows_the_message() {
         let wrapped = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} Read /Users/someone/Projects/very/long/pa\r\n  th/prompt.md and act on it\r\n\u{2500}\u{2500}\u{2500}\x1b[3;29H");
-        let draft = read_draft(wrapped.screen()).unwrap();
+        let draft = read_draft(wrapped.screen(), AgentKind::Claude).unwrap();
         assert!(shows(
             &draft,
             &SendText::Typed(
