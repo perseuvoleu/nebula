@@ -34,6 +34,7 @@ Decide where a worker runs before spawning it:
 | the task outlives a laptop session (long test suites, migrations, a job that must survive the lid closing) | the task needs the user's editor, browser or ⌘I file viewer on the result |
 | the build is heavy and the laptop is doing other work | it is a quick edit the user wants to watch |
 | the user says "pe server", "pe findl", "continuă pe server" | the checkout is dirty here and the changes are the task's input |
+| a feature lead has 2+ tickets or runs while you are away (`--project <p>@leaseweb`; hand off a local lead with `~/Projects/perseu-stack/bin/handoff`) | browser verification (needs an awake Mac) |
 
 Preflight the **chosen side**: use `nebula worktree list` and `nebula agent list` for its project
 (`--project <name>` locally, `--project <name>@findl` remotely) as needed to resolve the target
