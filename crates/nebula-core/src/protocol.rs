@@ -154,6 +154,7 @@ pub enum SendText {
 }
 
 impl SendText {
+    /// The message as the user wrote it, without paste brackets.
     pub fn text(&self) -> &str {
         match self {
             Self::Typed(text) | Self::Pasted(text) => text,

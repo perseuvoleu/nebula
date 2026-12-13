@@ -1434,6 +1434,7 @@ fn open_session_fails_when_the_attach_fails() {
         &tui,
         &["agent", "send", "broken", "exit", "--project", "alpha-proj"],
     );
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
     assert!(
         String::from_utf8_lossy(&exit.stderr).starts_with("failed: the session's PTY ended"),
         "a send that ends the session is not reported sent: {exit:?}"

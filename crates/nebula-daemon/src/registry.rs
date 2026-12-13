@@ -1797,6 +1797,7 @@ impl Daemon {
             self.session(session).inspect(|pty| {
                 pty.client_input_count.fetch_add(1, Relaxed);
                 pty.client_writes.fetch_add(1, Relaxed);
+                *pty.pending_send.lock().unwrap() = None;
                 pty.last_client_input_at.store(epoch_ms(), Relaxed);
             })
         };

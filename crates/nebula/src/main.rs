@@ -597,7 +597,9 @@ enum AgentCommand {
     },
     /// Type a follow-up prompt into a running worker and submit it — the
     /// steering half of delegation (`new --prompt` only covers the first task).
-    /// Types only into an empty input. Exit codes: 0 sent, 1 failed, 2 refused
+    /// Never types into an input that holds other text, and presses Enter
+    /// once. An input box it cannot read still gets the message, reported
+    /// unconfirmed unless the CLI shows it took it. Exit codes: 0 sent, 1 failed, 2 refused
     /// before sending, 3 unconfirmed, 4 input busy, 5 nothing pending; stderr
     /// starts with the same words.
     Send {

@@ -123,6 +123,10 @@ pub struct Relay {
 
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// A queued request older than this is dropped unwritten, and a link that
+/// shows no progress this long is probed; a request still unanswered after
+/// three of them breaks the link as outcome unknown.
+pub(crate) const PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Relay {
     /// A relay with no run loop, for tests that fill its mirror by hand.
@@ -473,15 +477,7 @@ async fn connect_and_pump(
         .context("spawn relay transport")?;
     let writer = BufWriter::new(child.stdin.take().context("relay stdin")?);
     let reader = BufReader::new(child.stdout.take().context("relay stdout")?);
-    pump_transport(
-        relay,
-        daemon,
-        out_rx,
-        reader,
-        writer,
-        Duration::from_secs(10),
-    )
-    .await
+    pump_transport(relay, daemon, out_rx, reader, writer, PROGRESS_TIMEOUT).await
 }
 
 /// Speak the relay protocol over one transport; all frame state belongs to

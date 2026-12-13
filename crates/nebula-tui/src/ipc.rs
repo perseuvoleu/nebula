@@ -1589,6 +1589,8 @@ pub fn send_payload(text: &str, paste: bool) -> Result<SendText, String> {
 /// 4 input busy, 5 nothing pending, 1 failed.
 #[derive(Debug)]
 pub struct NotSent {
+    /// The process exit code for this outcome: 3 unconfirmed, 4 input busy,
+    /// 5 nothing pending, 1 failed.
     pub code: i32,
     message: String,
 }
