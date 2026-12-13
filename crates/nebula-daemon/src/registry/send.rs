@@ -605,8 +605,13 @@ mod tests {
                 .is_some_and(|d| d.contains("1. Update now")),
             "{draft:?}"
         );
-        let sign_in = screen("  Choose how you want to use Codex.\r\n \r\n> 1. Sign in with ChatGPT\r\n \r\n  2. Sign in with Device Code\r\n \r\n  Press enter to continue\x1b[12;1H");
-        assert!(read_draft(sign_in.screen()).is_some_and(|d| !d.is_empty()));
+        let mut sign_in = vt100::Parser::new(24, 80, 0);
+        sign_in.process(include_bytes!("fixtures/codex-0.177.4-sign-in.bin"));
+        let draft = read_draft(sign_in.screen());
+        assert!(
+            draft.as_deref().is_some_and(|d| d.contains("1. Sign in")),
+            "{draft:?}"
+        );
     }
 
     #[test]
