@@ -67,8 +67,9 @@ pub(crate) enum NotSent {
 /// cell it draws as its own cursor. With no box found, a selectable menu
 /// anywhere on screen (`› 1. Update now`) reads as other text, so a send
 /// never presses Enter on a menu option. A menu needs a selection pointer
-/// (`❯`, `›`) or a highlighted marker (Codex's cyan `>`), so a quoted
-/// Markdown list in the output (`> 1. One`) is not one.
+/// (`❯`, `›`) or a highlighted marker: Codex's `>` drawn cyan, or dim
+/// under NO_COLOR beside an unmarked option row. A quoted Markdown list in
+/// the output (`> 1. One`) marks every row, so it is not one.
 pub(crate) fn read_draft(screen: &vt100::Screen, kind: AgentKind) -> Option<String> {
     let (rows, cols) = screen.size();
     let lines: Vec<String> = (0..rows)
@@ -133,17 +134,23 @@ pub(crate) fn read_draft(screen: &vt100::Screen, kind: AgentKind) -> Option<Stri
                 .find_map(ruled)
         })
         .or_else(|| {
+            let menu = drawn.iter().any(|row| numbered(row.trim_start()));
             drawn.iter().enumerate().find_map(|(at, row)| {
                 let marker = row.len() - row.trim_start().len();
-                let highlighted = screen
-                    .cell(at as u16, marker as u16)
-                    .is_some_and(|c| c.inverse() || c.fgcolor() != vt100::Color::Default);
+                let highlighted = screen.cell(at as u16, marker as u16).is_some_and(|c| {
+                    c.inverse() || c.fgcolor() != vt100::Color::Default || (c.dim() && menu)
+                });
                 let pointer = row.trim_start().starts_with(['❯', '›']) || highlighted;
                 let option = normalize(&after_prompt(row).filter(|_| has_prompt(row) && pointer)?);
-                let number = option.split_once(". ")?.0;
-                (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(option)
+                numbered(&option).then_some(option)
             })
         })
+}
+
+/// A menu option row: `2. Sign in with Device Code`.
+fn numbered(row: &str) -> bool {
+    row.split_once(". ")
+        .is_some_and(|(number, _)| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
 }
 
 fn join(rows: impl Iterator<Item = String>) -> String {
