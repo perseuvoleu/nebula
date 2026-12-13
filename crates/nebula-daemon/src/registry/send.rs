@@ -59,7 +59,9 @@ pub(crate) enum NotSent {
 /// the prompt marker (`❯`, `›`, a shell's `$`) at or above the cursor and
 /// ends at a blank row, a rule or another prompt. A CLI that hides the
 /// terminal cursor and parks it elsewhere (Pi) is found by the reverse-video
-/// cell it draws as its own cursor.
+/// cell it draws as its own cursor. With no box found, a selectable menu
+/// anywhere on screen (`› 1. Update now`) reads as other text, so a send
+/// never presses Enter on a menu option.
 pub(crate) fn read_draft(screen: &vt100::Screen) -> Option<String> {
     let (rows, cols) = screen.size();
     let lines: Vec<String> = (0..rows)
@@ -116,12 +118,23 @@ pub(crate) fn read_draft(screen: &vt100::Screen) -> Option<String> {
             (top + 1..=bottom).map(|r| lines[usize::from(r)].clone()),
         )))
     };
-    ruled(cursor).or_else(|| prompted(cursor)).or_else(|| {
-        (0..rows)
-            .rev()
-            .filter(|&row| (0..cols).any(|col| screen.cell(row, col).is_some_and(|c| c.inverse())))
-            .find_map(ruled)
-    })
+    ruled(cursor)
+        .or_else(|| prompted(cursor))
+        .or_else(|| {
+            (0..rows)
+                .rev()
+                .filter(|&row| {
+                    (0..cols).any(|col| screen.cell(row, col).is_some_and(|c| c.inverse()))
+                })
+                .find_map(ruled)
+        })
+        .or_else(|| {
+            lines.iter().find_map(|row| {
+                let option = normalize(&after_prompt(row).filter(|_| has_prompt(row))?);
+                let number = option.split_once(". ")?.0;
+                (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(option)
+            })
+        })
 }
 
 fn join(rows: impl Iterator<Item = String>) -> String {
