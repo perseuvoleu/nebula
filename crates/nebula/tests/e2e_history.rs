@@ -2,6 +2,8 @@
 //! session rows come from the daemon, the transcripts from fixture homes,
 //! and the sessions are archived first, so no PTY is involved.
 
+nebula_core::isolate_test_git_env!();
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
