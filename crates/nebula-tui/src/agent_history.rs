@@ -380,10 +380,12 @@ pub fn claude_history(path: &Path) -> Result<History> {
                 _ => continue,
             };
             let mut prompt = Vec::new();
+            let mut answers_tool = false;
             for b in &blocks {
                 match b.get("type").and_then(Value::as_str) {
                     Some("text") => prompt.extend(b.get("text").and_then(Value::as_str)),
                     Some("tool_result") => {
+                        answers_tool = true;
                         let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                         let failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
                         let text = block_text(b.get("content").unwrap_or(&Value::Null));
@@ -393,7 +395,7 @@ pub fn claude_history(path: &Path) -> Result<History> {
                 }
             }
             let text = prompt.join("\n");
-            if !text.trim().is_empty() && !claude_injected(&text) {
+            if !answers_tool && !text.trim().is_empty() && !claude_injected(&text) {
                 items.push(Item::Text {
                     id: uuid.to_string(),
                     role: "user",
