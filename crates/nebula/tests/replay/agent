@@ -1,7 +1,7 @@
 #!/bin/sh
 # Replay agent: a stand-in for the claude CLI that plays a fixture on its PTY.
 # Run as NEBULA_AGENT_CMD="<this file> <fixture>". Fixture steps, one a line:
-#   wait            read one line of input (the prompt, an answer)
+#   wait            show a `❯` input and read one line (the prompt, an answer)
 #   say <text>      print a line of output
 #   pause <secs>    sleep
 #   hook <Event> [json fields]   POST the hook a real claude session fires
@@ -28,7 +28,7 @@ while :; do
   while IFS= read -r step <&3 || [ -n "$step" ]; do
     case $step in
       '' | '#'*) ;;
-      wait) IFS= read -r line || exit 0; [ -z "$REPLAY_INPUT_LOG" ] || printf '%s\n' "$line" >> "$REPLAY_INPUT_LOG" ;;
+      wait) printf '❯ '; IFS= read -r line || exit 0; [ -z "$REPLAY_INPUT_LOG" ] || printf '%s\n' "$line" >> "$REPLAY_INPUT_LOG" ;;
       'say '*) printf '%s\n' "${step#say }" ;;
       'pause '*) sleep "${step#pause }" ;;
       'hook '*) hook "${step#hook }" ;;

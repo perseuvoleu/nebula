@@ -145,6 +145,50 @@ fn create_agent_wire<S: serde::Serializer>(
     fields.end()
 }
 
+/// The message of a `nebula agent send`: `Typed` goes as keys on one line,
+/// `Pasted` as one bracketed paste that may hold line breaks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SendText {
+    Typed(String),
+    Pasted(String),
+}
+
+impl SendText {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Typed(text) | Self::Pasted(text) => text,
+        }
+    }
+
+    /// The bytes the agent's PTY receives.
+    pub fn bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Typed(text) => text.as_bytes().to_vec(),
+            Self::Pasted(text) => format!("\x1b[200~{text}\x1b[201~").into_bytes(),
+        }
+    }
+
+    /// A message holds visible text and no control character, except the
+    /// line breaks and tabs a paste may carry.
+    pub fn validate(&self) -> Result<(), String> {
+        let allowed = |c: char| match self {
+            Self::Typed(_) => false,
+            Self::Pasted(_) => matches!(c, '\n' | '\t'),
+        };
+        if self.text().trim().is_empty() {
+            return Err("the message is empty or only whitespace".into());
+        }
+        if self
+            .text()
+            .chars()
+            .any(|c| (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) && !allowed(c))
+        {
+            return Err("the message contains a control character".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientRequest {
     Hello {
@@ -177,17 +221,15 @@ pub enum ClientRequest {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    /// `nebula agent send`: type `data` (which the input shows as `text`)
-    /// and press Enter, acknowledged only once the agent's CLI took the
-    /// message. `resubmit` presses Enter without typing when the input still
-    /// shows `text` from an earlier unconfirmed send.
+    /// `nebula agent send`: type `text` into an empty input and press Enter,
+    /// acknowledged only once the agent's CLI took it. `resubmit` never
+    /// types: it presses Enter on this send's earlier unconfirmed message
+    /// while the input still shows it unchanged.
     SubmitLine {
         req_id: u64,
         id: AgentId,
         project: ProjectId,
-        text: String,
-        #[serde(with = "serde_bytes")]
-        data: Vec<u8>,
+        text: SendText,
         resubmit: bool,
     },
     Resize {

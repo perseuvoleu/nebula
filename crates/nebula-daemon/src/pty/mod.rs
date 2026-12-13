@@ -77,6 +77,11 @@ pub struct PtySession {
     pub(crate) last_client_input_at: std::sync::atomic::AtomicI64,
     /// Number of client Input frames received over this PTY's lifetime.
     pub(crate) client_input_count: std::sync::atomic::AtomicU64,
+    /// The last `nebula agent send` left unconfirmed, as the input showed it.
+    pub(crate) pending_send: Mutex<Option<PendingSend>>,
+    /// Lines waiting outside the submission lock for the session to be ready;
+    /// a heartbeat kick yields to them.
+    pub(crate) waiting_senders: std::sync::atomic::AtomicUsize,
     /// Client Input frames still being written: such a frame counts as input
     /// after any status change it straddles.
     pub(crate) client_writes: std::sync::atomic::AtomicUsize,
@@ -217,6 +222,8 @@ impl PtySession {
             feedback_interrupted: false.into(),
             last_client_input_at: i64::MIN.into(),
             client_input_count: 0.into(),
+            pending_send: Mutex::new(None),
+            waiting_senders: 0.into(),
             client_writes: 0.into(),
             killed: std::sync::atomic::AtomicBool::new(false),
         });
@@ -403,6 +410,12 @@ impl PtySession {
     pub fn take_resume_reports(&self) -> Vec<protocols::resume::VerifiedReport> {
         self.protocols.lock().unwrap().take_resume_reports()
     }
+}
+
+/// A sent message the CLI did not take, and the input text it showed.
+pub(crate) struct PendingSend {
+    pub text: nebula_core::SendText,
+    pub draft: String,
 }
 
 /// How much of an input frame the terminal took before the write stopped.

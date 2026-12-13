@@ -1434,7 +1434,10 @@ fn open_session_fails_when_the_attach_fails() {
         &tui,
         &["agent", "send", "broken", "exit", "--project", "alpha-proj"],
     );
-    assert!(exit.status.success(), "{exit:?}");
+    assert!(
+        String::from_utf8_lossy(&exit.stderr).starts_with("failed: the session's PTY ended"),
+        "a send that ends the session is not reported sent: {exit:?}"
+    );
     let mut row = serde_json::Value::Null;
     let exited = poll_until(WAIT, || {
         let show = nebula_cli(

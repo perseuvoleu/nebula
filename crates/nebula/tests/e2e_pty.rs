@@ -8012,11 +8012,11 @@ async fn protocol35_handshake_accepts_repeated_probes_and_rejects_protocol34() {
     );
 }
 
-/// A fake agent CLI that records every byte its PTY hands it. `raw` picks
-/// the tty mode a running CLI uses; without it the tty stays in line mode,
-/// as it is while a CLI is still booting.
-/// Records every byte a session's PTY receives and echoes it onto a `›`
-/// composer line that Enter clears, so a send can see its message taken.
+/// A fake agent CLI that records every byte its PTY hands it and echoes it
+/// onto a `›` composer line that Enter clears, so a send can see its message
+/// taken; a paste over 1,000 bytes shows as a placeholder, as Codex and Claude
+/// draw it. `raw` picks the tty mode a running CLI uses; without it the tty
+/// stays in line mode, as it is while a CLI is still booting.
 fn input_recorder(env: &TestEnv, raw: bool) -> (PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let capture = env.tmp.path().join("input");
@@ -8026,12 +8026,99 @@ fn input_recorder(env: &TestEnv, raw: bool) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(
         &script,
         format!(
-            "#!/usr/bin/python3\nimport os, re, tty\n{mode}open({ready:?}, 'w').close()\nos.write(1, '\u{203a} '.encode())\nwhile True:\n data = os.read(0, 65536)\n with open({capture:?}, 'ab', buffering=0) as f: f.write(data)\n os.write(1, re.sub(rb'\\x1b\\[[0-9;]*~', b'', data).replace(b'\\r', '\\r\\n\u{203a} '.encode()))\n"
+            r"#!/usr/bin/python3
+import os, tty
+{mode}open({ready:?}, 'w').close()
+os.write(1, '\u203a '.encode())
+paste = None
+while True:
+    data = os.read(0, 65536)
+    with open({capture:?}, 'ab', buffering=0) as f:
+        f.write(data)
+    out = b''
+    while data:
+        if paste is None:
+            start = data.find(b'\x1b[200~')
+            head = data if start < 0 else data[:start]
+            out += head.replace(b'\r', '\r\n\u203a '.encode())
+            data = b'' if start < 0 else data[start + 6:]
+            paste = None if start < 0 else b''
+            continue
+        end = data.find(b'\x1b[201~')
+        paste += data if end < 0 else data[:end]
+        data = b'' if end < 0 else data[end + 6:]
+        if end >= 0:
+            out += paste if len(paste) <= 1000 else b'[Pasted Content %d chars]' % len(paste)
+            paste = None
+    os.write(1, out)
+"
         ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     (script, ready, capture)
+}
+
+/// A composer that keeps every Enter as text, so each send stays in its input.
+fn stuck_composer(env: &TestEnv) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let ready = env.tmp.path().join("ready");
+    let script = env.tmp.path().join("stuck");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/python3\nimport os, tty\ntty.setraw(0)\nopen({ready:?}, 'w').close()\nline = b''\nwhile True:\n os.write(1, b'\\r\\x1b[K\\xe2\\x80\\xba ' + line)\n for b in os.read(0, 65536):\n  if b >= 32: line += bytes([b])\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, ready)
+}
+
+/// Each way a send can end has its own exit code and stderr word, so a caller
+/// such as the web can tell a message left in the input from a busy input.
+#[tokio::test]
+async fn agent_send_reports_unconfirmed_busy_and_nothing_pending_apart() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let (script, ready) = stuck_composer(&env);
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let main = add_project_get_main_worktree(&mut c, &repo).await;
+    create_agent_get_id(&mut c, &main.id, "fixture", 90).await;
+    poll_until(Duration::from_secs(10), async || {
+        ready.exists().then_some(())
+    })
+    .await;
+    let send = |args: &[&str]| {
+        let out = nebula_cmd()
+            .args(["agent", "send", "--project", "repo"])
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (args, code, word) in [
+        (&["fixture", "first"][..], 3, "unconfirmed:"),
+        (&["fixture", "other"][..], 4, "input busy:"),
+        (
+            &["--resubmit", "fixture", "other"][..],
+            5,
+            "nothing pending:",
+        ),
+        (&["--resubmit", "fixture", "first"][..], 3, "unconfirmed:"),
+    ] {
+        let (status, stderr) = send(args);
+        assert_eq!(status, Some(code), "{args:?}: {stderr}");
+        assert!(stderr.starts_with(word), "{args:?}: {stderr}");
+    }
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon.0);
 }
 
 /// 4,200 bytes on one line, every word distinct so a cut shows where it fell.

@@ -412,10 +412,14 @@ pub fn run_agent_send(
         }
         None => Ok(text),
     };
-    match text.and_then(|text| ipc::send_payload(&text, paste).map(|payload| (text, payload))) {
-        Ok((text, payload)) => {
-            runtime()?.block_on(ipc::agent_send(name, text, payload, resubmit, project))
-        }
+    match text.and_then(|text| ipc::send_payload(&text, paste)) {
+        Ok(text) => match runtime()?.block_on(ipc::agent_send(name, text, resubmit, project)) {
+            Err(e) if e.downcast_ref::<ipc::NotSent>().is_some() => {
+                eprintln!("{e}");
+                std::process::exit(e.downcast_ref::<ipc::NotSent>().unwrap().code);
+            }
+            sent => sent,
+        },
         Err(why) => {
             eprintln!("{why}");
             std::process::exit(2);

@@ -597,6 +597,9 @@ enum AgentCommand {
     },
     /// Type a follow-up prompt into a running worker and submit it — the
     /// steering half of delegation (`new --prompt` only covers the first task).
+    /// Types only into an empty input. Exit codes: 0 sent, 1 failed, 2 refused
+    /// before sending, 3 unconfirmed, 4 input busy, 5 nothing pending; stderr
+    /// starts with the same words.
     Send {
         /// Session name (as shown in the panels).
         name: String,
@@ -615,8 +618,8 @@ enum AgentCommand {
         /// shell tab or a CLI that treats a paste as input.
         #[arg(long)]
         paste: bool,
-        /// After an unconfirmed send: press Enter without typing again when
-        /// the input still shows this exact text, else send it as usual.
+        /// After an unconfirmed send: press Enter on this exact message while
+        /// the input still shows it unchanged; never types.
         #[arg(long)]
         resubmit: bool,
         /// Project name, or `name@host` for a remote project (default: the

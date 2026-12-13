@@ -306,16 +306,17 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     });
                     reply(&out_tx, req_id, result.map(|_| None)).await;
                 }
-                ClientRequest::SubmitLine { req_id, id, project, text, data, resubmit } => {
+                ClientRequest::SubmitLine { req_id, id, project, text, resubmit } => {
                     let daemon = daemon.clone();
                     let out = out_tx.clone();
+                    let deadline = tokio::time::Instant::now() + crate::registry::SEND_QUEUE_WAIT;
                     tokio::spawn(async move {
                         let result = async {
                             daemon.validate_agent_project(&id, &project)?;
                             let pty = daemon
                                 .session(&SessionRef::Agent(id.clone()))
-                                .ok_or_else(|| anyhow::anyhow!("Session has no live PTY"))?;
-                            daemon.submit_message(&id, &pty, &text, &data, resubmit).await?;
+                                .ok_or_else(|| anyhow::anyhow!("failed: the session has no live PTY"))?;
+                            daemon.submit_message(&id, &pty, &text, resubmit, deadline).await?;
                             anyhow::Ok(None)
                         }
                         .await;

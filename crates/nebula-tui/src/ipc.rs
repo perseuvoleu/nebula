@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
-use nebula_core::{paths, AgentId, ClientRequest, ServerEvent, PROTOCOL_VERSION};
+use nebula_core::{paths, AgentId, ClientRequest, SendText, ServerEvent, PROTOCOL_VERSION};
 use std::{path::Path, time::Duration};
 use tokio::net::UnixStream;
 
@@ -1564,11 +1564,11 @@ pub async fn agent_read(
 /// span two reads goes as a bracketed paste instead.
 const RAW_SEND_MAX: usize = 1000;
 
-/// The bytes `agent send` writes for `text`, or why it refuses. Text that
-/// must go as a bracketed paste is refused unless `paste` asks for one: a
-/// Claude worker reads a paste as quoted content, not as an instruction.
-pub fn send_payload(text: &str, paste: bool) -> Result<Vec<u8>, String> {
-    if text.contains('\n') || text.len() > RAW_SEND_MAX {
+/// How `agent send` sends `text`, or why it refuses. Text that must go as
+/// a bracketed paste is refused unless `paste` asks for one: a Claude
+/// worker reads a paste as quoted content, not as an instruction.
+pub fn send_payload(text: &str, paste: bool) -> Result<SendText, String> {
+    let message = if text.contains('\n') || text.len() > RAW_SEND_MAX {
         if !paste {
             return Err(format!(
                 "refusing to send {} bytes{}: it would arrive as a paste, which a worker reads as quoted content, not as an instruction. Write the text to a file under the project's .scratch/ and send `Read <path> and act on it.` (`--file <path>` does that), or pass --paste to send it as a bracketed paste anyway",
@@ -1576,9 +1576,51 @@ pub fn send_payload(text: &str, paste: bool) -> Result<Vec<u8>, String> {
                 if text.contains('\n') { " over several lines" } else { "" },
             ));
         }
-        Ok(format!("\x1b[200~{text}\x1b[201~").into_bytes())
+        SendText::Pasted(text.to_owned())
     } else {
-        Ok(text.as_bytes().to_vec())
+        SendText::Typed(text.to_owned())
+    };
+    message.validate()?;
+    Ok(message)
+}
+
+/// An `agent send` the daemon did not report sent. `code` is the exit
+/// code its kind maps to, so a caller can tell them apart: 3 unconfirmed,
+/// 4 input busy, 5 nothing pending, 1 failed.
+#[derive(Debug)]
+pub struct NotSent {
+    pub code: i32,
+    message: String,
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotSent {}
+
+fn not_sent(name: &str, message: String) -> NotSent {
+    let kind = message.split(':').next().unwrap_or_default();
+    let (code, hint) = match kind {
+        "unconfirmed" => (
+            3,
+            format!(
+                "\n\"{name}\" may still hold the message in its input. Check with `nebula agent read {name}`; \
+                 `nebula agent send --resubmit` with the same text presses Enter on it only while the input shows it unchanged"
+            ),
+        ),
+        "input busy" => (
+            4,
+            format!("\nCheck the input with `nebula agent read {name}`; nothing was sent"),
+        ),
+        "nothing pending" => (5, String::new()),
+        _ => (1, String::new()),
+    };
+    NotSent {
+        code,
+        message: format!("{message}{hint}"),
     }
 }
 
@@ -1606,13 +1648,12 @@ pub fn file_pointer(path: &Path, remote: bool) -> Result<String, String> {
 
 /// `nebula agent send <name> <text…>`: type a follow-up prompt into a
 /// running worker's CLI and submit it — the steering half of delegation
-/// (`--prompt` only covers the first task). `payload` is the text as
-/// [`send_payload`] encoded it; Enter follows
-/// after a beat, once the CLI has ingested the text.
+/// (`--prompt` only covers the first task). `text` is the message as
+/// [`send_payload`] built it; a refusal or an unconfirmed send comes back
+/// as [`NotSent`].
 pub async fn agent_send(
     name: String,
-    text: String,
-    payload: Vec<u8>,
+    text: SendText,
     resubmit: bool,
     project_flag: Option<String>,
 ) -> Result<()> {
@@ -1638,27 +1679,22 @@ pub async fn agent_send(
             id: a.id.clone(),
             project: project.id.clone(),
             text: text.clone(),
-            data: payload,
             resubmit,
         },
     )
     .await?;
     if let Err(e) = await_ack(&mut conn, 1, &mut Vec::new()).await {
-        if e.to_string() == "unconfirmed" {
-            bail!(
-                "unconfirmed: \"{name}\" did not take the message; it may still sit typed in its input. \
-                 Check with `nebula agent read {name}`, then `nebula agent send --resubmit` with the same text \
-                 presses Enter only if the input still shows it"
-            );
+        if e.downcast_ref::<ReplyLost>().is_some() {
+            return Err(e);
         }
-        return Err(e);
+        return Err(not_sent(&name, format!("{e:#}")).into());
     }
     println!(
         "{}",
         serde_json::json!({
             "name": a.name,
             "worktree": w.branch,
-            "sent": text,
+            "sent": text.text(),
         })
     );
     Ok(())
@@ -2722,7 +2758,7 @@ mod tests {
     #[test]
     fn a_send_goes_raw_up_to_1000_bytes_on_one_line() {
         let line = "x".repeat(1000);
-        assert_eq!(send_payload(&line, false), Ok(line.into_bytes()));
+        assert_eq!(send_payload(&line, false), Ok(SendText::Typed(line)));
     }
 
     #[test]
@@ -2740,11 +2776,11 @@ mod tests {
     fn paste_sends_long_or_multi_line_text_as_one_bracketed_paste() {
         let long = "x".repeat(1001);
         assert_eq!(
-            send_payload(&long, true),
+            send_payload(&long, true).map(|m| m.bytes()),
             Ok(format!("\x1b[200~{long}\x1b[201~").into_bytes())
         );
         assert_eq!(
-            send_payload("two\nlines", true),
+            send_payload("two\nlines", true).map(|m| m.bytes()),
             Ok(b"\x1b[200~two\nlines\x1b[201~".to_vec())
         );
     }

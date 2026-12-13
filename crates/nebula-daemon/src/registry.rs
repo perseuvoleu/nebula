@@ -2,6 +2,9 @@
 //! operations the IPC surface exposes over them.
 
 mod program;
+mod send;
+
+pub(crate) use send::QUEUE_WAIT as SEND_QUEUE_WAIT;
 
 use crate::checkout_lock::CheckoutLocks;
 use crate::git;
@@ -322,20 +325,7 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
 pub(crate) enum FeedbackPolicy {
     Wait,
     Skip,
-    /// A message the user sends: typed even while the session waits for
-    /// feedback or runs a Codex turn, as a person at the keyboard would.
-    Type,
 }
-
-/// How long the input may take to show typed text before Enter goes anyway.
-const TEXT_SHOWN_WAIT: Duration = Duration::from_millis(500);
-/// The pause between the input showing the text and Enter. Codex reads an
-/// Enter that follows a burst of typed keys within ~120 ms as part of a
-/// paste and keeps the message in its composer.
-const ENTER_SETTLE: Duration = Duration::from_millis(150);
-/// After this long with the exact text still in the input, the Enter was
-/// swallowed, and one more is pressed.
-const RESUBMIT_AFTER: Duration = Duration::from_millis(1500);
 
 /// How far a guarded line got before it stopped.
 #[derive(Debug, thiserror::Error)]
@@ -352,6 +342,10 @@ pub(crate) enum Undelivered {
     Unconfirmed,
     #[error("attached, user input since the turn ended")]
     Attached,
+    /// The session turned busy after the submission lock was taken; nothing
+    /// was typed, and the sender waits again outside the lock.
+    #[error("session not ready for input")]
+    NotReady,
 }
 
 /// What a sender's predicate held on, read outside the delivery lock.
@@ -1171,12 +1165,10 @@ impl Daemon {
             let pty = self.wake_session(&parent).await;
             let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
             let target = match &pty {
-                Ok(pty) => {
-                    let submission = pty.submission.lock().await;
-                    self.ready_session(&parent, pty, codex_until)
-                        .await
-                        .map(|()| (pty, submission))
-                }
+                Ok(pty) => self
+                    .lock_ready(&parent, pty, codex_until)
+                    .await
+                    .map(|submission| (pty, submission)),
                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
             match self.settle_wake_batch(&parent).await {
@@ -1208,18 +1200,29 @@ impl Daemon {
             };
             let outcome = match result {
                 Ok(()) => WakeState::Done,
-                Err(e) if failures < WAKE_RETRIES && self.wake_retryable(&parent, &e) => {
+                Err(e)
+                    if matches!(e.downcast_ref(), Some(Undelivered::NotReady))
+                        || (failures < WAKE_RETRIES && self.wake_retryable(&parent, &e)) =>
+                {
                     self.advance_wakes(&parent, &edges, WakeState::Settled);
-                    failures += 1;
-                    tracing::warn!(%parent, error = %e, attempt = failures, "parent wake failed, retrying");
+                    let not_ready = matches!(e.downcast_ref(), Some(Undelivered::NotReady));
+                    if !not_ready {
+                        failures += 1;
+                        tracing::warn!(%parent, error = %e, attempt = failures, "parent wake failed, retrying");
+                    }
                     let mut batches = self.parent_batches.lock().unwrap();
                     let batch = batches.get_mut(&parent).unwrap();
                     let mut retry = edges;
                     batch.settled += retry.len();
                     retry.append(&mut batch.edges);
                     batch.edges = retry;
-                    batch.deadline =
-                        tokio::time::Instant::now() + PARENT_WAKE_WINDOW * 2u32.pow(failures - 1);
+                    batch.deadline = match not_ready {
+                        true => tokio::time::Instant::now(),
+                        false => {
+                            tokio::time::Instant::now()
+                                + PARENT_WAKE_WINDOW * 2u32.pow(failures - 1)
+                        }
+                    };
                     continue;
                 }
                 Err(e) if !typed(&e) && self.shutdown.is_cancelled() => {
@@ -1428,8 +1431,6 @@ impl Daemon {
             parent,
             pty,
             &line,
-            line.as_bytes(),
-            false,
             FeedbackPolicy::Wait,
             Gate::Open,
             codex_until,
@@ -1462,53 +1463,65 @@ impl Daemon {
         feedback: FeedbackPolicy,
         gate: impl Fn() -> Result<Gate>,
     ) -> std::result::Result<(), Undelivered> {
-        let _submission = match feedback {
-            FeedbackPolicy::Skip => pty
-                .submission
-                .try_lock()
-                .map_err(|_| Undelivered::Superseded)?,
-            FeedbackPolicy::Wait | FeedbackPolicy::Type => pty.submission.lock().await,
-        };
         let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
-        let gate = gate().map_err(Undelivered::Text)?;
-        self.submit_locked(
-            id,
-            pty,
-            line,
-            line.as_bytes(),
-            false,
-            feedback,
-            gate,
-            codex_until,
-            &|| Ok(()),
-        )
-        .await
+        loop {
+            let _submission = match feedback {
+                FeedbackPolicy::Skip
+                    if pty
+                        .waiting_senders
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        > 0 =>
+                {
+                    return Err(Undelivered::Superseded)
+                }
+                FeedbackPolicy::Skip => pty
+                    .submission
+                    .try_lock()
+                    .map_err(|_| Undelivered::Superseded)?,
+                FeedbackPolicy::Wait => self
+                    .lock_ready(id, pty, codex_until)
+                    .await
+                    .map_err(Undelivered::Text)?,
+            };
+            let gate = gate().map_err(Undelivered::Text)?;
+            match self
+                .submit_locked(id, pty, line, feedback, gate, codex_until, &|| Ok(()))
+                .await
+            {
+                Err(Undelivered::NotReady) => continue,
+                result => return result,
+            }
+        }
     }
 
-    /// `nebula agent send`: types `data`, which the input shows as `text`,
-    /// and confirms the submission the way a wake is confirmed.
-    pub(crate) async fn submit_message(
+    /// The PTY's submission lock, taken once the session is ready for
+    /// input, so a sender waiting out feedback or a Codex turn never holds
+    /// it while a `nebula agent send` waits behind it.
+    async fn lock_ready<'a>(
         &self,
         id: &AgentId,
-        pty: &Arc<PtySession>,
-        text: &str,
-        data: &[u8],
-        resubmit: bool,
-    ) -> std::result::Result<(), Undelivered> {
-        let _submission = pty.submission.lock().await;
-        let codex_until = tokio::time::Instant::now();
-        self.submit_locked(
-            id,
-            pty,
-            text,
-            data,
-            resubmit,
-            FeedbackPolicy::Type,
-            Gate::Open,
-            codex_until,
-            &|| Ok(()),
-        )
-        .await
+        pty: &'a Arc<PtySession>,
+        codex_until: tokio::time::Instant,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+        struct Waiting<'a>(&'a PtySession);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .waiting_senders
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        pty.waiting_senders
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _waiting = Waiting(pty);
+        loop {
+            self.ready_session(id, pty, codex_until).await?;
+            let submission = pty.submission.lock().await;
+            let row = self.store.get_agent(id)?.context("missing session")?;
+            if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn(&row, codex_until) {
+                return Ok(submission);
+            }
+        }
     }
 
     pub(crate) fn current_pty(&self, pty: &Arc<PtySession>) -> bool {
@@ -1524,28 +1537,18 @@ impl Daemon {
         id: &AgentId,
         pty: &Arc<PtySession>,
         line: &str,
-        typed: &[u8],
-        resubmit: bool,
         feedback: FeedbackPolicy,
         gate: Gate,
         codex_until: tokio::time::Instant,
         claim: &(dyn Fn() -> Result<()> + Sync),
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
-        if typed == line.as_bytes() && !line.chars().all(|c| line_character(&c)) {
+        if !line.chars().all(|c| line_character(&c)) {
             return Err(Undelivered::Text(anyhow::anyhow!(
                 "line contains a control character"
             )));
         }
-        // A paste can outgrow the screen, so its end is what the input shows.
-        let line = match typed == line.as_bytes() {
-            true => line,
-            false => {
-                let text = line.trim_end();
-                &text[text.char_indices().rev().nth(39).map_or(0, |(at, _)| at)..]
-            }
-        };
-        let mut input_count_at_text = pty.client_input_count.load(Relaxed);
+        let mut input_count_at_text = 0;
         let mut write = |enter: bool| {
             let failed = if enter {
                 Undelivered::Enter
@@ -1569,9 +1572,8 @@ impl Daemon {
             if row.archived {
                 return Err(failed(anyhow::anyhow!("session archived")));
             }
-            if feedback != FeedbackPolicy::Type
-                && (row.status == AgentStatus::NeedsFeedback
-                    || (!enter && mid_codex_turn(&row, codex_until)))
+            if row.status == AgentStatus::NeedsFeedback
+                || (!enter && mid_codex_turn(&row, codex_until))
             {
                 return Ok(None);
             }
@@ -1610,7 +1612,7 @@ impl Daemon {
                 input_count_at_text = pty.client_input_count.load(Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
-            let data: &[u8] = if enter { b"\r" } else { typed };
+            let data = if enter { b"\r" } else { line.as_bytes() };
             pty.type_input(data).map_err(|e| {
                 match e.downcast_ref::<crate::pty::InputStopped>() {
                     Some(stopped) if stopped.sent > 0 => Undelivered::Partial(e),
@@ -1620,48 +1622,22 @@ impl Daemon {
             crate::server::note_submitted(&pty.sref, data);
             Ok(Some(row))
         };
+        if write(false)?.is_none() {
+            return Err(match feedback {
+                FeedbackPolicy::Skip => Undelivered::Superseded,
+                FeedbackPolicy::Wait => Undelivered::NotReady,
+            });
+        }
         let mut screens = pty.screen_updates();
-        let left_pending = resubmit && screens.changed().is_some_and(|s| input_contains(s, line));
-        if !left_pending {
-            while write(false)?.is_none() {
-                if feedback == FeedbackPolicy::Skip {
-                    return Err(Undelivered::Superseded);
-                }
-                self.ready_session(id, pty, codex_until)
-                    .await
-                    .map_err(Undelivered::Text)?;
-            }
-        }
-        let typed_at = tokio::time::Instant::now();
-        let mut shown = left_pending.then_some(typed_at);
-        loop {
-            if shown.is_none() && screens.changed().is_some_and(|s| input_contains(s, line)) {
-                shown = Some(tokio::time::Instant::now());
-            }
-            let enter_at = match shown {
-                Some(at) => (at + ENTER_SETTLE).max(typed_at + ENTER_SETTLE),
-                None => typed_at + TEXT_SHOWN_WAIT,
-            };
-            if tokio::time::Instant::now() >= enter_at {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let mut seen = shown.is_some();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
         let mut prompts = self.collect_events.subscribe();
         let before = write(true)?
             .context("feedback interrupted the submission")
             .map_err(Undelivered::Enter)?;
-        let entered = tokio::time::Instant::now();
-        let mut pending = seen;
-        let mut pressed_again = false;
         let confirmed = async {
             loop {
                 if !self.current_pty(pty) {
-                    // A message the user sent may end the CLI, as `exit` does.
-                    if feedback == FeedbackPolicy::Type {
-                        return Ok(());
-                    }
                     return Err(Undelivered::Enter(anyhow::anyhow!(
                         "session PTY stopped after the Enter"
                     )));
@@ -1685,20 +1661,11 @@ impl Daemon {
                     }
                 }
                 if let Some(screen) = screens.changed() {
-                    pending = input_contains(screen, line);
+                    let pending = input_contains(screen, line);
                     if seen && !pending {
                         return Ok(());
                     }
                     seen |= pending;
-                }
-                if feedback == FeedbackPolicy::Type
-                    && seen
-                    && pending
-                    && !pressed_again
-                    && entered.elapsed() >= RESUBMIT_AFTER
-                {
-                    pressed_again = true;
-                    write(true)?;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -8455,29 +8422,36 @@ mod tests {
         let now = tokio::time::Instant::now();
         daemon.ready_session(&parent, &pty, now).await.unwrap();
         daemon.apply_hook_event(&parent, HookEvent::PermissionRequest, None);
-        let wake = daemon.submit_wake(
-            &parent,
-            &pty,
-            vec![edge("child", AgentStatus::Finished, None)],
-            now,
-        );
-        tokio::pin!(wake);
-        let log = tmp.path().join("received");
-        let dialog_input = tokio::select! {
-            biased;
-            result = &mut wake => panic!("wake ended during feedback: {result:?}"),
-            bytes = async {
-                daemon.client_input(&pty.sref, b"!").unwrap();
-                received_until(&log, |b| b.contains(&b'!')).await
-            } => bytes,
+        let wake = || {
+            daemon.submit_wake(
+                &parent,
+                &pty,
+                vec![edge("child", AgentStatus::Finished, None)],
+                now,
+            )
         };
-        assert_eq!(dialog_input, b"!");
+        let during = wake().await;
+        assert!(
+            matches!(
+                during.as_ref().map_err(|e| e.downcast_ref()),
+                Err(Some(Undelivered::NotReady))
+            ),
+            "{during:?}"
+        );
+        let log = tmp.path().join("received");
+        daemon.client_input(&pty.sref, b"!").unwrap();
+        assert_eq!(received_until(&log, |b| b.contains(&b'!')).await, b"!");
         daemon.apply_hook_event(&parent, HookEvent::UserPromptSubmit, None);
-        tokio::select! {
-            result = wake => panic!("wake ended before reaching the PTY: {result:?}"),
-            _ = received_until(&log, |b| b.ends_with(b"\r")) => {}
-        }
+        let (_, after) = tokio::join!(received_until(&log, |b| b.ends_with(b"\r")), wake());
         daemon.kill_session(&pty.sref);
+        assert!(std::fs::read(&log).unwrap().starts_with(b"!"));
+        assert!(
+            !matches!(
+                after.as_ref().map_err(|e| e.downcast_ref()),
+                Err(Some(Undelivered::NotReady))
+            ),
+            "{after:?}"
+        );
     }
 
     #[tokio::test]
@@ -9338,14 +9312,17 @@ while True:
         paste: bool,
         resubmit: bool,
     ) -> String {
-        let data = match paste {
-            true => format!("\x1b[200~{text}\x1b[201~").into_bytes(),
-            false => text.as_bytes().to_vec(),
+        let text = match paste {
+            true => nebula_core::SendText::Pasted(text.into()),
+            false => nebula_core::SendText::Typed(text.into()),
         };
-        match daemon.submit_message(id, pty, text, &data, resubmit).await {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        match daemon
+            .submit_message(id, pty, &text, resubmit, deadline)
+            .await
+        {
             Ok(()) => "sent".into(),
-            Err(Undelivered::Unconfirmed) => "unconfirmed".into(),
-            Err(e) => format!("failed: {e}"),
+            Err(e) => e.to_string().split(':').next().unwrap().into(),
         }
     }
 
