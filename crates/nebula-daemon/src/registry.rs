@@ -568,10 +568,17 @@ impl Daemon {
             .filter(|h| !hosts.contains(*h))
             .cloned()
             .collect();
-        for host in gone {
+        for host in &gone {
             tracing::info!(host = %host, "stopping relay: no anchors left");
-            if let Some(relay) = relays.remove(&host) {
+            if let Some(relay) = relays.remove(host) {
                 relay.stop(self);
+            }
+        }
+        drop(relays);
+        for host in gone {
+            for (parent, edge) in self.take_parked_wakes(&host) {
+                tracing::info!(%parent, child = %edge.id, %host, "releasing a wake parked for a removed host");
+                self.advance_wakes(&parent, &[edge], WakeState::Done);
             }
         }
     }
@@ -1005,17 +1012,18 @@ impl Daemon {
 
     /// The relay to `host` has its snapshot: wakes parked for its children go again.
     pub(crate) fn replay_parked_wakes(self: &Arc<Self>, host: &str) {
-        let parked: Vec<_> = {
-            let mut parked = self.parked_wakes.lock().unwrap();
-            let (back, kept) = std::mem::take(&mut *parked)
-                .into_iter()
-                .partition(|(_, edge)| edge.host.as_deref() == Some(host));
-            *parked = kept;
-            back
-        };
-        for (parent, edge) in parked {
+        for (parent, edge) in self.take_parked_wakes(host) {
             self.schedule_wake(parent, edge, true);
         }
+    }
+
+    fn take_parked_wakes(&self, host: &str) -> Vec<(AgentId, WakeEdge)> {
+        let mut parked = self.parked_wakes.lock().unwrap();
+        let (taken, kept) = std::mem::take(&mut *parked)
+            .into_iter()
+            .partition(|(_, edge)| edge.host.as_deref() == Some(host));
+        *parked = kept;
+        taken
     }
 
     fn enqueue_wake(self: &Arc<Self>, parent: AgentId, mut edge: WakeEdge) {
@@ -1194,7 +1202,7 @@ impl Daemon {
                     let mut batches = self.parent_batches.lock().unwrap();
                     let batch = batches.get_mut(&parent).unwrap();
                     let mut retry = edges;
-                    batch.settled = retry.len();
+                    batch.settled += retry.len();
                     retry.append(&mut batch.edges);
                     batch.edges = retry;
                     batch.deadline =
@@ -1397,10 +1405,12 @@ impl Daemon {
         if visible.is_empty() {
             return Ok(());
         }
-        self.store
-            .advance_wakes(parent, &visible, WakeState::Typing)
-            .context("could not record a wake as typing")?;
         let line = wake_line(&visible);
+        let claim = || {
+            self.store
+                .advance_wakes(parent, &visible, WakeState::Typing)
+                .context("could not record a wake as typing")
+        };
         self.submit_locked(
             parent,
             pty,
@@ -1408,6 +1418,7 @@ impl Daemon {
             FeedbackPolicy::Wait,
             Gate::Open,
             codex_until,
+            &claim,
         )
         .await?;
         let children = visible.iter().map(|e| &e.id).collect::<HashSet<_>>().len();
@@ -1445,7 +1456,7 @@ impl Daemon {
         };
         let codex_until = tokio::time::Instant::now() + self.codex_turn_wait;
         let gate = gate().map_err(Undelivered::Text)?;
-        self.submit_locked(id, pty, line, feedback, gate, codex_until)
+        self.submit_locked(id, pty, line, feedback, gate, codex_until, &|| Ok(()))
             .await
     }
 
@@ -1456,6 +1467,7 @@ impl Daemon {
                 .is_some_and(|p| Arc::ptr_eq(&p, pty))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit_locked(
         &self,
         id: &AgentId,
@@ -1464,6 +1476,7 @@ impl Daemon {
         feedback: FeedbackPolicy,
         gate: Gate,
         codex_until: tokio::time::Instant,
+        claim: &(dyn Fn() -> Result<()> + Sync),
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
         if !line.chars().all(|c| line_character(&c)) {
@@ -1480,7 +1493,11 @@ impl Daemon {
             };
             let _delivery = self.status_delivery.lock().unwrap();
             if !self.current_pty(pty) {
-                return Err(Undelivered::Superseded);
+                return Err(if enter {
+                    Undelivered::Enter(anyhow::anyhow!("session PTY stopped before the Enter"))
+                } else {
+                    Undelivered::Superseded
+                });
             }
             let row = self
                 .store
@@ -1527,6 +1544,7 @@ impl Daemon {
                     )));
                 }
             } else {
+                claim().map_err(Undelivered::Text)?;
                 input_count_at_text = pty.client_input_count.load(Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
@@ -7463,6 +7481,237 @@ mod tests {
         assert_eq!(received.lines().count(), 1, "{received}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_whose_parent_pty_stops_between_its_text_and_enter_is_not_held_again() {
+        let (tmp, daemon, lead, pty) =
+            heartbeat_session("stty raw -echo; printf ready; exec cat > received");
+        screen_until(&pty, |s| s.contains("ready")).await;
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        let received = tmp.path().join("received");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !std::fs::read_to_string(&received)
+                .unwrap_or_default()
+                .contains(r#""child" finished"#)
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the wake's text never reached the lead");
+        daemon.shutdown.cancel();
+        daemon.kill_session(&pty.sref);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let text = std::fs::read_to_string(&received).unwrap();
+        let held = daemon.held_wakes();
+        daemon.kill_all();
+        assert!(!text.contains('\r'), "the Enter beat the kill: {text:?}");
+        assert!(
+            held.is_empty(),
+            "a typed wake is held for the next daemon: {held:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_waiting_out_feedback_before_its_first_byte_survives_a_restart() {
+        let (agent_dir, agent) = prompt_agent();
+        let overrides = || DaemonOverrides {
+            agent_cmd: agent.clone(),
+            ..DaemonOverrides::default()
+        };
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(overrides())).await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let pty = daemon
+            .ensure_session(&SessionRef::Agent(lead.clone()), 80, 24)
+            .unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon
+            .store
+            .set_agent_status(&child, AgentStatus::Finished)
+            .unwrap();
+        let mut wake = edge("child", AgentStatus::Finished, None);
+        wake.generation = daemon.store.hold_wake(&lead, &wake).unwrap();
+        let submission = tokio::spawn({
+            let (daemon, lead) = (daemon.clone(), lead.clone());
+            async move {
+                daemon
+                    .submit_wake(&lead, &pty, vec![wake], tokio::time::Instant::now())
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        submission.abort();
+        daemon.kill_all();
+        let restarted = Daemon::with_overrides(
+            daemon.store.clone(),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+            overrides(),
+        );
+        restarted
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        restarted.replay_held_wakes();
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        restarted.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_wake_arriving_during_a_failed_submission_stays_settled_for_the_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let sref = SessionRef::Agent(lead.clone());
+        daemon.ensure_session(&sref, 80, 24).unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let [first, second, sibling] =
+            ["first", "second", "sibling"].map(|name| seed_child(&daemon, &lead, name));
+        let blocked = Arc::new(AtomicBool::new(false));
+        probe_open_queues(&daemon, {
+            let (blocked, first, second, lead) =
+                (blocked.clone(), first.clone(), second.clone(), lead.clone());
+            move |daemon, finished| {
+                if finished.contains(&first) {
+                    daemon.apply_hook_event(&second, HookEvent::Stop, None);
+                } else if finished.contains(&second) && !blocked.swap(true, SeqCst) {
+                    daemon
+                        .store
+                        .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+                        .unwrap();
+                }
+            }
+        });
+        daemon.apply_hook_event(&first, HookEvent::Stop, None);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !blocked.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the submission never met feedback");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        daemon
+            .store
+            .set_agent_status(&sibling, AgentStatus::Finished)
+            .unwrap();
+        open_queue(&wt.path, &sibling);
+        daemon.parked_wakes.lock().unwrap().push((
+            lead.clone(),
+            WakeEdge {
+                host: Some("remote".into()),
+                ..edge("sibling", AgentStatus::Finished, None)
+            },
+        ));
+        daemon.replay_parked_wakes("remote");
+        daemon.kill_session(&sref);
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let received = log_shows(&agent_dir.path().join("received"), "workers settled").await;
+        daemon.kill_all();
+        assert!(received.contains(r#""sibling" finished"#), "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_a_hosts_last_project_releases_the_wakes_parked_for_it() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        daemon
+            .add_project(Path::new("/srv/repo"), None, false, Some("remote".into()))
+            .await
+            .unwrap();
+        let (relay, _requests) = crate::relay::Relay::detached("remote");
+        if let Some(spawned) = daemon.relays.lock().unwrap().insert("remote".into(), relay) {
+            spawned.stop(&daemon);
+        }
+        daemon
+            .store
+            .hold_wake(
+                &lead,
+                &WakeEdge {
+                    host: Some("remote".into()),
+                    ..edge("remote-child", AgentStatus::Finished, Some("repo@remote"))
+                },
+            )
+            .unwrap();
+        daemon.replay_held_wakes();
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let parked = daemon.held_wakes().len();
+        let (projects, ..) = daemon.store.load_tree().unwrap();
+        for anchor in projects
+            .iter()
+            .filter(|p| p.host.as_deref() == Some("remote"))
+        {
+            daemon.store.delete_project(&anchor.id).unwrap();
+        }
+        daemon.ensure_relays();
+        let held = daemon.held_wakes();
+        let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        daemon.kill_all();
+        assert_eq!(parked, 1, "the wake was not parked for its host");
+        assert!(
+            held.is_empty(),
+            "a wake is parked for a host with no projects: {held:?}"
+        );
+        assert_eq!(received, "");
+    }
+
+    #[tokio::test]
+    async fn the_boot_sweep_forgets_finished_holds_and_holds_of_deleted_leads() {
+        let daemon = test_daemon();
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", "/tmp/w", true);
+        seed_agent(&daemon, "lead", "w", None);
+        let lead = AgentId("lead".into());
+        let mut done = edge("done", AgentStatus::Finished, None);
+        done.generation = daemon.store.hold_wake(&lead, &done).unwrap();
+        daemon
+            .store
+            .advance_wakes(&lead, &[done], WakeState::Done)
+            .unwrap();
+        daemon
+            .store
+            .hold_wake(&lead, &edge("owed", AgentStatus::Finished, None))
+            .unwrap();
+        daemon
+            .store
+            .hold_wake(
+                &AgentId("deleted-lead".into()),
+                &edge("orphan", AgentStatus::Finished, None),
+            )
+            .unwrap();
+        sweep_orphans(&daemon.store).unwrap();
+        assert_eq!(daemon.store.held_wake_children().unwrap(), ["owed"]);
+    }
+
     #[tokio::test]
     async fn releasing_a_wake_keeps_the_newer_one_that_replaced_it() {
         let daemon = test_daemon();
@@ -7613,7 +7862,7 @@ mod tests {
         daemon.apply_hook_event(&first, HookEvent::Stop, None);
         tokio::time::sleep(PARENT_WAKE_WINDOW * 3).await;
         let resumed = daemon.session(&SessionRef::Agent(lead.clone())).is_some();
-        let held = daemon.store.held_wakes().unwrap();
+        let held = daemon.held_wakes();
         daemon.kill_all();
         assert!(!resumed, "a parent was resumed for quiet finishes only");
         assert_eq!(scans.load(SeqCst), 2);

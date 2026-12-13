@@ -1216,6 +1216,14 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn held_wake_children(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT child_id FROM held_wakes ORDER BY child_id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Agents whose PTYs died with the previous daemon, with the status each had.
     pub(crate) fn orphaned_agents(&self) -> Result<Vec<(AgentId, AgentStatus)>> {
         let conn = self.conn.lock().unwrap();
@@ -1231,11 +1239,18 @@ impl Store {
     }
 
     /// Boot sweep: mark the orphaned agents disconnected and hold the wakes
-    /// they owe, in one transaction. Returns how many agents it marked.
+    /// they owe, in one transaction. Returns how many agents it marked. It
+    /// also forgets done holds and holds of deleted leads: no submission
+    /// runs at boot, so a pair restarting at generation 1 meets no stale
+    /// release.
     pub(crate) fn sweep_disconnected(&self, owed: &[(AgentId, WakeEdge)]) -> Result<usize> {
         let stamp = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM held_wakes WHERE state = 'done' OR parent_id NOT IN (SELECT id FROM agents)",
+            [],
+        )?;
         let swept = tx.execute(
             "UPDATE agents SET status = 'disconnected', status_changed_at = ?1 WHERE status IN ('running', 'needs_feedback')",
             params![stamp],
