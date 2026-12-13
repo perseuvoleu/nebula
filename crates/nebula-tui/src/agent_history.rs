@@ -1,9 +1,12 @@
 //! `nebula agent history`: a session's conversation read from the agent CLI's own
 //! transcript on this machine — user prompts, assistant prose and tool calls,
 //! never thinking, reasoning or text the harness injects. Needs no PTY, so it
-//! works for archived and reaped sessions.
+//! works for archived and reaped sessions. Transcripts are streamed line by
+//! line, keeping only the fields each item needs.
 
 use anyhow::{bail, Context, Result};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -18,17 +21,51 @@ const ARGS_CHARS: usize = 200;
 const MAX_FORKS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolStatus {
     Running,
     Done,
     Failed,
+    /// No result, and the transcript went on past the call: it was cut off.
+    Interrupted,
+}
+
+impl ToolStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            ToolStatus::Running => "running",
+            ToolStatus::Done => "done",
+            ToolStatus::Failed => "failed",
+            ToolStatus::Interrupted => "interrupted",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Text {
         id: String,
-        role: &'static str,
+        role: Role,
         text: String,
         at: Option<String>,
     },
@@ -63,7 +100,7 @@ impl Item {
     fn to_json(&self) -> Value {
         match self {
             Item::Text { id, role, text, at } => {
-                json!({"id": id, "role": role, "text": text, "at": at})
+                json!({"id": id, "role": role.as_str(), "text": text, "at": at})
             }
             Item::Tool {
                 id,
@@ -75,11 +112,7 @@ impl Item {
                 at,
             } => json!({
                 "id": id, "role": "tool", "name": name, "args": args,
-                "status": match status {
-                    ToolStatus::Running => "running",
-                    ToolStatus::Done => "done",
-                    ToolStatus::Failed => "failed",
-                },
+                "status": status.as_str(),
                 "output": output, "truncated": truncated, "at": at,
             }),
         }
@@ -90,8 +123,11 @@ impl Item {
 pub struct History {
     pub items: Vec<Item>,
     /// The last turn has not ended: a prompt with no reply yet, a tool call
-    /// with no result, or (Codex) a started task with no completion.
+    /// with no result at the tail, or (Codex) a started task with no completion.
     pub in_progress: bool,
+    /// A forked Codex rollout whose parent is not on this machine: the
+    /// history starts at the fork.
+    pub missing_parent: Option<String>,
 }
 
 /// Where each agent CLI keeps its transcripts; the env overrides they honour.
@@ -130,36 +166,48 @@ pub struct Session<'a> {
     pub created_ms: Option<u64>,
     /// Native ids other rows own, which the Codex fallback must not take.
     pub claimed: &'a HashSet<String>,
+    /// Creation times of other hook-less Codex rows in the same checkout: a
+    /// rollout one of them could also claim is never assigned.
+    pub rivals: &'a [u64],
 }
 
 pub fn load(homes: &Homes, s: &Session) -> Result<History> {
+    let id = s.session_id.map(safe_id).transpose()?;
     match s.kind {
         "claude" => {
-            let id = s
-                .session_id
-                .context("this Claude session has no stored session id yet")?;
+            let id = id.context("this Claude session has no stored session id yet")?;
             claude_history(&claude_file(&homes.claude, s.cwd, id)?)
         }
         "codex" => {
-            let file = match s.session_id {
+            let file = match id {
                 Some(id) => codex_file(&homes.codex, id)?,
                 None => codex_file_by_start(&homes.codex, s)?,
             };
             codex_history(&homes.codex, &file)
         }
         "pi" => {
-            let id = s
-                .session_id
-                .context("this Pi session has no stored session id yet")?;
+            let id = id.context("this Pi session has no stored session id yet")?;
             pi_history(&pi_file(&homes.pi, s.cwd, id)?)
         }
         other => bail!("history is not available for {other} sessions (claude, codex and pi only)"),
     }
 }
 
+/// A native session id becomes part of a file name, so it must be one plain
+/// path segment.
+fn safe_id(id: &str) -> Result<&str> {
+    if id.is_empty() || id == "." || id.contains("..") || id.contains(['/', '\\', '\0']) {
+        bail!("session id {id:?} is not a single file name");
+    }
+    Ok(id)
+}
+
 /// One page: up to `limit` items after the item whose id is `after`. The
 /// returned cursor never passes a running tool call, so the next page
-/// repeats it with its final status (clients replace items by id).
+/// repeats it with its final status (clients replace items by id). Only the
+/// trailing block of tool calls can be running (see `Builder::finish`), so a
+/// page that reaches one takes that whole block and ends the history: a page
+/// with `has_more` always moves the cursor.
 pub fn page(h: &History, after: Option<&str>, limit: usize) -> Result<Value> {
     let start = match after {
         None => 0,
@@ -170,19 +218,26 @@ pub fn page(h: &History, after: Option<&str>, limit: usize) -> Result<Value> {
         }
     };
     let limit = limit.clamp(1, MAX_LIMIT);
-    let end = (start + limit).min(h.items.len());
+    let mut end = (start + limit).min(h.items.len());
+    let running = h.items[start..end].iter().position(Item::running);
+    if running.is_some() {
+        end = h.items.len();
+    }
     let items = &h.items[start..end];
-    let settled = items.iter().position(Item::running).unwrap_or(items.len());
-    let cursor = match settled {
+    let cursor = match running.unwrap_or(items.len()) {
         0 => after.map(str::to_string),
         n => Some(items[n - 1].id().to_string()),
     };
-    Ok(json!({
+    let mut page = json!({
         "messages": items.iter().map(Item::to_json).collect::<Vec<_>>(),
         "cursor": cursor,
-        "has_more": end < h.items.len(),
+        "has_more": running.is_none() && end < h.items.len(),
         "in_progress": h.in_progress,
-    }))
+    });
+    if let Some(parent) = &h.missing_parent {
+        page["missing_fork_parent"] = json!(parent);
+    }
+    Ok(page)
 }
 
 /// Milliseconds in a ULID's 48-bit time prefix.
@@ -194,12 +249,14 @@ pub fn ulid_ms(id: &str) -> Option<u64> {
     })
 }
 
-fn lines(path: &Path) -> Result<impl Iterator<Item = Value>> {
+/// Each line of a JSONL file parsed as `T`, one at a time; lines that do
+/// not parse are skipped.
+fn records<T: DeserializeOwned>(path: &Path) -> Result<impl Iterator<Item = T>> {
     let f = std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
     Ok(std::io::BufReader::new(f)
         .lines()
         .map_while(|l| l.ok())
-        .filter_map(|l| serde_json::from_str::<Value>(&l).ok()))
+        .filter_map(|l| serde_json::from_str::<T>(&l).ok()))
 }
 
 fn ts(v: &Value) -> Option<String> {
@@ -253,21 +310,34 @@ fn summarize_args(input: &Value) -> String {
     }
 }
 
-/// The head of a tool's output, and whether anything was cut.
+/// The head of a tool's output, at most OUTPUT_LINES lines and OUTPUT_CHARS
+/// chars, and whether anything was cut.
 fn clip_output(text: &str) -> (String, bool) {
     let mut out = String::new();
-    let mut cut = false;
+    let mut room = OUTPUT_CHARS;
     for (n, line) in text.lines().enumerate() {
-        if n == OUTPUT_LINES || out.len() + line.len() > OUTPUT_CHARS {
-            cut = true;
-            break;
+        if n == OUTPUT_LINES {
+            return (out, true);
         }
         if n > 0 {
+            if room == 0 {
+                return (out, true);
+            }
             out.push('\n');
+            room -= 1;
         }
-        out.push_str(line);
+        match line.char_indices().nth(room) {
+            Some((at, _)) => {
+                out.push_str(&line[..at]);
+                return (out, true);
+            }
+            None => {
+                out.push_str(line);
+                room -= line.chars().count();
+            }
+        }
     }
-    (out, cut)
+    (out, false)
 }
 
 /// Text of a content field that is a string or a list of text-bearing blocks.
@@ -284,26 +354,96 @@ fn block_text(content: &Value) -> String {
     }
 }
 
-/// Settles a tool call; results for calls never seen are dropped.
-fn finish(items: &mut [Item], index: &HashMap<String, usize>, id: &str, failed: bool, text: &str) {
-    if let Some(Item::Tool {
-        status,
-        output,
-        truncated,
-        ..
-    }) = index.get(id).map(|&i| &mut items[i])
-    {
-        *status = if failed {
-            ToolStatus::Failed
-        } else {
-            ToolStatus::Done
-        };
-        (*output, *truncated) = clip_output(text);
-    }
+/// Items in transcript order, with each tool call indexed by id until its
+/// result arrives.
+#[derive(Default)]
+struct Builder {
+    items: Vec<Item>,
+    calls: HashMap<String, usize>,
 }
 
-fn tail_open(items: &[Item]) -> bool {
-    items.iter().any(Item::running) || matches!(items.last(), Some(Item::Text { role: "user", .. }))
+impl Builder {
+    /// Adds prose unless it is blank; says whether it did.
+    fn text(&mut self, id: String, role: Role, text: &str, at: Option<String>) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        self.items.push(Item::Text {
+            id,
+            role,
+            text: text.to_string(),
+            at,
+        });
+        true
+    }
+
+    fn call(&mut self, id: &str, name: &str, args: String, at: Option<String>) {
+        self.calls.insert(id.to_string(), self.items.len());
+        self.items.push(Item::Tool {
+            id: id.to_string(),
+            name: name.to_string(),
+            args,
+            status: ToolStatus::Running,
+            output: String::new(),
+            truncated: false,
+            at,
+        });
+    }
+
+    /// Settles a call with its clipped output; results for calls never seen
+    /// are dropped.
+    fn result(&mut self, id: &str, failed: bool, clipped: (String, bool)) {
+        if let Some(Item::Tool {
+            status,
+            output,
+            truncated,
+            ..
+        }) = self.calls.get(id).and_then(|&i| self.items.get_mut(i))
+        {
+            *status = if failed {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Done
+            };
+            (*output, *truncated) = clipped;
+        }
+    }
+
+    /// A call with no result is still running only when nothing but other
+    /// calls (its parallel siblings) follows it, and the turn is not known
+    /// to have ended; any other unanswered call was cut off.
+    fn finish(mut self, turn_open: Option<bool>) -> History {
+        let cut_before = match turn_open {
+            Some(false) => self.items.len(),
+            _ => self
+                .items
+                .iter()
+                .rposition(|i| matches!(i, Item::Text { .. }))
+                .unwrap_or(0),
+        };
+        for item in &mut self.items[..cut_before] {
+            if let Item::Tool { status, .. } = item {
+                if *status == ToolStatus::Running {
+                    *status = ToolStatus::Interrupted;
+                }
+            }
+        }
+        let in_progress = turn_open.unwrap_or_else(|| {
+            self.items.iter().any(Item::running)
+                || matches!(
+                    self.items.last(),
+                    Some(Item::Text {
+                        role: Role::User,
+                        ..
+                    })
+                )
+        });
+        History {
+            items: self.items,
+            in_progress,
+            missing_parent: None,
+        }
+    }
 }
 
 fn claude_file(home: &Path, cwd: &Path, id: &str) -> Result<PathBuf> {
@@ -346,10 +486,9 @@ fn claude_injected(text: &str) -> bool {
 }
 
 pub fn claude_history(path: &Path) -> Result<History> {
-    let mut items = Vec::new();
-    let mut tools: HashMap<String, usize> = HashMap::new();
+    let mut out = Builder::default();
     let mut seen = HashSet::new();
-    for e in lines(path)? {
+    for mut e in records::<Value>(path)? {
         let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
         if !matches!(kind, "user" | "assistant")
             || [
@@ -363,45 +502,43 @@ pub fn claude_history(path: &Path) -> Result<History> {
         {
             continue;
         }
-        let Some(uuid) = e.get("uuid").and_then(Value::as_str) else {
+        let is_user = kind == "user";
+        let Some(uuid) = e.get("uuid").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
         // A resumed session copies earlier entries; keep each once.
-        if !seen.insert(uuid.to_string()) {
+        if !seen.insert(uuid.clone()) {
             continue;
         }
         let at = ts(&e);
-        let message = e.get("message").cloned().unwrap_or(Value::Null);
-        let content = message.get("content").cloned().unwrap_or(Value::Null);
-        if kind == "user" {
-            let blocks = match &content {
-                Value::String(s) => vec![json!({"type": "text", "text": s})],
-                Value::Array(a) => a.clone(),
-                _ => continue,
-            };
+        let message = e.get_mut("message").map(Value::take).unwrap_or_default();
+        let content = message.get("content").unwrap_or(&Value::Null);
+        if is_user {
             let mut prompt = Vec::new();
             let mut answers_tool = false;
-            for b in &blocks {
-                match b.get("type").and_then(Value::as_str) {
-                    Some("text") => prompt.extend(b.get("text").and_then(Value::as_str)),
-                    Some("tool_result") => {
-                        answers_tool = true;
-                        let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                        let failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
-                        let text = block_text(b.get("content").unwrap_or(&Value::Null));
-                        finish(&mut items, &tools, id, failed, &text);
+            match content {
+                Value::String(s) => prompt.push(s.as_str()),
+                Value::Array(blocks) => {
+                    for b in blocks {
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("text") => prompt.extend(b.get("text").and_then(Value::as_str)),
+                            Some("tool_result") => {
+                                answers_tool = true;
+                                let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+                                let failed =
+                                    b.get("is_error").and_then(Value::as_bool) == Some(true);
+                                let text = block_text(b.get("content").unwrap_or(&Value::Null));
+                                out.result(id, failed, clip_output(&text));
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => {}
                 }
+                _ => continue,
             }
             let text = prompt.join("\n");
-            if !answers_tool && !text.trim().is_empty() && !claude_injected(&text) {
-                items.push(Item::Text {
-                    id: uuid.to_string(),
-                    role: "user",
-                    text,
-                    at,
-                });
+            if !answers_tool && !claude_injected(&text) {
+                out.text(uuid, Role::User, &text, at);
             }
             continue;
         }
@@ -414,46 +551,27 @@ pub fn claude_history(path: &Path) -> Result<History> {
         for (n, b) in blocks.iter().enumerate() {
             match b.get("type").and_then(Value::as_str) {
                 Some("text") => {
+                    let id = if n == 0 {
+                        uuid.clone()
+                    } else {
+                        format!("{uuid}:{n}")
+                    };
                     let text = b.get("text").and_then(Value::as_str).unwrap_or("");
-                    if !text.trim().is_empty() {
-                        let id = if n == 0 {
-                            uuid.to_string()
-                        } else {
-                            format!("{uuid}:{n}")
-                        };
-                        items.push(Item::Text {
-                            id,
-                            role: "assistant",
-                            text: text.to_string(),
-                            at: at.clone(),
-                        });
-                    }
+                    out.text(id, Role::Assistant, text, at.clone());
                 }
                 Some("tool_use") => {
                     let Some(id) = b.get("id").and_then(Value::as_str) else {
                         continue;
                     };
-                    tools.insert(id.to_string(), items.len());
-                    items.push(Item::Tool {
-                        id: id.to_string(),
-                        name: b
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        args: summarize_args(b.get("input").unwrap_or(&Value::Null)),
-                        status: ToolStatus::Running,
-                        output: String::new(),
-                        truncated: false,
-                        at: at.clone(),
-                    });
+                    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = summarize_args(b.get("input").unwrap_or(&Value::Null));
+                    out.call(id, name, args, at.clone());
                 }
                 _ => {}
             }
         }
     }
-    let in_progress = tail_open(&items);
-    Ok(History { items, in_progress })
+    Ok(out.finish(None))
 }
 
 fn walk_jsonl(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
@@ -496,7 +614,7 @@ fn codex_file(home: &Path, id: &str) -> Result<PathBuf> {
 }
 
 fn codex_meta(path: &Path) -> Option<Value> {
-    let first = lines(path).ok()?.next()?;
+    let first = records::<Value>(path).ok()?.next()?;
     (first.get("type")?.as_str()? == "session_meta").then(|| first["payload"].clone())
 }
 
@@ -506,58 +624,158 @@ fn uuid7_ms(id: &str) -> Option<u64> {
     u64::from_str_radix(&hex, 16).ok()
 }
 
-/// Rows from before nebula captured Codex ids: the first unclaimed,
-/// unforked rollout in this checkout that started within two minutes of
-/// the row's creation.
+/// Rows from before nebula captured Codex ids: the one unclaimed, unforked
+/// `codex` TUI rollout in this checkout that started within two minutes of
+/// the row's creation. The TUI is told apart by `originator`, not `source`:
+/// launched through the shared app-server, as nebula did then, it records
+/// `source: "vscode"` like the VS Code extension ("Codex Desktop") does. Two such rollouts, or another hook-less row that could
+/// claim the same one, is an error rather than a guess.
 fn codex_file_by_start(home: &Path, s: &Session) -> Result<PathBuf> {
     let created = s
         .created_ms
         .context("this Codex session has no stored session id")?;
-    let cwd = s.cwd.to_string_lossy();
-    codex_rollouts(home, ".jsonl")
+    let near = |row: u64, start: u64| start + 2_000 >= row && start <= row + 120_000;
+    let cwd = canonical(s.cwd);
+    let found: Vec<(String, u64, PathBuf)> = codex_rollouts(home, ".jsonl")
         .into_iter()
         .filter_map(|p| {
             let stem = p.file_stem()?.to_str()?;
             let id = stem.get(stem.len().checked_sub(36)?..)?.to_string();
             let start = uuid7_ms(&id)?;
-            (start + 2_000 >= created && start <= created + 120_000 && !s.claimed.contains(&id))
-                .then_some((start, p))
+            (near(created, start) && !s.claimed.contains(&id)).then_some((id, start, p))
         })
-        .filter(|(_, p)| {
+        .filter(|(_, _, p)| {
             codex_meta(p).is_some_and(|m| {
-                m.get("cwd").and_then(Value::as_str) == Some(&*cwd) && m.get("forked_from_id").is_none()
+                m.get("originator").and_then(Value::as_str) == Some("codex-tui")
+                    && m.get("forked_from_id").is_none()
+                    && m.get("cwd")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| canonical(Path::new(c)) == cwd)
             })
         })
-        .min_by_key(|(start, _)| *start)
-        .map(|(_, p)| p)
-        .context("this Codex session has no stored session id, and no rollout in its checkout started with it")
+        .collect();
+    let [(id, start, file)] = <[_; 1]>::try_from(found).map_err(|found| {
+        if found.is_empty() {
+            anyhow::anyhow!("this Codex session has no stored session id, and no rollout in its checkout started with it")
+        } else {
+            let ids: Vec<&str> = found.iter().map(|(id, ..)| id.as_str()).collect();
+            anyhow::anyhow!(
+                "this Codex session has no stored session id, and rollouts {} all started with it in its checkout; not guessing",
+                ids.join(", ")
+            )
+        }
+    })?;
+    if s.rivals.iter().any(|&row| near(row, start)) {
+        bail!("this Codex session has no stored session id, and rollout {id} could belong to another session started beside it; not guessing");
+    }
+    Ok(file)
 }
 
-/// The rollout's records with the parents' history first when it is a fork.
-fn codex_records(home: &Path, path: &Path, depth: usize, below: Option<u64>) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    if let Some(meta) = codex_meta(path) {
-        if let Some(parent) = meta.get("forked_from_id").and_then(Value::as_str) {
-            if depth < MAX_FORKS {
-                if let Ok(file) = codex_file(home, parent) {
-                    let cut = meta
-                        .get("forked_from_ordinal_exclusive")
-                        .and_then(Value::as_u64);
-                    out = codex_records(home, &file, depth + 1, cut)?;
-                }
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The rollouts to read, parents first, each with the ordinal it stops
+/// before; and the parent id when a parent is not on this machine.
+fn codex_chain(home: &Path, path: &Path) -> (Vec<(PathBuf, Option<u64>)>, Option<String>) {
+    let mut chain = vec![(path.to_path_buf(), None)];
+    let mut missing = None;
+    while chain.len() <= MAX_FORKS {
+        let Some(meta) = chain.last().and_then(|(p, _)| codex_meta(p)) else {
+            break;
+        };
+        let Some(parent) = meta.get("forked_from_id").and_then(Value::as_str) else {
+            break;
+        };
+        match safe_id(parent).and_then(|id| codex_file(home, id)) {
+            Ok(file) => {
+                let cut = meta
+                    .get("forked_from_ordinal_exclusive")
+                    .and_then(Value::as_u64);
+                chain.push((file, cut));
+            }
+            Err(_) => {
+                missing = Some(parent.to_string());
+                break;
             }
         }
     }
-    out.extend(lines(path)?.filter(|r| {
-        below.is_none_or(|b| {
-            r.get("ordinal")
-                .and_then(Value::as_u64)
-                .is_none_or(|o| o < b)
-        })
-    }));
-    Ok(out)
+    chain.reverse();
+    (chain, missing)
 }
 
+/// The fields of a rollout line the reader uses; the rest (reasoning,
+/// encrypted content, instructions) is skipped while parsing.
+#[derive(Deserialize)]
+struct CodexLine {
+    #[serde(rename = "type", default)]
+    kind: String,
+    timestamp: Option<String>,
+    ordinal: Option<u64>,
+    #[serde(default)]
+    payload: CodexPayload,
+}
+
+#[derive(Deserialize, Default)]
+struct CodexPayload {
+    #[serde(rename = "type", default)]
+    kind: String,
+    item: Option<Value>,
+    message: Option<Value>,
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: Option<Value>,
+    input: Option<Value>,
+    action: Option<Value>,
+    output: Option<Value>,
+}
+
+/// Whether a header line reports a non-zero exit, as
+/// `Exit code: N` or `Process exited with code N`.
+fn failed_exit_line(line: &str) -> bool {
+    ["Exit code: ", "Process exited with code "]
+        .iter()
+        .any(|p| {
+            line.find(p).is_some_and(|at| {
+                let code: String = line[at + p.len()..]
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '-')
+                    .collect();
+                !code.is_empty() && code != "0"
+            })
+        })
+}
+
+/// Whether an output body holds a command result with a non-zero
+/// `exit_code`: code mode prints each command's result as JSON, one after
+/// another or as a list, after an optional truncation note.
+fn failed_json_body(mut body: &str) -> bool {
+    while let Some(rest) = ["Warning: truncated output", "Total output lines:", "\n"]
+        .iter()
+        .find(|p| body.starts_with(**p))
+        .map(|_| body.split_once('\n').map_or("", |(_, rest)| rest))
+    {
+        body = rest;
+    }
+    let failed = |v: &Value| {
+        v.get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c != 0)
+    };
+    body.starts_with(['{', '['])
+        && serde_json::Deserializer::from_str(body)
+            .into_iter::<Value>()
+            .map_while(Result::ok)
+            .any(|v| match v {
+                Value::Array(results) => results.iter().any(failed),
+                v => failed(&v),
+            })
+}
+
+/// A tool output's text, and whether the call failed: `Script failed`, a
+/// non-zero exit in the header lines above `Output:` or in a JSON body, or
+/// the older JSON envelope's `metadata.exit_code`.
 fn codex_output(out: &Value) -> (String, bool) {
     let text = match out {
         Value::String(s) => match serde_json::from_str::<Value>(s) {
@@ -573,103 +791,111 @@ fn codex_output(out: &Value) -> (String, bool) {
         },
         other => block_text(other),
     };
-    let failed = text.starts_with("Script failed")
-        || text.lines().next().is_some_and(|l| {
-            l.strip_prefix("Exit code: ")
-                .or_else(|| l.strip_prefix("Process exited with code "))
-                .is_some_and(|c| c.trim() != "0")
-        });
+    let mut at = 0;
+    let (head, body) = loop {
+        let Some(line) = text[at..].split_inclusive('\n').next() else {
+            break (text.lines().next().unwrap_or(""), "");
+        };
+        if let Some(body) = line.strip_prefix("Output:") {
+            break (&text[..at], &text[at + line.len() - body.len()..]);
+        }
+        at += line.len();
+    };
+    let failed = head.starts_with("Script failed")
+        || head.lines().any(failed_exit_line)
+        || failed_json_body(body.trim_start());
     (text, failed)
 }
 
 pub fn codex_history(home: &Path, path: &Path) -> Result<History> {
-    let records = codex_records(home, path, 0, None)?;
-    let items_api = records.iter().any(|r| {
-        r.pointer("/payload/type").and_then(Value::as_str) == Some("item_completed")
-            && matches!(
-                r.pointer("/payload/item/type").and_then(Value::as_str),
-                Some("UserMessage" | "AgentMessage")
-            )
-    });
-    let mut items = Vec::new();
-    let mut tools: HashMap<String, usize> = HashMap::new();
+    let (chain, missing_parent) = codex_chain(home, path);
+    let mut out = Builder::default();
     let mut turn_open: Option<bool> = None;
-    for (n, r) in records.iter().enumerate() {
-        let at = ts(r);
-        let p = &r["payload"];
-        let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-        match (r.get("type").and_then(Value::as_str).unwrap_or(""), ptype) {
-            ("event_msg", "task_started") => turn_open = Some(true),
-            ("event_msg", "task_complete" | "turn_aborted") => turn_open = Some(false),
-            ("event_msg", "item_completed") if items_api => {
-                let item = &p["item"];
-                let role = match item.get("type").and_then(Value::as_str) {
-                    Some("UserMessage") => "user",
-                    Some("AgentMessage") => "assistant",
-                    _ => continue,
-                };
-                let text = block_text(&item["content"]);
-                if !text.trim().is_empty() {
+    let mut legacy_dupes = HashSet::new();
+    let mut n = 0usize;
+    for (file, below) in &chain {
+        // Current rollouts log each message twice, as an item and as an older
+        // event; a rollout with items reads only those. Decided per rollout,
+        // because a fork's parent may predate items.
+        let mut legacy = Vec::new();
+        let mut has_items = false;
+        for r in records::<CodexLine>(file)? {
+            if below.is_some_and(|b| r.ordinal.is_some_and(|o| o >= b)) {
+                continue;
+            }
+            n += 1;
+            let at = r.timestamp;
+            let p = r.payload;
+            match (r.kind.as_str(), p.kind.as_str()) {
+                ("event_msg", "task_started") => turn_open = Some(true),
+                ("event_msg", "task_complete" | "turn_aborted") => turn_open = Some(false),
+                ("event_msg", "item_completed") => {
+                    let Some(item) = &p.item else {
+                        continue;
+                    };
+                    let role = match item.get("type").and_then(Value::as_str) {
+                        Some("UserMessage") => Role::User,
+                        Some("AgentMessage") => Role::Assistant,
+                        _ => continue,
+                    };
+                    has_items = true;
                     let id = item
                         .get("id")
                         .and_then(Value::as_str)
-                        .map_or_else(|| format!("{n}"), str::to_string);
-                    items.push(Item::Text { id, role, text, at });
+                        .map_or_else(|| (n - 1).to_string(), str::to_string);
+                    out.text(id, role, &block_text(&item["content"]), at);
                 }
-            }
-            ("event_msg", "user_message" | "agent_message") if !items_api => {
-                let text = p.get("message").and_then(Value::as_str).unwrap_or("");
-                if !text.trim().is_empty() {
-                    let role = if ptype == "user_message" {
-                        "user"
+                ("event_msg", "user_message" | "agent_message") => {
+                    let role = if p.kind == "user_message" {
+                        Role::User
                     } else {
-                        "assistant"
+                        Role::Assistant
                     };
-                    items.push(Item::Text {
-                        id: format!("{n}"),
-                        role,
-                        text: text.to_string(),
-                        at,
-                    });
+                    let text = p.message.as_ref().and_then(Value::as_str).unwrap_or("");
+                    if out.text((n - 1).to_string(), role, text, at) {
+                        legacy.push(out.items.len() - 1);
+                    }
                 }
+                ("response_item", "function_call" | "custom_tool_call" | "local_shell_call") => {
+                    let Some(id) = &p.call_id else {
+                        continue;
+                    };
+                    let input = p
+                        .arguments
+                        .as_ref()
+                        .or(p.input.as_ref())
+                        .or(p.action.as_ref());
+                    let args = summarize_args(input.unwrap_or(&Value::Null));
+                    out.call(id, p.name.as_deref().unwrap_or("shell"), args, at);
+                }
+                ("response_item", "function_call_output" | "custom_tool_call_output") => {
+                    let (text, failed) = codex_output(p.output.as_ref().unwrap_or(&Value::Null));
+                    out.result(
+                        p.call_id.as_deref().unwrap_or(""),
+                        failed,
+                        clip_output(&text),
+                    );
+                }
+                _ => {}
             }
-            ("response_item", "function_call" | "custom_tool_call" | "local_shell_call") => {
-                let Some(id) = p.get("call_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let input = p
-                    .get("arguments")
-                    .or_else(|| p.get("input"))
-                    .or_else(|| p.get("action"));
-                tools.insert(id.to_string(), items.len());
-                items.push(Item::Tool {
-                    id: id.to_string(),
-                    name: p
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("shell")
-                        .to_string(),
-                    args: summarize_args(input.unwrap_or(&Value::Null)),
-                    status: ToolStatus::Running,
-                    output: String::new(),
-                    truncated: false,
-                    at,
-                });
-            }
-            ("response_item", "function_call_output" | "custom_tool_call_output") => {
-                let id = p.get("call_id").and_then(Value::as_str).unwrap_or("");
-                let (text, failed) = codex_output(p.get("output").unwrap_or(&Value::Null));
-                finish(&mut items, &tools, id, failed, &text);
-            }
-            _ => {}
+        }
+        if has_items {
+            legacy_dupes.extend(legacy);
         }
     }
-    let in_progress = turn_open.unwrap_or_else(|| tail_open(&items));
-    Ok(History { items, in_progress })
+    if !legacy_dupes.is_empty() {
+        let mut i = 0;
+        out.items.retain(|_| {
+            i += 1;
+            !legacy_dupes.contains(&(i - 1))
+        });
+    }
+    let mut h = out.finish(turn_open);
+    h.missing_parent = missing_parent;
+    Ok(h)
 }
 
 fn pi_file(home: &Path, cwd: &Path, id: &str) -> Result<PathBuf> {
-    let real = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let enc = |p: &Path| {
         let s = p.to_string_lossy();
         format!(
@@ -677,116 +903,169 @@ fn pi_file(home: &Path, cwd: &Path, id: &str) -> Result<PathBuf> {
             s.trim_start_matches('/').replace(['/', '\\', ':'], "-")
         )
     };
+    let sessions = home.join("sessions");
     let suffix = format!("_{id}.jsonl");
-    for dir in [enc(&real), enc(cwd)] {
+    // The last place is every checkout's folder, in case this one moved.
+    for dir in [
+        sessions.join(enc(&canonical(cwd))),
+        sessions.join(enc(cwd)),
+        sessions.clone(),
+    ] {
         let mut found = Vec::new();
-        walk_jsonl(&home.join("sessions").join(dir), &suffix, &mut found);
+        walk_jsonl(&dir, &suffix, &mut found);
         if let Some(f) = found.into_iter().next() {
             return Ok(f);
         }
     }
-    bail!(
-        "no Pi session file *{suffix} under {}",
-        home.join("sessions").display()
-    )
+    bail!("no Pi session file *{suffix} under {}", sessions.display())
+}
+
+#[derive(Deserialize)]
+struct PiLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    #[serde(rename = "parentId")]
+    parent: Option<String>,
+    timestamp: Option<Value>,
+    message: Option<PiMessage>,
+}
+
+#[derive(Deserialize)]
+struct PiMessage {
+    role: Option<String>,
+    #[serde(default)]
+    content: Value,
+    #[serde(rename = "toolCallId")]
+    tool_call: Option<String>,
+    #[serde(rename = "isError")]
+    is_error: Option<bool>,
+}
+
+/// What the Pi reader keeps of an entry until the active branch is known:
+/// its place in the tree and its message, already digested and clipped.
+struct PiEntry {
+    id: String,
+    parent: Option<String>,
+    at: Option<String>,
+    parts: Vec<PiPart>,
+}
+
+enum PiPart {
+    Text {
+        id: String,
+        role: Role,
+        text: String,
+    },
+    Call {
+        id: String,
+        name: String,
+        args: String,
+    },
+    Result {
+        call: String,
+        failed: bool,
+        output: (String, bool),
+    },
+}
+
+fn pi_parts(id: &str, m: PiMessage) -> Vec<PiPart> {
+    match m.role.as_deref() {
+        Some("user") => vec![PiPart::Text {
+            id: id.to_string(),
+            role: Role::User,
+            text: block_text(&m.content),
+        }],
+        Some("assistant") => m
+            .content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(n, b)| {
+                let str_of = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") => Some(PiPart::Text {
+                        id: format!("{id}:{n}"),
+                        role: Role::Assistant,
+                        text: str_of("text"),
+                    }),
+                    Some("toolCall") => Some(PiPart::Call {
+                        id: str_of("id"),
+                        name: str_of("name"),
+                        args: summarize_args(b.get("arguments").unwrap_or(&Value::Null)),
+                    }),
+                    _ => None,
+                }
+            })
+            .collect(),
+        Some("toolResult") => vec![PiPart::Result {
+            call: m.tool_call.unwrap_or_default(),
+            failed: m.is_error == Some(true),
+            output: clip_output(&block_text(&m.content)),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 pub fn pi_history(path: &Path) -> Result<History> {
-    let entries: Vec<Value> = lines(path)?
-        .filter(|e| {
-            e.get("type").and_then(Value::as_str) != Some("session") && e.get("id").is_some()
-        })
-        .collect();
+    let mut entries = Vec::new();
+    for e in records::<PiLine>(path)? {
+        let Some(id) = e.id.filter(|_| e.kind.as_deref() != Some("session")) else {
+            continue;
+        };
+        let parts = match (e.kind.as_deref(), e.message) {
+            (Some("message"), Some(m)) => pi_parts(&id, m),
+            _ => Vec::new(),
+        };
+        entries.push(PiEntry {
+            id,
+            parent: e.parent,
+            at: e
+                .timestamp
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            parts,
+        });
+    }
     // Pi shows the root→leaf path ending at the file's last entry.
-    let by_id: HashMap<&str, &Value> = entries
+    let by_id: HashMap<&str, usize> = entries
         .iter()
-        .filter_map(|e| Some((e["id"].as_str()?, e)))
+        .enumerate()
+        .map(|(i, e)| (e.id.as_str(), i))
         .collect();
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
-    let mut node = entries.last();
-    while let Some(e) = node {
-        let id = e["id"].as_str().unwrap_or("");
-        if !seen.insert(id) {
+    let mut node = entries.len().checked_sub(1);
+    while let Some(i) = node {
+        if !seen.insert(i) {
             break;
         }
-        chain.push(e);
-        node = e
-            .get("parentId")
-            .and_then(Value::as_str)
+        chain.push(i);
+        node = entries[i]
+            .parent
+            .as_deref()
             .and_then(|p| by_id.get(p).copied());
     }
-    chain.reverse();
-    let mut items = Vec::new();
-    let mut tools: HashMap<String, usize> = HashMap::new();
-    for e in chain {
-        if e.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let id = e["id"].as_str().unwrap_or("").to_string();
-        let at = ts(e);
-        let m = &e["message"];
-        match m.get("role").and_then(Value::as_str) {
-            Some("user") => {
-                let text = block_text(&m["content"]);
-                if !text.trim().is_empty() {
-                    items.push(Item::Text {
-                        id,
-                        role: "user",
-                        text,
-                        at,
-                    });
+    let mut out = Builder::default();
+    for &i in chain.iter().rev() {
+        let e = &entries[i];
+        for part in &e.parts {
+            match part {
+                PiPart::Text { id, role, text } => {
+                    out.text(id.clone(), *role, text, e.at.clone());
                 }
+                PiPart::Call { id, name, args } => out.call(id, name, args.clone(), e.at.clone()),
+                PiPart::Result {
+                    call,
+                    failed,
+                    output,
+                } => out.result(call, *failed, output.clone()),
             }
-            Some("assistant") => {
-                for (n, b) in m["content"].as_array().into_iter().flatten().enumerate() {
-                    match b.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            let text = b.get("text").and_then(Value::as_str).unwrap_or("");
-                            if !text.trim().is_empty() {
-                                items.push(Item::Text {
-                                    id: format!("{id}:{n}"),
-                                    role: "assistant",
-                                    text: text.to_string(),
-                                    at: at.clone(),
-                                });
-                            }
-                        }
-                        Some("toolCall") => {
-                            let call = b
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            tools.insert(call.clone(), items.len());
-                            items.push(Item::Tool {
-                                id: call,
-                                name: b
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string(),
-                                args: summarize_args(b.get("arguments").unwrap_or(&Value::Null)),
-                                status: ToolStatus::Running,
-                                output: String::new(),
-                                truncated: false,
-                                at: at.clone(),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("toolResult") => {
-                let call = m.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-                let failed = m.get("isError").and_then(Value::as_bool) == Some(true);
-                finish(&mut items, &tools, call, failed, &block_text(&m["content"]));
-            }
-            _ => {}
         }
     }
-    let in_progress = tail_open(&items);
-    Ok(History { items, in_progress })
+    Ok(out.finish(None))
 }
 
 #[cfg(test)]
@@ -947,6 +1226,7 @@ mod tests {
                 cwd: Path::new("/work/proj"),
                 created_ms: None,
                 claimed: &claimed,
+                rivals: &[],
             };
             let err = format!("{:#}", load(&homes, &s).unwrap_err());
             assert!(
@@ -997,6 +1277,7 @@ mod tests {
                     cwd: Path::new("/work/proj"),
                     created_ms: Some(created),
                     claimed,
+                    rivals: &[],
                 },
             )
         };
@@ -1010,6 +1291,352 @@ mod tests {
             find(&none, started + 600_000).is_err(),
             "too long after the row"
         );
+    }
+
+    fn temp_jsonl(dir: &Path, rel: &str, lines: &[Value]) -> PathBuf {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body: Vec<String> = lines.iter().map(Value::to_string).collect();
+        std::fs::write(&path, body.join("\n") + "\n").unwrap();
+        path
+    }
+
+    /// Pages through the whole history; every page that says has_more must
+    /// move the cursor, or a client looping on has_more never ends.
+    fn walk_pages(h: &History, limit: usize) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..=h.items.len() + 1 {
+            let p = page(h, cursor.as_deref(), limit).unwrap();
+            for m in p["messages"].as_array().unwrap() {
+                let id = m["id"].as_str().unwrap().to_string();
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            let next = p["cursor"].as_str().map(str::to_string);
+            if p["has_more"] != true {
+                return seen;
+            }
+            assert_ne!(next, cursor, "has_more with an unmoved cursor: {p}");
+            cursor = next;
+        }
+        panic!("paging never ended")
+    }
+
+    fn claude_user(uuid: &str, content: Value) -> Value {
+        json!({"type": "user", "uuid": uuid, "message": {"role": "user", "content": content}})
+    }
+
+    fn claude_assistant(uuid: &str, content: Value) -> Value {
+        json!({"type": "assistant", "uuid": uuid, "message": {"role": "assistant", "content": content}})
+    }
+
+    #[test]
+    fn an_unanswered_tool_call_with_later_items_is_interrupted_and_paging_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_jsonl(
+            dir.path(),
+            "s.jsonl",
+            &[
+                claude_user("u1", json!("first")),
+                claude_assistant(
+                    "a1",
+                    json!([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 9"}}]),
+                ),
+                claude_user("u2", json!("second")),
+                claude_assistant("a2", json!([{"type": "text", "text": "Answered."}])),
+            ],
+        );
+        let h = claude_history(&path).unwrap();
+        assert_eq!(
+            transcript(&h),
+            [
+                "user: first",
+                "tool Bash [Interrupted] sleep 9",
+                "user: second",
+                "assistant: Answered."
+            ]
+        );
+        assert!(!h.in_progress, "the session answered the last prompt");
+        assert_eq!(
+            page(&h, None, 10).unwrap()["messages"][1]["status"],
+            "interrupted"
+        );
+        for limit in 1..=4 {
+            assert_eq!(
+                walk_pages(&h, limit),
+                ["u1", "t1", "u2", "a2"],
+                "limit {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_calls_still_running_at_the_tail_page_without_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_jsonl(
+            dir.path(),
+            "s.jsonl",
+            &[
+                claude_user("u1", json!("go")),
+                claude_assistant(
+                    "a1",
+                    json!([
+                        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "slow"}},
+                        {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "fast"}},
+                    ]),
+                ),
+                claude_user(
+                    "r2",
+                    json!([{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]),
+                ),
+            ],
+        );
+        let h = claude_history(&path).unwrap();
+        assert_eq!(
+            transcript(&h),
+            [
+                "user: go",
+                "tool Bash [Running] slow",
+                "tool Bash [Done] fast"
+            ]
+        );
+        assert!(h.in_progress);
+        for limit in 1..=3 {
+            assert_eq!(walk_pages(&h, limit), ["u1", "t1", "t2"], "limit {limit}");
+        }
+        let tail = page(&h, Some("u1"), 1).unwrap();
+        assert_eq!(
+            tail["cursor"], "u1",
+            "the cursor stays before the running call"
+        );
+        assert_eq!(tail["has_more"], false);
+    }
+
+    #[test]
+    fn session_ids_that_are_not_one_file_name_are_refused_before_any_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let homes = Homes {
+            claude: dir.path().join("claude"),
+            codex: dir.path().join("codex"),
+            pi: dir.path().join("pi"),
+        };
+        let stolen = [claude_user("x1", json!("secret from elsewhere"))];
+        temp_jsonl(dir.path(), "claude/evil.jsonl", &stolen);
+        temp_jsonl(dir.path(), "claude/projects/other/x.jsonl", &stolen);
+        let evil = dir.path().join("claude/evil");
+        let claimed = HashSet::new();
+        let evil = evil.to_str().unwrap();
+        for kind in ["claude", "codex", "pi"] {
+            for id in [
+                "../../evil",
+                "../evil",
+                evil,
+                "",
+                "a/b",
+                "a\\b",
+                "a\0b",
+                "..",
+                ".",
+            ] {
+                let s = Session {
+                    kind,
+                    session_id: Some(id),
+                    cwd: Path::new("/work/proj"),
+                    created_ms: None,
+                    claimed: &claimed,
+                    rivals: &[],
+                };
+                assert!(load(&homes, &s).is_err(), "{kind} {id:?} was looked up");
+            }
+        }
+    }
+
+    fn uuid7(ms: u64, n: u64) -> String {
+        format!("{:08x}-{:04x}-7000-8000-{n:012x}", ms >> 16, ms & 0xffff)
+    }
+
+    fn rollout(home: &Path, id: &str, meta: Value, rest: &[Value]) -> PathBuf {
+        let mut lines = vec![json!({"type": "session_meta", "payload": meta})];
+        lines.extend_from_slice(rest);
+        temp_jsonl(
+            home,
+            &format!("sessions/2026/12/01/rollout-2026-12-01T10-00-00-{id}.jsonl"),
+            &lines,
+        )
+    }
+
+    #[test]
+    fn the_codex_start_fallback_takes_only_an_unambiguous_codex_tui_rollout() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let real = std::fs::canonicalize(&work).unwrap();
+        let t = 1_780_000_000_000u64;
+        // Before nebula ran codex without the shared app-server, its TUI
+        // rollouts said source "vscode"; the VS Code extension is "Codex Desktop".
+        let (cli, desktop, exec, twin) = (
+            uuid7(t + 1_000, 1),
+            uuid7(t + 500, 2),
+            uuid7(t + 600, 4),
+            uuid7(t + 3_000, 3),
+        );
+        rollout(
+            &home,
+            &cli,
+            json!({"id": cli, "cwd": link, "source": "vscode", "originator": "codex-tui"}),
+            &[],
+        );
+        rollout(
+            &home,
+            &desktop,
+            json!({"id": desktop, "cwd": real, "source": "vscode", "originator": "Codex Desktop"}),
+            &[],
+        );
+        rollout(
+            &home,
+            &exec,
+            json!({"id": exec, "cwd": real, "source": "exec", "originator": "codex_exec"}),
+            &[],
+        );
+        let none = HashSet::new();
+        let find = |claimed: &HashSet<String>, rivals: &[u64]| {
+            codex_file_by_start(
+                &home,
+                &Session {
+                    kind: "codex",
+                    session_id: None,
+                    cwd: &work,
+                    created_ms: Some(t),
+                    claimed,
+                    rivals,
+                },
+            )
+        };
+        let found = find(&none, &[]).unwrap();
+        assert!(found.to_string_lossy().contains(&cli), "{found:?}");
+        let err = format!("{:#}", find(&none, &[t - 30_000]).unwrap_err());
+        assert!(
+            err.contains(&cli),
+            "another hook-less row could claim it: {err}"
+        );
+        rollout(
+            &home,
+            &twin,
+            json!({"id": twin, "cwd": real, "source": "cli", "originator": "codex-tui"}),
+            &[],
+        );
+        let err = format!("{:#}", find(&none, &[]).unwrap_err());
+        assert!(
+            err.contains(&cli) && err.contains(&twin),
+            "ambiguity names both: {err}"
+        );
+        let found = find(&HashSet::from([twin.clone()]), &[]).unwrap();
+        assert!(found.to_string_lossy().contains(&cli), "{found:?}");
+    }
+
+    fn codex_call(id: &str, output: Value) -> [Value; 2] {
+        [
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec", "arguments": "{}", "call_id": id}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": id, "output": output}}),
+        ]
+    }
+
+    #[test]
+    fn codex_tool_failures_are_read_from_exit_codes_in_the_header_or_json_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid7(1_780_000_000_000, 9);
+        let cases = [
+            ("json_fail", "Script completed\nWall time 1.2 seconds\nOutput:\n\n{\"chunk_id\":\"ab\",\"exit_code\":101,\"output\":\"test failed\"}", "Failed"),
+            ("json_ok", "Script completed\nWall time 1.2 seconds\nOutput:\n\n{\"chunk_id\":\"ab\",\"exit_code\":0,\"output\":\"ok\"}", "Done"),
+            ("array_fail", "Script completed\nOutput:\n[{\"exit_code\":0},{\"exit_code\":2}]", "Failed"),
+            ("header_fail", "Chunk ID: 1f\nWall time: 0.3 seconds\nProcess exited with code 1\nOutput:\nboom", "Failed"),
+            ("header_ok", "Chunk ID: 1f\nWall time: 0.3 seconds\nProcess exited with code 0\nOutput:\nfine", "Done"),
+            (
+                "concatenated",
+                "Script completed\nOutput:\n{\"session_id\":7,\"output\":\"\"}{\"exit_code\":1,\"output\":\"\"}",
+                "Failed",
+            ),
+            (
+                "truncation_note",
+                "Script completed\nOutput:\nWarning: truncated output (original token count: 9)\nTotal output lines: 8\n\n{\"exit_code\":2,\"output\":\"x\"}",
+                "Failed",
+            ),
+            ("body_mentions", "Script completed\nOutput:\nlog: Process exited with code 3", "Done"),
+        ];
+        let lines: Vec<Value> = cases
+            .iter()
+            .flat_map(|(call, out, _)| codex_call(call, json!(out)))
+            .collect();
+        let path = rollout(
+            dir.path(),
+            &id,
+            json!({"id": id, "cwd": "/w", "source": "cli"}),
+            &lines,
+        );
+        let h = codex_history(dir.path(), &path).unwrap();
+        for (call, _, want) in cases {
+            let Item::Tool { status, .. } = tool(&h, call) else {
+                panic!()
+            };
+            assert_eq!(format!("{status:?}"), want, "{call}");
+        }
+    }
+
+    #[test]
+    fn an_over_long_output_line_keeps_its_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "é".repeat(OUTPUT_CHARS * 2);
+        let path = temp_jsonl(
+            dir.path(),
+            "s.jsonl",
+            &[
+                claude_assistant(
+                    "a1",
+                    json!([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]),
+                ),
+                claude_user(
+                    "r1",
+                    json!([{"type": "tool_result", "tool_use_id": "t1", "content": format!("head\n{long}")}]),
+                ),
+            ],
+        );
+        let h = claude_history(&path).unwrap();
+        let Item::Tool {
+            output, truncated, ..
+        } = tool(&h, "t1")
+        else {
+            panic!()
+        };
+        assert!(*truncated);
+        assert!(output.starts_with("head\néé"), "{output:?}");
+        assert_eq!(output.chars().count(), OUTPUT_CHARS);
+    }
+
+    #[test]
+    fn a_fork_whose_parent_is_gone_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (id, gone) = (uuid7(1_780_000_000_000, 7), uuid7(1_770_000_000_000, 8));
+        let path = rollout(
+            dir.path(),
+            &id,
+            json!({"id": id, "cwd": "/w", "source": "cli", "forked_from_id": gone, "forked_from_ordinal_exclusive": 5}),
+            &[],
+        );
+        let h = codex_history(dir.path(), &path).unwrap();
+        assert_eq!(page(&h, None, 10).unwrap()["missing_fork_parent"], gone);
+    }
+
+    #[test]
+    fn a_pi_session_is_found_after_its_checkout_moved() {
+        let home = fixtures().join("pi");
+        let h = pi_history(&pi_file(&home, Path::new("/moved/elsewhere"), "pisession1").unwrap())
+            .unwrap();
+        assert_eq!(h.items.len(), 4);
     }
 
     #[test]

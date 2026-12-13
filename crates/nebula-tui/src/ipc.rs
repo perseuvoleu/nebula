@@ -1477,12 +1477,19 @@ pub async fn agent_history(
         .filter(|o| o.id != a.id)
         .filter_map(|o| o.session_id.clone())
         .collect();
+    let rivals: Vec<u64> = agents
+        .iter()
+        .filter(|o| o.id != a.id && o.kind == a.kind && o.worktree_id == a.worktree_id)
+        .filter(|o| o.session_id.is_none())
+        .filter_map(|o| crate::agent_history::ulid_ms(o.id.as_str()))
+        .collect();
     let session = crate::agent_history::Session {
         kind: a.kind.as_str(),
         session_id: a.session_id.as_deref(),
         cwd: &w.path,
         created_ms: crate::agent_history::ulid_ms(a.id.as_str()),
         claimed: &claimed,
+        rivals: &rivals,
     };
     let history = crate::agent_history::load(&crate::agent_history::Homes::from_env(), &session)
         .with_context(|| format!("history of \"{}\"", a.name))?;
