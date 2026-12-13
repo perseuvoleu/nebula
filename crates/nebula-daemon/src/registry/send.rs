@@ -583,6 +583,20 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_menu_away_from_the_cursor_is_not_an_empty_input() {
+        let update = screen("  Update available \u{b7} 0.177.3 -> 0.177.4\r\n \r\n\u{203a} 1. Update now\r\n  2. Skip\r\n  3. Skip until next version\r\n \r\n  enter continue \u{b7} esc skip\x1b[?25l");
+        let draft = read_draft(update.screen());
+        assert!(
+            draft
+                .as_deref()
+                .is_some_and(|d| d.contains("1. Update now")),
+            "{draft:?}"
+        );
+        let sign_in = screen("  Choose how you want to use Codex.\r\n \r\n> 1. Sign in with ChatGPT\r\n \r\n  2. Sign in with Device Code\r\n \r\n  Press enter to continue\x1b[12;1H");
+        assert!(read_draft(sign_in.screen()).is_some_and(|d| !d.is_empty()));
+    }
+
+    #[test]
     fn a_token_the_cli_breaks_across_rows_still_shows_the_message() {
         let wrapped = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} Read /Users/someone/Projects/very/long/pa\r\n  th/prompt.md and act on it\r\n\u{2500}\u{2500}\u{2500}\x1b[3;29H");
         let draft = read_draft(wrapped.screen()).unwrap();
