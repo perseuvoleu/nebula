@@ -104,6 +104,9 @@ pub struct Relay {
     pending: Mutex<HashMap<u64, (RelayClient, u64, tokio::time::Instant)>>,
     next_req: AtomicU64,
     pub connected: AtomicBool,
+    /// The mirror holds this connection's initial snapshot; until then an
+    /// empty mirror says nothing about which host rows exist.
+    synced: AtomicBool,
     /// AddProject requests this relay sent for wanted paths the host lacked,
     /// by relay req_id → the path asked for.
     pending_adds: Mutex<HashMap<u64, PathBuf>>,
@@ -135,6 +138,7 @@ impl Relay {
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             connected: AtomicBool::new(false),
+            synced: AtomicBool::new(false),
             pending_adds: Mutex::new(HashMap::new()),
             adopted: Mutex::new(HashSet::new()),
             host_tree: Mutex::new(Mirror::default()),
@@ -154,6 +158,7 @@ impl Relay {
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
             connected: AtomicBool::new(false),
+            synced: AtomicBool::new(false),
             pending_adds: Mutex::new(HashMap::new()),
             adopted: Mutex::new(HashSet::new()),
             host_tree: Mutex::new(Mirror::default()),
@@ -192,11 +197,21 @@ impl Relay {
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();
         }
-        self.connected.store(false, Ordering::Relaxed);
+        self.unsync();
         let old = std::mem::take(&mut *self.mirror.lock().unwrap());
         for id in old.all_entity_ids() {
             daemon.broadcast(ServerEvent::EntityRemoved { id });
         }
+    }
+
+    pub(crate) fn synced(&self) -> bool {
+        self.synced.load(Ordering::SeqCst)
+    }
+
+    /// The link is down or new: its mirror is stale until a snapshot lands.
+    fn unsync(&self) {
+        self.synced.store(false, Ordering::SeqCst);
+        self.connected.store(false, Ordering::Relaxed);
     }
 
     /// Does this request name something mirrored from this host?
@@ -430,7 +445,7 @@ async fn run(relay: Arc<Relay>, daemon: Arc<Daemon>, mut out_rx: mpsc::Receiver<
                 tracing::warn!(host = %relay.host, error = %e, "relay link down");
             }
         }
-        relay.connected.store(false, Ordering::Relaxed);
+        relay.unsync();
         if connected_at.elapsed() >= RECONNECT_MAX {
             backoff = RECONNECT_MIN;
         }
@@ -471,7 +486,7 @@ async fn connect_and_pump(
 
 /// Speak the relay protocol over one transport; all frame state belongs to
 /// this connection and is discarded when the transport disconnects.
-async fn pump_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(crate) async fn pump_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     relay: &Arc<Relay>,
     daemon: &Arc<Daemon>,
     out_rx: &mut mpsc::Receiver<QueuedRequest>,
@@ -481,7 +496,7 @@ async fn pump_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<()> {
     let result = pump_connection(relay, daemon, out_rx, reader, writer, progress_timeout).await;
     let _admission = relay.admission.lock().unwrap();
-    relay.connected.store(false, Ordering::Relaxed);
+    relay.unsync();
     // Admission never awaits: once this lock is held no old request can
     // arrive after the drain. The new handshake reopens admission.
     let mut pending = std::mem::take(&mut *relay.pending.lock().unwrap());
@@ -825,6 +840,7 @@ async fn handle_event(
             }
             *relay.host_tree.lock().unwrap() = tree;
             rescope(relay, daemon, true);
+            relay.synced.store(true, Ordering::SeqCst);
 
             relay.notify_status(true);
             daemon.replay_parked_wakes(&relay.host);

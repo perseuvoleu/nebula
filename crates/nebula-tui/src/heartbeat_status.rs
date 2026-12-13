@@ -38,8 +38,8 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The daemon's build, capabilities and held wakes; None from a daemon that
-/// predates `GetDaemonInfo` (it closes the connection) or any failure.
+/// The daemon's build, capabilities and held wakes; None on any failure,
+/// a daemon that predates `GetDaemonInfo` included (it closes the connection).
 async fn read_info() -> Option<DaemonInfo> {
     let stream = try_connect(&nebula_core::paths::socket_path()).await.ok()?;
     let mut conn = handshake(stream).await.ok()?;
@@ -254,7 +254,7 @@ fn report_text(report: &HeartbeatReport, info: Option<&DaemonInfo>, now: u64) ->
             );
         }
         None => {
-            let _ = writeln!(out, "daemon predates capability reports");
+            let _ = writeln!(out, "daemon info unavailable");
         }
     }
     let _ = writeln!(
@@ -344,7 +344,7 @@ mod tests {
             text.contains("daemon abc1234  capabilities parent_wake held_wakes"),
             "{text}"
         );
-        assert!(report_text(&report, None, now).contains("daemon predates capability reports"));
+        assert!(report_text(&report, None, now).contains("daemon info unavailable"));
     }
 
     #[test]

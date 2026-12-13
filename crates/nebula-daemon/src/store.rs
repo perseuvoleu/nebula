@@ -468,14 +468,13 @@ const MIGRATIONS: &[&str] = &[
       project     TEXT,
       host        TEXT,
       changed_at  INTEGER NOT NULL,
+      generation  INTEGER NOT NULL,
+      state       TEXT NOT NULL,
       PRIMARY KEY (parent_id, child_id)
     );
     ",
 ];
 
-/// A project's twin on a host, as the hook pointer needs it: the host, the
-/// project name there, and each mirrored checkout's branch with the
-/// unarchived sessions on it.
 /// A settled child its lead is owed a line about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WakeEdge {
@@ -488,8 +487,42 @@ pub(crate) struct WakeEdge {
     pub host: Option<String>,
     /// The child's status revision this edge reports.
     pub changed_at: i64,
+    /// Counts the holds of this lead and child, so a release names one hold.
+    pub generation: i64,
 }
 
+/// A held wake's progress. A newer hold of the same child starts over at
+/// `Owed`; a wake that reached `Typing` is never typed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeState {
+    Owed,
+    /// Passed the open-queue check; a reopened queue no longer drops it.
+    Settled,
+    /// Its line may have reached the lead's input.
+    Typing,
+    Done,
+}
+
+impl WakeState {
+    fn as_str(self) -> &'static str {
+        match self {
+            WakeState::Owed => "owed",
+            WakeState::Settled => "settled",
+            WakeState::Typing => "typing",
+            WakeState::Done => "done",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        [Self::Owed, Self::Settled, Self::Typing, Self::Done]
+            .into_iter()
+            .find(|state| state.as_str() == s)
+    }
+}
+
+/// A project's twin on a host, as the hook pointer needs it: the host, the
+/// project name there, and each mirrored checkout's branch with the
+/// unarchived sessions on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwinPointer {
     pub host: String,
@@ -504,6 +537,29 @@ pub struct Store {
 pub type TreeRows = (Vec<Project>, Vec<Worktree>, Vec<Agent>, Vec<TerminalTab>);
 
 pub(crate) type ChildRevisions = std::collections::BTreeMap<AgentId, (i64, AgentStatus, bool)>;
+
+fn hold_wake_in(conn: &rusqlite::Connection, parent: &AgentId, edge: &WakeEdge) -> Result<i64> {
+    Ok(conn.query_row(
+        "INSERT INTO held_wakes
+           (parent_id, child_id, name, status, project, host, changed_at, generation, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'owed')
+         ON CONFLICT (parent_id, child_id) DO UPDATE SET
+           name = excluded.name, status = excluded.status, project = excluded.project,
+           host = excluded.host, changed_at = excluded.changed_at,
+           generation = held_wakes.generation + 1, state = 'owed'
+         RETURNING generation",
+        params![
+            parent.as_str(),
+            edge.id.as_str(),
+            edge.name,
+            edge.status.as_str(),
+            edge.project,
+            edge.host,
+            edge.changed_at
+        ],
+        |r| r.get(0),
+    )?)
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1050,12 +1106,35 @@ impl Store {
     /// Returns the epoch-ms stamp written to `status_changed_at`, so the
     /// caller can broadcast the exact same timestamp it persisted.
     pub fn set_agent_status(&self, id: &AgentId, status: AgentStatus) -> Result<i64> {
+        Ok(self.set_agent_status_holding(id, status, None)?.0)
+    }
+
+    /// Set a status and hold the wake it owes a lead in one transaction, so
+    /// a crash keeps both or neither. The held edge comes back stamped with
+    /// the status change and its generation.
+    pub(crate) fn set_agent_status_holding(
+        &self,
+        id: &AgentId,
+        status: AgentStatus,
+        owed: Option<(AgentId, WakeEdge)>,
+    ) -> Result<(i64, Option<(AgentId, WakeEdge)>)> {
         let stamp = now_ms();
-        self.conn.lock().unwrap().execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE agents SET status = ?2, status_changed_at = ?3 WHERE id = ?1",
             params![id.as_str(), status.as_str(), stamp],
         )?;
-        Ok(stamp)
+        let held = match owed {
+            Some((parent, mut edge)) => {
+                edge.changed_at = stamp;
+                edge.generation = hold_wake_in(&tx, &parent, &edge)?;
+                Some((parent, edge))
+            }
+            None => None,
+        };
+        tx.commit()?;
+        Ok((stamp, held))
     }
 
     pub fn set_agent_session_id(&self, id: &AgentId, session_id: Option<&str>) -> Result<()> {
@@ -1070,41 +1149,26 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM agents WHERE id = ?1", params![id.as_str()])?;
         conn.execute(
-            "DELETE FROM held_wakes WHERE parent_id = ?1",
+            "DELETE FROM held_wakes WHERE parent_id = ?1 OR child_id = ?1",
             params![id.as_str()],
         )?;
         Ok(())
     }
 
-    /// Record a wake owed to `parent`; a held edge is replaced only by a
-    /// newer revision of the same child.
-    pub(crate) fn hold_wake(&self, parent: &AgentId, edge: &WakeEdge) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO held_wakes (parent_id, child_id, name, status, project, host, changed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (parent_id, child_id) DO UPDATE SET
-               name = excluded.name, status = excluded.status, project = excluded.project,
-               host = excluded.host, changed_at = excluded.changed_at
-             WHERE excluded.changed_at >= held_wakes.changed_at",
-            params![
-                parent.as_str(),
-                edge.id.as_str(),
-                edge.name,
-                edge.status.as_str(),
-                edge.project,
-                edge.host,
-                edge.changed_at
-            ],
-        )?;
-        Ok(())
+    /// Record a wake owed to `parent`, replacing any earlier hold of the same
+    /// child; returns the hold's generation.
+    pub(crate) fn hold_wake(&self, parent: &AgentId, edge: &WakeEdge) -> Result<i64> {
+        hold_wake_in(&self.conn.lock().unwrap(), parent, edge)
     }
 
-    /// Wakes owed to unarchived leads, oldest first.
-    pub(crate) fn held_wakes(&self) -> Result<Vec<(AgentId, WakeEdge)>> {
+    /// Wakes not yet done for unarchived leads, oldest first, with their state.
+    pub(crate) fn held_wakes(&self) -> Result<Vec<(AgentId, WakeEdge, WakeState)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT h.parent_id, h.child_id, h.name, h.status, h.project, h.host, h.changed_at
+            "SELECT h.parent_id, h.child_id, h.name, h.status, h.project, h.host, h.changed_at,
+                    h.generation, h.state
              FROM held_wakes h JOIN agents p ON p.id = h.parent_id AND p.archived = 0
+             WHERE h.state != 'done'
              ORDER BY h.changed_at",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1118,43 +1182,76 @@ impl Store {
                     project: r.get(4)?,
                     host: r.get(5)?,
                     changed_at: r.get(6)?,
+                    generation: r.get(7)?,
                 },
+                WakeState::parse(&r.get::<_, String>(8)?).unwrap_or(WakeState::Owed),
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Forget the held wakes these edges covered: the same child at the same
-    /// or an older revision.
-    pub(crate) fn release_wakes(&self, parent: &AgentId, edges: &[WakeEdge]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+    /// Move these holds to `state`. A hold already done, or replaced by a
+    /// newer generation, stays as it is.
+    pub(crate) fn advance_wakes(
+        &self,
+        parent: &AgentId,
+        edges: &[WakeEdge],
+        state: WakeState,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         for edge in edges {
-            conn.execute(
-                "DELETE FROM held_wakes WHERE parent_id = ?1 AND child_id = ?2 AND changed_at <= ?3",
-                params![parent.as_str(), edge.id.as_str(), edge.changed_at],
+            tx.execute(
+                "UPDATE held_wakes SET state = ?4
+                 WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3 AND state != 'done'",
+                params![
+                    parent.as_str(),
+                    edge.id.as_str(),
+                    edge.generation,
+                    state.as_str()
+                ],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Boot sweep: agents whose PTYs died with the previous daemon, with the
-    /// status each had.
-    pub fn sweep_disconnected(&self) -> Result<Vec<(AgentId, AgentStatus)>> {
+    /// Agents whose PTYs died with the previous daemon, with the status each had.
+    pub(crate) fn orphaned_agents(&self) -> Result<Vec<(AgentId, AgentStatus)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, status FROM agents WHERE status IN ('running', 'needs_feedback')",
         )?;
-        let ids: Vec<(AgentId, AgentStatus)> = stmt
+        let ids = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
             .filter_map(|(id, status)| Some((AgentId(id), AgentStatus::parse(&status)?)))
             .collect();
-        drop(stmt);
-        conn.execute(
-            "UPDATE agents SET status = 'disconnected', status_changed_at = ?1 WHERE status IN ('running', 'needs_feedback')",
-            params![now_ms()],
-        )?;
         Ok(ids)
+    }
+
+    /// Boot sweep: mark the orphaned agents disconnected and hold the wakes
+    /// they owe, in one transaction. Returns how many agents it marked.
+    pub(crate) fn sweep_disconnected(&self, owed: &[(AgentId, WakeEdge)]) -> Result<usize> {
+        let stamp = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let swept = tx.execute(
+            "UPDATE agents SET status = 'disconnected', status_changed_at = ?1 WHERE status IN ('running', 'needs_feedback')",
+            params![stamp],
+        )?;
+        for (parent, edge) in owed {
+            hold_wake_in(
+                &tx,
+                parent,
+                &WakeEdge {
+                    changed_at: stamp,
+                    ..edge.clone()
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(swept)
     }
 
     // ---- terminals ----
@@ -2588,8 +2685,8 @@ mod tests {
                 })
                 .unwrap();
         }
-        let swept = store.sweep_disconnected().unwrap();
-        assert_eq!(swept.len(), 2);
+        let swept = store.sweep_disconnected(&[]).unwrap();
+        assert_eq!(swept, 2);
         let (_, _, agents, _) = store.load_tree().unwrap();
         assert_eq!(
             agents

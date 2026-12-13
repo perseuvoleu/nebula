@@ -66,21 +66,11 @@ async fn serve() -> Result<()> {
 
     let store = std::sync::Arc::new(store::Store::open(&paths::db_path())?);
     // Agents persisted as live had their PTYs die with the previous daemon.
-    let swept = match store.sweep_disconnected() {
-        Ok(swept) => {
-            if !swept.is_empty() {
-                tracing::info!(
-                    count = swept.len(),
-                    "boot sweep: marked orphaned agents disconnected"
-                );
-            }
-            swept
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "boot sweep failed");
-            Vec::new()
-        }
-    };
+    match registry::sweep_orphans(&store) {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "boot sweep: marked orphaned agents disconnected"),
+        Err(e) => tracing::warn!(error = %e, "boot sweep failed"),
+    }
     // Hand-run-CLI statuses on shell tabs died with their PTYs too.
     if let Err(e) = store.sweep_terminal_statuses() {
         tracing::warn!(error = %e, "terminal status sweep failed");
@@ -94,7 +84,6 @@ async fn serve() -> Result<()> {
 
     let daemon = registry::Daemon::new(store, hook_env);
     daemon.replay_held_wakes();
-    daemon.owe_swept_wakes(&swept);
     daemon.load_resume_records();
     daemon.refresh_remote_hosts();
     daemon.ensure_relays();
