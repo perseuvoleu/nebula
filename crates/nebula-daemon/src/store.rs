@@ -1216,14 +1216,6 @@ impl Store {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn held_wake_children(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT child_id FROM held_wakes ORDER BY child_id")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// Agents whose PTYs died with the previous daemon, with the status each had.
     pub(crate) fn orphaned_agents(&self) -> Result<Vec<(AgentId, AgentStatus)>> {
         let conn = self.conn.lock().unwrap();
@@ -2638,6 +2630,86 @@ mod tests {
             None,
             "boot sweep clears every terminal status"
         );
+    }
+
+    #[test]
+    fn the_boot_sweep_restarts_finished_and_orphaned_pairs_and_continues_outstanding_ones() {
+        let store = Store::open_in_memory().unwrap();
+        let project = Project {
+            workspace_id: Default::default(),
+            id: ProjectId::generate(),
+            name: "p".into(),
+            repo_path: "/tmp/p".into(),
+            sort_order: 0,
+            divider_after: false,
+            divider_label: None,
+            divider_before: false,
+            divider_before_label: None,
+            host: None,
+        };
+        store.insert_project(&project).unwrap();
+        let wt = Worktree {
+            id: WorktreeId::generate(),
+            project_id: project.id.clone(),
+            path: "/tmp/p".into(),
+            branch: "main".into(),
+            is_main: true,
+            created_from: None,
+            pinned: false,
+            for_branch: false,
+            sort_order: 0,
+        };
+        store.insert_worktree(&wt).unwrap();
+        let lead = AgentId("lead".into());
+        store
+            .insert_agent(&Agent {
+                id: lead.clone(),
+                worktree_id: wt.id.clone(),
+                name: "lead".into(),
+                status: AgentStatus::Finished,
+                archived: false,
+                archived_at: 0,
+                pinned: false,
+                kind: AgentKind::Claude,
+                model: None,
+                effort: None,
+                session_id: None,
+                sort_order: 0,
+                status_changed_at: 0,
+                alive: false,
+                branch: None,
+                spawned_by: None,
+                writer: false,
+                card_id: None,
+                role: None,
+                dispatch_id: None,
+                program_msg: None,
+                code_mode_off: false,
+            })
+            .unwrap();
+        let deleted_lead = AgentId("deleted-lead".into());
+        let edge = |child: &str| WakeEdge {
+            id: AgentId(child.into()),
+            name: child.into(),
+            status: AgentStatus::Finished,
+            project: None,
+            host: None,
+            changed_at: 0,
+            generation: 0,
+        };
+        let done = WakeEdge {
+            generation: store.hold_wake(&lead, &edge("done")).unwrap(),
+            ..edge("done")
+        };
+        store
+            .advance_wakes(&lead, &[done], WakeState::Done)
+            .unwrap();
+        store.hold_wake(&lead, &edge("owed")).unwrap();
+        store.hold_wake(&deleted_lead, &edge("orphan")).unwrap();
+        store.sweep_disconnected(&[]).unwrap();
+        assert_eq!(store.hold_wake(&lead, &edge("done")).unwrap(), 1);
+        assert_eq!(store.hold_wake(&deleted_lead, &edge("orphan")).unwrap(), 1);
+        assert_eq!(store.hold_wake(&lead, &edge("owed")).unwrap(), 2);
     }
 
     #[test]

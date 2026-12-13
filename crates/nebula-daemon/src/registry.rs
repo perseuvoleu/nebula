@@ -2328,10 +2328,9 @@ impl Daemon {
         let (all_projects, worktrees, agents, terminals) = self.store.load_tree()?;
         // Divider bookkeeping is per-workspace: the list clients see is the
         // removed project's workspace, so its neighbors are found there.
-        let workspace = all_projects
-            .iter()
-            .find(|p| &p.id == id)
-            .map(|p| p.workspace_id.clone());
+        let removed = all_projects.iter().find(|p| &p.id == id);
+        let workspace = removed.map(|p| p.workspace_id.clone());
+        let remote = removed.is_some_and(|p| p.host.is_some());
         let projects: Vec<Project> = all_projects
             .iter()
             .filter(|p| Some(&p.workspace_id) == workspace.as_ref())
@@ -2369,6 +2368,10 @@ impl Daemon {
         self.kill_prewarmed_in(&wt_ids);
         // Removing a project only forgets it in nebula — never touches disk.
         self.store.delete_project(id)?;
+        if remote {
+            self.refresh_remote_hosts();
+            self.ensure_relays();
+        }
         self.broadcast(ServerEvent::EntityRemoved {
             id: EntityId::Project(id.clone()),
         });
@@ -7644,10 +7647,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removing_a_hosts_last_project_releases_the_wakes_parked_for_it() {
         let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
-        daemon
+        let EntityId::Project(anchor) = daemon
             .add_project(Path::new("/srv/repo"), None, false, Some("remote".into()))
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("adding a project did not return its id");
+        };
         let (relay, _requests) = crate::relay::Relay::detached("remote");
         if let Some(spawned) = daemon.relays.lock().unwrap().insert("remote".into(), relay) {
             spawned.stop(&daemon);
@@ -7665,14 +7671,7 @@ mod tests {
         daemon.replay_held_wakes();
         tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
         let parked = daemon.held_wakes().len();
-        let (projects, ..) = daemon.store.load_tree().unwrap();
-        for anchor in projects
-            .iter()
-            .filter(|p| p.host.as_deref() == Some("remote"))
-        {
-            daemon.store.delete_project(&anchor.id).unwrap();
-        }
-        daemon.ensure_relays();
+        daemon.remove_project(&anchor).unwrap();
         let held = daemon.held_wakes();
         let received = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
         daemon.kill_all();
@@ -7682,34 +7681,6 @@ mod tests {
             "a wake is parked for a host with no projects: {held:?}"
         );
         assert_eq!(received, "");
-    }
-
-    #[tokio::test]
-    async fn the_boot_sweep_forgets_finished_holds_and_holds_of_deleted_leads() {
-        let daemon = test_daemon();
-        seed_projects(&daemon, &["p"]);
-        seed_worktree(&daemon, "p", "w", "/tmp/w", true);
-        seed_agent(&daemon, "lead", "w", None);
-        let lead = AgentId("lead".into());
-        let mut done = edge("done", AgentStatus::Finished, None);
-        done.generation = daemon.store.hold_wake(&lead, &done).unwrap();
-        daemon
-            .store
-            .advance_wakes(&lead, &[done], WakeState::Done)
-            .unwrap();
-        daemon
-            .store
-            .hold_wake(&lead, &edge("owed", AgentStatus::Finished, None))
-            .unwrap();
-        daemon
-            .store
-            .hold_wake(
-                &AgentId("deleted-lead".into()),
-                &edge("orphan", AgentStatus::Finished, None),
-            )
-            .unwrap();
-        sweep_orphans(&daemon.store).unwrap();
-        assert_eq!(daemon.store.held_wake_children().unwrap(), ["owed"]);
     }
 
     #[tokio::test]
