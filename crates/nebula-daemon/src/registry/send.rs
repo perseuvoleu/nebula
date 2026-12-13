@@ -67,12 +67,9 @@ pub(crate) fn read_draft(screen: &vt100::Screen) -> Option<String> {
     let lines: Vec<String> = (0..rows)
         .map(|row| input_cells(screen, row, cols))
         .collect();
+    let drawn: Vec<String> = screen.rows(0, cols).collect();
     let rule = |row: u16| {
-        let text: String = (0..cols)
-            .filter_map(|col| screen.cell(row, col))
-            .map(|cell| cell.contents().to_owned())
-            .collect();
-        let text = text.trim();
+        let text = drawn[usize::from(row)].trim();
         text.chars().count() >= 3 && text.chars().all(|c| matches!(c, '─' | '━' | '═'))
     };
     let blank = |row: u16| lines[usize::from(row)].trim().is_empty();
@@ -129,7 +126,7 @@ pub(crate) fn read_draft(screen: &vt100::Screen) -> Option<String> {
                 .find_map(ruled)
         })
         .or_else(|| {
-            lines.iter().find_map(|row| {
+            drawn.iter().find_map(|row| {
                 let option = normalize(&after_prompt(row).filter(|_| has_prompt(row))?);
                 let number = option.split_once(". ")?.0;
                 (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(option)
