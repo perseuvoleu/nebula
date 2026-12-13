@@ -1791,34 +1791,47 @@ impl Daemon {
 
     /// Deliver an interactive client's Input frame to its current PTY.
     pub(crate) fn client_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
+        self.client_write(session, data, PtySession::write_input)
+            .map(|_| ())
+    }
+
+    /// Deliver a key a client wants acknowledged (`agent key`), whole or not
+    /// at all. It counts as client input, so a send never claims the input
+    /// after it.
+    pub(crate) fn acknowledged_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
+        self.client_write(session, data, PtySession::write_input_whole)?
+            .context("Session has no live PTY")
+    }
+
+    /// Writes client input, counted under `status_delivery` so a send's
+    /// ownership check sees it; `None` when the session has no live PTY.
+    fn client_write(
+        &self,
+        session: &SessionRef,
+        data: &[u8],
+        write: fn(&PtySession, &[u8]) -> Result<()>,
+    ) -> Result<Option<()>> {
         use std::sync::atomic::Ordering::Relaxed;
         let pty = {
             let _delivery = self.status_delivery.lock().unwrap();
             self.session(session).inspect(|pty| {
                 pty.client_input_count.fetch_add(1, Relaxed);
                 pty.client_writes.fetch_add(1, Relaxed);
-                *pty.pending_send.lock().unwrap() = None;
                 pty.last_client_input_at.store(epoch_ms(), Relaxed);
             })
         };
-        if let Some(pty) = pty {
-            let written = {
-                let _writing = ClientWrite {
-                    daemon: self,
-                    pty: &pty,
-                };
-                pty.write_input(data)
+        let Some(pty) = pty else {
+            return Ok(None);
+        };
+        {
+            let _writing = ClientWrite {
+                daemon: self,
+                pty: &pty,
             };
-            written?;
-            crate::server::note_submitted(session, data);
+            write(&pty, data)?;
         }
-        Ok(())
-    }
-
-    /// Deliver a key a client wants acknowledged (`agent key`), whole or not at all.
-    pub(crate) fn acknowledged_input(&self, session: &SessionRef, data: &[u8]) -> Result<()> {
-        let pty = self.session(session).context("Session has no live PTY")?;
-        crate::server::write_acknowledged(&pty, session, data)
+        crate::server::note_submitted(session, data);
+        Ok(Some(()))
     }
 
     pub fn session(&self, sref: &SessionRef) -> Option<Arc<PtySession>> {

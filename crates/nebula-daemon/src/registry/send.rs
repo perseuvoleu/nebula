@@ -1,9 +1,13 @@
 //! `nebula agent send`: types a message into the agent CLI's empty input
 //! box, presses Enter once, and reports sent only on evidence the CLI took
-//! it. Every judgement reads the box off the screen, so a draft that is not
-//! this send's is never typed into or submitted. An input box the reader does
-//! not recognize gets the message and one Enter, reported unconfirmed unless
-//! the CLI shows it took it.
+//! it. Every judgement reads the box off the screen, so a draft the reader
+//! sees is never typed into or submitted. An input box the reader does not
+//! recognize gets the message and one Enter, reported unconfirmed unless the
+//! CLI shows it took it; text already in such a box is invisible to the
+//! daemon and is submitted with the message. Any client input from the
+//! moment the send's keys settle (an attached TUI, `agent key`) makes the
+//! input no longer this send's: no further write, no confirmation, nothing
+//! left to resubmit.
 
 use super::{epoch_ms, has_prompt, Daemon};
 use crate::pty::{PendingSend, PtySession};
@@ -55,14 +59,17 @@ pub(crate) enum NotSent {
 /// animation are not input.
 ///
 /// A box between two horizontal rules (Claude, Codex, Pi) is read whole,
-/// from the rule above to the rule below. Without rules, the box starts at
+/// from the rule above to the rule below. Pi draws no prompt marker, so in
+/// its editor a leading `>` or `❯` is the user's text. Without rules, the box starts at
 /// the prompt marker (`❯`, `›`, a shell's `$`) at or above the cursor and
 /// ends at a blank row, a rule or another prompt. A CLI that hides the
 /// terminal cursor and parks it elsewhere (Pi) is found by the reverse-video
 /// cell it draws as its own cursor. With no box found, a selectable menu
 /// anywhere on screen (`› 1. Update now`) reads as other text, so a send
-/// never presses Enter on a menu option.
-pub(crate) fn read_draft(screen: &vt100::Screen, _kind: AgentKind) -> Option<String> {
+/// never presses Enter on a menu option. A menu needs a selection pointer
+/// (`❯`, `›`) or a highlighted marker (Codex's cyan `>`), so a quoted
+/// Markdown list in the output (`> 1. One`) is not one.
+pub(crate) fn read_draft(screen: &vt100::Screen, kind: AgentKind) -> Option<String> {
     let (rows, cols) = screen.size();
     let lines: Vec<String> = (0..rows)
         .map(|row| input_cells(screen, row, cols))
@@ -80,7 +87,7 @@ pub(crate) fn read_draft(screen: &vt100::Screen, _kind: AgentKind) -> Option<Str
         let top = (0..row).rev().find(|&r| rule(r))?;
         let bottom = (row + 1..rows).find(|&r| rule(r))?;
         let first = &lines[usize::from(top + 1)];
-        let first = match has_prompt(first) {
+        let first = match kind != AgentKind::Pi && has_prompt(first) {
             true => after_prompt(first)?,
             false => first.clone(),
         };
@@ -126,8 +133,13 @@ pub(crate) fn read_draft(screen: &vt100::Screen, _kind: AgentKind) -> Option<Str
                 .find_map(ruled)
         })
         .or_else(|| {
-            drawn.iter().find_map(|row| {
-                let option = normalize(&after_prompt(row).filter(|_| has_prompt(row))?);
+            drawn.iter().enumerate().find_map(|(at, row)| {
+                let marker = row.len() - row.trim_start().len();
+                let highlighted = screen
+                    .cell(at as u16, marker as u16)
+                    .is_some_and(|c| c.inverse() || c.fgcolor() != vt100::Color::Default);
+                let pointer = row.trim_start().starts_with(['❯', '›']) || highlighted;
+                let option = normalize(&after_prompt(row).filter(|_| has_prompt(row) && pointer)?);
                 let number = option.split_once(". ")?.0;
                 (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(option)
             })
@@ -250,7 +262,7 @@ impl Daemon {
             let mut slot = pty.pending_send.lock().unwrap();
             if slot
                 .as_ref()
-                .is_some_and(|p| draft.as_ref() != Some(&p.draft))
+                .is_some_and(|p| p.generation != baseline || draft.as_ref() != Some(&p.draft))
             {
                 *slot = None;
             }
@@ -328,10 +340,15 @@ impl Daemon {
             if let Some(screen) = screens.changed() {
                 current = read_draft(screen, kind);
             }
-            if current.as_ref() == Some(&shown) {
+            let _delivery = self.status_delivery.lock().unwrap();
+            if current.as_ref() == Some(&shown)
+                && pty.client_input_count.load(Relaxed) == baseline
+                && pty.client_writes.load(Relaxed) == 0
+            {
                 *pty.pending_send.lock().unwrap() = Some(PendingSend {
                     text: text.clone(),
                     draft: shown,
+                    generation: baseline,
                 });
             }
         }
@@ -387,6 +404,11 @@ impl Daemon {
         let before = self.write_owned(id, pty, b"\r", owner.generation, Write::Enter)?;
         let taken = async {
             loop {
+                if pty.client_input_count.load(Relaxed) != owner.generation {
+                    return Err(NotSent::Unconfirmed(
+                        "someone typed into the session before the CLI showed it took the message",
+                    ));
+                }
                 if !self.current_pty(pty) {
                     return Err(NotSent::Failed(anyhow::anyhow!(
                         "the session's PTY ended after the Enter"
@@ -419,12 +441,20 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        tokio::time::timeout(TAKEN_WAIT, taken)
+        let outcome = tokio::time::timeout(TAKEN_WAIT, taken)
             .await
             .unwrap_or(Err(NotSent::Unconfirmed(match shown {
                 Some(_) => "the CLI showed no sign it took the message",
                 None => "the input box was not recognized and the CLI showed no sign it took the message; Enter was pressed once",
-            })))
+            })));
+        match outcome {
+            Ok(()) if pty.client_input_count.load(Relaxed) != owner.generation => {
+                Err(NotSent::Unconfirmed(
+                    "someone typed into the session before the CLI showed it took the message",
+                ))
+            }
+            outcome => outcome,
+        }
     }
 
     /// Writes `data` only while the input is still this send's: no client

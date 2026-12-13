@@ -412,10 +412,13 @@ impl PtySession {
     }
 }
 
-/// A sent message the CLI did not take, and the input text it showed.
+/// A sent message the CLI did not take, the input text it showed, and the
+/// client input generation it was left at: any client input since makes it
+/// no longer this send's.
 pub(crate) struct PendingSend {
     pub text: nebula_core::SendText,
     pub draft: String,
+    pub generation: u64,
 }
 
 /// How much of an input frame the terminal took before the write stopped.

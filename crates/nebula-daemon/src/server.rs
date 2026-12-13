@@ -961,16 +961,6 @@ fn stale_screen_text(saved: &str, lines: Option<usize>) -> String {
     text
 }
 
-pub(crate) fn write_acknowledged(
-    pty: &crate::pty::PtySession,
-    session: &SessionRef,
-    data: &[u8],
-) -> anyhow::Result<()> {
-    pty.write_input_whole(data)?;
-    note_submitted(session, data);
-    Ok(())
-}
-
 /// A bare Enter reaching an agent's PTY submits a message, or queues it
 /// behind a running tool call. Marking it in the agent's inbox lets the
 /// session's own `nebula agent wait` return early instead of sitting on the
