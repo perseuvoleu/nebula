@@ -679,6 +679,15 @@ mod tests {
             draft.as_deref().is_some_and(|d| d.contains("1. Sign in")),
             "{draft:?}"
         );
+        let mut no_color = vt100::Parser::new(24, 80, 0);
+        no_color.process(include_bytes!(
+            "fixtures/codex-0.177.4-sign-in-no-color.bin"
+        ));
+        let draft = read_draft(no_color.screen(), AgentKind::Codex);
+        assert!(
+            draft.as_deref().is_some_and(|d| d.contains("1. Sign in")),
+            "{draft:?}"
+        );
     }
 
     #[test]
@@ -706,6 +715,8 @@ mod tests {
     fn a_quoted_list_in_the_output_is_not_a_menu() {
         let quoted = screen("> 1. One\r\n> 2. Two\r\n\r\ninput: ");
         assert_eq!(read_draft(quoted.screen(), AgentKind::Codex), None);
+        let dim = screen("\x1b[2m> 1. One\r\n> 2. Two\x1b[22m\r\n\r\ninput: ");
+        assert_eq!(read_draft(dim.screen(), AgentKind::Codex), None);
     }
 
     #[test]
