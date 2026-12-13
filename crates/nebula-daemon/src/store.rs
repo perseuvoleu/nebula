@@ -458,11 +458,38 @@ const MIGRATIONS: &[&str] = &[
     DROP INDEX projects_workspace_repo;
     CREATE UNIQUE INDEX projects_workspace_repo ON projects (COALESCE(workspace_id, 'default'), COALESCE(host, ''), repo_path);
     ",
+    // 34: wakes owed to a lead outlive the daemon that queued them.
+    "
+    CREATE TABLE held_wakes (
+      parent_id   TEXT NOT NULL,
+      child_id    TEXT NOT NULL,
+      name        TEXT NOT NULL,
+      status      TEXT NOT NULL,
+      project     TEXT,
+      host        TEXT,
+      changed_at  INTEGER NOT NULL,
+      PRIMARY KEY (parent_id, child_id)
+    );
+    ",
 ];
 
 /// A project's twin on a host, as the hook pointer needs it: the host, the
 /// project name there, and each mirrored checkout's branch with the
 /// unarchived sessions on it.
+/// A settled child its lead is owed a line about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WakeEdge {
+    pub id: AgentId,
+    pub name: String,
+    pub status: AgentStatus,
+    /// The child's project when it differs from the lead's.
+    pub project: Option<String>,
+    /// The relayed host the child runs on; None for this one.
+    pub host: Option<String>,
+    /// The child's status revision this edge reports.
+    pub changed_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwinPointer {
     pub host: String,
@@ -1040,22 +1067,87 @@ impl Store {
     }
 
     pub fn delete_agent(&self, id: &AgentId) -> Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM agents WHERE id = ?1", params![id.as_str()])?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM agents WHERE id = ?1", params![id.as_str()])?;
+        conn.execute(
+            "DELETE FROM held_wakes WHERE parent_id = ?1",
+            params![id.as_str()],
+        )?;
         Ok(())
     }
 
-    /// Boot sweep: agents whose PTYs died with the previous daemon.
-    pub fn sweep_disconnected(&self) -> Result<Vec<AgentId>> {
+    /// Record a wake owed to `parent`; a held edge is replaced only by a
+    /// newer revision of the same child.
+    pub(crate) fn hold_wake(&self, parent: &AgentId, edge: &WakeEdge) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO held_wakes (parent_id, child_id, name, status, project, host, changed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (parent_id, child_id) DO UPDATE SET
+               name = excluded.name, status = excluded.status, project = excluded.project,
+               host = excluded.host, changed_at = excluded.changed_at
+             WHERE excluded.changed_at >= held_wakes.changed_at",
+            params![
+                parent.as_str(),
+                edge.id.as_str(),
+                edge.name,
+                edge.status.as_str(),
+                edge.project,
+                edge.host,
+                edge.changed_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Wakes owed to unarchived leads, oldest first.
+    pub(crate) fn held_wakes(&self) -> Result<Vec<(AgentId, WakeEdge)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            conn.prepare("SELECT id FROM agents WHERE status IN ('running', 'needs_feedback')")?;
-        let ids: Vec<AgentId> = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+        let mut stmt = conn.prepare(
+            "SELECT h.parent_id, h.child_id, h.name, h.status, h.project, h.host, h.changed_at
+             FROM held_wakes h JOIN agents p ON p.id = h.parent_id AND p.archived = 0
+             ORDER BY h.changed_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                AgentId(r.get(0)?),
+                WakeEdge {
+                    id: AgentId(r.get(1)?),
+                    name: r.get(2)?,
+                    status: AgentStatus::parse(&r.get::<_, String>(3)?)
+                        .unwrap_or(AgentStatus::Finished),
+                    project: r.get(4)?,
+                    host: r.get(5)?,
+                    changed_at: r.get(6)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget the held wakes these edges covered: the same child at the same
+    /// or an older revision.
+    pub(crate) fn release_wakes(&self, parent: &AgentId, edges: &[WakeEdge]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for edge in edges {
+            conn.execute(
+                "DELETE FROM held_wakes WHERE parent_id = ?1 AND child_id = ?2 AND changed_at <= ?3",
+                params![parent.as_str(), edge.id.as_str(), edge.changed_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Boot sweep: agents whose PTYs died with the previous daemon, with the
+    /// status each had.
+    pub fn sweep_disconnected(&self) -> Result<Vec<(AgentId, AgentStatus)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, status FROM agents WHERE status IN ('running', 'needs_feedback')",
+        )?;
+        let ids: Vec<(AgentId, AgentStatus)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
-            .map(AgentId)
+            .filter_map(|(id, status)| Some((AgentId(id), AgentStatus::parse(&status)?)))
             .collect();
         drop(stmt);
         conn.execute(
@@ -1831,7 +1923,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 33);
+        assert_eq!(version, 34);
         let expected: &[(&str, &[&str])] = &[
             (
                 "agents",

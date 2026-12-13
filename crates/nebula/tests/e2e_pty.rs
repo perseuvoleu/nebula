@@ -1438,6 +1438,47 @@ fn spawn_wake_child(
     serde_json::from_value(created["id"].clone()).unwrap()
 }
 
+/// A worker mid-turn when its daemon dies is swept to disconnected by the
+/// next daemon, which tells the worker's lead.
+#[tokio::test]
+async fn a_worker_mid_turn_when_its_daemon_died_wakes_its_lead_after_a_restart() {
+    use nebula_core::AgentStatus::Running;
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let mut daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let worker = spawn_wake_child(&env, &lead, "worker");
+    attach_agent(&mut c, &worker).await;
+    emit_progress(&mut c, &worker, "3", Running).await;
+    drop(c);
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+
+    let received = env.tmp.path().join("received");
+    let reader = env.tmp.path().join("reader.sh");
+    std::fs::write(
+        &reader,
+        format!(
+            "printf '❯ '\nwhile IFS= read -r l; do printf '%s\\n' \"$l\" >> '{}'; printf '❯ '; done\n",
+            received.display()
+        ),
+    )
+    .unwrap();
+    let _restarted = env.spawn_daemon_with_agent_cmd(&format!("/bin/sh {}", reader.display()));
+    let text = poll_until(Duration::from_secs(20), async || {
+        std::fs::read_to_string(&received).ok()
+    })
+    .await
+    .expect("the lead heard nothing after the restart");
+    assert_eq!(
+        text,
+        format!("[nebula] worker \"worker\" disconnected — nebula agent read {worker}\n")
+    );
+}
+
 async fn record_lead_lines(c: &mut UnixStream, lead: &nebula_core::AgentId, path: &Path) {
     attach_agent(c, lead).await;
     write_frame(

@@ -827,6 +827,7 @@ async fn handle_event(
             rescope(relay, daemon, true);
 
             relay.notify_status(true);
+            daemon.replay_parked_wakes(&relay.host);
             let mut follow_ups = missing_adds(relay, daemon);
             // Re-attach what clients still watch: the host replays each
             // ring and the panes repaint.
@@ -910,7 +911,7 @@ async fn handle_event(
                 .map(|p| format!("{}@{}", p.name, relay.host));
             drop(mirror);
             if let Some(project) = project {
-                daemon.queue_relayed_wake(&child, status, project);
+                daemon.queue_relayed_wake(&child, status, project, &relay.host);
             }
             daemon.broadcast(ServerEvent::StatusChanged {
                 agent,

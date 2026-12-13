@@ -8,7 +8,7 @@ use crate::git;
 use crate::hooks::{self, HookEnv};
 use crate::pty::{PtyEvent, PtySession, SpawnSpec};
 use crate::status::{AgentStatusMachine, Effect, HookEvent};
-use crate::store::Store;
+use crate::store::{Store, WakeEdge};
 use anyhow::{bail, Context, Result};
 use nebula_core::ClientRequest;
 use nebula_core::{
@@ -45,14 +45,6 @@ const RESUMED_PROMPT_WAIT: Duration = Duration::from_secs(30);
 const WAKE_RETRIES: u32 = 3;
 /// How often a wait on a session re-reads it: a killed PTY sends no event.
 const PTY_RECHECK: Duration = Duration::from_secs(1);
-
-#[derive(Clone)]
-struct WakeEdge {
-    id: AgentId,
-    name: String,
-    status: AgentStatus,
-    project: Option<String>,
-}
 
 struct ParentBatch {
     deadline: tokio::time::Instant,
@@ -354,6 +346,8 @@ pub struct Daemon {
     status_delivery: Mutex<()>,
     agent_lifecycle: Mutex<HashMap<AgentId, std::sync::Weak<Mutex<()>>>>,
     parent_batches: Mutex<HashMap<AgentId, ParentBatch>>,
+    /// Held wakes whose child's relayed host is down, by lead.
+    parked_wakes: Mutex<Vec<(AgentId, WakeEdge)>>,
     /// Runs as a wake's open-queue lookup starts, so a test can act while it runs.
     #[cfg(test)]
     open_queue_probe: Mutex<Option<OpenQueueProbe>>,
@@ -437,6 +431,7 @@ impl Daemon {
             status_delivery: Mutex::new(()),
             agent_lifecycle: Mutex::default(),
             parent_batches: Mutex::new(HashMap::new()),
+            parked_wakes: Mutex::default(),
             #[cfg(test)]
             open_queue_probe: Mutex::new(None),
             sessions: Mutex::new(HashMap::new()),
@@ -840,7 +835,7 @@ impl Daemon {
                                 pty.last_client_input_at
                                     .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
                             }
-                            if let Err(e) = self.queue_parent_wake(agent_id, status, prior) {
+                            if let Err(e) = self.queue_parent_wake(agent_id, status, prior, stamp) {
                                 tracing::warn!(%agent_id, error = %e, "could not queue parent wake");
                             }
                             stamp
@@ -876,6 +871,7 @@ impl Daemon {
         id: &AgentId,
         status: AgentStatus,
         prior: Option<AgentStatus>,
+        changed_at: i64,
     ) -> Result<()> {
         let parked_mid_turn =
             status == AgentStatus::Disconnected && prior == Some(AgentStatus::Running);
@@ -914,6 +910,8 @@ impl Daemon {
                 name: child.name,
                 status,
                 project,
+                host: None,
+                changed_at,
             },
         );
         Ok(())
@@ -926,6 +924,7 @@ impl Daemon {
         child: &Agent,
         status: AgentStatus,
         project: String,
+        host: &str,
     ) {
         let Some(parent) = child.spawned_by.clone().filter(|_| settles(status)) else {
             return;
@@ -938,6 +937,8 @@ impl Daemon {
                     name: child.name.clone(),
                     status,
                     project: Some(project),
+                    host: Some(host.to_owned()),
+                    changed_at: child.status_changed_at,
                 },
             ),
             Ok(_) => {}
@@ -945,7 +946,117 @@ impl Daemon {
         }
     }
 
+    /// Schedule every wake the store holds for a lead; run once at boot.
+    pub(crate) fn replay_held_wakes(self: &Arc<Self>) {
+        match self.store.held_wakes() {
+            Ok(held) => {
+                for (parent, edge) in held {
+                    self.schedule_wake(parent, edge);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not read held wakes"),
+        }
+    }
+
+    /// The relay to `host` is back: wakes parked for its children go again.
+    pub(crate) fn replay_parked_wakes(self: &Arc<Self>, host: &str) {
+        let parked: Vec<_> = {
+            let mut parked = self.parked_wakes.lock().unwrap();
+            let (back, kept) = std::mem::take(&mut *parked)
+                .into_iter()
+                .partition(|(_, edge)| edge.host.as_deref() == Some(host));
+            *parked = kept;
+            back
+        };
+        for (parent, edge) in parked {
+            self.schedule_wake(parent, edge);
+        }
+    }
+
+    /// Leads of children whose PTYs died with the previous daemon are owed
+    /// a wake for each child that was mid-turn.
+    pub(crate) fn owe_swept_wakes(self: &Arc<Self>, swept: &[(AgentId, AgentStatus)]) {
+        for (id, prior) in swept {
+            let changed_at = match self.store.get_agent(id) {
+                Ok(Some(row)) => row.status_changed_at,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(%id, error = %e, "could not read a swept agent");
+                    continue;
+                }
+            };
+            if let Err(e) =
+                self.queue_parent_wake(id, AgentStatus::Disconnected, Some(*prior), changed_at)
+            {
+                tracing::warn!(%id, error = %e, "could not queue parent wake");
+            }
+        }
+    }
+
     fn enqueue_wake(self: &Arc<Self>, parent: AgentId, edge: WakeEdge) {
+        if let Err(e) = self.store.hold_wake(&parent, &edge) {
+            tracing::warn!(%parent, error = %e, "could not record parent wake");
+        }
+        self.schedule_wake(parent, edge);
+    }
+
+    fn release_wakes(&self, parent: &AgentId, edges: &[WakeEdge]) {
+        if let Err(e) = self.store.release_wakes(parent, edges) {
+            tracing::warn!(%parent, error = %e, "could not release parent wakes");
+        }
+    }
+
+    /// Move the settled edges whose child runs on a relayed host that is down
+    /// and not mirrored out of the batch: they stay held and go again when
+    /// that host reconnects.
+    fn park_unmirrored(&self, parent: &AgentId) -> Settled {
+        let down: HashMap<String, HashSet<AgentId>> = self
+            .relays
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, relay)| !relay.connected.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|(host, relay)| {
+                let mirror = relay.mirror.lock().unwrap();
+                (
+                    host.clone(),
+                    mirror.agents.iter().map(|a| a.id.clone()).collect(),
+                )
+            })
+            .collect();
+        let awaits_host = |edge: &WakeEdge| {
+            edge.host
+                .as_ref()
+                .and_then(|host| down.get(host))
+                .is_some_and(|mirrored| !mirrored.contains(&edge.id))
+        };
+        let mut batches = self.parent_batches.lock().unwrap();
+        let batch = batches.get_mut(parent).unwrap();
+        let pending = batch.edges.split_off(batch.settled);
+        let (parked, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.edges)
+            .into_iter()
+            .partition(awaits_host);
+        batch.edges = ready;
+        batch.settled = batch.edges.len();
+        batch.edges.extend(pending);
+        if !parked.is_empty() {
+            tracing::info!(%parent, count = parked.len(), "parent wake waits for its host");
+            self.parked_wakes
+                .lock()
+                .unwrap()
+                .extend(parked.into_iter().map(|edge| (parent.clone(), edge)));
+        }
+        if batch.edges.is_empty() {
+            batches.remove(parent);
+            Settled::Removed
+        } else if batch.settled == 0 {
+            Settled::Waiting
+        } else {
+            Settled::Ready
+        }
+    }
+
+    fn schedule_wake(self: &Arc<Self>, parent: AgentId, edge: WakeEdge) {
         let mut batches = self.parent_batches.lock().unwrap();
         let start = !batches.contains_key(&parent);
         let batch = batches
@@ -975,6 +1086,11 @@ impl Daemon {
             match self.settle_wake_batch(&parent).await {
                 Settled::Removed => return,
                 Settled::Waiting => continue,
+                Settled::Ready => {}
+            }
+            match self.park_unmirrored(&parent) {
+                Settled::Removed => return,
+                Settled::Waiting => continue,
                 Settled::Ready => tracing::info!(%parent, "parent wake eligible"),
             }
             let pty = self.wake_session(&parent).await;
@@ -989,6 +1105,11 @@ impl Daemon {
                 Err(e) => Err(anyhow::anyhow!("{e:#}")),
             };
             match self.settle_wake_batch(&parent).await {
+                Settled::Removed => return,
+                Settled::Waiting => continue,
+                Settled::Ready => {}
+            }
+            match self.park_unmirrored(&parent) {
                 Settled::Removed => return,
                 Settled::Waiting => continue,
                 Settled::Ready => {}
@@ -1030,6 +1151,10 @@ impl Daemon {
                 }
                 Err(e) => tracing::warn!(%parent, error = %e, "parent wake dropped"),
             }
+            // A shutdown cuts a wake short; it stays held for the next daemon.
+            if !self.shutdown.is_cancelled() {
+                self.release_wakes(&parent, &edges);
+            }
             failures = 0;
             let mut batches = self.parent_batches.lock().unwrap();
             if batches[&parent].edges.is_empty() {
@@ -1050,7 +1175,13 @@ impl Daemon {
             batch.withdraw_superseded();
             batch.edges.split_off(batch.settled)
         };
+        let unfiltered = fresh.clone();
         let fresh = self.filter_quiet_finishes(fresh).await;
+        let quiet: Vec<_> = unfiltered
+            .into_iter()
+            .filter(|e| !fresh.contains(e))
+            .collect();
+        self.release_wakes(parent, &quiet);
         let mut batches = self.parent_batches.lock().unwrap();
         let batch = batches.get_mut(parent).unwrap();
         let later = batch.edges.split_off(batch.settled);
@@ -5116,6 +5247,8 @@ mod tests {
             name: id.into(),
             status,
             project: project.map(str::to_owned),
+            host: None,
+            changed_at: 0,
         }
     }
 
@@ -5177,6 +5310,8 @@ mod tests {
                 name: format!("w{i}\n\r\x1b{}", "🌙".repeat(60)),
                 status: AgentStatus::Finished,
                 project: None,
+                host: None,
+                changed_at: 0,
             })
             .collect();
         let line = wake_line(&edges);
@@ -5189,6 +5324,8 @@ mod tests {
             name: "🌙".repeat(1000),
             status: AgentStatus::NeedsFeedback,
             project: None,
+            host: None,
+            changed_at: 0,
         }]);
         assert!(single.len() < 1000);
         assert!(single.ends_with("…\" needs_feedback — nebula agent read only"));
@@ -6957,6 +7094,142 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_owed_when_the_daemon_stopped_reaches_its_lead_after_a_restart() {
+        let (agent_dir, agent) = prompt_agent();
+        let overrides = || DaemonOverrides {
+            agent_cmd: agent.clone(),
+            ..DaemonOverrides::default()
+        };
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(overrides())).await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(500)).await;
+        daemon.shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        daemon.kill_all();
+        let restarted = Daemon::with_overrides(
+            daemon.store.clone(),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+            overrides(),
+        );
+        restarted
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        restarted.replay_held_wakes();
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = restarted.store.held_wakes().unwrap();
+        restarted.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(held.is_empty(), "a delivered wake is still held: {held:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_mid_turn_when_the_daemon_died_wakes_its_lead_after_boot() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        seed_child(&daemon, &lead, "child");
+        let asking = seed_child(&daemon, &lead, "asking");
+        daemon
+            .store
+            .set_agent_status(&asking, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let swept = daemon.store.sweep_disconnected().unwrap();
+        daemon.owe_swept_wakes(&swept);
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" disconnected"#,
+        )
+        .await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(!received.contains("asking"), "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relayed_wake_waits_for_its_host_and_then_reaches_the_lead() {
+        let (tmp, daemon, lead, _pty) = heartbeat_session("stty -echo; exec cat > received");
+        let (relay, _requests) = crate::relay::Relay::detached("remote");
+        daemon
+            .relays
+            .lock()
+            .unwrap()
+            .insert("remote".into(), relay.clone());
+        let child = AgentId("remote-child".into());
+        daemon
+            .store
+            .hold_wake(
+                &lead,
+                &WakeEdge {
+                    id: child.clone(),
+                    name: "child".into(),
+                    status: AgentStatus::Finished,
+                    project: Some("repo@remote".into()),
+                    host: Some("remote".into()),
+                    changed_at: 1,
+                },
+            )
+            .unwrap();
+        daemon.replay_held_wakes();
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_secs(1)).await;
+        let early = std::fs::read_to_string(tmp.path().join("received")).unwrap_or_default();
+        let parked = daemon.store.held_wakes().unwrap().len();
+        relay.mirror.lock().unwrap().agents.push(Agent {
+            id: child,
+            status: AgentStatus::Finished,
+            spawned_by: Some(lead.clone()),
+            ..daemon.agent_entity(&lead).unwrap()
+        });
+        relay
+            .connected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        daemon.replay_parked_wakes("remote");
+        let received = log_shows(&tmp.path().join("received"), r#""child" finished"#).await;
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let held = daemon.store.held_wakes().unwrap();
+                if held.is_empty() {
+                    break held;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| daemon.store.held_wakes().unwrap());
+        daemon.kill_all();
+        assert_eq!(early, "", "typed before the host's mirror had the child");
+        assert_eq!(parked, 1, "the parked wake was not kept");
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(held.is_empty(), "a delivered wake is still held: {held:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wake_whose_parent_exits_after_the_enter_is_not_typed_again() {
         let agent_dir = tempfile::tempdir().unwrap();
         let script = agent_dir.path().join("agent.sh");
@@ -7087,9 +7360,11 @@ mod tests {
         daemon.apply_hook_event(&first, HookEvent::Stop, None);
         tokio::time::sleep(PARENT_WAKE_WINDOW * 3).await;
         let resumed = daemon.session(&SessionRef::Agent(lead.clone())).is_some();
+        let held = daemon.store.held_wakes().unwrap();
         daemon.kill_all();
         assert!(!resumed, "a parent was resumed for quiet finishes only");
         assert_eq!(scans.load(SeqCst), 2);
+        assert!(held.is_empty(), "a quiet finish is still held: {held:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
