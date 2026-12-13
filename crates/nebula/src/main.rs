@@ -602,8 +602,10 @@ enum AgentCommand {
     /// Enter, reported unconfirmed unless the CLI shows it took it; the daemon
     /// cannot see text already in such a box, which is then submitted with the
     /// message. Keys a user typed in the last ~300 ms, or that the CLI echoes
-    /// later than that, may not be seen yet. Any user key during the send
-    /// voids it: no Enter, unconfirmed, nothing to resubmit. Exit codes: 0 sent, 1 failed, 2 refused
+    /// later than that, may not be seen yet. Once typing starts, a user key
+    /// stops any further write and leaves nothing to resubmit, reported
+    /// unconfirmed, but an Enter already pressed may have reached the CLI and
+    /// submitted the message. Exit codes: 0 sent, 1 failed, 2 refused
     /// before sending, 3 unconfirmed, 4 input busy, 5 nothing pending; stderr
     /// starts with the same words.
     Send {
