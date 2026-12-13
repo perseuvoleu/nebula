@@ -3427,13 +3427,25 @@ fn git_helpers_ignore_an_inherited_git_dir() {
     assert!(passed, "rerun failed:\n{stdout}");
 }
 
-/// A global config (or one injected through GIT_CONFIG_COUNT) whose
+/// A global config, one injected through GIT_CONFIG_COUNT, or a template
+/// config that `git init` and `git clone` copy into each new repo, whose
 /// remote.origin.pushurl names another repo must not receive a test's push.
 #[test]
 fn git_helpers_ignore_the_callers_git_config() {
     let tmp = tempfile::tempdir().unwrap();
     let global_decoy = decoy_git_dir(&tmp.path().join("global"));
     let injected_decoy = decoy_git_dir(&tmp.path().join("injected"));
+    let template_decoy = decoy_git_dir(&tmp.path().join("template"));
+    let template = tmp.path().join("template-dir");
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::write(
+        template.join("config"),
+        format!(
+            "[remote \"origin\"]\n\tpushurl = {}\n",
+            template_decoy.display()
+        ),
+    )
+    .unwrap();
     let global = tmp.path().join("gitconfig");
     std::fs::write(
         &global,
@@ -3446,6 +3458,7 @@ fn git_helpers_ignore_the_callers_git_config() {
     let before = (
         tree_fingerprint(&global_decoy),
         tree_fingerprint(&injected_decoy),
+        tree_fingerprint(&template_decoy),
     );
     let (passed, stdout) = rerun_this_binary(
         "checkout_ff_moves_every_sibling_worktree_of_one_repo",
@@ -3454,6 +3467,7 @@ fn git_helpers_ignore_the_callers_git_config() {
             ("GIT_CONFIG_COUNT", "1".as_ref()),
             ("GIT_CONFIG_KEY_0", "remote.origin.pushurl".as_ref()),
             ("GIT_CONFIG_VALUE_0", injected_decoy.as_os_str()),
+            ("GIT_TEMPLATE_DIR", template.as_os_str()),
         ],
     );
     assert!(
@@ -3463,6 +3477,10 @@ fn git_helpers_ignore_the_callers_git_config() {
     assert!(
         tree_fingerprint(&injected_decoy) == before.1,
         "a push followed the injected config:\n{stdout}"
+    );
+    assert!(
+        tree_fingerprint(&template_decoy) == before.2,
+        "a push followed the template config:\n{stdout}"
     );
     assert!(passed, "rerun failed:\n{stdout}");
 }

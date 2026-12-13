@@ -33,28 +33,20 @@ pub unsafe fn scrub_repo_selection() {
     }
 }
 
-/// [`scrub_repo_selection`], plus the user's system and global config and
-/// any config injected through the environment, so a pushurl, insteadOf or
-/// hooksPath of the machine running the tests cannot redirect a test's git.
+/// Drops every inherited GIT_* variable and the user's system and global
+/// config, so a pushurl, insteadOf, hooksPath or template of the machine
+/// running the tests cannot redirect a test's git. Git reads dozens of GIT_*
+/// knobs (GIT_TEMPLATE_DIR copies a config into every new repo), so the
+/// tests keep none rather than a list that misses the next one.
 ///
 /// # Safety
 /// Same contract as [`scrub_repo_selection`].
 pub unsafe fn isolate_for_tests() {
-    scrub_repo_selection();
-    let injected: Vec<_> = std::env::vars_os()
+    let inherited: Vec<_> = std::env::vars_os()
         .map(|(k, _)| k)
-        .filter(|k| {
-            k.to_str().is_some_and(|k| {
-                k == "GIT_CONFIG"
-                    || k == "GIT_CONFIG_PARAMETERS"
-                    || k == "GIT_CONFIG_SYSTEM"
-                    || k.starts_with("GIT_CONFIG_COUNT")
-                    || k.starts_with("GIT_CONFIG_KEY_")
-                    || k.starts_with("GIT_CONFIG_VALUE_")
-            })
-        })
+        .filter(|k| k.as_encoded_bytes().starts_with(b"GIT_"))
         .collect();
-    for k in injected {
+    for k in inherited {
         std::env::remove_var(k);
     }
     std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
@@ -88,9 +80,20 @@ macro_rules! isolate_test_git_env {
 mod tests {
     const INVOCATION: &str = "isolate_test_git_env!();";
 
-    /// Every target cargo builds a test binary from (lib, bin, test), as
-    /// `cargo metadata` lists them.
-    fn test_roots() -> Vec<std::path::PathBuf> {
+    /// Root files of the targets `cargo test` builds a test binary from:
+    /// those whose `test` flag is on, whatever their kind.
+    fn test_roots(meta: &serde_json::Value) -> Vec<std::path::PathBuf> {
+        meta["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|pkg| pkg["targets"].as_array().unwrap())
+            .filter(|t| t["test"].as_bool().unwrap())
+            .map(|t| t["src_path"].as_str().unwrap().into())
+            .collect()
+    }
+
+    fn cargo_metadata() -> serde_json::Value {
         let out = std::process::Command::new(env!("CARGO"))
             .args([
                 "metadata",
@@ -107,26 +110,27 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let mut roots = Vec::new();
-        for pkg in meta["packages"].as_array().unwrap() {
-            for t in pkg["targets"].as_array().unwrap() {
-                let kinds = t["kind"].as_array().unwrap();
-                if kinds
-                    .iter()
-                    .any(|k| ["lib", "bin", "test"].contains(&k.as_str().unwrap()))
-                {
-                    roots.push(t["src_path"].as_str().unwrap().into());
-                }
-            }
-        }
-        roots
+        serde_json::from_slice(&out.stdout).unwrap()
     }
 
+    /// True when the file expands the guard as a top-level item, alone or
+    /// under `#[cfg(test)]`. Parsed as Rust, so comments and strings that
+    /// merely contain the invocation do not count.
     fn invokes(src: &str) -> bool {
-        src.lines().any(|l| {
-            let l = l.trim();
-            l == INVOCATION || l == format!("nebula_core::{INVOCATION}")
+        let file = syn::parse_file(src).unwrap();
+        file.items.iter().any(|item| {
+            let syn::Item::Macro(m) = item else {
+                return false;
+            };
+            m.mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "isolate_test_git_env")
+                && m.attrs.iter().all(|a| {
+                    a.path().is_ident("cfg")
+                        && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "test")
+                })
         })
     }
 
@@ -135,17 +139,35 @@ mod tests {
         assert!(invokes(
             "#[cfg(test)]\nnebula_core::isolate_test_git_env!();\n"
         ));
-        assert!(invokes("    isolate_test_git_env!();"));
-        assert!(!invokes("// nebula_core::isolate_test_git_env!();"));
-        assert!(!invokes("/* isolate_test_git_env!(); */"));
-        assert!(!invokes("let s = \"isolate_test_git_env!();\";"));
+        assert!(invokes(&format!("    {INVOCATION}")));
+        assert!(!invokes(&format!("// nebula_core::{INVOCATION}")));
+        assert!(!invokes(&format!("/* {INVOCATION} */")));
+        assert!(!invokes(&format!("/*\n{INVOCATION}\n*/")));
+        assert!(!invokes(&format!("const S: &str = \"\n{INVOCATION}\n\";")));
+        assert!(!invokes(&format!("#[cfg(any())]\n{INVOCATION}")));
     }
 
-    /// Each lib, bin and integration-test target is its own test binary; one
-    /// without the guard runs its git helpers on the caller's repo and config.
+    #[test]
+    fn test_targets_are_chosen_by_their_test_flag() {
+        let meta = serde_json::json!({"packages": [{"targets": [
+            {"kind": ["lib"], "test": true, "src_path": "lib.rs"},
+            {"kind": ["example"], "test": true, "src_path": "tested_example.rs"},
+            {"kind": ["bench"], "test": true, "src_path": "tested_bench.rs"},
+            {"kind": ["example"], "test": false, "src_path": "plain_example.rs"},
+            {"kind": ["custom-build"], "test": false, "src_path": "build.rs"},
+        ]}]});
+        let roots: Vec<_> = test_roots(&meta)
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(roots, ["lib.rs", "tested_example.rs", "tested_bench.rs"]);
+    }
+
+    /// Each target `cargo test` builds is its own test binary; one without
+    /// the guard runs its git helpers on the caller's repo and config.
     #[test]
     fn every_test_binary_isolates_the_git_env() {
-        let roots = test_roots();
+        let roots = test_roots(&cargo_metadata());
         assert!(roots.len() > 5, "found only {roots:?}");
         let missing: Vec<_> = roots
             .iter()
