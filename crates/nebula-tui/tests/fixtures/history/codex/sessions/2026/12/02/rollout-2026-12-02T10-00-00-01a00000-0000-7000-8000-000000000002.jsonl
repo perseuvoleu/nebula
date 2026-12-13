@@ -1,0 +1,5 @@
+{"timestamp":"2026-12-01T10:00:18.000Z","ordinal":15,"type":"session_meta","payload":{"id":"01a00000-0000-7000-8000-000000000002","session_id":"01a00000-0000-7000-8000-000000000002","cwd":"/work/proj","forked_from_id":"01a00000-0000-7000-8000-000000000001","forked_from_ordinal_exclusive":15}}
+{"timestamp":"2026-12-01T10:00:19.000Z","ordinal":16,"type":"event_msg","payload":{"type":"task_started"}}
+{"timestamp":"2026-12-01T10:00:20.000Z","ordinal":17,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"um3","content":[{"type":"text","text":"Continue in the fork"}]}}}
+{"timestamp":"2026-12-01T10:00:21.000Z","ordinal":18,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am4","content":[{"type":"Text","text":"Continued."}],"phase":"final_answer"}}}
+{"timestamp":"2026-12-01T10:00:22.000Z","ordinal":19,"type":"event_msg","payload":{"type":"task_complete"}}

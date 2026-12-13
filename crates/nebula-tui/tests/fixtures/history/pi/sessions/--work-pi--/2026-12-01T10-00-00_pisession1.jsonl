@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"pisession1","cwd":"/work/pi"}
+{"type":"message","id":"p1","parentId":null,"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"Hello pi"}]}}
+{"type":"message","id":"p2","parentId":"p1","timestamp":"2026-12-01T10:00:01.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Abandoned branch"}]}}
+{"type":"message","id":"p3","parentId":"p1","timestamp":"2026-12-01T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Reading."},{"type":"toolCall","id":"pc1","name":"read","arguments":{"path":"README.md"}}]}}
+{"type":"message","id":"p4","parentId":"p3","timestamp":"2026-12-01T10:00:03.000Z","message":{"role":"toolResult","toolCallId":"pc1","isError":false,"content":[{"type":"text","text":"# Readme"}]}}
+{"type":"message","id":"p5","parentId":"p4","timestamp":"2026-12-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"It is a readme."}]}}

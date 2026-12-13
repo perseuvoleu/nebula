@@ -6,6 +6,7 @@
 #[cfg(test)]
 nebula_core::isolate_test_git_env!();
 
+pub mod agent_history;
 pub mod app;
 pub mod artifact_cli;
 pub mod board_cli;
@@ -382,6 +383,16 @@ pub fn run_agent_show(name: String, project: Option<String>) -> Result<()> {
 /// `nebula agent read` — a worker's screen (and scrollback tail) as text.
 pub fn run_agent_read(name: String, lines: Option<usize>, project: Option<String>) -> Result<()> {
     runtime()?.block_on(ipc::agent_read(name, lines, project))
+}
+
+/// `nebula agent history` — a session's conversation from its own transcript.
+pub fn run_agent_history(
+    name: String,
+    project: Option<String>,
+    after: Option<String>,
+    limit: usize,
+) -> Result<()> {
+    runtime()?.block_on(ipc::agent_history(name, project, after, limit))
 }
 
 /// `nebula agent send` — submit a follow-up prompt to a running worker, or

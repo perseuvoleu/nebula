@@ -579,6 +579,22 @@ enum AgentCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// A session's conversation as JSON, read from its agent CLI's own
+    /// transcript on this machine (claude, codex, pi): user prompts,
+    /// assistant prose and tool calls, oldest first. Needs no live PTY.
+    History {
+        /// Session name or id.
+        name: String,
+        /// Project name (default: the calling session's project).
+        #[arg(long)]
+        project: Option<String>,
+        /// The `cursor` of the previous page; this page starts after it.
+        #[arg(long)]
+        after: Option<String>,
+        /// Items per page (at most 500).
+        #[arg(long, default_value_t = nebula_tui::agent_history::DEFAULT_LIMIT)]
+        limit: usize,
+    },
     /// Type a follow-up prompt into a running worker and submit it — the
     /// steering half of delegation (`new --prompt` only covers the first task).
     Send {
@@ -1332,6 +1348,12 @@ fn main() -> Result<()> {
                 lines,
                 project,
             } => nebula_tui::run_agent_read(name, lines, project),
+            AgentCommand::History {
+                name,
+                project,
+                after,
+                limit,
+            } => nebula_tui::run_agent_history(name, project, after, limit),
             AgentCommand::Send {
                 name,
                 text,

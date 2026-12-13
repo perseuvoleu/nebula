@@ -1,0 +1,6 @@
+{"timestamp":"2026-12-01T10:00:00.000Z","type":"session_meta","payload":{"id":"01a00000-0000-7000-8000-000000000003","cwd":"/work/old"}}
+{"timestamp":"2026-12-01T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}
+{"timestamp":"2026-12-01T10:00:02.000Z","type":"event_msg","payload":{"type":"user_message","message":"List files"}}
+{"timestamp":"2026-12-01T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"ls\",\"-la\"]}","call_id":"l1"}}
+{"timestamp":"2026-12-01T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"l1","output":"{\"output\":\"ls: x: No such file\",\"metadata\":{\"exit_code\":1}}"}}
+{"timestamp":"2026-12-01T10:00:05.000Z","type":"event_msg","payload":{"type":"agent_message","message":"No such file."}}

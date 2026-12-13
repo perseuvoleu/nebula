@@ -11,7 +11,7 @@ const TAIL_BYTES: u64 = 64 * 1024;
 /// Claude Code's directory slug for a session cwd: the absolute path with
 /// every non-alphanumeric character flattened to `-` (verified against
 /// `~/.claude/projects/`, where `/` and `.` both arrive as `-`).
-fn slug(cwd: &Path) -> String {
+pub(crate) fn slug(cwd: &Path) -> String {
     cwd.to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })

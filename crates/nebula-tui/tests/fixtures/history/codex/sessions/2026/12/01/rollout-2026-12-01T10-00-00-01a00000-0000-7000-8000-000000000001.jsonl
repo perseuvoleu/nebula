@@ -1,0 +1,18 @@
+{"timestamp":"2026-12-01T10:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"01a00000-0000-7000-8000-000000000001","session_id":"01a00000-0000-7000-8000-000000000001","cwd":"/work/proj","originator":"codex-tui"}}
+{"timestamp":"2026-12-01T10:00:01.000Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+{"timestamp":"2026-12-01T10:00:02.000Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions>...</permissions>"}]}}
+{"timestamp":"2026-12-01T10:00:03.000Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /work/proj"}]}}
+{"timestamp":"2026-12-01T10:00:04.000Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the tests"}]}}
+{"timestamp":"2026-12-01T10:00:05.000Z","ordinal":5,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"um1","content":[{"type":"text","text":"Run the tests"}]}}}
+{"timestamp":"2026-12-01T10:00:06.000Z","ordinal":6,"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking hard"}]}}
+{"timestamp":"2026-12-01T10:00:07.000Z","ordinal":7,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am1","content":[{"type":"Text","text":"Running them."}],"phase":"final_answer"}}}
+{"timestamp":"2026-12-01T10:00:08.000Z","ordinal":8,"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"c1"}}
+{"timestamp":"2026-12-01T10:00:09.000Z","ordinal":9,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"Script failed\nWall time 0.4 seconds\nOutput:\nboom"}}
+{"timestamp":"2026-12-01T10:00:10.000Z","ordinal":10,"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"ls\n  src","call_id":"c2"}}
+{"timestamp":"2026-12-01T10:00:11.000Z","ordinal":11,"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2","output":[{"type":"input_text","text":"Script completed\nOutput:\n"},{"type":"input_text","text":"a.rs\nb.rs"}]}}
+{"timestamp":"2026-12-01T10:00:12.000Z","ordinal":12,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am2","content":[{"type":"Text","text":"Two files."}],"phase":"final_answer"}}}
+{"timestamp":"2026-12-01T10:00:13.000Z","ordinal":13,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"am3","content":[{"type":"Text","text":"The suite fails in boom."}],"phase":"final_answer"}}}
+{"timestamp":"2026-12-01T10:00:14.000Z","ordinal":14,"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"The suite fails in boom."}}
+{"timestamp":"2026-12-01T10:00:15.000Z","ordinal":15,"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}
+{"timestamp":"2026-12-01T10:00:16.000Z","ordinal":16,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"um2","content":[{"type":"text","text":"Run the tests"}]}}}
+{"timestamp":"2026-12-01T10:00:17.000Z","ordinal":17,"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"cargo test","call_id":"c3"}}

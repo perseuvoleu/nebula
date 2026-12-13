@@ -1448,6 +1448,51 @@ pub async fn agent_show(name: String, project_flag: Option<String>) -> Result<()
     Ok(())
 }
 
+/// `nebula agent history <name>`: the session's transcript on this machine as
+/// one JSON page. Only the row comes from the daemon, so a session without a
+/// PTY (archived, reaped) reads the same.
+pub async fn agent_history(
+    name: String,
+    project_flag: Option<String>,
+    after: Option<String>,
+    limit: usize,
+) -> Result<()> {
+    let sock = paths::socket_path();
+    let Ok(stream) = try_connect(&sock).await else {
+        bail!("no nebula daemon is running");
+    };
+    let mut conn = handshake(stream).await?;
+    let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
+    let project = resolve_project(&projects, &worktrees, &agents, project_flag.as_deref())?;
+    if let Some(host) = &project.host {
+        bail!(
+            "\"{}\" lives on {host}; its transcript is there: ssh {host} nebula agent history --project {} {name}",
+            project.name,
+            project.name
+        );
+    }
+    let (a, w) = resolve_agent(&agents, &worktrees, &project, &name)?;
+    let claimed = agents
+        .iter()
+        .filter(|o| o.id != a.id)
+        .filter_map(|o| o.session_id.clone())
+        .collect();
+    let session = crate::agent_history::Session {
+        kind: a.kind.as_str(),
+        session_id: a.session_id.as_deref(),
+        cwd: &w.path,
+        created_ms: crate::agent_history::ulid_ms(a.id.as_str()),
+        claimed: &claimed,
+    };
+    let history = crate::agent_history::load(&crate::agent_history::Homes::from_env(), &session)
+        .with_context(|| format!("history of \"{}\"", a.name))?;
+    println!(
+        "{}",
+        crate::agent_history::page(&history, after.as_deref(), limit)?
+    );
+    Ok(())
+}
+
 /// `nebula agent read <name> [--lines N]`: the session's screen (and
 /// scrollback tail) as plain text — rendered daemon-side at the live grid
 /// size, so reading never attaches, resizes, or respawns anything. A
