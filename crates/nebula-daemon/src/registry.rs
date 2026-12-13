@@ -9261,12 +9261,48 @@ mod tests {
         );
     }
 
-    const COMPOSER: &str = "import os, sys, tty\ntty.setraw(0)\nswallow, line = int(sys.argv[1]), b''\nos.write(1, '\u{203a} '.encode())\nwhile True:\n    for b in os.read(0, 65536):\n        if b == 13 and swallow:\n            swallow -= 1\n        elif b == 13:\n            open('submitted', 'ab').write(line + b'\\n')\n            line = b''\n            os.write(1, '\\r\\n\u{203a} '.encode())\n        elif b >= 32:\n            line += bytes([b])\n            os.write(1, bytes([b]))\n";
+    const COMPOSER: &str = r##"import os, sys, time, tty
+tty.setraw(0)
+swallow, echo, mode, line = int(sys.argv[1]), sys.argv[2] == '1', sys.argv[3], sys.argv[4].encode()
+def draw():
+    os.write(1, b'\r\x1b[K\xe2\x80\xba ' + line)
+draw()
+while True:
+    data = os.read(0, 65536)
+    open('input', 'ab').write(data)
+    if data.startswith(b'\x1b[200~'):
+        line += b'[Pasted text #1 +2 lines]' if mode == 'chip' else data[6:-6]
+        draw()
+        data = data[data.index(b'\x1b[201~') + 6:]
+    for b in data:
+        if b == 13 and swallow:
+            swallow -= 1
+            draw()
+        elif b == 13 and mode == 'exit':
+            sys.exit(1)
+        elif b == 13:
+            open('submitted', 'ab').write(line + b'\n')
+            line = b''
+            if mode == 'slow':
+                time.sleep(2)
+            os.write(1, b'\r\n')
+            draw()
+        elif b >= 32:
+            line += bytes([b])
+            if echo:
+                draw()
+"##;
 
-    /// A composer that keeps the typed text through its first `swallow` Enters,
-    /// the way Codex keeps an Enter it reads as part of a typed burst.
+    /// A raw-mode composer on a `›` row. It keeps the text through its first
+    /// `swallow` Enters and repaints it, the way Codex keeps an Enter it reads as
+    /// part of a typed burst; `echo` off shows nothing typed; `mode` `slow` takes
+    /// two seconds to repaint after a submit, `exit` ends on Enter, `chip` shows a
+    /// paste as a placeholder; `draft` is text already in the input.
     fn composer_session(
         swallow: usize,
+        echo: bool,
+        mode: &str,
+        draft: &str,
     ) -> (
         tempfile::TempDir,
         tempfile::TempDir,
@@ -9277,45 +9313,205 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let path = bin.path().join("composer.py");
         std::fs::write(&path, COMPOSER).unwrap();
-        let (tmp, daemon, id, pty) =
-            heartbeat_session(&format!("exec python3 {} {swallow}", path.display()));
+        let (tmp, daemon, id, pty) = heartbeat_session(&format!(
+            "exec python3 {} {swallow} {} {mode} '{draft}'",
+            path.display(),
+            u8::from(echo)
+        ));
         (bin, tmp, daemon, id, pty)
+    }
+
+    async fn composer_ready(pty: &PtySession) {
+        screen_until(pty, |s| s.contains('\u{203a}')).await;
+    }
+
+    fn received(tmp: &tempfile::TempDir, name: &str) -> String {
+        String::from_utf8_lossy(&std::fs::read(tmp.path().join(name)).unwrap_or_default())
+            .into_owned()
+    }
+
+    async fn send_kind(
+        daemon: &Daemon,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        text: &str,
+        paste: bool,
+        resubmit: bool,
+    ) -> String {
+        let data = match paste {
+            true => format!("\x1b[200~{text}\x1b[201~").into_bytes(),
+            false => text.as_bytes().to_vec(),
+        };
+        match daemon.submit_message(id, pty, text, &data, resubmit).await {
+            Ok(()) => "sent".into(),
+            Err(Undelivered::Unconfirmed) => "unconfirmed".into(),
+            Err(e) => format!("failed: {e}"),
+        }
     }
 
     #[tokio::test]
     async fn a_sent_message_the_composer_kept_is_submitted_by_one_more_enter() {
-        let (_bin, tmp, daemon, id, pty) = composer_session(1);
-        screen_until(&pty, |s| s.contains('\u{203a}')).await;
-        let result = daemon
-            .submit_message(&id, &pty, "hello codex", b"hello codex", false)
-            .await;
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "submit", "");
+        composer_ready(&pty).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello codex", false, false).await;
         daemon.kill_session(&pty.sref);
-        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(kind, "sent");
+        assert_eq!(received(&tmp, "submitted"), "hello codex\n");
+    }
+
+    #[tokio::test]
+    async fn a_message_left_in_the_composer_is_unconfirmed_and_a_resubmit_only_presses_enter() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(2, true, "submit", "");
+        composer_ready(&pty).await;
+        let first = send_kind(&daemon, &id, &pty, "hello codex", false, false).await;
+        assert_eq!(first, "unconfirmed");
+        assert_eq!(received(&tmp, "submitted"), "");
+        let again = send_kind(&daemon, &id, &pty, "hello codex", false, true).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(again, "sent");
+        assert_eq!(received(&tmp, "submitted"), "hello codex\n");
+        assert_eq!(received(&tmp, "input"), "hello codex\r\r\r");
+    }
+
+    #[tokio::test]
+    async fn a_send_refuses_an_input_that_holds_another_draft() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "submit", "do not deploy");
+        screen_until(&pty, |s| s.contains("do not deploy")).await;
+        let kind = send_kind(&daemon, &id, &pty, "unrelated", false, false).await;
+        daemon.kill_session(&pty.sref);
+        assert!(kind.starts_with("input busy"), "{kind}");
+        assert_eq!(received(&tmp, "input"), "");
+    }
+
+    #[tokio::test]
+    async fn a_resubmit_never_types_and_presses_nothing_on_a_draft_that_is_not_its_own() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "submit", "do not deploy");
+        screen_until(&pty, |s| s.contains("do not deploy")).await;
+        let kind = send_kind(&daemon, &id, &pty, "deploy", false, true).await;
+        assert!(kind.starts_with("nothing pending"), "{kind}");
+        let (_bin2, tmp2, daemon2, id2, pty2) = composer_session(0, true, "submit", "");
+        composer_ready(&pty2).await;
+        let empty = send_kind(&daemon2, &id2, &pty2, "hello", false, true).await;
+        daemon.kill_session(&pty.sref);
+        daemon2.kill_session(&pty2.sref);
+        assert!(empty.starts_with("nothing pending"), "{empty}");
+        assert_eq!(received(&tmp, "input"), "");
+        assert_eq!(received(&tmp2, "input"), "");
+    }
+
+    #[tokio::test]
+    async fn a_whitespace_only_message_is_refused_before_typing() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "submit", "");
+        composer_ready(&pty).await;
+        let kind = send_kind(&daemon, &id, &pty, "   ", false, false).await;
+        daemon.kill_session(&pty.sref);
+        assert!(kind.starts_with("failed"), "{kind}");
+        assert_eq!(received(&tmp, "input"), "");
+    }
+
+    #[tokio::test]
+    async fn a_message_the_input_never_shows_gets_no_enter() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, false, "submit", "");
+        composer_ready(&pty).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(kind, "unconfirmed");
+        assert_eq!(received(&tmp, "input"), "hello");
+    }
+
+    #[tokio::test]
+    async fn a_composer_that_repaints_late_gets_exactly_one_enter() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "slow", "");
+        composer_ready(&pty).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(kind, "sent");
+        assert_eq!(received(&tmp, "input"), "hello\r");
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_exits_on_the_enter_is_not_reported_sent() {
+        let (_bin, _tmp, daemon, id, pty) = composer_session(0, true, "exit", "");
+        composer_ready(&pty).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        assert!(kind.starts_with("failed"), "{kind}");
+    }
+
+    #[tokio::test]
+    async fn a_resubmit_presses_enter_after_feedback_came_and_went() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(2, true, "submit", "");
+        composer_ready(&pty).await;
+        let first = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        assert_eq!(first, "unconfirmed");
+        pty.feedback_interrupted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let again = send_kind(&daemon, &id, &pty, "hello", false, true).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(again, "sent");
+        assert_eq!(received(&tmp, "submitted"), "hello\n");
+    }
+
+    #[tokio::test]
+    async fn a_resubmit_of_a_paste_shown_as_a_chip_never_pastes_again() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(2, true, "chip", "");
+        composer_ready(&pty).await;
+        let first = send_kind(&daemon, &id, &pty, "one\ntwo\nthree", true, false).await;
+        assert_eq!(first, "unconfirmed");
+        let again = send_kind(&daemon, &id, &pty, "one\ntwo\nthree", true, true).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(again, "sent");
         assert_eq!(
-            std::fs::read_to_string(tmp.path().join("submitted")).unwrap(),
-            "hello codex\n"
+            received(&tmp, "input"),
+            "\x1b[200~one\ntwo\nthree\x1b[201~\r\r\r"
         );
     }
 
     #[tokio::test]
-    async fn a_sent_message_still_in_the_composer_is_unconfirmed_and_a_resubmit_only_presses_enter()
-    {
-        let (_bin, tmp, daemon, id, pty) = composer_session(2);
-        screen_until(&pty, |s| s.contains('\u{203a}')).await;
-        let first = daemon
-            .submit_message(&id, &pty, "hello codex", b"hello codex", false)
-            .await;
-        assert!(matches!(first, Err(Undelivered::Unconfirmed)), "{first:?}");
-        assert!(!tmp.path().join("submitted").exists());
-        let again = daemon
-            .submit_message(&id, &pty, "hello codex", b"hello codex", true)
-            .await;
+    async fn a_send_does_not_queue_behind_a_wake_waiting_for_feedback() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "submit", "");
+        composer_ready(&pty).await;
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let waker = daemon.clone();
+        let (wake_id, wake_pty) = (id.clone(), pty.clone());
+        let wake = tokio::spawn(async move {
+            waker
+                .submit_line(&wake_id, &wake_pty, "wake", FeedbackPolicy::Wait)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let kind = tokio::time::timeout(
+            Duration::from_secs(15),
+            send_kind(&daemon, &id, &pty, "hello", false, false),
+        )
+        .await;
+        wake.abort();
         daemon.kill_session(&pty.sref);
-        assert!(again.is_ok(), "{again:?}");
-        assert_eq!(
-            std::fs::read_to_string(tmp.path().join("submitted")).unwrap(),
-            "hello codex\n"
+        assert_eq!(kind.as_deref(), Ok("sent"));
+        assert_eq!(received(&tmp, "submitted"), "hello\n");
+    }
+
+    #[tokio::test]
+    async fn a_send_queued_past_its_deadline_types_nothing() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "submit", "");
+        composer_ready(&pty).await;
+        let held = pty.submission.lock().await;
+        let kind = tokio::time::timeout(
+            Duration::from_secs(15),
+            send_kind(&daemon, &id, &pty, "hello", false, false),
+        )
+        .await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        daemon.kill_session(&pty.sref);
+        assert!(
+            kind.as_deref().is_ok_and(|k| k.starts_with("input busy")),
+            "{kind:?}"
         );
+        assert_eq!(received(&tmp, "input"), "");
     }
 
     #[test]
