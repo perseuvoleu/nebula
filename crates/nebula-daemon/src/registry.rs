@@ -7660,6 +7660,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_the_lead_is_not_ready_for_stays_settled_and_is_delivered_later() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let pty = daemon
+            .ensure_session(&SessionRef::Agent(lead.clone()), 80, 24)
+            .unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::NeedsFeedback)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        daemon
+            .store
+            .set_agent_status(&child, AgentStatus::Finished)
+            .unwrap();
+        let mut wake = edge("child", AgentStatus::Finished, None);
+        wake.generation = daemon.store.hold_wake(&lead, &wake).unwrap();
+        daemon
+            .store
+            .advance_wakes(&lead, std::slice::from_ref(&wake), WakeState::Settled)
+            .unwrap();
+        let result = daemon
+            .submit_wake(&lead, &pty, vec![wake], tokio::time::Instant::now())
+            .await;
+        assert!(
+            matches!(
+                result.as_ref().map_err(|e| e.downcast_ref()),
+                Err(Some(Undelivered::NotReady))
+            ),
+            "{result:?}"
+        );
+        assert!(!typed(result.as_ref().unwrap_err()));
+        let states: Vec<_> = daemon
+            .store
+            .held_wakes()
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, state)| state)
+            .collect();
+        assert_eq!(states, [WakeState::Settled]);
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        daemon.replay_held_wakes();
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" finished"#,
+        )
+        .await;
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let held = daemon.held_wakes();
+                if held.is_empty() {
+                    break held;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| daemon.held_wakes());
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert!(held.is_empty(), "a delivered wake is still held: {held:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settled_wake_arriving_during_a_failed_submission_stays_settled_for_the_retry() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let (agent_dir, agent) = prompt_agent();
