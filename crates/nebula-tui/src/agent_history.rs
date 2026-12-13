@@ -87,6 +87,12 @@ impl Item {
         }
     }
 
+    fn set_id(&mut self, next: String) {
+        match self {
+            Item::Text { id, .. } | Item::Tool { id, .. } => *id = next,
+        }
+    }
+
     fn running(&self) -> bool {
         matches!(
             self,
@@ -413,6 +419,17 @@ impl Builder {
     /// calls (its parallel siblings) follows it, and the turn is not known
     /// to have ended; any other unanswered call was cut off.
     fn finish(mut self, turn_open: Option<bool>) -> History {
+        // Codex reuses a call_id for the AgentMessage a question tool emits;
+        // the cursor and clients key items by id, so later copies get a suffix.
+        let mut seen = HashMap::<String, usize>::new();
+        for item in &mut self.items {
+            let id = item.id().to_string();
+            let n = seen.entry(id.clone()).or_insert(0);
+            *n += 1;
+            if *n > 1 {
+                item.set_id(format!("{id}#{n}"));
+            }
+        }
         let cut_before = match turn_open {
             Some(false) => self.items.len(),
             _ => self
@@ -1585,6 +1602,32 @@ mod tests {
             };
             assert_eq!(format!("{status:?}"), want, "{call}");
         }
+    }
+
+    #[test]
+    fn items_sharing_a_transcript_id_page_once_each_under_distinct_ids() {
+        let mut b = Builder::default();
+        b.text("u1".into(), Role::User, "ask me", None);
+        b.call("call_q", "request_user_input_async", "q".into(), None);
+        b.result("call_q", false, ("ok".into(), false));
+        b.text("call_q".into(), Role::Assistant, "Which images?", None);
+        b.text("a2".into(), Role::Assistant, "done", None);
+        let h = b.finish(Some(false));
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let p = page(&h, cursor.as_deref(), 1).unwrap();
+            for m in p["messages"].as_array().unwrap() {
+                seen.push(m["id"].as_str().unwrap().to_string());
+            }
+            if !p["has_more"].as_bool().unwrap() {
+                break;
+            }
+            cursor = p["cursor"].as_str().map(str::to_string);
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let unique: std::collections::HashSet<_> = seen.iter().collect();
+        assert_eq!(unique.len(), 4, "{seen:?}");
     }
 
     #[test]
