@@ -427,5 +427,79 @@ mod tests {
         assert!(shows("[Pasted Content 1200 chars]", &pasted));
         assert!(!shows("note [Pasted text #1 +2 lines]", &pasted));
         assert!(!shows("[Pasted text #1] [Pasted text #2]", &pasted));
+        assert!(!shows(
+            "[Pasted text #1 +2 lines]",
+            &SendText::Typed("one".into())
+        ));
+    }
+
+    /// Pi 1.4.0 at 80x24 under its update banners, as its PTY wrote it:
+    /// idle up to `PI_IDLE`, `hello there` typed up to `PI_TYPED`, then a
+    /// paste holding an empty paragraph.
+    const PI: &[u8] = include_bytes!("fixtures/pi-1.4.0.bin");
+    const PI_IDLE: usize = 9129;
+    const PI_TYPED: usize = 9269;
+
+    fn pi(end: usize, tail: &str) -> vt100::Parser {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(&PI[..end]);
+        parser.process(tail.as_bytes());
+        parser
+    }
+
+    /// Where a live Pi left the hidden terminal cursor: on the rule below its
+    /// editor.
+    const PARKED: &str = "\x1b[21;1H\x1b[?25l";
+
+    #[test]
+    fn idle_pi_under_its_update_banner_reads_as_an_empty_input() {
+        assert_eq!(read_draft(pi(PI_IDLE, "").screen()).as_deref(), Some(""));
+        assert_eq!(
+            read_draft(pi(PI_IDLE, PARKED).screen()).as_deref(),
+            Some("")
+        );
+        let typed = read_draft(pi(PI_TYPED, PARKED).screen()).unwrap();
+        assert!(shows(&typed, &SendText::Typed("hello there".into())));
+    }
+
+    #[test]
+    fn a_draft_reads_whole_across_its_empty_rows() {
+        let pasted = read_draft(pi(PI.len(), PARKED).screen()).unwrap();
+        assert!(shows(
+            &pasted,
+            &SendText::Pasted("hello thereline one\n\nline three".into())
+        ));
+        let foreign = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\r\n  foreign draft\r\n\u{2500}\u{2500}\u{2500}\x1b[2;3H");
+        let draft = read_draft(foreign.screen()).unwrap();
+        assert!(draft.contains("foreign draft"), "{draft:?}");
+        let paragraphs = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} first part\r\n\r\n  second part\r\n\u{2500}\u{2500}\u{2500}\x1b[4;14H");
+        let draft = read_draft(paragraphs.screen()).unwrap();
+        assert!(shows(
+            &draft,
+            &SendText::Pasted("first part\n\nsecond part".into())
+        ));
+    }
+
+    #[test]
+    fn a_token_the_cli_breaks_across_rows_still_shows_the_message() {
+        let wrapped = screen("\u{2500}\u{2500}\u{2500}\r\n\u{276f} Read /Users/someone/Projects/very/long/pa\r\n  th/prompt.md and act on it\r\n\u{2500}\u{2500}\u{2500}\x1b[3;29H");
+        let draft = read_draft(wrapped.screen()).unwrap();
+        assert!(shows(
+            &draft,
+            &SendText::Typed(
+                "Read /Users/someone/Projects/very/long/path/prompt.md and act on it".into()
+            )
+        ));
+        assert!(!shows(
+            &draft,
+            &SendText::Typed("Read /Users/someone/Projects/very/long/path/prompt.md".into())
+        ));
+    }
+
+    #[test]
+    fn a_relayed_send_answers_inside_the_relay_request_budget() {
+        let relay_queue = Duration::from_secs(10);
+        let relay_budget = Duration::from_secs(30);
+        assert!(QUEUE_WAIT + SHOWN_WAIT + ENTER_SETTLE + TAKEN_WAIT + relay_queue < relay_budget);
     }
 }

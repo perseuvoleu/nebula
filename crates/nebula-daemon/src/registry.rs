@@ -9239,11 +9239,13 @@ mod tests {
 tty.setraw(0)
 swallow, echo, mode, line = int(sys.argv[1]), sys.argv[2] == '1', sys.argv[3], sys.argv[4].encode()
 def draw():
-    os.write(1, b'\r\x1b[K\xe2\x80\xba ' + line)
+    os.write(1, b'\r\x1b[K' + (b'input: ' if mode == 'bare' else b'\xe2\x80\xba ') + line)
 draw()
 while True:
     data = os.read(0, 65536)
     open('input', 'ab').write(data)
+    if mode == 'lag':
+        time.sleep(0.3)
     if data.startswith(b'\x1b[200~'):
         line += b'[Pasted text #1 +2 lines]' if mode == 'chip' else data[6:-6]
         draw()
@@ -9259,6 +9261,9 @@ while True:
             line = b''
             if mode == 'slow':
                 time.sleep(2)
+            if mode == 'hide':
+                os.write(1, b'\x1b[?25l')
+                time.sleep(2)
             os.write(1, b'\r\n')
             draw()
         elif b >= 32:
@@ -9270,8 +9275,10 @@ while True:
     /// A raw-mode composer on a `›` row. It keeps the text through its first
     /// `swallow` Enters and repaints it, the way Codex keeps an Enter it reads as
     /// part of a typed burst; `echo` off shows nothing typed; `mode` `slow` takes
-    /// two seconds to repaint after a submit, `exit` ends on Enter, `chip` shows a
-    /// paste as a placeholder; `draft` is text already in the input.
+    /// two seconds to repaint after a submit, `hide` only hides the cursor for
+    /// those two seconds, `lag` echoes 300 ms late, `bare` draws no prompt
+    /// marker, `exit` ends on Enter, `chip` shows a paste as a placeholder;
+    /// `draft` is text already in the input.
     fn composer_session(
         swallow: usize,
         echo: bool,
@@ -9327,18 +9334,65 @@ while True:
     }
 
     #[tokio::test]
-    async fn a_sent_message_the_composer_kept_is_submitted_by_one_more_enter() {
+    async fn a_message_the_composer_kept_gets_no_second_enter() {
         let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "submit", "");
         composer_ready(&pty).await;
         let kind = send_kind(&daemon, &id, &pty, "hello codex", false, false).await;
         daemon.kill_session(&pty.sref);
+        assert_eq!(kind, "unconfirmed");
+        assert_eq!(received(&tmp, "submitted"), "");
+        assert_eq!(received(&tmp, "input"), "hello codex\r");
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_takes_the_enter_and_clears_late_gets_no_second_enter() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "hide", "");
+        composer_ready(&pty).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        daemon.kill_session(&pty.sref);
         assert_eq!(kind, "sent");
-        assert_eq!(received(&tmp, "submitted"), "hello codex\n");
+        assert_eq!(received(&tmp, "input"), "hello\r");
+    }
+
+    #[tokio::test]
+    async fn an_input_box_the_reader_does_not_know_gets_the_message_and_one_enter_unconfirmed() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "bare", "");
+        screen_until(&pty, |s| s.contains("input:")).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(kind, "unconfirmed");
+        assert_eq!(received(&tmp, "submitted"), "hello\n");
+        assert_eq!(received(&tmp, "input"), "hello\r");
+    }
+
+    #[tokio::test]
+    async fn client_input_after_an_unconfirmed_send_leaves_nothing_to_resubmit() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(5, true, "submit", "");
+        composer_ready(&pty).await;
+        let first = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        assert_eq!(first, "unconfirmed");
+        daemon.client_input(&pty.sref, b"\x01").unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let again = send_kind(&daemon, &id, &pty, "hello", false, true).await;
+        daemon.kill_session(&pty.sref);
+        assert!(again.starts_with("nothing pending"), "{again}");
+        assert_eq!(received(&tmp, "input"), "hello\r\x01");
+    }
+
+    #[tokio::test]
+    async fn a_send_right_after_a_users_keys_waits_to_see_them_and_types_nothing() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "lag", "");
+        composer_ready(&pty).await;
+        daemon.client_input(&pty.sref, b"mine").unwrap();
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        daemon.kill_session(&pty.sref);
+        assert!(kind.starts_with("input busy"), "{kind}");
+        assert_eq!(received(&tmp, "input"), "mine");
     }
 
     #[tokio::test]
     async fn a_message_left_in_the_composer_is_unconfirmed_and_a_resubmit_only_presses_enter() {
-        let (_bin, tmp, daemon, id, pty) = composer_session(2, true, "submit", "");
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "submit", "");
         composer_ready(&pty).await;
         let first = send_kind(&daemon, &id, &pty, "hello codex", false, false).await;
         assert_eq!(first, "unconfirmed");
@@ -9347,7 +9401,7 @@ while True:
         daemon.kill_session(&pty.sref);
         assert_eq!(again, "sent");
         assert_eq!(received(&tmp, "submitted"), "hello codex\n");
-        assert_eq!(received(&tmp, "input"), "hello codex\r\r\r");
+        assert_eq!(received(&tmp, "input"), "hello codex\r\r");
     }
 
     #[tokio::test]
@@ -9417,7 +9471,7 @@ while True:
 
     #[tokio::test]
     async fn a_resubmit_presses_enter_after_feedback_came_and_went() {
-        let (_bin, tmp, daemon, id, pty) = composer_session(2, true, "submit", "");
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "submit", "");
         composer_ready(&pty).await;
         let first = send_kind(&daemon, &id, &pty, "hello", false, false).await;
         assert_eq!(first, "unconfirmed");
@@ -9431,7 +9485,7 @@ while True:
 
     #[tokio::test]
     async fn a_resubmit_of_a_paste_shown_as_a_chip_never_pastes_again() {
-        let (_bin, tmp, daemon, id, pty) = composer_session(2, true, "chip", "");
+        let (_bin, tmp, daemon, id, pty) = composer_session(1, true, "chip", "");
         composer_ready(&pty).await;
         let first = send_kind(&daemon, &id, &pty, "one\ntwo\nthree", true, false).await;
         assert_eq!(first, "unconfirmed");
@@ -9440,7 +9494,7 @@ while True:
         assert_eq!(again, "sent");
         assert_eq!(
             received(&tmp, "input"),
-            "\x1b[200~one\ntwo\nthree\x1b[201~\r\r\r"
+            "\x1b[200~one\ntwo\nthree\x1b[201~\r\r"
         );
     }
 
