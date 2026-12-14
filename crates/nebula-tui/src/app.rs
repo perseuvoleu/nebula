@@ -66,6 +66,9 @@ pub enum HitTarget {
     /// Row in the Projects panel's all-projects SESSIONS section — an
     /// index into `App::global_sessions()`; a click jumps to the session.
     GlobalSession(usize),
+    /// A chip in the top ASKING bar — an index into
+    /// `App::asking_sessions()`; a click jumps to the session.
+    AskingSession(usize),
     /// The SESSIONS section's background (registered after its rows, so
     /// rows win) — the wheel scrolls the list here.
     GlobalSessionsBg,
@@ -1801,6 +1804,9 @@ pub struct WorktreeRollback {
 /// What to do when an Ack (or Error) for this req_id arrives.
 #[derive(Debug, Clone)]
 pub enum PendingIntent {
+    /// Read a finished top-level session's screen to see whether its last
+    /// reply asks the user something (the ASKING bar).
+    AskProbe(AgentId, i64),
     /// Best-effort display-only read; errors stay silent even after timeout/navigation.
     AttachPreview,
     /// Attach the created session and focus the terminal.
@@ -3063,6 +3069,9 @@ pub struct App {
     /// reconnect snapshots re-run `restore_ui_state`, and the stale quit-time
     /// blob must not resurrect marks the user already cleared by visiting.
     pub unseen_restored: bool,
+    /// Per finished top-level session: the `status_changed_at` its screen
+    /// was read at, and whether that reply asks the user (None in flight).
+    pub ask_probe: HashMap<AgentId, (i64, Option<bool>)>,
     /// The memoized panel projection — see [`App::projection`].
     panel_cache: std::cell::RefCell<Option<std::rc::Rc<PanelProjection>>>,
 }
@@ -3171,6 +3180,7 @@ impl App {
             notify_queue: Vec::new(),
             unseen_finished: HashSet::new(),
             unseen_restored: false,
+            ask_probe: HashMap::new(),
             panel_cache: Default::default(),
         }
     }
@@ -4423,6 +4433,22 @@ impl App {
         working
     }
 
+    /// Sessions waiting on the user, most recent first: the top ASKING
+    /// bar's chips. A prompt or question in any session, and a live
+    /// top-level session whose last reply asks something in plain text —
+    /// replying sets it running, which clears the chip. Workers report to
+    /// their orchestrator, not to the user, so a finished worker is left out.
+    pub fn asking_sessions(&self) -> Vec<Agent> {
+        self.global_sessions()
+            .into_iter()
+            .filter(|a| {
+                a.status == AgentStatus::NeedsFeedback
+                    || (asks_on_finish(a)
+                        && self.ask_probe.get(&a.id) == Some(&(a.status_changed_at, Some(true))))
+            })
+            .collect()
+    }
+
     /// The project a session's worktree belongs to, for the global list's
     /// sub-line.
     pub fn project_of_agent(&self, a: &Agent) -> Option<&Project> {
@@ -4582,6 +4608,45 @@ impl App {
             })
             .map(|(_, t)| t.clone())
     }
+}
+
+/// A session whose ended turn may be a plain-text question to the user: a
+/// live, top-level one (workers answer their orchestrator).
+pub fn asks_on_finish(a: &Agent) -> bool {
+    a.status == AgentStatus::Finished && a.alive && !a.archived && a.spawned_by.is_none()
+}
+
+/// Does the tail of a session's screen ask the user something? The input
+/// box, footer hints and the user's own prompt lines are left out; a `?`
+/// ending a word or a ❓ in the last reply lines counts.
+pub fn screen_asks(text: &str) -> bool {
+    const CHROME: [&str; 6] = [
+        "for shortcuts",
+        "bypass permissions",
+        "shift+tab",
+        "esc to",
+        "Auto mode",
+        "INSERT --",
+    ];
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with(['❯', '>', '─', '━'])
+                && !CHROME.iter().any(|c| l.contains(c))
+        })
+        .collect();
+    lines[lines.len().saturating_sub(20)..].iter().any(|l| {
+        l.contains('❓')
+            || l.char_indices().any(|(i, c)| {
+                c == '?'
+                    && l[i + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|n| n.is_whitespace() || "\"”)*".contains(n))
+            })
+    })
 }
 
 #[cfg(test)]
@@ -6067,5 +6132,15 @@ mod tests {
         v.filter = "zzz".into();
         v.apply_filter();
         assert_eq!(v.toggle_reviewed(), None);
+    }
+
+    #[test]
+    fn screen_asks_tells_a_question_from_a_report() {
+        let question = "Când un consultant trimite un dosar, cine primește sarcinile?\n\n• A. Tot lanțul\n──────\n> \n? for shortcuts      auto · Gemini";
+        assert!(super::screen_asks(question));
+        let report = "Gata — am predat totul.\nLive pe https://x.com/?a=1.\n──────\n> Auto mode: edits auto-approved (shift+tab to cycle)\n? for shortcuts";
+        assert!(!super::screen_asks(report));
+        let own_prompt = "❯ la cât avem zborul ?\n\n⏺ Zborul e la 14:20.\n? for shortcuts";
+        assert!(!super::screen_asks(own_prompt));
     }
 }

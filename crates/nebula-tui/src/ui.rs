@@ -76,6 +76,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // borders, matching the terminal's own padding below the last row.
     let [body, footer] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(f.area());
+    let asking = app.asking_sessions();
+    let body = if asking.is_empty() {
+        body
+    } else {
+        let [bar, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(body);
+        draw_asking_bar(f, app, &asking, bar);
+        rest
+    };
 
     if app.collapsed {
         let [tabs, body] =
@@ -193,6 +201,54 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_quick_terminal(f, app);
     draw_overlay(f, app);
     draw_vim(f, app);
+}
+
+/// The ASKING bar above everything: one chip per session waiting on the
+/// user; it is only drawn while at least one waits.
+fn draw_asking_bar(f: &mut Frame, app: &mut App, asking: &[nebula_core::Agent], area: Rect) {
+    let th = app.theme;
+    let head = format!(" ? {} ", asking.len());
+    let mut spans = vec![Span::styled(
+        head.clone(),
+        Style::default()
+            .fg(th.on_accent)
+            .bg(th.err)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut x = area.x + head.chars().count() as u16;
+    // Every chip gets an equal share of the row, so all of them fit; a
+    // name longer than its share is cut with an ellipsis.
+    let share = (area.right().saturating_sub(x) as usize / asking.len().max(1)).max(4);
+    for (i, agent) in asking.iter().enumerate() {
+        let room = share.saturating_sub(3);
+        let name: String = if agent.name.chars().count() > room {
+            let cut: String = agent.name.chars().take(room.saturating_sub(1)).collect();
+            format!("{cut}…")
+        } else {
+            agent.name.clone()
+        };
+        let label = format!(" ● {name}");
+        let w = label.chars().count() as u16;
+        if x >= area.right() {
+            break;
+        }
+        app.hits.insert(
+            0,
+            (
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w.min(area.right() - x),
+                    height: 1,
+                },
+                HitTarget::AskingSession(i),
+            ),
+        );
+        spans.push(Span::styled(label, Style::default().fg(th.err)));
+        x += w;
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// The top view bar: one chip per [`ViewTab`], the active one filled.

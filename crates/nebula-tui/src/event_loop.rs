@@ -507,6 +507,7 @@ async fn main_loop(
                 Some(server_event) => {
                     log_server_event(&server_event);
                     handle_server_event(&mut app, server_event, &mut out);
+                    probe_asking(&mut app, &mut out);
                 }
                 None => {
                     app.conn = ConnState::Disconnected;
@@ -575,6 +576,7 @@ async fn main_loop(
         while let Ok(ev) = channels.rx.try_recv() {
             log_server_event(&ev);
             handle_server_event(&mut app, ev, &mut out);
+            probe_asking(&mut app, &mut out);
         }
         while let Ok(ev) = vim_rx.try_recv() {
             handle_vim_event(&mut app, ev);
@@ -7987,6 +7989,7 @@ fn pointer_wants_hand(app: &App, column: u16, row: u16) -> bool {
                     | HitTarget::WorktreeBranch(_)
                     | HitTarget::Session(_)
                     | HitTarget::GlobalSession(_)
+                    | HitTarget::AskingSession(_)
                     | HitTarget::ToggleLocal
                     | HitTarget::ToggleRemote
                     | HitTarget::ToggleAll
@@ -8889,6 +8892,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                         jump_to_target(app, PaletteTarget::Session(id), false, out);
                     }
                 }
+                Some(HitTarget::AskingSession(i)) => {
+                    if let Some(agent) = app.asking_sessions().get(i) {
+                        let id = agent.id.clone();
+                        jump_to_target(app, PaletteTarget::Session(id), false, out);
+                    }
+                }
                 Some(HitTarget::ViewTab(tab)) => switch_view_tab(app, tab),
                 Some(HitTarget::RagNote(i)) => {
                     app.rag_sel = i;
@@ -9374,6 +9383,28 @@ fn escape_osascript(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// Reads the screen of each finished top-level session once per ended
+/// turn, so the ASKING bar can tell a question from a plain report.
+fn probe_asking(app: &mut App, out: &mut Vec<ClientRequest>) {
+    let due: Vec<(AgentId, i64)> = app
+        .tree
+        .agents
+        .iter()
+        .filter(|a| crate::app::asks_on_finish(a))
+        .filter(|a| app.ask_probe.get(&a.id).map(|p| p.0) != Some(a.status_changed_at))
+        .map(|a| (a.id.clone(), a.status_changed_at))
+        .collect();
+    for (id, at) in due {
+        app.ask_probe.insert(id.clone(), (at, None));
+        let req_id = app.alloc_req_id(PendingIntent::AskProbe(id.clone(), at));
+        out.push(ClientRequest::ReadSession {
+            req_id,
+            session: SessionRef::Agent(id),
+            lines: Some(30),
+        });
+    }
+}
+
 fn handle_server_event(app: &mut App, event: ServerEvent, out: &mut Vec<ClientRequest>) {
     match event {
         ServerEvent::Snapshot {
@@ -9413,6 +9444,23 @@ fn handle_server_event(app: &mut App, event: ServerEvent, out: &mut Vec<ClientRe
                 None => {}
             }
             app.dirty = true;
+        }
+        ServerEvent::SessionText { req_id, text, .. }
+            if matches!(app.pending.get(&req_id), Some(PendingIntent::AskProbe(..))) =>
+        {
+            if let Some(PendingIntent::AskProbe(id, at)) = app.pending.remove(&req_id) {
+                app.ask_probe
+                    .insert(id, (at, Some(crate::app::screen_asks(&text))));
+                app.dirty = true;
+            }
+        }
+        ServerEvent::Error {
+            req_id: Some(req_id),
+            ..
+        } if matches!(app.pending.get(&req_id), Some(PendingIntent::AskProbe(..))) => {
+            if let Some(PendingIntent::AskProbe(id, at)) = app.pending.remove(&req_id) {
+                app.ask_probe.insert(id, (at, Some(false)));
+            }
         }
         ServerEvent::SessionText { req_id, text, .. } => {
             app.pending.remove(&req_id);
@@ -11004,6 +11052,104 @@ mod tests {
         assert_eq!(
             app.tree.agent_home(remote),
             crate::app::SessionHome::Worktree(WorktreeId("w-remote".into()))
+        );
+    }
+
+    #[test]
+    fn asking_bar_shows_only_waiting_sessions_and_a_click_jumps_there() {
+        let mut app = App::new();
+        seed_tree(&mut app);
+        let mut terminal = Terminal::new(TestBackend::new(140, 35)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(!app
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::AskingSession(_))));
+
+        let asking = app.tree.agents.last().unwrap().id.clone();
+        app.tree
+            .agents
+            .iter_mut()
+            .find(|a| a.id == asking)
+            .unwrap()
+            .status = AgentStatus::NeedsFeedback;
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let text = buffer_text(&terminal);
+        let top = text.lines().next().unwrap();
+        assert!(top.contains(" ? 1 "), "{text}");
+
+        let chip = app
+            .hits
+            .iter()
+            .find(|(_, t)| *t == HitTarget::AskingSession(0))
+            .map(|(r, _)| *r)
+            .unwrap();
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: chip.x + 1,
+                row: chip.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut Vec::new(),
+        );
+        assert_eq!(app.selected_session().map(|a| a.id), Some(asking.clone()));
+
+        app.tree
+            .agents
+            .iter_mut()
+            .find(|a| a.id == asking)
+            .unwrap()
+            .status = AgentStatus::Running;
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, t)| matches!(t, HitTarget::AskingSession(_))),
+            "answered: the bar goes"
+        );
+
+        let a = app.tree.agents.iter_mut().find(|a| a.id == asking).unwrap();
+        a.status = AgentStatus::Finished;
+        a.alive = true;
+        a.spawned_by = Some(AgentId("orchestrator".into()));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, t)| matches!(t, HitTarget::AskingSession(_))),
+            "a finished worker reports to its orchestrator, not to the user"
+        );
+
+        app.tree
+            .agents
+            .iter_mut()
+            .find(|a| a.id == asking)
+            .unwrap()
+            .spawned_by = None;
+        let at = app
+            .tree
+            .agents
+            .iter()
+            .find(|a| a.id == asking)
+            .unwrap()
+            .status_changed_at;
+        app.ask_probe.insert(asking.clone(), (at, Some(false)));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(
+            !app.hits
+                .iter()
+                .any(|(_, t)| matches!(t, HitTarget::AskingSession(_))),
+            "a top-level session that only reported back asks nothing"
+        );
+        app.ask_probe.insert(asking.clone(), (at, Some(true)));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, t)| matches!(t, HitTarget::AskingSession(_))),
+            "a live top-level session whose turn ended waits on the user"
         );
     }
 
