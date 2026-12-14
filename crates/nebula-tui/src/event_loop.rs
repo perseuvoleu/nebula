@@ -6433,6 +6433,7 @@ fn move_project(app: &mut App, delta: i64, out: &mut Vec<ClientRequest>) {
                 return;
             }
             let id = app.tree.projects[index].id.clone();
+            let delta = visible_step(app, index, delta);
             let req_id = app.alloc_req_id(PendingIntent::None);
             out.push(ClientRequest::MoveProject { req_id, id, delta });
         }
@@ -6440,6 +6441,46 @@ fn move_project(app: &mut App, delta: i64, out: &mut Vec<ClientRequest>) {
             move_divider(app, project, before, delta, out)
         }
         None => {}
+    }
+}
+
+/// The daemon steps through every row of the workspace, hidden projects and
+/// remote twins included, so one step can land the project behind a row the
+/// list never shows. Turn a one-row move in the visible list into the step
+/// that crosses the visible neighbor.
+fn visible_step(app: &App, index: usize, delta: i64) -> i64 {
+    let rows = app.project_rows();
+    let Some(neighbor) = (app.sel_project as i64 + delta.signum())
+        .try_into()
+        .ok()
+        .and_then(|i: usize| rows.get(i))
+    else {
+        return delta;
+    };
+    let workspace = &app.tree.projects[index].workspace_id;
+    let mut full: Vec<ProjectRow> = Vec::new();
+    for (i, p) in app.tree.projects.iter().enumerate() {
+        if &p.workspace_id != workspace {
+            continue;
+        }
+        if full.is_empty() && p.divider_before {
+            full.push(ProjectRow::Divider {
+                project: i,
+                before: true,
+            });
+        }
+        full.push(ProjectRow::Project(i));
+        if p.divider_after {
+            full.push(ProjectRow::Divider {
+                project: i,
+                before: false,
+            });
+        }
+    }
+    let at = |row: &ProjectRow| full.iter().position(|r| r == row);
+    match (at(&ProjectRow::Project(index)), at(neighbor)) {
+        (Some(from), Some(to)) => to as i64 - from as i64,
+        _ => delta,
     }
 }
 
@@ -17803,6 +17844,38 @@ mod tests {
         );
         assert_eq!(app.sel_session, 0);
         assert!(app.select_when_seen.is_none(), "follow intent consumed");
+    }
+
+    #[test]
+    fn shift_down_crosses_a_hidden_project_to_the_visible_neighbor() {
+        let mut app = App::new();
+        seed_tree(&mut app);
+        app.focus = Focus::Projects;
+        for (id, name, sort) in [("hid", "hidden", 1), ("p2", "two", 2)] {
+            hse(
+                &mut app,
+                ServerEvent::EntityUpserted {
+                    entity: project(id, name, sort, false, None),
+                },
+            );
+        }
+        app.tree
+            .hidden_projects
+            .insert(nebula_core::ProjectId("hid".into()));
+        app.sel_project = 0;
+        let mut out = Vec::new();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            &mut out,
+        );
+        assert!(
+            matches!(
+                out.last(),
+                Some(ClientRequest::MoveProject { delta: 2, .. })
+            ),
+            "one visible step crosses the hidden row too: {out:?}"
+        );
     }
 
     #[test]
