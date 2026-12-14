@@ -593,8 +593,50 @@ const REPRODUCIBLE_DIRS: &[&str] = &[
     ".next",
     ".turbo",
     "target",
+    "__pycache__",
 ];
-const REPRODUCIBLE_SUFFIXES: &[&str] = &[".d.ts", ".tsbuildinfo"];
+const REPRODUCIBLE_SUFFIXES: &[&str] = &[".d.ts", ".tsbuildinfo", ".pyc"];
+
+/// `.claude/settings.local.json` holding nothing but the hook groups nebula
+/// installs at spawn (and permissions granted while it ran), so the next
+/// spawn rewrites it.
+fn nebula_managed_settings(rel: &Path, full: &Path) -> bool {
+    use serde_json::Value;
+    if rel.file_name().is_none_or(|n| n != "settings.local.json")
+        || rel
+            .parent()
+            .and_then(Path::file_name)
+            .is_none_or(|n| n != ".claude")
+    {
+        return false;
+    }
+    let Ok(Value::Object(settings)) = std::fs::read(full)
+        .map_err(|_| ())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|_| ()))
+    else {
+        return false;
+    };
+    let managed = |v: &Value| v.get("_nebulaManaged").and_then(Value::as_bool) == Some(true);
+    let known_keys = settings
+        .keys()
+        .all(|k| matches!(k.as_str(), "_nebulaManaged" | "hooks" | "permissions"));
+    let groups: Option<Vec<&Value>> = match settings.get("hooks") {
+        None => Some(Vec::new()),
+        Some(Value::Object(events)) => events
+            .values()
+            .map(|g| g.as_array())
+            .collect::<Option<Vec<_>>>()
+            .map(|gs| gs.into_iter().flatten().collect()),
+        Some(_) => None,
+    };
+    let Some(groups) = groups else {
+        return false;
+    };
+    known_keys
+        && (settings.get("_nebulaManaged").and_then(Value::as_bool) == Some(true)
+            || !groups.is_empty())
+        && groups.iter().all(|g| managed(g))
+}
 
 /// Where the walk for ignored user data stops counting.
 const WALKED: usize = 200;
@@ -630,7 +672,9 @@ fn ignored_user_data(primary: &Path, root: &Path, rel: &Path, found: &mut Vec<St
         }
         return;
     }
-    if REPRODUCIBLE_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+    if REPRODUCIBLE_SUFFIXES.iter().any(|s| name.ends_with(s))
+        || nebula_managed_settings(rel, &full)
+    {
         return;
     }
     let env_copy = (name == ".env" || name.starts_with(".env."))
@@ -654,7 +698,11 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
         if entry.starts_with('R') || entry.starts_with('C') {
             fields.next();
         }
-        dirty.push(entry.get(3..).unwrap_or(entry).to_string());
+        let rel = entry.get(3..).unwrap_or(entry);
+        if entry.starts_with("??") && nebula_managed_settings(Path::new(rel), &path.join(rel)) {
+            continue;
+        }
+        dirty.push(rel.to_string());
     }
     let ignored = git(
         path,
@@ -1491,6 +1539,54 @@ mod tests {
             reason.contains("new.txt") && reason.contains(".gitignore"),
             "{reason}"
         );
+    }
+
+    #[tokio::test]
+    async fn removal_files_pass_nebula_hooks_and_python_cache_but_refuse_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).await;
+        commit(
+            &repo,
+            ".gitignore",
+            "__pycache__/\n.claude/settings.local.json\n",
+            "ignore",
+        )
+        .await;
+        let wt = add_worktree(&repo, "feature", None).await.unwrap();
+        std::fs::create_dir_all(wt.join("tools/__pycache__")).unwrap();
+        std::fs::write(wt.join("tools/__pycache__/mod.cpython-312.pyc"), "x").unwrap();
+        std::fs::create_dir(wt.join(".claude")).unwrap();
+        let settings = wt.join(".claude/settings.local.json");
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"Stop":[{"_nebulaManaged":true,"hooks":[{"type":"command","command":"true"}]}]}}"#,
+        )
+        .unwrap();
+
+        pass(removal_files(&repo, &wt).await.unwrap());
+
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"Stop":[{"_nebulaManaged":true,"hooks":[]},{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        let reason = refusal(removal_files(&repo, &wt).await.unwrap());
+        assert!(reason.contains("settings.local.json"), "{reason}");
+
+        std::fs::write(
+            &settings,
+            r#"{"_nebulaManaged":true,"hooks":{},"env":{"TOKEN":"mine"}}"#,
+        )
+        .unwrap();
+        let reason = refusal(removal_files(&repo, &wt).await.unwrap());
+        assert!(reason.contains("settings.local.json"), "{reason}");
+
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::write(wt.join("tools/notes.py"), "print(1)").unwrap();
+        let reason = refusal(removal_files(&repo, &wt).await.unwrap());
+        assert!(reason.contains("tools/notes.py"), "{reason}");
     }
 
     #[tokio::test]
