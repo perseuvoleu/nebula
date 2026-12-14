@@ -28,6 +28,7 @@ pub mod resume;
 pub mod secrets;
 pub mod server;
 pub mod status;
+pub mod stops;
 pub mod store;
 mod wake;
 
