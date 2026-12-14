@@ -24,6 +24,7 @@ pub mod pty;
 mod rag_copy;
 pub mod registry;
 pub mod relay;
+pub mod repetition;
 pub mod resume;
 pub mod secrets;
 pub mod server;
