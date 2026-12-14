@@ -15,7 +15,10 @@
   window.nebula.decide({id, choice, label, note}); the viewer hands that to
   the session that created this page as a "[nebula diagram] …" prompt and
   appends it to {{SLUG}}.decisions.jsonl next to this file. Limits: id and
-  choice 64 chars, label 200, note 2000.
+  choice 64 chars, label 200, note 2000. A prototype on the page can call
+  window.nebulaStage(name, value) as the user plays with it; the staged
+  values go out with the decision (64 KB of JSON at most). An element with
+  id="nebula-staged" shows how many are staged.
 -->
 <style>
   :root {
@@ -89,6 +92,8 @@
   window.nebula = window.nebula || {
     decide: function (d) { console.log("nebula.decide (no viewer)", d); return Promise.resolve(false); }
   };
+  window.nebulaStage = window.nebulaStage || function (name, value) { console.log("nebulaStage (no viewer)", name, value); return false; };
+  window.nebulaStaged = window.nebulaStaged || function () { return {}; };
   document.querySelectorAll(".option button").forEach(function (button) {
     button.addEventListener("click", function () {
       var option = button.closest(".option");

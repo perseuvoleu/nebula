@@ -52,7 +52,7 @@ them as a page and let the user click:
    `data-decision` on `<main>` is the id you get back.
 3. `nebula diagram open <slug>`, tell the user to choose there, and **end your turn**.
 4. The choice arrives as your next prompt, in this exact form:
-   `[nebula diagram] <slug>: decision "<id>" = "<choice>" (<label>) — note: <note>. Decisions file: <path>`
+   `[nebula diagram] <slug>: decision "<id>" = "<choice>" (<label>) — note: <note> — staged: <json>. Decisions file: <path>`
    Treat it as the user's answer. History: `nebula diagram decisions <slug> [--json]`.
 5. Answer by rendering the next page — edit the same slug, or create a new one; the open viewer
    reloads the page, or moves to your newer one, by itself. Carry on with the work only once
@@ -62,3 +62,13 @@ Custom pages can call `window.nebula.decide({id, choice, label, note})` themselv
 choice 64 chars, label 200, note 2000). Only those four strings reach you. The prompt is delivered
 only while your session is alive on the same checkout; otherwise the choice is just saved to the
 decisions file, so read that file if you were restarted.
+
+### Playable prototypes
+
+Any page can be a working prototype the user plays with before choosing. The viewer injects
+`window.nebulaStage(name, value)` into every page: each call stores `staged[name] = value` in the
+page (`undefined` removes it) and sends nothing. `window.nebulaStaged()` returns a copy. The next
+`decide` carries the whole object out as `staged`, in the prompt (inline up to 1000 chars, else a
+pointer) and in the decisions file. Values must be JSON; a call that would push the total past
+64 KB returns false. An element with `id="nebula-staged"` shows the count. Nothing staged → the
+decision looks exactly as before.

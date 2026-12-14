@@ -318,7 +318,7 @@ pub fn clean(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
-/// A choice made on a decision page. Only these capped strings ever leave
+/// A choice made on a decision page. Only these capped fields ever leave
 /// the page; nothing else it says reaches the TUI or a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
@@ -326,7 +326,13 @@ pub struct Decision {
     pub choice: String,
     pub label: String,
     pub note: Option<String>,
+    /// What the page passed to `window.nebulaStage`: a non-empty object of
+    /// at most [`STAGED_MAX`] bytes of JSON, else None.
+    pub staged: Option<Value>,
 }
+
+pub const STAGED_MAX: usize = 64 * 1024;
+const STAGED_INLINE: usize = 1000;
 
 impl Decision {
     /// From the worker's `decision` line. Non-string fields count as absent;
@@ -342,6 +348,9 @@ impl Decision {
             choice: field("choice", 64),
             label: field("label", 200),
             note: Some(field("note", 2000)).filter(|n| !n.is_empty()),
+            staged: Some(value["staged"].clone()).filter(|s| {
+                s.as_object().is_some_and(|o| !o.is_empty()) && s.to_string().len() <= STAGED_MAX
+            }),
         };
         (!decision.id.is_empty() && !decision.choice.is_empty()).then_some(decision)
     }
@@ -353,8 +362,16 @@ impl Decision {
             .as_ref()
             .map(|n| format!(" — note: {n}"))
             .unwrap_or_default();
+        let staged = match &self.staged {
+            Some(s) if s.to_string().len() <= STAGED_INLINE => format!(" — staged: {s}"),
+            Some(s) => format!(
+                " — staged: {} values, in the decisions file",
+                s.as_object().map_or(0, |o| o.len())
+            ),
+            None => String::new(),
+        };
         format!(
-            "[nebula diagram] {slug}: decision \"{}\" = \"{}\" ({}){note}. Decisions file: {}",
+            "[nebula diagram] {slug}: decision \"{}\" = \"{}\" ({}){note}{staged}. Decisions file: {}",
             self.id,
             self.choice,
             self.label,
@@ -376,7 +393,7 @@ pub fn append_decision(
         .create(true)
         .append(true)
         .open(&path)?;
-    let line = json!({
+    let mut line = json!({
         "ts": ts_ms,
         "slug": slug,
         "id": decision.id,
@@ -384,6 +401,9 @@ pub fn append_decision(
         "label": decision.label,
         "note": decision.note,
     });
+    if let Some(staged) = &decision.staged {
+        line["staged"] = staged.clone();
+    }
     writeln!(file, "{line}")?;
     Ok(path)
 }
@@ -677,6 +697,47 @@ mod tests {
             scan(tmp.path()).is_empty(),
             "a decisions log is not a diagram"
         );
+    }
+
+    #[test]
+    fn staged_values_travel_with_a_decision_only_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let decide = |staged: Value| {
+            Decision::from_value(&json!({"id":"q","choice":"a","label":"L","staged":staged}))
+                .unwrap()
+        };
+        for absent in [Value::Null, json!({}), json!([1]), json!("x")] {
+            assert_eq!(decide(absent).staged, None);
+        }
+        let too_big = decide(json!({"blob": "x".repeat(STAGED_MAX)}));
+        assert_eq!(
+            too_big.staged, None,
+            "oversized snapshot dropped, choice kept"
+        );
+
+        let path = Path::new("/w/pick.decisions.jsonl");
+        let plain = decide(Value::Null);
+        assert!(!plain.prompt("pick", path).contains("staged"));
+        let staged = decide(json!({"plan": "pro", "seats": 3}));
+        assert_eq!(
+            staged.prompt("pick", path),
+            "[nebula diagram] pick: decision \"q\" = \"a\" (L) — staged: {\"plan\":\"pro\",\"seats\":3}. \
+             Decisions file: /w/pick.decisions.jsonl"
+        );
+        let wide = decide(json!({"copy": "y".repeat(2000)}));
+        assert!(wide
+            .prompt("pick", path)
+            .contains("staged: 1 values, in the decisions file"));
+
+        append_decision(tmp.path(), "pick", &plain, 1).unwrap();
+        append_decision(tmp.path(), "pick", &staged, 2).unwrap();
+        let rows = read_decisions(tmp.path(), "pick");
+        assert_eq!(
+            rows[0].get("staged"),
+            None,
+            "old shape when nothing was staged"
+        );
+        assert_eq!(rows[1]["staged"], json!({"plan": "pro", "seats": 3}));
     }
 
     fn project(id: &str, host: Option<&str>) -> Project {
