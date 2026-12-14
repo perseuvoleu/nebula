@@ -3175,6 +3175,83 @@ impl Daemon {
         Ok(report)
     }
 
+    /// `nebula worktree sweep` and the daemon's periodic pass: every unpinned
+    /// linked checkout idle past `grace` goes through the safe removal with
+    /// its archived sessions; any refusal or error keeps it.
+    pub async fn sweep_worktrees(
+        self: &Arc<Self>,
+        project: Option<&ProjectId>,
+        delete: bool,
+        grace: Duration,
+    ) -> Result<RemovalReport> {
+        let (projects, worktrees, agents, terminals) = self.store.load_tree()?;
+        let now = epoch_ms();
+        let verb = if delete { "removed" } else { "would remove" };
+        let (mut removed, mut kept) = (0, 0);
+        let mut report = RemovalReport::default();
+        for w in &worktrees {
+            let Some(p) = projects.iter().find(|p| p.id == w.project_id) else {
+                continue;
+            };
+            if w.is_main
+                || project.is_some_and(|id| *id != p.id)
+                || nebula_core::remote::is_remote(&p.repo_path)
+            {
+                continue;
+            }
+            let idle = now - last_activity(w, &agents, &terminals);
+            let outcome = if w.pinned {
+                Err("pinned".to_owned())
+            } else if idle < grace.as_millis() as i64 {
+                Err(format!(
+                    "active {}m ago, within the {}m grace",
+                    idle / 60_000,
+                    grace.as_secs() / 60
+                ))
+            } else {
+                match self
+                    .check_worktree_removal(&w.id, &w.branch, &w.path, delete, true)
+                    .await
+                {
+                    Ok(r) if r.refusals.is_empty() => {
+                        Ok(r.lines.last().cloned().unwrap_or_default())
+                    }
+                    Ok(r) => Err(r.refusals.join("; ")),
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            };
+            let label = format!("{}/{}", p.name, w.branch);
+            match outcome {
+                Ok(branch) => {
+                    removed += 1;
+                    report
+                        .lines
+                        .push(format!("{verb} {label} ({}) — {branch}", w.path.display()));
+                }
+                Err(why) => {
+                    kept += 1;
+                    report.lines.push(format!("kept {label}: {why}"));
+                }
+            }
+        }
+        report
+            .lines
+            .push(format!("sweep: {verb} {removed}, kept {kept}"));
+        Ok(report)
+    }
+
+    /// The periodic pass: `NEBULA_AUTO_SWEEP_WORKTREES=0` turns it off.
+    pub async fn auto_sweep_worktrees(self: &Arc<Self>) {
+        match self.sweep_worktrees(None, true, AUTO_SWEEP_GRACE).await {
+            Ok(report) => {
+                for line in report.lines.iter().filter(|l| l.starts_with("removed ")) {
+                    tracing::info!("auto-sweep {line}");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "auto-sweep failed"),
+        }
+    }
+
     pub async fn delete_worktree(self: &Arc<Self>, id: &WorktreeId, force: bool) -> Result<()> {
         let _ops = self.worktree_ops.lock().await;
         let label = match self.store.get_worktree(id)? {
@@ -5189,6 +5266,31 @@ impl Daemon {
             }
         });
     }
+}
+
+const AUTO_SWEEP_GRACE: Duration = Duration::from_secs(600);
+
+/// Newest sign of use: a session's status change or archive, or a top-level
+/// change in the checkout directory (a fresh checkout before its first session).
+fn last_activity(w: &Worktree, agents: &[Agent], terminals: &[TerminalTab]) -> i64 {
+    let touched = std::fs::metadata(&w.path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    agents
+        .iter()
+        .filter(|a| a.worktree_id == w.id)
+        .flat_map(|a| [a.status_changed_at, a.archived_at])
+        .chain(
+            terminals
+                .iter()
+                .filter(|t| t.worktree_id == w.id)
+                .map(|t| t.status_changed_at),
+        )
+        .chain([touched])
+        .max()
+        .unwrap_or(0)
 }
 
 /// Per-criterion verdict lines of a safe removal or prune; `refusals` holds
@@ -11705,6 +11807,122 @@ exec sleep 60
             .iter()
             .find(|l| l.starts_with("branch: "))
             .unwrap_or_else(|| panic!("no branch line in {:?}", report.lines))
+    }
+
+    fn idle_agent(worktree: &WorktreeId, archived: bool) -> Agent {
+        Agent {
+            id: AgentId::generate(),
+            worktree_id: worktree.clone(),
+            name: "done".into(),
+            status: AgentStatus::Fresh,
+            archived,
+            archived_at: 0,
+            pinned: false,
+            kind: AgentKind::Claude,
+            model: None,
+            effort: None,
+            session_id: None,
+            sort_order: 0,
+            status_changed_at: 0,
+            alive: false,
+            branch: None,
+            spawned_by: None,
+            writer: false,
+            card_id: None,
+            role: None,
+            dispatch_id: None,
+            program_msg: None,
+            code_mode_off: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_a_merged_idle_checkout_with_its_archived_session_and_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        let archived = idle_agent(&id, true);
+        daemon.store.insert_agent(&archived).unwrap();
+
+        daemon
+            .sweep_worktrees(None, true, Duration::ZERO)
+            .await
+            .unwrap();
+
+        assert!(!path.exists(), "the checkout is removed");
+        assert!(
+            !branch_exists(&repo, "feat"),
+            "the merged branch is deleted"
+        );
+        assert!(daemon.store.get_worktree(&id).unwrap().is_none());
+        let (_, _, agents, _) = daemon.store.load_tree().unwrap();
+        assert!(
+            agents.iter().all(|a| a.id != archived.id),
+            "the archived session goes with it"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_pinned_unmerged_dirty_occupied_and_recent_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, pinned, pinned_path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        daemon.set_worktree_pinned(&pinned, true).unwrap();
+        let project = daemon
+            .store
+            .get_worktree(&pinned)
+            .unwrap()
+            .unwrap()
+            .project_id;
+        let checkout = |name: &'static str| {
+            let daemon = daemon.clone();
+            let project = project.clone();
+            async move {
+                let EntityId::Worktree(id) =
+                    daemon.create_worktree(&project, name, None).await.unwrap()
+                else {
+                    panic!()
+                };
+                let path = daemon.store.get_worktree(&id).unwrap().unwrap().path;
+                (id, path)
+            }
+        };
+        let (_, unmerged) = checkout("unmerged").await;
+        std::fs::write(unmerged.join("only.txt"), "only here").unwrap();
+        git_in(&unmerged, &["add", "only.txt"]);
+        git_in(&unmerged, &["commit", "-q", "-m", "only here"]);
+        let (_, dirty) = checkout("dirty").await;
+        std::fs::write(dirty.join("draft.rs"), "fn main() {}").unwrap();
+        let (occupied_id, occupied) = checkout("occupied").await;
+        daemon
+            .store
+            .insert_agent(&idle_agent(&occupied_id, false))
+            .unwrap();
+        let (_, idle) = checkout("idle").await;
+
+        daemon
+            .sweep_worktrees(Some(&project), true, Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert!(idle.exists(), "a checkout touched within the grace stays");
+
+        daemon
+            .sweep_worktrees(Some(&project), true, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(!idle.exists(), "past the grace the same checkout goes");
+        for (kept, branch) in [
+            (&pinned_path, "feat"),
+            (&unmerged, "unmerged"),
+            (&dirty, "dirty"),
+            (&occupied, "occupied"),
+        ] {
+            assert!(kept.exists(), "{branch} keeps its checkout");
+            assert!(branch_exists(&repo, branch), "{branch} keeps its branch");
+        }
+        assert!(dirty.join("draft.rs").exists());
     }
 
     #[tokio::test]

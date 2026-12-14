@@ -588,6 +588,15 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                         reply_report(&out_tx, req_id, true, result).await;
                     });
                 }
+                ClientRequest::SweepWorktrees { req_id, project, delete, grace_minutes } => {
+                    let daemon = daemon.clone();
+                    let out_tx = out_tx.clone();
+                    tokio::spawn(async move {
+                        let grace = std::time::Duration::from_secs(grace_minutes.saturating_mul(60));
+                        let result = daemon.sweep_worktrees(project.as_ref(), delete, grace).await;
+                        reply_report(&out_tx, req_id, true, result).await;
+                    });
+                }
                 ClientRequest::DeleteWorktree { req_id, id, force } => {
                     // `git worktree remove` can take seconds on a large
                     // checkout; run it off the request loop so Input/Attach

@@ -1124,6 +1124,43 @@ pub async fn worktree_prune(
     Ok(())
 }
 
+/// `nebula worktree sweep [--dry-run] [--grace-minutes N] [--project <name> | --all]`.
+pub async fn worktree_sweep(
+    dry_run: bool,
+    grace_minutes: u64,
+    project_flag: Option<String>,
+    all: bool,
+) -> Result<()> {
+    let stream = try_connect(&paths::socket_path())
+        .await
+        .context("no nebula daemon is running")?;
+    let mut conn = handshake(stream).await?;
+    let project = match all {
+        true => None,
+        false => {
+            let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
+            let project = resolve_project(&projects, &worktrees, &agents, project_flag.as_deref())?;
+            if project.host.is_some() {
+                bail!("sweep runs on the host that owns the checkouts; use the remote project's own nebula");
+            }
+            Some(project.id)
+        }
+    };
+    write_frame(
+        &mut conn.stream,
+        &ClientRequest::SweepWorktrees {
+            req_id: 1,
+            project,
+            delete: !dry_run,
+            grace_minutes,
+        },
+    )
+    .await?;
+    await_report(&mut conn, 1)
+        .await
+        .context("the daemon may predate `worktree sweep`; restart it with `nebula kill`")
+}
+
 /// `nebula worktree delete <name> [--force] [--project <name>]` — the
 /// daemon's delete flow, so the checkout AND nebula's row go together
 /// (raw `git worktree remove` leaves a ghost row in the Worktrees panel).

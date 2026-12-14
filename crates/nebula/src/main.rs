@@ -419,6 +419,24 @@ enum WorktreeCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Remove every unpinned linked checkout that passes delete-safe
+    /// --with-archived and has been idle past the grace, with its branch
+    /// when the base contains it. The daemon runs the same sweep every
+    /// 15 minutes (`NEBULA_AUTO_SWEEP_WORKTREES=0` turns that off).
+    Sweep {
+        /// Print what would go and why the rest stays; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Minutes since the last session status change or checkout change.
+        #[arg(long, default_value_t = 10)]
+        grace_minutes: u64,
+        /// Project name (default: the calling session's project).
+        #[arg(long, conflicts_with = "all")]
+        project: Option<String>,
+        /// Sweep every local project.
+        #[arg(long)]
+        all: bool,
+    },
     /// Drop rows whose checkout directory and git worktree entry are both
     /// gone. A row with a live or unarchived session is never dropped.
     Prune {
@@ -1395,6 +1413,12 @@ fn main() -> Result<()> {
                 with_archived,
                 project,
             } => nebula_tui::run_worktree_prune(check, with_archived, project),
+            WorktreeCommand::Sweep {
+                dry_run,
+                grace_minutes,
+                project,
+                all,
+            } => nebula_tui::run_worktree_sweep(dry_run, grace_minutes, project, all),
             WorktreeCommand::Delete {
                 name,
                 force,

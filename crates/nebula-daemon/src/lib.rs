@@ -156,6 +156,25 @@ async fn serve() -> Result<()> {
         });
     }
 
+    if std::env::var("NEBULA_AUTO_SWEEP_WORKTREES").as_deref() != Ok("0") {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let period = std::env::var("NEBULA_AUTO_SWEEP_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(15 * 60_000)
+                .max(50);
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(period));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = daemon.shutdown.cancelled() => break,
+                    _ = interval.tick() => daemon.auto_sweep_worktrees().await,
+                }
+            }
+        });
+    }
+
     // Idle-session reaper: kill PTYs no client is attached to once they
     // age past `session_idle_timeout` (bounds what prewarmed and
     // walked-away-from sessions cost). Its own loop so tests can speed the

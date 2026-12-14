@@ -352,6 +352,16 @@ pub enum ClientRequest {
         id: WorktreeId,
         force: bool,
     },
+    /// Safely remove every unpinned linked checkout idle past
+    /// `grace_minutes` (all local projects when `project` is None); replies
+    /// with a `Report` naming what went and why the rest stayed. A daemon
+    /// that predates it closes the connection.
+    SweepWorktrees {
+        req_id: u64,
+        project: Option<ProjectId>,
+        delete: bool,
+        grace_minutes: u64,
+    },
     /// Explicitly move primary. Refuses uncommitted changes, a blocking
     /// untracked file, branches already hosted by a linked checkout, and live
     /// sessions on primary unless `stop_busy`; then stops them, and they keep

@@ -260,6 +260,16 @@ pub fn run_worktree_prune(check: bool, with_archived: bool, project: Option<Stri
     runtime()?.block_on(ipc::worktree_prune(check, with_archived, project))
 }
 
+/// `nebula worktree sweep` — safely remove merged, idle checkouts.
+pub fn run_worktree_sweep(
+    dry_run: bool,
+    grace_minutes: u64,
+    project: Option<String>,
+    all: bool,
+) -> Result<()> {
+    runtime()?.block_on(ipc::worktree_sweep(dry_run, grace_minutes, project, all))
+}
+
 /// `nebula worktree delete` — the daemon's delete flow (checkout + row).
 pub fn run_worktree_delete(name: String, force: bool, project: Option<String>) -> Result<()> {
     runtime()?.block_on(ipc::worktree_delete(name, force, project))
