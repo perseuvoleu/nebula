@@ -157,6 +157,7 @@ pub struct HookDelivery {
     /// sends it on every event); drives cwd-based agent re-homing. Absent
     /// when the CLI doesn't report it — re-homing simply never triggers.
     pub cwd: Option<String>,
+    pub transcript_path: Option<String>,
 }
 
 /// Permissive payload: every field optional, unknown fields ignored. Hook
@@ -187,6 +188,8 @@ pub struct HookPayload {
     pub source: Option<String>,
     pub exit_code: Option<i32>,
     pub cwd: Option<String>,
+    #[serde(alias = "transcriptPath")]
+    pub transcript_path: Option<String>,
     /// Cursor sends no `cwd`; its first workspace root plays the role.
     pub workspace_roots: Option<Vec<String>>,
 }
@@ -348,6 +351,10 @@ async fn receive_hook(
     // in a scratch checkout must never drag the row out from under the
     // conversation. Only foreground payloads carry a cwd onward.
     let cwd = payload.cwd().filter(|_| payload.subagent_id().is_none());
+    let transcript_path = payload
+        .transcript_path
+        .clone()
+        .filter(|p| !p.is_empty() && payload.subagent_id().is_none());
     let _ = state
         .tx
         .send(HookDelivery {
@@ -355,6 +362,7 @@ async fn receive_hook(
             event,
             session_id: payload.session_id(),
             cwd,
+            transcript_path,
         })
         .await;
 

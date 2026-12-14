@@ -482,6 +482,8 @@ pub struct Daemon {
     /// nebula hasn't adopted yet leaves its cwd here, so the worktree sync
     /// can finish the re-home once the row exists.
     last_cwd: Mutex<HashMap<AgentId, PathBuf>>,
+    transcript_paths: Mutex<HashMap<AgentId, PathBuf>>,
+    repetition_detector: Mutex<crate::repetition::RepetitionDetector>,
     /// One relay per remote host with projects here: mirrors that host
     /// daemon's tree for those projects and forwards our clients' requests
     /// to it (see `relay.rs`).
@@ -542,6 +544,8 @@ impl Daemon {
             attach_counts: Mutex::new(HashMap::new()),
             session_interest: Mutex::new(HashMap::new()),
             last_cwd: Mutex::new(HashMap::new()),
+            transcript_paths: Mutex::new(HashMap::new()),
+            repetition_detector: Mutex::new(crate::repetition::RepetitionDetector::default()),
             relays: Mutex::new(HashMap::new()),
             board_link: Default::default(),
             host_links: Default::default(),
@@ -845,6 +849,130 @@ impl Daemon {
         };
         for (id, effects) in ticked {
             self.apply_terminal_status_effects(&id, effects);
+        }
+    }
+
+    pub fn record_transcript_path(&self, agent_id: &AgentId, path: &str) {
+        if !path.is_empty() {
+            self.transcript_paths
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone(), PathBuf::from(path));
+        }
+    }
+
+    pub fn poll_repetitions(self: &Arc<Self>) {
+        let Ok((projects, worktrees, agents, _)) = self.store.load_tree() else {
+            return;
+        };
+        let local_projects: HashSet<_> = projects
+            .iter()
+            .filter(|p| p.host.is_none())
+            .map(|p| &p.id)
+            .collect();
+        let local_worktrees: HashMap<_, _> = worktrees
+            .iter()
+            .filter(|w| local_projects.contains(&w.project_id))
+            .map(|w| (&w.id, PathBuf::from(&w.path)))
+            .collect();
+        let active: HashSet<AgentId> = agents
+            .iter()
+            .filter(|a| !a.archived && local_worktrees.contains_key(&a.worktree_id))
+            .map(|a| a.id.clone())
+            .collect();
+        {
+            self.repetition_detector
+                .lock()
+                .unwrap()
+                .retain_sessions(&active);
+            self.transcript_paths
+                .lock()
+                .unwrap()
+                .retain(|id, _| active.contains(id));
+        }
+
+        let mut triggered = Vec::new();
+        for agent in agents.iter().filter(|a| {
+            !a.archived
+                && a.status == AgentStatus::Running
+                && local_worktrees.contains_key(&a.worktree_id)
+        }) {
+            let path = self
+                .transcript_paths
+                .lock()
+                .unwrap()
+                .get(&agent.id)
+                .cloned()
+                .or_else(|| {
+                    if agent.kind != AgentKind::Claude {
+                        return None;
+                    }
+                    let sid = agent.session_id.as_deref()?;
+                    let cwd = self
+                        .last_cwd
+                        .lock()
+                        .unwrap()
+                        .get(&agent.id)
+                        .cloned()
+                        .or_else(|| local_worktrees.get(&agent.worktree_id).cloned())?;
+                    crate::repetition::claude_transcript_path(&cwd, sid)
+                });
+            let Some(path) = path else {
+                continue;
+            };
+            let alerts = self
+                .repetition_detector
+                .lock()
+                .unwrap()
+                .poll_session(&agent.id, &path);
+            for alert in alerts {
+                tracing::warn!(
+                    agent_id = %agent.id,
+                    agent_name = %agent.name,
+                    tool = %alert.tool_name,
+                    count = alert.count,
+                    outcome = alert.outcome_label(),
+                    "possible tool repetition detected"
+                );
+                if let Some(parent) = agent.spawned_by.clone() {
+                    let line =
+                        crate::repetition::format_wake_message(&agent.name, &agent.id, &alert);
+                    triggered.push((parent, line));
+                }
+            }
+        }
+
+        for (parent, line) in triggered {
+            let parent_live = matches!(
+                self.store.get_agent(&parent),
+                Ok(Some(row)) if !row.archived
+            );
+            if !parent_live {
+                continue;
+            }
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                daemon.deliver_repetition_wake(parent, line).await;
+            });
+        }
+    }
+
+    async fn deliver_repetition_wake(self: &Arc<Self>, parent: AgentId, line: String) {
+        let pty = match self.wake_session(&parent).await {
+            Ok(pty) => pty,
+            Err(e) => {
+                tracing::warn!(%parent, error = %e, "repetition wake could not open parent session");
+                return;
+            }
+        };
+        match self
+            .submit_line_if(&parent, &pty, &line, FeedbackPolicy::Wait, || {
+                Ok(Gate::Open)
+            })
+            .await
+        {
+            Ok(()) => tracing::info!(%parent, "repetition wake delivered"),
+            Err(e) => tracing::warn!(%parent, error = %e, "repetition wake failed"),
         }
     }
 
