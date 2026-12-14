@@ -4618,8 +4618,9 @@ pub fn asks_on_finish(a: &Agent) -> bool {
 
 /// Does the last reply on a session's screen ask the user something? The
 /// input box (between the last two rules) and everything up to the user's
-/// last prompt line are cut, so an older turn's question never counts; a
-/// `?` closing a word, or a ❓, does.
+/// last prompt line are cut, so an older turn's question never counts. A
+/// `?` closing a word, a ❓, or a request to choose ("zi-mi care variantă",
+/// "let me know") in the reply's last lines does.
 pub fn screen_asks(text: &str) -> bool {
     const CHROME: [&str; 6] = [
         "for shortcuts",
@@ -4628,6 +4629,22 @@ pub fn screen_asks(text: &str) -> bool {
         "esc to",
         "Auto mode",
         "INSERT --",
+    ];
+    const ASKS: [&str; 14] = [
+        "zi-mi",
+        "spune-mi",
+        "alege ",
+        "alegi ",
+        "care variantă",
+        "care opțiune",
+        "confirmă",
+        "aștept decizia",
+        "aștept răspunsul",
+        "let me know",
+        "tell me which",
+        "which option",
+        "your call",
+        "pick one",
     ];
     let is_rule = |l: &&str| l.starts_with(['─', '━']);
     let is_prompt = |l: &&str| l.starts_with(['❯', '>']);
@@ -4640,18 +4657,30 @@ pub fn screen_asks(text: &str) -> bool {
     };
     let body = &lines[..end];
     let start = body.iter().rposition(is_prompt).map_or(0, |i| i + 1);
-    body[start..]
+    let reply: Vec<&str> = body[start..]
         .iter()
-        .filter(|l| !CHROME.iter().any(|c| l.contains(c)))
-        .any(|l| {
-            l.contains('❓')
-                || l.char_indices().filter(|&(_, c)| c == '?').any(|(i, _)| {
-                    let before = l[..i].chars().next_back();
-                    let after = l[i + 1..].chars().next();
-                    before.is_some_and(|b| b.is_alphanumeric() || "\"”)»".contains(b))
-                        && after.is_none_or(|n| n.is_whitespace() || "\"”)*".contains(n))
-                })
-        })
+        .copied()
+        .filter(|l| !l.is_empty() && !CHROME.iter().any(|c| l.contains(c)))
+        .collect();
+    let asks_by_mark = reply.iter().any(|l| {
+        l.contains('❓')
+            || l.char_indices().filter(|&(_, c)| c == '?').any(|(i, _)| {
+                let before = l[..i].chars().next_back();
+                let after = l[i + 1..].chars().next();
+                before.is_some_and(|b| b.is_alphanumeric() || "\"”)»".contains(b))
+                    && after.is_none_or(|n| n.is_whitespace() || "\"”)*".contains(n))
+            })
+    });
+    // A request is only worded at the end of a reply; earlier lines may quote
+    // such words in passing. Lines are joined first: a narrow pane wraps a
+    // phrase across them.
+    let joined = reply.join(" ").to_lowercase();
+    let tail: String = {
+        let chars: Vec<char> = joined.chars().collect();
+        chars[chars.len().saturating_sub(400)..].iter().collect()
+    };
+    let asks_by_request = ASKS.iter().any(|w| tail.contains(w));
+    asks_by_mark || asks_by_request
 }
 
 #[cfg(test)]
@@ -6154,5 +6183,15 @@ mod tests {
         );
         let antigravity = "> fa-o\n\nCine primește sarcinile în paralel?\n\n→ Recomand B.\n──────\n> Auto mode: edits auto-approved\n──────\n? for shortcuts";
         assert!(super::screen_asks(antigravity));
+        let request = "> arata variantele\n\nA — Workbench 3-pane\nB — Split Focus\n\nZi-mi care variantă (sau combinație) îți place — și apoi trecem la plan!\n\n(Agentul Cleanup încă rulează; revin cu raportul.)\n──────\n> \n──────\n? for shortcuts";
+        assert!(
+            super::screen_asks(request),
+            "a request to choose asks without a ?"
+        );
+        let wrapped = "> arata\n\nZi-mi care\nvariantă îți\nplace!\n──────\n> \n──────";
+        assert!(
+            super::screen_asks(wrapped),
+            "a narrow pane wraps the request"
+        );
     }
 }
