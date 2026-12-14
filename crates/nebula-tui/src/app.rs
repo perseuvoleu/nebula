@@ -4434,13 +4434,14 @@ impl App {
     }
 
     /// Sessions waiting on the user, most recent first: the top ASKING
-    /// bar's chips. A prompt or question in any session, and a live
-    /// top-level session whose last reply asks something in plain text —
-    /// replying sets it running, which clears the chip. Workers report to
-    /// their orchestrator, not to the user, so a finished worker is left out.
+    /// bar's chips: top-level sessions only, waiting on a prompt or
+    /// question, or whose last reply asks something in plain text —
+    /// replying sets it running, which clears the chip. A worker is left
+    /// out: its orchestrator answers and unblocks it, not the user.
     pub fn asking_sessions(&self) -> Vec<Agent> {
         self.global_sessions()
             .into_iter()
+            .filter(|a| a.spawned_by.is_none())
             .filter(|a| {
                 a.status == AgentStatus::NeedsFeedback
                     || (asks_on_finish(a)

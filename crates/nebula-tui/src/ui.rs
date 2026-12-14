@@ -77,13 +77,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let [body, footer] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(f.area());
     let asking = app.asking_sessions();
-    let body = if asking.is_empty() {
-        body
-    } else {
-        let [bar, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(body);
-        draw_asking_bar(f, app, &asking, bar);
-        rest
-    };
+    // The row stays when nothing waits, so the panels never shift.
+    let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(2)]).areas(body);
+    draw_asking_bar(f, app, &asking, bar);
 
     if app.collapsed {
         let [tabs, body] =
@@ -208,13 +204,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 fn draw_asking_bar(f: &mut Frame, app: &mut App, asking: &[nebula_core::Agent], area: Rect) {
     let th = app.theme;
     let head = format!(" ? {} ", asking.len());
-    let mut spans = vec![Span::styled(
-        head.clone(),
+    let head_style = if asking.is_empty() {
+        Style::default().fg(th.dim)
+    } else {
         Style::default()
             .fg(th.on_accent)
             .bg(th.err)
-            .add_modifier(Modifier::BOLD),
-    )];
+            .add_modifier(Modifier::BOLD)
+    };
+    let mut spans = vec![Span::styled(head.clone(), head_style)];
     let mut x = area.x + head.chars().count() as u16;
     // Every chip gets an equal share of the row, so all of them fit; a
     // name longer than its share is cut with an ellipsis.

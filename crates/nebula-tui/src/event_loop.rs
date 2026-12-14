@@ -11066,13 +11066,34 @@ mod tests {
             .iter()
             .any(|(_, t)| matches!(t, HitTarget::AskingSession(_))));
 
+        assert!(
+            buffer_text(&terminal)
+                .lines()
+                .next()
+                .unwrap()
+                .contains(" ? 0 "),
+            "the row stays when nothing waits, so nothing shifts"
+        );
+
         let asking = app.tree.agents.last().unwrap().id.clone();
+        let a = app.tree.agents.iter_mut().find(|a| a.id == asking).unwrap();
+        a.status = AgentStatus::NeedsFeedback;
+        a.spawned_by = Some(AgentId("orchestrator".into()));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(
+            buffer_text(&terminal)
+                .lines()
+                .next()
+                .unwrap()
+                .contains(" ? 0 "),
+            "a blocked worker is its orchestrator's to unblock"
+        );
         app.tree
             .agents
             .iter_mut()
             .find(|a| a.id == asking)
             .unwrap()
-            .status = AgentStatus::NeedsFeedback;
+            .spawned_by = None;
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         let text = buffer_text(&terminal);
         let top = text.lines().next().unwrap();
@@ -11160,7 +11181,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         let text = buffer_text(&terminal);
-        assert!(text.lines().next().unwrap().contains("CODE"));
+        assert!(text.lines().nth(1).unwrap().contains("CODE"));
         assert!(text.contains("DECISIONS"));
         assert!(text.contains("WORKTREES"));
         assert!(
@@ -15820,9 +15841,9 @@ mod tests {
 
         // Wheel over the tab bar (terminal header row): selection moves,
         // one step per notch, and each step previews the session.
-        handle_mouse(&mut app, mev(MouseEventKind::ScrollDown, 50, 1), &mut out);
+        handle_mouse(&mut app, mev(MouseEventKind::ScrollDown, 50, 2), &mut out);
         assert_eq!(app.sel_session, 1, "wheel-down walks to the next tab");
-        handle_mouse(&mut app, mev(MouseEventKind::ScrollUp, 50, 1), &mut out);
+        handle_mouse(&mut app, mev(MouseEventKind::ScrollUp, 50, 2), &mut out);
         assert_eq!(app.sel_session, 0, "wheel-up walks back");
 
         // ↓ to the last tab: the bar trims from the left (dim ‹) so the
@@ -19003,8 +19024,8 @@ mod tests {
         // rows 4-5 the project pill (selected in the focused panel →
         // accent rail cap on the pad, ▌ on the text row), row 6 the
         // divider behind a 1-cell gutter (it overwrites the pill's bottom
-        // pad, same as a following pill would).
-        let lines: Vec<&str> = text.lines().collect();
+        // pad, same as a following pill would). The ASKING row sits above.
+        let lines: Vec<&str> = text.lines().skip(1).collect();
         assert!(
             lines[1].starts_with("   PROJECTS"),
             "column header first:\n{text}"
@@ -19032,7 +19053,7 @@ mod tests {
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         let text = buffer_text(&terminal);
         assert!(
-            text.lines().nth(6).unwrap().starts_with(" ─ work ──"),
+            text.lines().nth(7).unwrap().starts_with(" ─ work ──"),
             "labeled divider row:\n{text}"
         );
     }
