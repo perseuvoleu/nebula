@@ -566,4 +566,21 @@ mod tests {
         assert!(tracker.offset() > cursor_after_first);
         assert!(tracker.poll_file(&path).is_empty());
     }
+
+    #[test]
+    fn result_digest_bounds_to_64kb_and_distinguishes_error_flag() {
+        let prefix = "x".repeat(MAX_RESULT_BYTES);
+        let a = format!("{prefix}tail-a");
+        let b = format!("{prefix}tail-b");
+        assert_eq!(
+            result_digest(false, &json!(a)),
+            result_digest(false, &json!(b)),
+            "bytes past 64KB must not change the result digest"
+        );
+        assert_ne!(
+            result_digest(false, &json!(a)),
+            result_digest(true, &json!(a)),
+            "error flag must change the result digest"
+        );
+    }
 }

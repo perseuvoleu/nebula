@@ -105,6 +105,7 @@ pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
                     report.last_pass_ms = Some(millis(SystemTime::now()));
                     report.duration_ms = started.elapsed().as_millis() as u64;
                     daemon.heartbeat.publish(report, wake);
+                    daemon.poll_repetitions();
                 }
                 Err(e) => tracing::error!("heartbeat pass failed: {e}"),
             }

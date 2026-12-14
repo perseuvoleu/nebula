@@ -103,8 +103,12 @@ async fn serve() -> Result<()> {
                 event,
                 session_id,
                 cwd,
+                transcript_path,
             }) = hook_rx.recv().await
             {
+                if let Some(path) = &transcript_path {
+                    daemon.record_transcript_path(&agent_id, path);
+                }
                 let captures_session = event.captures_session();
                 daemon.apply_hook_event(&agent_id, event, session_id.clone());
                 if let Some(cwd) = &cwd {
@@ -142,6 +146,7 @@ async fn serve() -> Result<()> {
                     _ = daemon.shutdown.cancelled() => break,
                     _ = interval.tick() => {
                         daemon.tick_status_machines();
+                        daemon.poll_repetitions();
                         daemon.reap_prewarmed();
                         daemon.auto_archive_stale();
                     }
