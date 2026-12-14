@@ -1300,6 +1300,16 @@ impl Store {
     /// modifications in the diff are likely a sibling's, and the agent
     /// should check `nebula agent list` before acting on them. Unknown
     /// agents count as zero.
+    pub fn agent_created_at(&self, id: &AgentId) -> Result<Option<i64>> {
+        Ok(rusqlite::OptionalExtension::optional(
+            self.conn.lock().unwrap().query_row(
+                "SELECT created_at FROM agents WHERE id = ?1",
+                params![id.as_str()],
+                |r| r.get(0),
+            ),
+        )?)
+    }
+
     pub fn active_sibling_count_for_agent(&self, id: &AgentId) -> Result<usize> {
         let count: i64 = self.conn.lock().unwrap().query_row(
             "SELECT COUNT(*) FROM agents b, agents a

@@ -1,5 +1,5 @@
-//! Programs a session registered to end when it is archived (\`nebula
-//! stops\`), and the archive sweep that runs them and then ends whatever
+//! Programs a session registered to end when it is archived (`nebula
+//! stops`), and the archive sweep that runs them and then ends whatever
 //! still holds the session's own checkout.
 
 use anyhow::{bail, Context, Result};
@@ -45,7 +45,8 @@ struct StopsFile {
     entries: Vec<StopEntry>,
 }
 
-/// \`<data_dir>/stops/<session>.json\`, one file per session, mode 0600.
+/// `<data_dir>/stops/<session>.json`, one file per session, mode 0600.
+#[derive(Clone)]
 pub struct StopStore {
     dir: PathBuf,
 }
@@ -137,7 +138,7 @@ impl StopStore {
         )
     }
 
-    /// False when the session has no entry \`id\`.
+    /// False when the session has no entry `id`.
     pub fn drop_entry(&self, session: &str, id: u32) -> Result<bool> {
         let mut file = self.load(session)?;
         let before = file.entries.len();
@@ -235,7 +236,7 @@ pub struct EntryOutcome {
     pub result: std::result::Result<(), String>,
 }
 
-/// \`sh -c\` in its own process group, so a timeout ends everything it started.
+/// `sh -c` in its own process group, so a timeout ends everything it started.
 fn run_command(command: &str, cwd: &Path, timeout: Duration) -> std::result::Result<(), String> {
     let mut child = Command::new("sh")
         .arg("-c")
@@ -263,7 +264,7 @@ fn run_command(command: &str, cwd: &Path, timeout: Duration) -> std::result::Res
     }
 }
 
-/// A process found holding the checkout, with the start time \`ps\` gave
+/// A process found holding the checkout, with the start time `ps` gave
 /// for it; a PID whose start time no longer matches was recycled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
@@ -271,7 +272,7 @@ pub struct Holder {
     pub started: String,
 }
 
-/// Runs \`program\` with a deadline, returning its stdout whatever its exit code.
+/// Runs `program` with a deadline, returning its stdout whatever its exit code.
 fn output_within(program: &mut Command, timeout: Duration) -> Result<String> {
     let mut child = program
         .stdin(Stdio::null())
@@ -322,7 +323,7 @@ fn process_starts(pids: &[i32]) -> Result<Vec<(i32, u64, String)>> {
         .collect())
 }
 
-/// \`ps\`'s \`[[dd-]hh:]mm:ss\`.
+/// `ps`'s `[[dd-]hh:]mm:ss`.
 fn parse_etime(s: &str) -> Option<u64> {
     let (days, rest) = match s.split_once('-') {
         Some((d, rest)) => (d.parse::<u64>().ok()?, rest),
@@ -375,7 +376,7 @@ fn self_and_ancestors() -> HashSet<i32> {
     spared
 }
 
-/// PIDs \`lsof -F pn\` lists with a file or working directory under \`root\`.
+/// PIDs `lsof -F pn` lists with a file or working directory under `root`.
 fn pids_under(lsof: &str, root: &Path) -> HashSet<i32> {
     let mut pids = HashSet::new();
     let mut pid: Option<i32> = None;
@@ -389,9 +390,9 @@ fn pids_under(lsof: &str, root: &Path) -> HashSet<i32> {
     pids
 }
 
-/// Processes holding a file or their working directory under \`root\` that
-/// started after \`since_ms\`, apart from this process and its ancestors.
-/// One \`lsof\` over the user's own processes, filtered here: \`lsof +D\`
+/// Processes holding a file or their working directory under `root` that
+/// started after `since_ms`, apart from this process and its ancestors.
+/// One `lsof` over the user's own processes, filtered here: `lsof +D`
 /// walks the whole tree and outlasts the scan's deadline on a checkout
 /// with a build directory.
 pub fn holders_under(root: &Path, since_ms: i64) -> Result<Vec<Holder>> {

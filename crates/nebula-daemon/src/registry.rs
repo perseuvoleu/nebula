@@ -490,6 +490,7 @@ pub struct Daemon {
     /// On the board host: which hosts hold a report connection open.
     pub(crate) host_links: crate::board::HostLinks,
     program: program::ProgramHub,
+    stops: crate::stops::StopStore,
 }
 
 impl Daemon {
@@ -545,6 +546,7 @@ impl Daemon {
             board_link: Default::default(),
             host_links: Default::default(),
             program: program::ProgramHub::new(&overrides.resume_data_dir),
+            stops: crate::stops::StopStore::new(&overrides.resume_data_dir),
         })
     }
 
@@ -4436,13 +4438,49 @@ impl Daemon {
     pub fn archive_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
         let lock = self.lifecycle_lock(id);
         let _lifecycle = lock.lock().unwrap();
+        let before = self.store.get_agent(id)?;
         self.kill_session(&SessionRef::Agent(id.clone()));
         self.store.set_agent_archived(id, true)?;
         let agent = self.agent_entity(id)?;
         self.broadcast(ServerEvent::EntityUpserted {
             entity: Entity::Agent(agent),
         });
+        if let Some(before) = before {
+            self.sweep_leftovers(before);
+        }
         Ok(())
+    }
+
+    /// Runs the archived session's `nebula stops` and ends programs still
+    /// holding its own checkout, off the caller's thread since stops may
+    /// take seconds. Processes are left alone on the primary checkout and on
+    /// one other sessions still use: they may be the user's or theirs.
+    fn sweep_leftovers(&self, agent: Agent) {
+        let checkout = match self.store.get_worktree(&agent.worktree_id) {
+            Ok(Some(w)) if !w.is_main => Some(w.path),
+            _ => None,
+        };
+        let shared = self
+            .store
+            .active_sibling_count_for_agent(&agent.id)
+            .map_or(true, |n| n > 0);
+        let since = self.store.agent_created_at(&agent.id).ok().flatten();
+        let scan = checkout.zip(since).filter(|_| !shared);
+        let finished = agent.status == AgentStatus::Finished;
+        let store = self.stops.clone();
+        std::thread::spawn(move || {
+            let summary = crate::stops::sweep(
+                &store,
+                &crate::stops::Sweep {
+                    session: agent.id.as_str(),
+                    finished,
+                    checkout: scan.as_ref().map(|(path, since)| (path.as_path(), *since)),
+                },
+            );
+            if !summary.ran.is_empty() || !summary.ended.is_empty() || !summary.errors.is_empty() {
+                tracing::info!(agent = %agent.id, %summary, "leftover sweep");
+            }
+        });
     }
 
     /// Archive agents left finished, fresh or disconnected longer than
@@ -5209,7 +5247,7 @@ pub struct DaemonOverrides {
     pub secrets: Option<crate::secrets::SecretsConfig>,
     /// A missed codex Stop must not hold a wake, and the PTY's submission lock, forever.
     pub codex_turn_wait: Duration,
-    /// Holds the 7577 resume records and `resume.json`.
+    /// Holds the 7577 resume records, `resume.json` and the sessions' stops.
     pub resume_data_dir: PathBuf,
 }
 
@@ -6185,6 +6223,52 @@ mod tests {
                 sort_order: 0,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn archiving_a_session_runs_its_stops_and_ends_what_holds_its_own_checkout() {
+        let data = tempfile::tempdir().unwrap();
+        let daemon = test_daemon_with(DaemonOverrides {
+            resume_data_dir: data.path().to_path_buf(),
+            ..DaemonOverrides::default()
+        });
+        let checkout = tempfile::tempdir().unwrap();
+        let checkout_path = checkout.path().canonicalize().unwrap();
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w1", checkout_path.to_str().unwrap(), false);
+        seed_agent(&daemon, "a1", "w1", None);
+        daemon
+            .stops
+            .add_stop(
+                "a1",
+                "marker",
+                "touch stopped",
+                checkout_path.to_str().unwrap(),
+            )
+            .unwrap();
+        // The holder must start a full second after the session, the
+        // resolution of ps's start times.
+        std::thread::sleep(Duration::from_millis(2100));
+        let held = checkout_path.join("held.txt");
+        std::fs::write(&held, "x").unwrap();
+        let mut holder = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::fs::File::open(held).unwrap())
+            .spawn()
+            .unwrap();
+
+        daemon.archive_agent(&AgentId("a1".into())).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            if let Some(status) = holder.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the holder outlived the archive");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(std::os::unix::process::ExitStatusExt::signal(&ended).is_some());
+        assert!(checkout_path.join("stopped").exists());
     }
 
     fn seed_agent(daemon: &Daemon, id: &str, worktree: &str, session_id: Option<&str>) {
