@@ -191,6 +191,13 @@ enum Command {
         #[command(subcommand)]
         command: DecisionCommand,
     },
+    /// Programs this session started, registered to end when it is
+    /// archived: each stop's command runs then, newest first, in the folder
+    /// it was registered from. A keep outlives a session that finished.
+    Stops {
+        #[command(subcommand)]
+        command: StopsCommand,
+    },
     /// Install an agent CLI's nebula status hooks into a checkout — what
     /// the daemon does before every spawn; run on the far host by a remote
     /// session's ssh spawn, where this daemon's installer can't reach.
@@ -1147,6 +1154,113 @@ enum RemoteCommand {
 }
 
 #[derive(Subcommand)]
+enum StopsCommand {
+    /// Register the command that ends a program, e.g. `-- pkill -f vite`.
+    Add {
+        #[arg(long)]
+        label: String,
+        /// Default: $NEBULA_SESSION_ID, else $NEBULA_AGENT_ID.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Register a job to keep running after a finished session, with the
+    /// command that removes it when the session is archived unfinished.
+    Keep {
+        #[arg(long)]
+        label: String,
+        /// A command that exits 0 while the job runs.
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    List {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    Drop {
+        id: u32,
+        #[arg(long)]
+        session: Option<String>,
+    },
+}
+
+fn run_stops(command: StopsCommand) -> Result<()> {
+    use nebula_daemon::stops::{command_line, EntryKind, StopStore};
+    let session_of = |given: Option<String>| {
+        given
+            .or_else(|| std::env::var("NEBULA_SESSION_ID").ok())
+            .or_else(|| std::env::var("NEBULA_AGENT_ID").ok())
+            .filter(|s| !s.is_empty())
+            .context("no session: pass --session or run inside a nebula session")
+    };
+    let cwd = || -> Result<String> { Ok(std::env::current_dir()?.to_string_lossy().into_owned()) };
+    let store = StopStore::new(&nebula_core::paths::data_dir());
+    match command {
+        StopsCommand::Add {
+            label,
+            session,
+            command,
+        } => {
+            let entry = store.add_stop(
+                &session_of(session)?,
+                &label,
+                &command_line(&command),
+                &cwd()?,
+            )?;
+            println!("stop {} registered", entry.id);
+        }
+        StopsCommand::Keep {
+            label,
+            check,
+            session,
+            command,
+        } => {
+            let entry = store.add_keep(
+                &session_of(session)?,
+                &label,
+                &command_line(&command),
+                &cwd()?,
+                check,
+            )?;
+            println!("keep {} registered", entry.id);
+        }
+        StopsCommand::List { session, json } => {
+            let entries = store.list_entries(&session_of(session)?)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            }
+            for e in entries.iter().filter(|_| !json) {
+                let kind = match e.kind {
+                    EntryKind::Stop => "stop",
+                    EntryKind::Keep => "keep",
+                };
+                println!(
+                    "{:>3}  {kind}  {}  — {}  ({})",
+                    e.id, e.label, e.command, e.cwd
+                );
+                if let Some(check) = &e.check_cmd {
+                    println!("       check: {check}");
+                }
+            }
+        }
+        StopsCommand::Drop { id, session } => {
+            if !store.drop_entry(&session_of(session)?, id)? {
+                anyhow::bail!("no stop {id} in this session");
+            }
+            println!("dropped {id}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
 enum HooksCommand {
     /// Install `kind`'s hooks (claude, codex, cursor, pi, antigravity) for `dir`.
     Install {
@@ -1193,6 +1307,7 @@ fn main() -> Result<()> {
             )
         }
         Some(Command::Add { path }) => nebula_tui::run_add_project(path),
+        Some(Command::Stops { command }) => run_stops(command),
         Some(Command::Hooks {
             command: HooksCommand::Install { kind, dir },
         }) => {
