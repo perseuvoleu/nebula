@@ -87,6 +87,11 @@ lines.on('close',()=>{
  pump();
 });
 const cap=(value,max)=>typeof value==='string'?value.slice(0,max):'';
+const STAGED_MAX=64*1024;
+const capStaged=s=>{
+ if(!s||typeof s!=='object'||Array.isArray(s)||!Object.keys(s).length)return undefined;
+ try{const json=JSON.stringify(s);return json.length<=STAGED_MAX?JSON.parse(json):undefined}catch{return undefined}
+};
 (async()=>{
  const chromium=findPlaywright();
  if(!chromium)throw Error('Playwright not found — `npm i -g playwright-core`, or point NEBULA_PLAYWRIGHT_DIR at a directory that has it');
@@ -95,13 +100,29 @@ const cap=(value,max)=>typeof value==='string'?value.slice(0,max):'';
  const context=await browser.newContext({viewport:{width:1200,height:800},colorScheme:'dark',deviceScaleFactor:1,acceptDownloads:false});
  // The page's one way out: window.nebula.decide({id,choice,label,note}) becomes one `decision` line of
  // capped strings, attributed by us (not by the page) to the file being shown. Top frame only.
+ // What the page staged with window.nebulaStage(name,value) rides along as `staged`, at most 64 KB of JSON.
  await context.exposeBinding('__nebulaDecide',(origin,d)=>{
   if(origin.frame!==origin.page.mainFrame()||!d||typeof d!=='object')return false;
-  emit({type:'decision',source,id:cap(d.id,64),choice:cap(d.choice,64),label:cap(d.label,200),note:cap(d.note,2000)});
+  emit({type:'decision',source,id:cap(d.id,64),choice:cap(d.choice,64),label:cap(d.label,200),note:cap(d.note,2000),staged:capStaged(d.staged)});
   return true;
  });
  // Plain assignment: the templates' browser stub is `window.nebula = window.nebula || {…}`, also under "use strict".
- await context.addInitScript(()=>{window.nebula={decide:d=>window.__nebulaDecide(d)}});
+ // Staged values stay in the page until a decision carries them out.
+ await context.addInitScript(()=>{
+  let staged={};
+  window.nebulaStage=(name,value)=>{
+   const next=Object.assign({},staged);
+   if(value===undefined)delete next[String(name)];else next[String(name)]=value;
+   let json;try{json=JSON.stringify(next)}catch{return false}
+   if(json.length>65536)return false;
+   staged=JSON.parse(json);
+   const pill=document.getElementById('nebula-staged');
+   if(pill)pill.textContent=Object.keys(staged).length+' staged';
+   return true;
+  };
+  window.nebulaStaged=()=>Object.assign({},staged);
+  window.nebula={decide:d=>window.__nebulaDecide(d&&typeof d==='object'?Object.assign({},d,{staged}):d)};
+ });
  page=await context.newPage();
  // Standalone local documents only. No remote pages or external subresources.
  await context.route('**/*',route=>{const u=new URL(route.request().url());return ['file:','data:','blob:','about:'].includes(u.protocol)?route.continue():route.abort()});

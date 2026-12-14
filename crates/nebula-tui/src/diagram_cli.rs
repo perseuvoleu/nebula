@@ -245,8 +245,12 @@ pub fn run_in(checkout: &Path, op: DiagramOp, owner: Meta) -> Result<()> {
                         Some(note) => format!(" — note: {note}"),
                         None => String::new(),
                     };
+                    let staged = row
+                        .get("staged")
+                        .map(|s| format!(" — staged: {s}"))
+                        .unwrap_or_default();
                     println!(
-                        "{}  \"{}\" = \"{}\" ({}){note}",
+                        "{}  \"{}\" = \"{}\" ({}){note}{staged}",
                         row["ts"].as_i64().unwrap_or_default(),
                         text("id"),
                         text("choice"),
