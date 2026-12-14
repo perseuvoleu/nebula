@@ -2,7 +2,7 @@
 //! libgit2's worktree support lags git's, these are rare user-initiated ops,
 //! and git's stderr is the best error message we could show.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
@@ -597,46 +597,15 @@ const REPRODUCIBLE_DIRS: &[&str] = &[
 ];
 const REPRODUCIBLE_SUFFIXES: &[&str] = &[".d.ts", ".tsbuildinfo", ".pyc"];
 
-/// `.claude/settings.local.json` holding nothing but the hook groups nebula
-/// installs at spawn (and permissions granted while it ran), so the next
-/// spawn rewrites it.
-fn nebula_managed_settings(rel: &Path, full: &Path) -> bool {
-    use serde_json::Value;
-    if rel.file_name().is_none_or(|n| n != "settings.local.json")
-        || rel
-            .parent()
-            .and_then(Path::file_name)
-            .is_none_or(|n| n != ".claude")
-    {
-        return false;
-    }
-    let Ok(Value::Object(settings)) = std::fs::read(full)
-        .map_err(|_| ())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|_| ()))
-    else {
-        return false;
-    };
-    let managed = |v: &Value| v.get("_nebulaManaged").and_then(Value::as_bool) == Some(true);
-    let known_keys = settings
-        .keys()
-        .all(|k| matches!(k.as_str(), "_nebulaManaged" | "hooks" | "permissions"));
-    let groups: Option<Vec<&Value>> = match settings.get("hooks") {
-        None => Some(Vec::new()),
-        Some(Value::Object(events)) => events
-            .values()
-            .map(|g| g.as_array())
-            .collect::<Option<Vec<_>>>()
-            .map(|gs| gs.into_iter().flatten().collect()),
-        Some(_) => None,
-    };
-    let Some(groups) = groups else {
-        return false;
-    };
-    known_keys
-        && (settings.get("_nebulaManaged").and_then(Value::as_bool) == Some(true)
-            || !groups.is_empty())
-        && groups.iter().all(|g| managed(g))
+/// Agent and test-run leftovers a checkout drops without asking: e2e and
+/// verify runs, and Claude's local permission grants.
+fn disposable(rel: &Path) -> bool {
+    rel.starts_with(".e2e")
+        || rel.starts_with(".verify")
+        || rel.ends_with(".claude/settings.local.json")
 }
+
+const SCRATCH: &str = ".scratch";
 
 /// Where the walk for ignored user data stops counting.
 const WALKED: usize = 200;
@@ -655,7 +624,7 @@ fn ignored_user_data(primary: &Path, root: &Path, rel: &Path, found: &mut Vec<St
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || disposable(rel) || rel.starts_with(SCRATCH) {
         return;
     }
     if meta.is_dir() {
@@ -672,9 +641,7 @@ fn ignored_user_data(primary: &Path, root: &Path, rel: &Path, found: &mut Vec<St
         }
         return;
     }
-    if REPRODUCIBLE_SUFFIXES.iter().any(|s| name.ends_with(s))
-        || nebula_managed_settings(rel, &full)
-    {
+    if REPRODUCIBLE_SUFFIXES.iter().any(|s| name.ends_with(s)) {
         return;
     }
     let env_copy = (name == ".env" || name.starts_with(".env."))
@@ -684,9 +651,13 @@ fn ignored_user_data(primary: &Path, root: &Path, rel: &Path, found: &mut Vec<St
     }
 }
 
-/// Untracked and modified files always refuse; ignored ones only when they
-/// are user data (a remote checkout can't be inspected, so all of them).
+/// Untracked and modified files refuse, except disposable leftovers and
+/// `.scratch/`, which `keep_scratch` copies into the primary before removal;
+/// ignored ones only when they are user data (a remote checkout can't be
+/// inspected, so all of them, `.scratch/` included).
 pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
+    let remote = nebula_core::remote::is_remote(path);
+    let mut scratch = false;
     let status = git(
         path,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
@@ -699,7 +670,12 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
             fields.next();
         }
         let rel = entry.get(3..).unwrap_or(entry);
-        if entry.starts_with("??") && nebula_managed_settings(Path::new(rel), &path.join(rel)) {
+        let untracked = entry.starts_with("??");
+        if untracked && !remote && Path::new(rel).starts_with(SCRATCH) {
+            scratch = true;
+            continue;
+        }
+        if untracked && disposable(Path::new(rel)) {
             continue;
         }
         dirty.push(rel.to_string());
@@ -723,9 +699,10 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
         .collect();
     let mut user_data = Vec::new();
     for rel in &ignored {
-        if nebula_core::remote::is_remote(path) {
+        if remote {
             user_data.push(rel.to_string());
         } else {
+            scratch |= Path::new(rel).starts_with(SCRATCH);
             ignored_user_data(primary, path, Path::new(rel), &mut user_data);
         }
     }
@@ -747,14 +724,77 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
             parts.join("; ")
         )));
     }
-    Ok(Verdict::Pass(if ignored.is_empty() {
-        "clean".into()
+    let mut detail = if ignored.is_empty() {
+        "clean".to_owned()
     } else {
         format!(
-            "clean; ignored paths are links, copies or setup output: {}",
+            "clean; ignored paths are links, copies, setup output or agent leftovers: {}",
             listed(&ignored.iter().map(|p| p.to_string()).collect::<Vec<_>>())
         )
-    }))
+    };
+    if scratch {
+        detail.push_str(&format!(
+            "; .scratch/ is copied into {} before removal",
+            primary.join(SCRATCH).display()
+        ));
+    }
+    Ok(Verdict::Pass(detail))
+}
+
+/// Copy the checkout's `.scratch/` into the primary's (symlinks skipped, a
+/// newer primary file kept), then delete the untracked leftovers
+/// `removal_files` let pass, so `git worktree remove` finds the checkout
+/// clean. Returns how many files were copied.
+pub async fn keep_scratch(primary: &Path, path: &Path) -> Result<usize> {
+    if nebula_core::remote::is_remote(path) {
+        return Ok(0);
+    }
+    let copied = copy_newer(&path.join(SCRATCH), &primary.join(SCRATCH))
+        .with_context(|| format!("copying .scratch/ into {}", primary.display()))?;
+    let status = git(
+        path,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )
+    .await?;
+    for rel in status.split('\0').filter_map(|e| e.strip_prefix("?? ")) {
+        let rel = Path::new(rel);
+        if rel.starts_with(SCRATCH) || disposable(rel) {
+            std::fs::remove_file(path.join(rel))
+                .with_context(|| format!("removing {}", rel.display()))?;
+        }
+    }
+    Ok(copied)
+}
+
+fn copy_newer(from: &Path, to: &Path) -> std::io::Result<usize> {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return Ok(0);
+    };
+    let mut copied = 0;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if kind.is_dir() {
+            copied += copy_newer(&src, &dst)?;
+        } else if kind.is_file() {
+            let modified = entry.metadata()?.modified()?;
+            if std::fs::metadata(&dst)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= modified)
+            {
+                continue;
+            }
+            std::fs::create_dir_all(to)?;
+            std::fs::copy(&src, &dst)?;
+            std::fs::File::options()
+                .write(true)
+                .open(&dst)?
+                .set_modified(modified)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 /// The ref a branch is checked against, and where that choice came from.
@@ -1521,12 +1561,9 @@ mod tests {
         std::fs::write(wt.join(".env"), "A=2\n").unwrap();
         let reason = refusal(removal_files(&repo, &wt).await.unwrap());
         assert!(reason.starts_with("Dirty checkout"), "{reason}");
+        assert!(reason.contains(".env"), "{reason}");
         assert!(
-            reason.contains(".scratch/notes.md") && reason.contains(".env"),
-            "{reason}"
-        );
-        assert!(
-            !reason.contains("plan.md") && !reason.contains("node_modules"),
+            !reason.contains(".scratch") && !reason.contains("node_modules"),
             "{reason}"
         );
 
@@ -1542,7 +1579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removal_files_pass_nebula_hooks_and_python_cache_but_refuse_user_settings() {
+    async fn removal_files_pass_python_cache_and_claude_local_settings() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -1572,16 +1609,7 @@ mod tests {
             r#"{"hooks":{"Stop":[{"_nebulaManaged":true,"hooks":[]},{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
         )
         .unwrap();
-        let reason = refusal(removal_files(&repo, &wt).await.unwrap());
-        assert!(reason.contains("settings.local.json"), "{reason}");
-
-        std::fs::write(
-            &settings,
-            r#"{"_nebulaManaged":true,"hooks":{},"env":{"TOKEN":"mine"}}"#,
-        )
-        .unwrap();
-        let reason = refusal(removal_files(&repo, &wt).await.unwrap());
-        assert!(reason.contains("settings.local.json"), "{reason}");
+        pass(removal_files(&repo, &wt).await.unwrap());
 
         std::fs::remove_file(&settings).unwrap();
         std::fs::write(wt.join("tools/notes.py"), "print(1)").unwrap();

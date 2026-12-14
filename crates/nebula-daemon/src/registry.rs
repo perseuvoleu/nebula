@@ -3103,6 +3103,14 @@ impl Daemon {
             "kept — the checkout stays".to_owned()
         } else if !delete {
             settle(false).await
+        } else if let Err(e) = git::keep_scratch(&project.repo_path, path).await {
+            report.push(
+                "files",
+                git::Verdict::Refuse(format!(
+                    "could not copy .scratch/ into the primary checkout: {e:#}"
+                )),
+            );
+            "kept — the checkout stays".to_owned()
         } else {
             git::safe_remove_worktree(&project.repo_path, &w.path, true).await?;
             self.delete_sessions(&leftovers)?;
@@ -11860,6 +11868,95 @@ exec sleep 60
         assert!(
             agents.iter().all(|a| a.id != archived.id),
             "the archived session goes with it"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_safe_copies_scratch_to_primary_and_drops_agent_leftovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        std::fs::write(repo.join(".git/info/exclude"), ".verify/\n").unwrap();
+        let put = |rel: &str, body: &str| {
+            let file = path.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, body).unwrap();
+        };
+        put(".scratch/feat/plan.md", "from the checkout");
+        put(".scratch/verify/state/run.json", "{}");
+        put(".scratch/shared.md", "older checkout copy");
+        put(".e2e/report.json", "{}");
+        put(".e2e/artifacts/shot.png", "png");
+        put(".verify/artifacts/log.txt", "log");
+        put(
+            ".claude/settings.local.json",
+            r#"{"permissions":{"allow":["Bash"]}}"#,
+        );
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(path.join(".scratch/shared.md"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::create_dir_all(repo.join(".scratch")).unwrap();
+        std::fs::write(repo.join(".scratch/shared.md"), "newer primary copy").unwrap();
+
+        let report = daemon
+            .check_worktree_removal(&id, "feat", &path, true, false)
+            .await
+            .unwrap();
+
+        assert!(report.refusals.is_empty(), "{:?}", report.lines);
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("files: ok") && l.contains(".scratch")),
+            "the files line says .scratch goes to the primary: {:?}",
+            report.lines
+        );
+        assert!(!path.exists(), "the checkout is removed");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap();
+        assert_eq!(read(".scratch/feat/plan.md"), "from the checkout");
+        assert_eq!(read(".scratch/verify/state/run.json"), "{}");
+        assert_eq!(read(".scratch/shared.md"), "newer primary copy");
+        assert!(!repo.join(".e2e").exists() && !repo.join(".verify").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_safe_still_refuses_other_untracked_files_beside_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (daemon, repo, id, path) = merged_branch_fixture(&root).await;
+        git_in(&repo, &["merge", "-q", "--ff-only", "feat"]);
+        std::fs::create_dir_all(path.join(".scratch")).unwrap();
+        std::fs::write(path.join(".scratch/plan.md"), "plan").unwrap();
+        std::fs::write(path.join("notes.txt"), "keep me").unwrap();
+
+        let report = daemon
+            .check_worktree_removal(&id, "feat", &path, true, false)
+            .await
+            .unwrap();
+
+        let files = report
+            .lines
+            .iter()
+            .find(|l| l.starts_with("files:"))
+            .unwrap();
+        assert!(
+            files.starts_with("files: REFUSE") && files.contains("notes.txt"),
+            "{files}"
+        );
+        assert!(!files.contains("plan.md"), "{files}");
+        assert!(
+            path.join(".scratch/plan.md").exists(),
+            "the checkout stays whole"
+        );
+        assert!(
+            !repo.join(".scratch/plan.md").exists(),
+            "nothing is copied on a refusal"
         );
     }
 

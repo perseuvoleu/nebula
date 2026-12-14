@@ -7887,11 +7887,6 @@ async fn mobile_safe_removal_preserves_dirty_unmerged_occupied_and_protected_che
         agent.as_str(),
     ]);
     assert!(result.status.success(), "{result:?}");
-    // Claude's fixture hook installer left ignored configuration: preserve-by-default applies to it too.
-    let result = remove();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("Dirty checkout"));
-    std::fs::remove_dir_all(Path::new(path).join(".claude")).unwrap();
     let result = cli(&[
         "worktree",
         "delete-safe",
