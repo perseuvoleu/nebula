@@ -4630,14 +4630,13 @@ pub fn screen_asks(text: &str) -> bool {
         "Auto mode",
         "INSERT --",
     ];
-    const ASKS: [&str; 14] = [
+    const ASKS: [&str; 13] = [
         "zi-mi",
         "spune-mi",
         "alege ",
         "alegi ",
         "care variantă",
         "care opțiune",
-        "confirmă",
         "aștept decizia",
         "aștept răspunsul",
         "let me know",
