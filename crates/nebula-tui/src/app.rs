@@ -4616,9 +4616,10 @@ pub fn asks_on_finish(a: &Agent) -> bool {
     a.status == AgentStatus::Finished && a.alive && !a.archived && a.spawned_by.is_none()
 }
 
-/// Does the tail of a session's screen ask the user something? The input
-/// box, footer hints and the user's own prompt lines are left out; a `?`
-/// ending a word or a ❓ in the last reply lines counts.
+/// Does the last reply on a session's screen ask the user something? The
+/// input box (between the last two rules) and everything up to the user's
+/// last prompt line are cut, so an older turn's question never counts; a
+/// `?` closing a word, or a ❓, does.
 pub fn screen_asks(text: &str) -> bool {
     const CHROME: [&str; 6] = [
         "for shortcuts",
@@ -4628,25 +4629,29 @@ pub fn screen_asks(text: &str) -> bool {
         "Auto mode",
         "INSERT --",
     ];
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && !l.starts_with(['❯', '>', '─', '━'])
-                && !CHROME.iter().any(|c| l.contains(c))
+    let is_rule = |l: &&str| l.starts_with(['─', '━']);
+    let is_prompt = |l: &&str| l.starts_with(['❯', '>']);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let rules: Vec<usize> = (0..lines.len()).filter(|&i| is_rule(&lines[i])).collect();
+    let end = match rules.as_slice() {
+        [.., box_top, _] => *box_top,
+        [only] => *only,
+        [] => lines.len(),
+    };
+    let body = &lines[..end];
+    let start = body.iter().rposition(is_prompt).map_or(0, |i| i + 1);
+    body[start..]
+        .iter()
+        .filter(|l| !CHROME.iter().any(|c| l.contains(c)))
+        .any(|l| {
+            l.contains('❓')
+                || l.char_indices().filter(|&(_, c)| c == '?').any(|(i, _)| {
+                    let before = l[..i].chars().next_back();
+                    let after = l[i + 1..].chars().next();
+                    before.is_some_and(|b| b.is_alphanumeric() || "\"”)»".contains(b))
+                        && after.is_none_or(|n| n.is_whitespace() || "\"”)*".contains(n))
+                })
         })
-        .collect();
-    lines[lines.len().saturating_sub(20)..].iter().any(|l| {
-        l.contains('❓')
-            || l.char_indices().any(|(i, c)| {
-                c == '?'
-                    && l[i + 1..]
-                        .chars()
-                        .next()
-                        .is_none_or(|n| n.is_whitespace() || "\"”)*".contains(n))
-            })
-    })
 }
 
 #[cfg(test)]
@@ -6142,5 +6147,12 @@ mod tests {
         assert!(!super::screen_asks(report));
         let own_prompt = "❯ la cât avem zborul ?\n\n⏺ Zborul e la 14:20.\n? for shortcuts";
         assert!(!super::screen_asks(own_prompt));
+        let older_turn = "⏺ Badge roșu, de exemplu ? 3, apoi cine răspunde?\n\n❯ poti face commit\n\n⏺ Am comis bara pe main, ca b22a50e.\n\n* Baked for 9s\n──────\n❯ \n──────\n-- INSERT -- bypass permissions on (shift+tab to cycle)";
+        assert!(
+            !super::screen_asks(older_turn),
+            "only the last reply counts, not an earlier turn above it"
+        );
+        let antigravity = "> fa-o\n\nCine primește sarcinile în paralel?\n\n→ Recomand B.\n──────\n> Auto mode: edits auto-approved\n──────\n? for shortcuts";
+        assert!(super::screen_asks(antigravity));
     }
 }
