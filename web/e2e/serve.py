@@ -14,6 +14,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -110,10 +111,18 @@ def seed_board():
         (run / step["screenshot"]).write_bytes(PNG)
 
 
+def made_by_fake_lane(state):
+    try:
+        return stat.S_ISREG(os.lstat(state / ".fake-e2e").st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def seed():
-    if STATE.exists() and not (STATE / ".fake-e2e").exists():
-        raise SystemExit(f"{STATE} was not made by the fake lane; refusing to delete it")
-    shutil.rmtree(STATE, ignore_errors=True)
+    if STATE.exists():
+        if not made_by_fake_lane(STATE):
+            raise SystemExit(f"{STATE} was not made by the fake lane; refusing to delete it")
+        shutil.rmtree(STATE, ignore_errors=True)
     STATE.mkdir(parents=True)
     (STATE / ".fake-e2e").touch()
     (STATE / "pi").mkdir()
