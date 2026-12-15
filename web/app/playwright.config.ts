@@ -14,8 +14,6 @@ process.env.REAL_NEBULA_STATE ??= `/tmp/nre-${tag}`;
 // The fake lane's state and gateway logs live under a directory per checkout and run (helpers.ts).
 process.env.NEBULA_E2E_RUN ??= `${tag}-${process.pid}`;
 process.env.REAL_NEBULA_BIN ??= path.join(checkout, "target/verify-nebula/debug/nebula");
-// Only the real lane has a fixed port; each fake-lane worker's gateway binds a free one (helpers.ts).
-const PORT = Number(process.env.E2E_REAL_PORT || 8791);
 // Run output is per checkout: a bootstrapped worktree links .scratch/ entries to the primary's, and the daemon publishes no path through a symlink.
 const scratch = real ? "../../.e2e/web-real" : "../../.e2e/web";
 
@@ -30,7 +28,8 @@ export default defineConfig({
   retries: 0,
   reporter: [["list"], ["../e2e/e2e-run-reporter.ts", { outputDir: `${scratch}/e2e-run`, title: real ? "web e2e, real lane" : "web e2e" }]],
   use: {
-    ...(real ? { baseURL: `http://127.0.0.1:${PORT}` } : {}),
+    // The webServer's wait line sets E2E_REAL_PORT before the workers start and reload this file.
+    ...(real && process.env.E2E_REAL_PORT ? { baseURL: `http://127.0.0.1:${process.env.E2E_REAL_PORT}` } : {}),
     ...devices["Desktop Chrome"],
     locale: "ro-RO",
     trace: "retain-on-failure",
@@ -39,10 +38,11 @@ export default defineConfig({
   ...(real ? { projects: [{ name: "real", testDir: "../e2e/real" }] } : { testIgnore: "**/real/**" }),
   ...(real ? { webServer: {
     command: "python3 ../e2e/serve.py --real",
-    url: `http://127.0.0.1:${PORT}/`,
+    // serve.py binds a free port per run (each fake-lane worker's gateway does too, helpers.ts), so checkouts run side by side.
+    wait: { stdout: /listening on 127\.0\.0\.1:(?<E2E_REAL_PORT>\d+)/ },
     reuseExistingServer: false,
     timeout: 30_000,
-    env: { E2E_PORT: String(PORT) },
+    env: { E2E_PORT: process.env.E2E_REAL_PORT || "0" },
     gracefulShutdown: { signal: "SIGTERM" as const, timeout: 10_000 },
   } } : {}),
 });

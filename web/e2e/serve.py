@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Start the real gateway on a loopback port against the fake CLI and synthetic Pi files.
 
-State dir: $E2E_STATE, else .e2e/web/state (recreated on every start). Token is synthetic.
+State dir: $E2E_STATE, else .e2e/web/state (recreated on every start; an existing dir without the
+fake lane's .fake-e2e marker is refused, never deleted). Token is synthetic.
 The board (project nebula) is seeded from the golden fixtures in crates/nebula-core.
 `--real` serves the real lane instead: an isolated daemon at $REAL_NEBULA_STATE running
 $REAL_NEBULA_BIN (both required; playwright.config.ts sets them for --project real).
@@ -37,7 +38,7 @@ SERVE = ("import os; from pathlib import Path; import server; "
 SLOW_ARTIFACTS = ("import os, time; from pathlib import Path; import server; "
                   "delay = Path(os.environ['FAKE_NEBULA_STATE']) / 'artifact-delay'; read = server.Gateway.artifact_file; "
                   "server.Gateway.artifact_file = lambda self, path: (delay.exists() and time.sleep(float(delay.read_text())), read(self, path))[1]; ")
-# The fake lane hands the gateway a socket serve.py already bound, so the port is this run's alone (E2E_PORT=0: any free port).
+# Both lanes hand the gateway a socket serve.py already bound (listen()).
 ADOPT = """
 import os, socket, server
 _base, _fd = server.ThreadingHTTPServer, int(os.environ["E2E_LISTEN_FD"])
@@ -110,9 +111,11 @@ def seed_board():
 
 
 def seed():
-    if STATE.exists():
-        shutil.rmtree(STATE)
+    if STATE.exists() and not (STATE / ".fake-e2e").exists():
+        raise SystemExit(f"{STATE} was not made by the fake lane; refusing to delete it")
+    shutil.rmtree(STATE, ignore_errors=True)
     STATE.mkdir(parents=True)
+    (STATE / ".fake-e2e").touch()
     (STATE / "pi").mkdir()
     (STATE / "bin").mkdir()
     (STATE / "bin" / "git").symlink_to(HERE / "fake_nebula.py")
@@ -174,16 +177,22 @@ def gateway_env(state, binary, artifacts, projects, board_projects, **extra):
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(WEB), **extra}
 
 
-def main():
+def listen():
+    """Bind $E2E_PORT (0: any free port) here and hand the socket to the gateway, so the port is this run's alone."""
     global PORT
-    seed()
-    os.chmod(HERE / "fake_nebula.py", 0o755)
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", PORT))
     listener.listen(128)
     listener.set_inheritable(True)
     PORT = listener.getsockname()[1]
+    return listener
+
+
+def main():
+    seed()
+    os.chmod(HERE / "fake_nebula.py", 0o755)
+    listener = listen()
     env = gateway_env(STATE, HERE / "fake_nebula.py", STATE / "artifacts", "alpha,beta", "nebula,vela,alpha",
                       NEBULA_WEB_UPLOADS=str(STATE / "uploads"), FAKE_NEBULA_STATE=str(STATE), E2E_LISTEN_FD=str(listener.fileno()),
                       PATH=str(STATE / "bin") + os.pathsep + os.environ["PATH"])
@@ -210,7 +219,7 @@ def serve_real():
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise SystemExit(f"Another real-lane run owns {state}; set REAL_NEBULA_STATE and E2E_REAL_PORT to run beside it")
+        raise SystemExit(f"Another real-lane run owns {state}; set REAL_NEBULA_STATE to run beside it")
     if state.exists() and not (state / ".real-e2e").exists():
         raise SystemExit(f"{state} was not made by the real lane; refusing to delete it")
     shutil.rmtree(state, ignore_errors=True)
@@ -239,8 +248,9 @@ def serve_real():
                 raise SystemExit(f"The real lane's daemon never answered; see {state / 'daemon.log'}")
             time.sleep(0.1)
         subprocess.run([launcher, "add", str(repo)], cwd=repo, env=env, check=True, capture_output=True)
-        gateway = gateway_env(state, launcher, state / "data" / "artifacts", "repo", "repo")
-        subprocess.run([sys.executable, "-c", SERVE], env=gateway)
+        listener = listen()
+        gateway = gateway_env(state, launcher, state / "data" / "artifacts", "repo", "repo", E2E_LISTEN_FD=str(listener.fileno()))
+        subprocess.run([sys.executable, "-c", ADOPT + SERVE], env=gateway, pass_fds=(listener.fileno(),))
     finally:
         daemon.terminate()
         try:

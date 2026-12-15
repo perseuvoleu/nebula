@@ -186,7 +186,7 @@ the real CLI and its JSON (no fake), and publishes a Playwright reporter run as 
 ```bash
 heavy web/e2e/build_real_nebula.sh                                 # target/verify-nebula/debug/nebula, no Ghostty without zig 0.15
 pnpm --dir web/app test:e2e board.spec.ts board-artifacts.spec.ts  # a reporter run with ≥ 12 screenshots
-pnpm --dir web/app test:e2e --project real                         # 127.0.0.1:8791
+pnpm --dir web/app test:e2e --project real                         # a free 127.0.0.1 port per run
 ```
 
 `web/e2e/serve.py --real` starts the daemon under `$REAL_NEBULA_STATE`, which `playwright.config.ts` defaults to
@@ -197,8 +197,8 @@ so the launcher re-exports `NEBULA_RUNTIME_DIR` and `NEBULA_DATA_DIR` from `REAL
 Any gateway aimed at a non-default daemon needs such a launcher. `REAL_NEBULA_BIN` picks another binary,
 `REAL_E2E_RUN` another reporter run (this lane's own: `.e2e/web-real/e2e-run`).
 The fake lane needs no port: each Playwright worker starts its own gateway on a free port, with its
-state under `.e2e/web/runs/<checkout>-<pid>/`. `E2E_REAL_PORT` moves a real-lane run off
-8791, so checkouts on one host run side by side. A second real-lane run on the same `REAL_NEBULA_STATE` refuses to start; give it its own.
+state under `.e2e/web/runs/<checkout>-<pid>/`. A real-lane run binds a free port too (`E2E_REAL_PORT` pins
+one), so checkouts on one host run side by side; `# serial` on its checks line still guards the shared `web/app` build output. A second real-lane run on the same `REAL_NEBULA_STATE` refuses to start; give it its own.
 
 To inspect a candidate visually from the laptop without touching production, start a
 preview on findl on a loopback port with a synthetic token and tunnel it:

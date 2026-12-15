@@ -1,5 +1,7 @@
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +39,23 @@ class RealLaneStartTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "was not made by the real lane"):
             self.start(state)
         self.assertEqual(lock.read_text(), "another tool's data")
+
+
+class FakeLaneStartTests(unittest.TestCase):
+    def test_an_unmarked_state_dir_is_refused_and_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "workspace"
+            state.mkdir()
+            (state / "notes.txt").write_text("someone's work")
+            env = {**os.environ, "E2E_STATE": str(state), "E2E_PORT": "0", "PYTHONDONTWRITEBYTECODE": "1"}
+            try:
+                result = subprocess.run([sys.executable, str(Path(serve.__file__))], env=env,
+                                        capture_output=True, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                result = None
+            self.assertEqual((state / "notes.txt").read_text(), "someone's work")
+            self.assertIsNotNone(result, "serve.py started a gateway on a state dir it does not own")
+            self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
