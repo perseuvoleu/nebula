@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { expect } from "@playwright/test";
-import { test, login, noHorizontalOverflow, shot, STATE } from "./helpers";
+import { test, afterPolls, login, noHorizontalOverflow, POLL_MS, shot, soon, STATE } from "./helpers";
 
 // Claude's screen includes its message marker, two-space continuation indentation,
 // terminal-width line breaks and chrome; it is not a structured chat message.
@@ -57,6 +57,7 @@ test("switching terminal views keeps following the latest output", async ({ page
   await page.setViewportSize({ width: 375, height: 812 });
   const history = `${snapshot}\n`.repeat(20) + "\nUltimul răspuns.\n";
   fs.writeFileSync(path.join(STATE, "output.txt"), history);
+  await page.clock.install();
   await login(page, "/p/alpha/s/claude-1");
   const content = page.getByLabel("Conținut terminal", { exact: true });
   await expect(content).toContainText("Ultimul răspuns.");
@@ -65,13 +66,14 @@ test("switching terminal views keeps following the latest output", async ({ page
   await page.getByRole("button", { name: "Lectură", exact: true }).click();
   await expect(content.getByText("Ultimul răspuns.", { exact: true })).toBeInViewport();
   fs.appendFileSync(path.join(STATE, "output.txt"), "\nRăspuns nou după schimbarea afișării.\n");
-  await expect(content.getByText("Răspuns nou după schimbarea afișării.", { exact: true })).toBeInViewport();
+  await afterPolls(page, POLL_MS.terminal, () => expect(content.getByText("Răspuns nou după schimbarea afișării.", { exact: true })).toBeInViewport(soon));
 });
 
 test("sent message survives older-output paging", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const retained = path.join(STATE, "output.txt");
   fs.writeFileSync(retained, Array.from({ length: 600 }, (_, i) => `line ${i}: build step ${i} ok`).join("\n") + "\n");
+  await page.clock.install();
   await login(page, "/p/alpha/s/claude-1");
   const content = page.getByLabel("Conținut terminal", { exact: true });
   await expect(content).toContainText("line 599:");
@@ -82,16 +84,19 @@ test("sent message survives older-output paging", async ({ page }) => {
   await page.getByRole("button", { name: "Terminal brut", exact: true }).click();
   await content.evaluate(el => { el.scrollTop = 0; });
   await expect(content).toContainText("line 100:");
-  await page.waitForResponse((r) => new URL(r.url()).pathname === "/api/output" && new URL(r.url()).searchParams.get("lines") === "500");
+  const widened = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/output" && new URL(r.url()).searchParams.get("lines") === "500");
+  await page.clock.runFor(POLL_MS.terminal);
+  await widened;
   await expect(pending).toContainText("Mesaj încă neconfirmat");
   fs.appendFileSync(retained, "> Mesaj încă neconfirmat\n");
-  await expect(pending).toHaveCount(0);
+  await afterPolls(page, POLL_MS.terminal, () => expect(pending).toHaveCount(0, soon));
 });
 
 test("a pending send stays while a busy terminal's progress line changes, until its own echo appears", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const retained = path.join(STATE, "output.txt");
   fs.writeFileSync(retained, "Lucrez la migrare\n⠋ thinking 1s\n");
+  await page.clock.install();
   await login(page, "/p/alpha/s/claude-1");
   const content = page.getByLabel("Conținut terminal", { exact: true });
   await expect(content).toContainText("thinking 1s");
@@ -100,8 +105,8 @@ test("a pending send stays while a busy terminal's progress line changes, until 
   const pending = page.locator("article[data-attempt=accepted]");
   await expect(pending).toContainText("Oprește după migrare");
   fs.writeFileSync(retained, "Lucrez la migrare\n⠙ thinking 4s\n");
-  await expect(content).toContainText("thinking 4s");
+  await afterPolls(page, POLL_MS.terminal, () => expect(content).toContainText("thinking 4s", soon));
   await expect(pending).toContainText("Oprește după migrare");
   fs.appendFileSync(retained, "> Oprește după migrare\n");
-  await expect(pending).toHaveCount(0);
+  await afterPolls(page, POLL_MS.terminal, () => expect(pending).toHaveCount(0, soon));
 });

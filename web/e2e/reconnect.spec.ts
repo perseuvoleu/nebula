@@ -1,22 +1,24 @@
 import { expect } from "@playwright/test";
-import { test, appendEntry, assistantText, login, TOKEN } from "./helpers";
+import { test, afterPolls, appendEntry, assistantText, login, POLL_MS, soon, TOKEN } from "./helpers";
 
 test.describe("reconnection, logout and PWA/security invariants", () => {
   test("offline → online restores the authoritative conversation without duplicates and keeps the draft", async ({ page }) => {
+    await page.clock.install();
     await login(page, "/p/alpha/s/pi-1");
     const log = page.getByRole("log");
     await expect(log.locator("article")).toHaveCount(6);
     const composer = page.getByLabel("Mesaj către agent");
     await composer.fill("ciornă în timpul deconectării");
     await page.context().setOffline(true);
-    await page.waitForTimeout(3500);
-    await expect(page.getByRole("status").filter({ hasText: /Fără conexiune|Reconectare/ })).toBeVisible();
+    await page.clock.runFor(POLL_MS.conversation);
+    const panel = page.getByRole("tabpanel", { name: /^Conversație:/ });
+    await expect(panel.getByRole("status")).toContainText(/Fără conexiune|Reconectare/);
     appendEntry("pi-1", assistantText("Mesaj sosit cât ai fost offline."));
     await page.context().setOffline(false);
     await expect(log.getByText("Mesaj sosit cât ai fost offline.")).toHaveCount(1, { timeout: 15_000 });
     await expect(log.locator("article")).toHaveCount(7);
     await expect(composer).toHaveValue("ciornă în timpul deconectării");
-    await expect(page.getByRole("status").filter({ hasText: /Sincronizat/ })).toBeVisible();
+    await expect(panel.getByRole("status")).toContainText(/Sincronizat/);
   });
 
   test("background/resume re-syncs from the cursor and a native reset replaces rather than appends", async ({ page }) => {
@@ -39,12 +41,14 @@ test.describe("reconnection, logout and PWA/security invariants", () => {
   });
 
   test("logout clears credentials and late responses cannot repopulate the UI", async ({ page }) => {
+    await page.clock.install();
     await login(page, "/p/alpha/s/pi-1");
     await expect(page.getByRole("log")).toBeVisible();
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    await page.route("**/api/conversation/updates**", async (route) => { await held; await route.continue(); });
-    await page.waitForTimeout(3000); // a poll is now held by the route
+    let holding = false;
+    await page.route("**/api/conversation/updates**", async (route) => { holding = true; await held; await route.continue(); });
+    await afterPolls(page, POLL_MS.conversation, () => expect.poll(() => holding, { message: "a poll is held by the route", ...soon }).toBe(true));
     await page.getByRole("button", { name: "Deconectare" }).click();
     await expect(page.getByLabel("Token de acces")).toBeVisible();
     release();

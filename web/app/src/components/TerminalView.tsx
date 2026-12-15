@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { api, describeError } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Markdown } from "./Markdown";
@@ -55,12 +56,12 @@ export function TerminalView({ project, session, children, revealKey = 0, onOutp
         const expanding = limit > loadedLimit.current;
         loadedLimit.current = limit;
         lastFetchWidened.current = expanding;
-        setOutput(data.output); setHasMore(data.hasMore); setError(null); setLoadingOlder(false);
-        if (element) requestAnimationFrame(() => {
-          if (abort.signal.aborted) return;
+        // Commit now: a frame callback can run before React renders, and anchor against the old height.
+        flushSync(() => { setOutput(data.output); setHasMore(data.hasMore); setError(null); setLoadingOlder(false); });
+        if (element) {
           if (expanding) element.scrollTop = element.scrollHeight - distance;
           else if (follow) element.scrollTop = element.scrollHeight;
-        });
+        }
       } catch (failure) {
         if (abort.signal.aborted) return;
         setError(describeError(failure)); setLoadingOlder(false);

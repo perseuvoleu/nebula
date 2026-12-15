@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from "@playwright/test";
-import { test, changeBoard, login, sends, setBehaviour, TOKEN } from "./helpers";
+import { test, afterPolls, changeBoard, login, POLL_MS, sends, setBehaviour, soon, TOKEN } from "./helpers";
 
 const CARD = "01JD0000000000000000000012";
 function addCard(number: number, title: string, extra: Record<string, unknown> = {}) {
@@ -13,6 +13,12 @@ const tile = (scope: Page | Locator, title: string) => scope.getByRole("article"
 async function polledAfterThis(page: Page) {
   addCard(90, "Poll marker");
   await expect(tile(page, "Poll marker")).toBeVisible();
+}
+
+/** polledAfterThis for a test with page.clock installed. */
+async function tickedAfterThis(page: Page) {
+  addCard(90, "Poll marker");
+  await afterPolls(page, POLL_MS.board, () => expect(tile(page, "Poll marker")).toBeVisible(soon));
 }
 
 const REVIEWER = "01JF0000000000000000000003";
@@ -222,19 +228,20 @@ test("on a first visit each waiting session has its own approve button, which an
 test("an approved session offers no second approval until its host reports it moved on, and does again once it waits anew", async ({ page }) => {
   const waitingSince = 1764000600000;
   waiting(waitingSince);
+  await page.clock.install();
   await login(page, "/board");
   const approvals = page.getByRole("button", { name: /^Aprobă/ });
   const approved = page.waitForResponse((r) => r.url().endsWith("/approve"));
   await approvals.click();
   expect((await approved).ok()).toBe(true);
-  await polledAfterThis(page);
+  await tickedAfterThis(page);
   await expect(approvals).toHaveCount(0);
   changeBoard((board) => Object.assign(board.details[CARD].sessions[0], { status: "running", status_changed_at: waitingSince + 1000 }));
   addCard(91, "Second poll marker");
-  await expect(tile(page, "Second poll marker")).toBeVisible();
+  await afterPolls(page, POLL_MS.board, () => expect(tile(page, "Second poll marker")).toBeVisible(soon));
   await expect(approvals).toHaveCount(0);
   waiting(waitingSince + 2000);
-  await expect(approvals).toHaveText(["Aprobă worker"]);
+  await afterPolls(page, POLL_MS.board, () => expect(approvals).toHaveText(["Aprobă worker"], soon));
 });
 
 test("the away digest names the waiting card, and after caught up the strip still offers its approval", async ({ page }) => {
@@ -663,8 +670,8 @@ test("the recovery link is a real link: a modified click opens a new tab, and th
 });
 
 test("a success line sits in a status region mounted beforehand, can be closed, and leaves on its own", async ({ page }) => {
-  test.setTimeout(60_000);
   withLaptop();
+  await page.clock.install();
   await login(page, "/board");
   const region = page.locator("#open-code-status");
   await expect(region).toHaveAttribute("role", "status");
@@ -678,7 +685,8 @@ test("a success line sits in a status region mounted beforehand, can be closed, 
   await open.click();
   await confirmOpen(page);
   await expect(region).toContainText("Deschis pe");
-  await expect(region).toHaveText("", { timeout: 20_000 });
+  await page.clock.runFor(15_000);
+  await expect(region).toHaveText("");
 });
 
 

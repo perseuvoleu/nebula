@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect } from "@playwright/test";
-import { test, appendEntry, assistantText, login, sends, setBehaviour, setStatus } from "./helpers";
+import { test, appendEntry, assistantText, login, POLL_MS, sends, setBehaviour, setStatus } from "./helpers";
 
 test.describe("sending", () => {
   test.afterEach(() => setBehaviour("ok"));
@@ -29,6 +29,7 @@ test.describe("sending", () => {
 
   test("a lost acknowledgement shows uncertain delivery, keeps the text and never resends on its own", async ({ page }) => {
     setBehaviour("silent"); // accepted by the PTY, not yet persisted by Pi
+    await page.clock.install();
     await login(page, "/p/alpha/s/pi-2");
     const before = sends().length;
     await page.route("**/api/send", async (route) => {
@@ -46,9 +47,16 @@ test.describe("sending", () => {
     await page.unroute("**/api/send");
     // Reconnect / resume: nothing is replayed automatically.
     await page.context().setOffline(true);
-    await page.waitForTimeout(500);
+    await expect(page.getByRole("tabpanel", { name: /^Conversație:/ }).getByRole("status")).toContainText(/Fără conexiune|Reconectare/);
+    const synced = () => page.waitForResponse((r) => r.url().includes("/api/conversation/updates") && r.ok());
+    const resumed = synced();
     await page.context().setOffline(false);
-    await page.waitForTimeout(3500);
+    await resumed;
+    for (const _ of [1, 2]) {
+      const next = synced();
+      await page.clock.runFor(POLL_MS.conversation);
+      await next;
+    }
     await expect.poll(() => sends().length).toBe(before + 1);
     await expect(pending).toBeVisible();
   });
