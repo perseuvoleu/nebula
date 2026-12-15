@@ -57,7 +57,7 @@ pub fn siblings_instruction(others: usize) -> String {
         "[nebula] {others} other agent session{} shar{} this checkout — \
          changes in `git status` or `git diff` that you didn't make are \
          likely theirs, not stray. Before acting on modifications that \
-         aren't yours, run `nebula agent list` to see who else is working \
+         aren't yours, run `nebula agent list --active` to see who else is working \
          here and what state they're in; never revert or commit another \
          session's changes.",
         if others == 1 { "" } else { "s" },
@@ -173,6 +173,11 @@ pub struct HookPayload {
     /// agy spells it `conversationId`.
     #[serde(alias = "conversationId")]
     pub conversation_id: Option<String>,
+    /// agy's top-level conversation. A subagent (a task) fires the same hooks
+    /// under its own conversationId, ending with a fully idle Stop of its
+    /// own while the main conversation still works.
+    #[serde(alias = "rootConversationId")]
+    pub root_conversation_id: Option<String>,
     /// agy's model-call counter within a turn; only call 0 is the prompt.
     #[serde(alias = "invocationNum")]
     pub invocation_num: Option<u64>,
@@ -334,6 +339,13 @@ async fn receive_hook(
         return (StatusCode::OK, String::new());
     }
     if query.hook_event == "Stop" && payload.fully_idle == Some(false) {
+        return (StatusCode::OK, String::new());
+    }
+    if payload
+        .root_conversation_id
+        .as_ref()
+        .is_some_and(|root| !root.is_empty() && payload.conversation_id.as_ref() != Some(root))
+    {
         return (StatusCode::OK, String::new());
     }
     let agent_id = AgentId(query.agent_id.clone());
@@ -776,6 +788,99 @@ mod tests {
             (delivery.event, delivery.session_id.as_deref()),
             (HookEvent::UserPromptSubmit, Some("pi-own"))
         );
+    }
+
+    #[tokio::test]
+    async fn agy_subagent_stop_leaves_the_main_turn_running() {
+        use crate::status::{AgentStatusMachine, Effect};
+        let store = seeded_store();
+        let (env, mut rx) = start_hook_server(store.clone()).await.unwrap();
+        let main = "f10f4382-10cb-4663-abfc-d3bfc069a0cf";
+        for (event, body) in [
+            (
+                "SessionStart",
+                include_str!("fixtures/agy_session_start.json"),
+            ),
+            (
+                "UserPromptSubmit",
+                include_str!("fixtures/agy_pre_invocation_first.json"),
+            ),
+            (
+                "SessionStart",
+                include_str!("fixtures/agy_subagent_session_start.json"),
+            ),
+            (
+                "UserPromptSubmit",
+                include_str!("fixtures/agy_subagent_pre_invocation_first.json"),
+            ),
+            ("Stop", include_str!("fixtures/agy_subagent_stop.json")),
+            ("Stop", include_str!("fixtures/agy_stop.json")),
+        ] {
+            let (status, _) = http_post(
+                env.port,
+                &format!("/api/hooks/antigravity?agentId=agy&hookEvent={event}"),
+                &env.token,
+                body,
+            )
+            .await;
+            assert_eq!(status, 200);
+        }
+
+        let mut machine =
+            AgentStatusMachine::for_kind(AgentStatus::Fresh, None, AgentKind::Antigravity);
+        let mut effects = Vec::new();
+        let mut delivered = Vec::new();
+        for _ in 0..3 {
+            let d = recv_soon(&mut rx).await;
+            delivered.push((d.event.clone(), d.session_id.clone()));
+            effects.extend(machine.handle(
+                d.event,
+                d.session_id.as_deref(),
+                std::time::Instant::now(),
+            ));
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                (HookEvent::SessionStart { source: None }, Some(main.into())),
+                (HookEvent::UserPromptSubmit, Some(main.into())),
+                (HookEvent::Stop, Some(main.into())),
+            ],
+            "a subagent's hooks reached the worker's status"
+        );
+        assert!(rx.try_recv().is_err(), "a subagent hook was delivered");
+        assert_eq!(
+            effects,
+            vec![
+                Effect::SaveSessionId(main.into()),
+                Effect::SetStatus(AgentStatus::Running),
+                Effect::SetStatus(AgentStatus::Finished),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_main_conversation_with_its_own_or_an_empty_root_is_delivered() {
+        let (env, mut rx) = start_hook_server(seeded_store()).await.unwrap();
+        let main = "f10f4382-10cb-4663-abfc-d3bfc069a0cf";
+        for root in [main, ""] {
+            let mut body: serde_json::Value =
+                serde_json::from_str(include_str!("fixtures/agy_stop.json")).unwrap();
+            body["rootConversationId"] = root.into();
+            http_post(
+                env.port,
+                "/api/hooks/antigravity?agentId=agy&hookEvent=Stop",
+                &env.token,
+                &body.to_string(),
+            )
+            .await;
+            let d = recv_soon(&mut rx).await;
+            assert_eq!(
+                (d.event, d.session_id.as_deref()),
+                (HookEvent::Stop, Some(main)),
+                "rootConversationId {root:?} dropped the main conversation's Stop"
+            );
+        }
     }
 
     #[tokio::test]

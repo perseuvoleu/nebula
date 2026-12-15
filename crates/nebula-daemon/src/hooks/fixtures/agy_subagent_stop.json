@@ -1,0 +1,15 @@
+{
+  "artifactDirectoryPath": "/home/u/.gemini/antigravity-cli/brain/0eecb35d-01ba-47f8-94e7-3a676a09cf66",
+  "continuationActive": false,
+  "conversationId": "0eecb35d-01ba-47f8-94e7-3a676a09cf66",
+  "cwd": "/home/u/.gemini/antigravity-cli/brain/0eecb35d-01ba-47f8-94e7-3a676a09cf66/scratch",
+  "error": "",
+  "executionNum": 0,
+  "fullyIdle": true,
+  "hookEventName": "Stop",
+  "lastUserInput": "List the files in this directory and summarize them.",
+  "modelName": "gemini-4-neon-medium",
+  "rootConversationId": "f10f4382-10cb-4663-abfc-d3bfc069a0cf",
+  "terminationReason": "NO_TOOL_CALL",
+  "workspacePaths": []
+}

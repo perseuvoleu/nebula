@@ -281,7 +281,7 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
         projects if projects.len() > 1 => " --all".to_owned(),
         projects => project_flag(projects.into_iter().next().unwrap()),
     };
-    let list = format!("nebula agent list{list_scope}");
+    let list = format!("nebula agent list{list_scope} --active");
     let mut line = if edges.len() == 1 {
         "[nebula] worker ".to_owned()
     } else {
@@ -310,7 +310,7 @@ fn wake_line(all_edges: &[WakeEdge]) -> String {
             }
             let available = MAX_BYTES.saturating_sub(fixed);
             if available < '…'.len_utf8() {
-                return "[nebula] workers settled — nebula agent list --all".to_owned();
+                return "[nebula] workers settled — nebula agent list --all --active".to_owned();
             }
             let end = name.floor_char_boundary(available - '…'.len_utf8());
             return format!("{line}\"{}…\" {status}{suffix}", &name[..end]);
@@ -5706,13 +5706,16 @@ mod tests {
             .collect();
         let list = wake_line(&many);
         assert!(
-            list.ends_with("— nebula agent list --project other"),
+            list.ends_with("— nebula agent list --project other --active"),
             "{list}"
         );
         let mut mixed = many;
         mixed[0].project = None;
         let list = wake_line(&mixed);
-        assert!(list.ends_with("— nebula agent list --all"), "{list}");
+        assert!(
+            list.ends_with("— nebula agent list --all --active"),
+            "{list}"
+        );
     }
 
     #[test]
@@ -5738,7 +5741,7 @@ mod tests {
         let project = "p".repeat(1000);
         let line = wake_line(&[edge("child", AgentStatus::Finished, Some(&project))]);
         assert!(line.len() <= 999);
-        assert!(line.ends_with("nebula agent list --all"));
+        assert!(line.ends_with("nebula agent list --all --active"));
     }
 
     #[test]
@@ -5758,7 +5761,10 @@ mod tests {
         assert!(line.len() < 1000, "{} bytes", line.len());
         assert!(!line.chars().any(char::is_control));
         assert!(line.contains("w2🌙"));
-        assert!(line.ends_with("… +17 more — nebula agent list"), "{line}");
+        assert!(
+            line.ends_with("… +17 more — nebula agent list --active"),
+            "{line}"
+        );
         let single = wake_line(&[WakeEdge {
             id: AgentId("only".into()),
             name: "🌙".repeat(1000),
