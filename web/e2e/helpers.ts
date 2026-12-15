@@ -4,10 +4,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { expect, test as base, type Page } from "@playwright/test";
 
 export const TOKEN = "e2e-synthetic-token-not-a-secret-0123456789";
-const SCRATCH = path.resolve(__dirname, "../../.scratch/mobile-chat-e2e");
+const SCRATCH = path.resolve(__dirname, "../../.e2e/web");
 // One gateway and state dir per parallel worker, so workers never share the fake host.
 const WORKER = Number(process.env.TEST_PARALLEL_INDEX ?? 0);
-// A directory per run (playwright.config.ts sets NEBULA_E2E_RUN), so checkouts sharing a linked .scratch never meet.
+// A directory per run (playwright.config.ts sets NEBULA_E2E_RUN), so concurrent runs never meet.
 const RUN = path.join(SCRATCH, "runs", process.env.NEBULA_E2E_RUN ?? "local");
 export const STATE = path.join(RUN, `state-${WORKER}`);
 const GATEWAY_LOG = path.join(RUN, `gateway-${WORKER}.log`);

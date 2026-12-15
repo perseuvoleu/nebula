@@ -1,15 +1,15 @@
 {
   "AGENTS.md": {
     "file": "AGENTS.md",
-    "bytes": 2816
+    "bytes": 3321
   },
   "project skill descriptions": {
     "descriptions": ".agents/skills/*/SKILL.md",
-    "bytes": 1744
+    "bytes": 1779
   },
   "siblings_instruction (9 others)": {
     "command": "PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH cargo run -q -p nebula-daemon --example hook_lines siblings",
-    "bytes": 327
+    "bytes": 336
   },
   "twin_instruction (3 checkouts)": {
     "command": "PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH cargo run -q -p nebula-daemon --example hook_lines twin",

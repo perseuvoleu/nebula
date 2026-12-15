@@ -24,7 +24,8 @@ mouse modes and pane sizing read `vt100::Screen`. Porting those (plus
 ## What runs where
 
 A question about running sessions covers every project and every machine:
-`nebula agent list --all` for this machine (without `--all` it lists only the caller's project),
+`nebula agent list --all --active` for this machine (without `--all` it lists only the caller's
+project; without `--active` it includes every archived session),
 then `nebula remote <host> sessions` for each host in the remote-projects Hosts table. Status
 `finished` means the turn ended and the session still waits for input; `alive` says whether its
 process runs.

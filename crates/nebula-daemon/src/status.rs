@@ -191,6 +191,11 @@ pub struct AgentStatusMachine {
     /// Whether subagent events are tracked at all. Off, `Stop` finishes the
     /// turn regardless of children and SubagentStart never heals.
     track_subagents: bool,
+    /// Whether OSC 9;4 edges mark turns. agy's only 9;4 is a busy/idle blip
+    /// at startup while it checks sign-in (measured on 1.5.31), which read
+    /// as a whole turn and woke the lead before the first prompt; its hooks
+    /// carry every turn.
+    progress_turns: bool,
     command_running: bool,
     command_hold: Option<CommandHold>,
     turn: u64,
@@ -209,6 +214,7 @@ impl AgentStatusMachine {
             stop_held: false,
             drain_idle_since: None,
             track_subagents: true,
+            progress_turns: true,
             command_running: false,
             command_hold: None,
             turn: 0,
@@ -227,6 +233,7 @@ impl AgentStatusMachine {
     pub fn for_kind(status: AgentStatus, session_id: Option<String>, kind: AgentKind) -> Self {
         let mut m = Self::new(status, session_id);
         m.track_subagents = kind == AgentKind::Claude;
+        m.progress_turns = kind != AgentKind::Antigravity;
         m
     }
 
@@ -384,6 +391,7 @@ impl AgentStatusMachine {
             HookEvent::SubagentStop { subagent_id } => {
                 self.subagents.stop(subagent_id);
             }
+            HookEvent::Progress { .. } if !self.progress_turns => {}
             HookEvent::Progress { busy } => {
                 if busy {
                     self.turn += 1;
@@ -863,6 +871,28 @@ mod tests {
 
     fn progress(m: &mut AgentStatusMachine, busy: bool, now: Instant) -> Vec<Effect> {
         m.handle(HookEvent::Progress { busy }, None, now)
+    }
+
+    #[test]
+    fn antigravity_startup_progress_blip_is_not_a_turn() {
+        // agy 1.5.31 in a PTY that answers OSC 7501: `9;4;4;100` then `9;4;0`
+        // within 50 ms of start while it checks sign-in, and no 9;4 during
+        // the turn itself. Its hooks carry the turn.
+        let mut m = AgentStatusMachine::for_kind(AgentStatus::Fresh, None, AgentKind::Antigravity)
+            .spawned(true);
+        let now = t0();
+        let mut fx = progress(&mut m, true, now);
+        fx.extend(progress(&mut m, false, now + Duration::from_millis(50)));
+        assert!(fx.is_empty(), "the startup blip moved the status: {fx:?}");
+        assert_eq!(m.status(), AgentStatus::Fresh);
+        m.handle(
+            HookEvent::UserPromptSubmit,
+            Some("c1"),
+            now + Duration::from_secs(3),
+        );
+        assert_eq!(m.status(), AgentStatus::Running);
+        let fx = m.handle(HookEvent::Stop, Some("c1"), now + Duration::from_secs(30));
+        assert_eq!(status_of(&fx), Some(AgentStatus::Finished));
     }
 
     #[test]

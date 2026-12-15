@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Start the real gateway on a loopback port against the fake CLI and synthetic Pi files.
 
-State dir: $E2E_STATE, else .scratch/mobile-chat-e2e/state (recreated on every start). Token is synthetic.
+State dir: $E2E_STATE, else .e2e/web/state (recreated on every start). Token is synthetic.
 The board (project nebula) is seeded from the golden fixtures in crates/nebula-core.
 `--real` serves the real lane instead: an isolated daemon at $REAL_NEBULA_STATE running
 $REAL_NEBULA_BIN (both required; playwright.config.ts sets them for --project real).
@@ -23,7 +23,7 @@ WEB = HERE.parent
 sys.path.insert(0, str(WEB))
 from test_pi_history import assistant, entry, tool_result, user, write_session  # noqa: E402
 
-STATE = Path(os.environ.get("E2E_STATE") or WEB.parent / ".scratch" / "mobile-chat-e2e" / "state")
+STATE = Path(os.environ.get("E2E_STATE") or WEB.parent / ".e2e" / "web" / "state")
 FIXTURES = WEB.parent / "crates" / "nebula-core" / "tests" / "fixtures" / "board"
 TOKEN = "e2e-synthetic-token-not-a-secret-0123456789"
 PORT = int(os.environ.get("E2E_PORT", "8790"))

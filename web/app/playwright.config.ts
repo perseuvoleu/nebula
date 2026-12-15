@@ -16,7 +16,8 @@ process.env.NEBULA_E2E_RUN ??= `${tag}-${process.pid}`;
 process.env.REAL_NEBULA_BIN ??= path.join(checkout, "target/verify-nebula/debug/nebula");
 // Only the real lane has a fixed port; each fake-lane worker's gateway binds a free one (helpers.ts).
 const PORT = Number(process.env.E2E_REAL_PORT || 8791);
-const scratch = real ? "../../.scratch/real-e2e" : "../../.scratch/mobile-chat-e2e";
+// Run output is per checkout: a bootstrapped worktree links .scratch/ entries to the primary's, and the daemon publishes no path through a symlink.
+const scratch = real ? "../../.e2e/web-real" : "../../.e2e/web";
 
 export default defineConfig({
   testDir: "../e2e",

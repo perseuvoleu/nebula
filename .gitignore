@@ -1,5 +1,6 @@
 /target
 /.scratch/
+/.e2e/
 
 # nebula-managed agent hook files installed at agent spawn
 /.codex/
