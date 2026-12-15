@@ -1,5 +1,7 @@
 use std::process::{Command, Output};
 
+nebula_core::isolate_test_git_env!();
+
 fn nebula(data: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nebula"))
         .args(args)
