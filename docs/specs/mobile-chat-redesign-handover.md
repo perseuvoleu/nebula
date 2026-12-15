@@ -18,7 +18,7 @@ local TUI/collect changes, the laptop ran the previously pending browser checks:
   exact messages; the branch-reset test really branches instead of merely appending.
 - A long hostname no longer squeezes the project picker below a usable width.
 - Screenshots were reviewed for phone and desktop monochrome layouts. Artifacts live under
-  `.scratch/mobile-chat-e2e/`, not tracked source directories. Physical iOS/Android keyboard,
+  `.e2e/web/`, not tracked source directories. Physical iOS/Android keyboard,
   installation and background checks remain pending. Source integration is not live deployment.
 - Local tooling used Node 24.20 and pnpm 10.34; `--ignore-workspace` isolated dependency
   installation from the laptop's unrelated parent pnpm workspace. Rust tests use their normal
@@ -85,7 +85,7 @@ loopback preview + SSH tunnel recipe in `web/README.md`.
   conversation with back; project selector and host badge in both; new-agent dialog;
   composer pinned above the keyboard with safe-area padding; jump-to-latest pill only when
   scrolled up; reduced-motion honoured globally.
-- Screenshots: produced by the Playwright suite (`.scratch/mobile-chat-e2e/screenshots/`) on
+- Screenshots: produced by the Playwright suite (`.e2e/web/screenshots/`) on
   the laptop during integration; none were captured on findl.
 
 ## Review outcome

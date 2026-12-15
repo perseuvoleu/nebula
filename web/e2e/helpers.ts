@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { expect, test as base, type Page } from "@playwright/test";
 
 export const TOKEN = "e2e-synthetic-token-not-a-secret-0123456789";
-const SCRATCH = path.resolve(__dirname, "../../.scratch/mobile-chat-e2e");
+const SCRATCH = path.resolve(__dirname, "../../.e2e/web");
 export const STATE = path.join(SCRATCH, "state");
 export const SHOTS = path.join(SCRATCH, "screenshots");
 

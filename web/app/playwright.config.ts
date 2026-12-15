@@ -11,7 +11,8 @@ const checkout = path.resolve(import.meta.dirname, "../..");
 process.env.REAL_NEBULA_STATE ??= `/tmp/nre-${createHash("sha1").update(checkout).digest("hex").slice(0, 8)}`;
 process.env.REAL_NEBULA_BIN ??= path.join(checkout, "target/verify-nebula/debug/nebula");
 const PORT = Number((real ? process.env.E2E_REAL_PORT : process.env.E2E_FAKE_PORT) || (real ? 8791 : 8790));
-const scratch = real ? "../../.scratch/real-e2e" : "../../.scratch/mobile-chat-e2e";
+// Run output is per checkout: a bootstrapped worktree links .scratch/ entries to the primary's, and the daemon publishes no path through a symlink.
+const scratch = real ? "../../.e2e/web-real" : "../../.e2e/web";
 
 export default defineConfig({
   testDir: "../e2e",

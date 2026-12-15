@@ -8,7 +8,7 @@ type Card = { number: number; title: string; stage: string; sessions: { name: st
 
 const LAUNCHER = path.resolve(__dirname, "../real_nebula.sh");
 const REPO = path.join(process.env.REAL_NEBULA_STATE!, "repo");
-const RUN = path.resolve(__dirname, "../../..", process.env.REAL_E2E_RUN ?? ".scratch/mobile-chat-e2e/e2e-run");
+const RUN = path.resolve(__dirname, "../../..", process.env.REAL_E2E_RUN ?? ".e2e/web/e2e-run");
 // The default source, the fake lane's whole run, is the 12-screenshot load case; REAL_E2E_RUN may name this lane's own smaller run.
 const MIN_SHOTS = process.env.REAL_E2E_RUN ? 1 : 12;
 
