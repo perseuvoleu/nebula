@@ -1,18 +1,65 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { expect, test as base, type Page } from "@playwright/test";
 
 export const TOKEN = "e2e-synthetic-token-not-a-secret-0123456789";
 const SCRATCH = path.resolve(__dirname, "../../.scratch/mobile-chat-e2e");
-export const STATE = path.join(SCRATCH, "state");
+// One gateway and state dir per parallel worker, so workers never share the fake host.
+const WORKER = Number(process.env.TEST_PARALLEL_INDEX ?? 0);
+// A directory per run (playwright.config.ts sets NEBULA_E2E_RUN), so checkouts sharing a linked .scratch never meet.
+const RUN = path.join(SCRATCH, "runs", process.env.NEBULA_E2E_RUN ?? "local");
+export const STATE = path.join(RUN, `state-${WORKER}`);
+const GATEWAY_LOG = path.join(RUN, `gateway-${WORKER}.log`);
 export const SHOTS = path.join(SCRATCH, "screenshots");
 
 // Every scenario gets a fresh external-agent state; browser contexts alone do
 // not isolate transcript appends, renames or sends persisted by the fake CLI.
-export const test = base.extend({
+export const test = base.extend<object, { gateway: string }>({
+  gateway: [async ({}, use) => {
+    fs.mkdirSync(RUN, { recursive: true });
+    const log = fs.openSync(GATEWAY_LOG, "w");
+    // E2E_PORT=0: serve.py binds a free port itself and announces it, so no other process can answer for this worker.
+    const server = spawn("python3", ["serve.py"], { cwd: __dirname, stdio: ["ignore", "pipe", log],
+      env: { ...process.env, E2E_PORT: "0", E2E_STATE: STATE } });
+    fs.closeSync(log);
+    const orphan = () => server.kill("SIGKILL");
+    process.once("exit", orphan);
+    const exited = new Promise<void>((resolve) => { server.once("exit", () => resolve()); server.once("error", () => resolve()); });
+    let startup: ReturnType<typeof setTimeout> | undefined;
+    let started = false;
+    try {
+      const url = await new Promise<string>((resolve, reject) => {
+        let out = "";
+        server.stdout.on("data", (chunk: Buffer) => {
+          fs.appendFileSync(GATEWAY_LOG, chunk);
+          out += chunk;
+          const listening = out.match(/listening on (127\.0\.0\.1:\d+)/);
+          if (listening) resolve(`http://${listening[1]}`);
+        });
+        server.once("exit", (code) => reject(new Error(`gateway exited (${code}) before listening; see ${GATEWAY_LOG}`)));
+        server.once("error", reject);
+        startup = setTimeout(() => reject(new Error(`gateway did not listen within 30 s; see ${GATEWAY_LOG}`)), 30_000); // bar-ok: bounds a child's startup; the listening line is the condition
+      });
+      started = true;
+      await use(url);
+    } finally {
+      clearTimeout(startup);
+      process.removeListener("exit", orphan);
+      if (server.pid !== undefined && server.exitCode === null && server.signalCode === null) {
+        server.kill("SIGTERM");
+        const stuck = setTimeout(() => server.kill("SIGKILL"), 5_000); // bar-ok: escalation deadline for a child that ignores SIGTERM
+        await exited;
+        clearTimeout(stuck);
+      }
+      fs.rmSync(STATE, { recursive: true, force: true });
+      if (started) fs.rmSync(GATEWAY_LOG, { force: true });
+      try { fs.rmdirSync(RUN); } catch { /* other workers of this run still hold files here */ }
+    }
+  }, { scope: "worker", auto: true }],
+  baseURL: async ({ gateway }, use) => use(gateway),
   page: async ({ page }, use) => {
-    execFileSync("python3", ["-c", "from serve import seed; seed()"], { cwd: __dirname });
+    execFileSync("python3", ["-c", "from serve import seed; seed()"], { cwd: __dirname, env: { ...process.env, E2E_STATE: STATE } });
     await use(page);
   },
 });
@@ -64,6 +111,25 @@ export function setStatus(agentId: string, status: string): void {
   const rows = readAgents();
   rows.find((a) => a.id === agentId)!.status = status;
   writeAgents(rows);
+}
+
+/** The app's poll intervals (App.tsx, useBoard.ts, conversation.ts, TerminalView.tsx). */
+export const POLL_MS = { sessions: 5000, board: 3000, conversation: 2500, terminal: 2500 };
+/** For an assertion inside afterPolls: fail fast so the next interval runs. */
+export const soon = { timeout: 1_000 };
+
+/** With page.clock installed, run one poll interval at a time until `check` passes, instead of waiting real time for a poll.
+ *  At most `polls` intervals, so a much slower poll still fails; it fails with the check's last error. */
+export async function afterPolls(page: Page, interval: number, check: () => Promise<void>, polls = 4) {
+  for (let poll = 1; ; poll++) {
+    await page.clock.runFor(interval);
+    try {
+      await check();
+      return;
+    } catch (error) {
+      if (poll >= polls) throw error;
+    }
+  }
 }
 
 export async function noHorizontalOverflow(page: Page) {

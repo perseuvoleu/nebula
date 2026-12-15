@@ -196,8 +196,9 @@ so the launcher re-exports `NEBULA_RUNTIME_DIR` and `NEBULA_DATA_DIR` from `REAL
 `NEBULA_RAG_LOCAL=0 NEBULA_RAG_HOST=nebula-real-e2e.invalid`, so a decision never reaches the real RAG.
 Any gateway aimed at a non-default daemon needs such a launcher. `REAL_NEBULA_BIN` picks another binary,
 `REAL_E2E_RUN` another reporter run (this lane's own: `.scratch/real-e2e/e2e-run`).
-`E2E_FAKE_PORT` and `E2E_REAL_PORT` move a run off 8790 and 8791, so checkouts on one host run side
-by side. A second real-lane run on the same `REAL_NEBULA_STATE` refuses to start; give it its own.
+The fake lane needs no port: each Playwright worker starts its own gateway on a free port, with its
+state under `.scratch/mobile-chat-e2e/runs/<checkout>-<pid>/`. `E2E_REAL_PORT` moves a real-lane run off
+8791, so checkouts on one host run side by side. A second real-lane run on the same `REAL_NEBULA_STATE` refuses to start; give it its own.
 
 To inspect a candidate visually from the laptop without touching production, start a
 preview on findl on a loopback port with a synthetic token and tunnel it:

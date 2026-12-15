@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Start the real gateway on a loopback port against the fake CLI and synthetic Pi files.
 
-State dir: .scratch/mobile-chat-e2e/state (recreated on every start). Token is synthetic.
+State dir: $E2E_STATE, else .scratch/mobile-chat-e2e/state (recreated on every start). Token is synthetic.
 The board (project nebula) is seeded from the golden fixtures in crates/nebula-core.
 `--real` serves the real lane instead: an isolated daemon at $REAL_NEBULA_STATE running
 $REAL_NEBULA_BIN (both required; playwright.config.ts sets them for --project real).
@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,7 +23,7 @@ WEB = HERE.parent
 sys.path.insert(0, str(WEB))
 from test_pi_history import assistant, entry, tool_result, user, write_session  # noqa: E402
 
-STATE = WEB.parent / ".scratch" / "mobile-chat-e2e" / "state"
+STATE = Path(os.environ.get("E2E_STATE") or WEB.parent / ".scratch" / "mobile-chat-e2e" / "state")
 FIXTURES = WEB.parent / "crates" / "nebula-core" / "tests" / "fixtures" / "board"
 TOKEN = "e2e-synthetic-token-not-a-secret-0123456789"
 PORT = int(os.environ.get("E2E_PORT", "8790"))
@@ -36,6 +37,18 @@ SERVE = ("import os; from pathlib import Path; import server; "
 SLOW_ARTIFACTS = ("import os, time; from pathlib import Path; import server; "
                   "delay = Path(os.environ['FAKE_NEBULA_STATE']) / 'artifact-delay'; read = server.Gateway.artifact_file; "
                   "server.Gateway.artifact_file = lambda self, path: (delay.exists() and time.sleep(float(delay.read_text())), read(self, path))[1]; ")
+# The fake lane hands the gateway a socket serve.py already bound, so the port is this run's alone (E2E_PORT=0: any free port).
+ADOPT = """
+import os, socket, server
+_base, _fd = server.ThreadingHTTPServer, int(os.environ["E2E_LISTEN_FD"])
+def _adopt(address, handler):
+    httpd = _base(address, handler, bind_and_activate=False)
+    httpd.socket.close()
+    httpd.socket = socket.socket(fileno=_fd)
+    httpd.server_address = httpd.socket.getsockname()
+    return httpd
+server.ThreadingHTTPServer = _adopt
+"""
 SID = {"pi-1": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "pi-2": "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb",
        "pi-b": "cccccccc-3333-4333-8333-cccccccccccc"}
 
@@ -162,11 +175,19 @@ def gateway_env(state, binary, artifacts, projects, board_projects, **extra):
 
 
 def main():
+    global PORT
     seed()
     os.chmod(HERE / "fake_nebula.py", 0o755)
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", PORT))
+    listener.listen(128)
+    listener.set_inheritable(True)
+    PORT = listener.getsockname()[1]
     env = gateway_env(STATE, HERE / "fake_nebula.py", STATE / "artifacts", "alpha,beta", "nebula,vela,alpha",
-                      NEBULA_WEB_UPLOADS=str(STATE / "uploads"), FAKE_NEBULA_STATE=str(STATE), PATH=str(STATE / "bin") + os.pathsep + os.environ["PATH"])
-    os.execve(sys.executable, [sys.executable, "-c", SLOW_ARTIFACTS + SERVE], env)
+                      NEBULA_WEB_UPLOADS=str(STATE / "uploads"), FAKE_NEBULA_STATE=str(STATE), E2E_LISTEN_FD=str(listener.fileno()),
+                      PATH=str(STATE / "bin") + os.pathsep + os.environ["PATH"])
+    os.execve(sys.executable, [sys.executable, "-c", ADOPT + SLOW_ARTIFACTS + SERVE], env)
 
 
 def owns_socket(state, daemon):

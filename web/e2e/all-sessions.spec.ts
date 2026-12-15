@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { test, login, readAgents, writeAgents } from "./helpers";
+import { test, afterPolls, login, POLL_MS, readAgents, soon, writeAgents } from "./helpers";
 
 // Synthetic external CLI state only; names and IDs intentionally collide across projects.
 test("All preserves mixed-project routes, tabs, sends and explicit creation target", async ({ page }) => {
@@ -69,18 +69,21 @@ test("priority and activity ordering survives polls, project filters, and persis
   Object.assign(rows.find(r => r.id === "claude-1")!, { status: "needs_feedback", status_changed_at: 200 });
   Object.assign(rows.find(r => r.id === "pi-b")!, { status: "running", status_changed_at: 50 });
   writeAgents(rows);
+  await page.clock.install();
   await login(page, "/?view=all");
   const names = page.getByRole("navigation").getByRole("button", { name: /Claude pe feature|A doua sesiune Pi|Beta migration|Refactor auth|Pi fără identitate/ });
   const titles = (values: string[]) => values.map(name => new RegExp(name));
   const initial = ["Claude pe feature", "A doua sesiune Pi", "Beta migration", "Refactor auth", "Pi fără identitate"];
   await expect(names).toContainText(titles(initial));
   // A successful second poll must not turn request time into session activity.
-  await page.waitForResponse(r => r.url().includes("/api/sessions?project=beta"));
+  const polled = page.waitForResponse(r => r.url().includes("/api/sessions?project=beta"));
+  await page.clock.runFor(POLL_MS.sessions);
+  await polled;
   await expect(names).toContainText(titles(initial));
   Object.assign(rows.find(r => r.id === "pi-b")!, { status: "finished", status_changed_at: 1000 });
   writeAgents(rows);
   const blue = page.getByRole("button", { name: "beta: Beta migration, finalizată și nevizualizată", exact: true });
-  await expect(blue).toBeVisible({ timeout: 15000 });
+  await afterPolls(page, POLL_MS.sessions, () => expect(blue).toBeVisible(soon));
   await expect(blue.getByText("Beta migration", { exact: true })).toHaveCSS("color", "rgb(127, 180, 202)");
   await page.reload();
   await expect(blue).toBeVisible();
@@ -96,10 +99,10 @@ test("priority and activity ordering survives polls, project filters, and persis
   await expect(blue).toHaveCount(0);
   Object.assign(rows.find(r => r.id === "pi-b")!, { status: "running", status_changed_at: 2000 });
   writeAgents(rows);
-  await expect(names).toContainText(titles(["Beta migration", "Claude pe feature", "A doua sesiune Pi", "Refactor auth", "Pi fără identitate"]), { timeout: 15000 });
+  await afterPolls(page, POLL_MS.sessions, () => expect(names).toContainText(titles(["Beta migration", "Claude pe feature", "A doua sesiune Pi", "Refactor auth", "Pi fără identitate"]), soon));
   Object.assign(rows.find(r => r.id === "pi-b")!, { status: "finished", status_changed_at: 3000 });
   writeAgents(rows);
-  await expect(blue).toBeVisible({ timeout: 15000 });
+  await afterPolls(page, POLL_MS.sessions, () => expect(blue).toBeVisible(soon));
 });
 
 test("in All a row's age never runs under its Delete button", async ({ page }) => {

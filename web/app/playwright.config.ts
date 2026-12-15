@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { defineConfig, devices } from "@playwright/test";
 
@@ -8,9 +9,13 @@ const asked = process.argv.some((arg, i, argv) => arg === "--project=real" || (a
 process.env.NEBULA_E2E_LANE ??= asked ? "real" : "fake";
 const real = process.env.NEBULA_E2E_LANE === "real";
 const checkout = path.resolve(import.meta.dirname, "../..");
-process.env.REAL_NEBULA_STATE ??= `/tmp/nre-${createHash("sha1").update(checkout).digest("hex").slice(0, 8)}`;
+const tag = createHash("sha1").update(checkout).digest("hex").slice(0, 8);
+process.env.REAL_NEBULA_STATE ??= `/tmp/nre-${tag}`;
+// The fake lane's state and gateway logs live under a directory per checkout and run (helpers.ts).
+process.env.NEBULA_E2E_RUN ??= `${tag}-${process.pid}`;
 process.env.REAL_NEBULA_BIN ??= path.join(checkout, "target/verify-nebula/debug/nebula");
-const PORT = Number((real ? process.env.E2E_REAL_PORT : process.env.E2E_FAKE_PORT) || (real ? 8791 : 8790));
+// Only the real lane has a fixed port; each fake-lane worker's gateway binds a free one (helpers.ts).
+const PORT = Number(process.env.E2E_REAL_PORT || 8791);
 const scratch = real ? "../../.scratch/real-e2e" : "../../.scratch/mobile-chat-e2e";
 
 export default defineConfig({
@@ -18,24 +23,25 @@ export default defineConfig({
   outputDir: `${scratch}/results`,
   timeout: 60_000,
   expect: { timeout: 10_000 },
-  fullyParallel: false,
-  workers: 1,
+  // The fake lane starts one gateway per worker (helpers.ts); the real lane shares one daemon.
+  fullyParallel: !real,
+  workers: real ? 1 : Math.max(1, Math.floor(os.availableParallelism() * 2 / 3)),
   retries: 0,
   reporter: [["list"], ["../e2e/e2e-run-reporter.ts", { outputDir: `${scratch}/e2e-run`, title: real ? "web e2e, real lane" : "web e2e" }]],
   use: {
-    baseURL: `http://127.0.0.1:${PORT}`,
+    ...(real ? { baseURL: `http://127.0.0.1:${PORT}` } : {}),
     ...devices["Desktop Chrome"],
     locale: "ro-RO",
     trace: "retain-on-failure",
     screenshot: "on",
   },
   ...(real ? { projects: [{ name: "real", testDir: "../e2e/real" }] } : { testIgnore: "**/real/**" }),
-  webServer: {
-    command: real ? "python3 ../e2e/serve.py --real" : `python3 ../e2e/serve.py`,
+  ...(real ? { webServer: {
+    command: "python3 ../e2e/serve.py --real",
     url: `http://127.0.0.1:${PORT}/`,
     reuseExistingServer: false,
     timeout: 30_000,
     env: { E2E_PORT: String(PORT) },
-    ...(real ? { gracefulShutdown: { signal: "SIGTERM" as const, timeout: 10_000 } } : {}),
-  },
+    gracefulShutdown: { signal: "SIGTERM" as const, timeout: 10_000 },
+  } } : {}),
 });

@@ -1,8 +1,9 @@
 import { expect } from "@playwright/test";
-import { test, appendEntry, assistantText, login, readAgents, shot, writeAgents } from "./helpers";
+import { test, afterPolls, appendEntry, assistantText, login, POLL_MS, readAgents, shot, soon, writeAgents } from "./helpers";
 
 test.describe("selection and structured conversation", () => {
   test("working names sweep in sidebar, header and tabs, then stop when finished", async ({ page }) => {
+    await page.clock.install();
     await login(page, "/p/alpha/s/pi-2");
     const names = page.locator(".session-working").filter({ hasText: "A doua sesiune Pi" });
     await expect(names).toHaveCount(3);
@@ -17,7 +18,7 @@ test.describe("selection and structured conversation", () => {
     const rows = readAgents();
     rows.find((r) => r.id === "pi-2")!.status = "finished";
     writeAgents(rows);
-    await expect(names).toHaveCount(0, { timeout: 15_000 });
+    await afterPolls(page, POLL_MS.sessions, () => expect(names).toHaveCount(0, soon));
   });
 
   test("login → second project → existing session renders real structured reply, not loading", async ({ page }) => {
@@ -84,18 +85,19 @@ test.describe("selection and structured conversation", () => {
   });
 
   test("messages written outside the web UI appear once, in order, with tool completion", async ({ page }) => {
+    await page.clock.install();
     await login(page, "/p/alpha/s/pi-2");
     const log = page.getByRole("log");
     await expect(log.getByText("A doua sesiune Pi lucrează")).toBeVisible();
     appendEntry("pi-2", { role: "user", content: "Mesaj scris din terminal", timestamp: Date.now() });
-    await expect(log.getByText("Mesaj scris din terminal")).toHaveCount(1);
+    await afterPolls(page, POLL_MS.conversation, () => expect(log.getByText("Mesaj scris din terminal")).toHaveCount(1, soon));
     appendEntry("pi-2", { ...assistantText(""), content: [{ type: "toolCall", id: "late-call", name: "bash", arguments: { command: "ls" } }], stopReason: "toolUse" }, "late-a");
-    await expect(log.locator("[data-tool-state=pending]", { hasText: "ls" })).toBeVisible();
+    await afterPolls(page, POLL_MS.conversation, () => expect(log.locator("[data-tool-state=pending]", { hasText: "ls" })).toBeVisible(soon));
     appendEntry("pi-2", { role: "toolResult", toolCallId: "late-call", toolName: "bash", content: [{ type: "text", text: "README.md" }], isError: false, timestamp: Date.now() });
-    await expect(log.locator("[data-tool-state=done]", { hasText: "ls" })).toBeVisible();
+    await afterPolls(page, POLL_MS.conversation, () => expect(log.locator("[data-tool-state=done]", { hasText: "ls" })).toBeVisible(soon));
     await expect(log.locator("[data-tool-state]", { hasText: "ls" })).toHaveCount(1);
     appendEntry("pi-2", assistantText("Gata din terminal."));
-    await expect(log.getByText("Gata din terminal.")).toHaveCount(1);
+    await afterPolls(page, POLL_MS.conversation, () => expect(log.getByText("Gata din terminal.")).toHaveCount(1, soon));
     const order = await log.locator("article").allInnerTexts();
     expect(order.findIndex((t) => t.includes("Mesaj scris din terminal"))).toBeLessThan(order.findIndex((t) => t.includes("Gata din terminal.")));
   });

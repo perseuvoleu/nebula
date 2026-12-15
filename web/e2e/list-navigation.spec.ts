@@ -1,37 +1,40 @@
 import { expect, type Page } from "@playwright/test";
-import { test, login } from "./helpers";
+import { test, afterPolls, login, POLL_MS, soon } from "./helpers";
 
 const failSessions = (page: Page, project: string) =>
   page.route(`**/api/sessions?project=${project}`, route => route.fulfill({ status: 503, json: { error: "Synthetic unavailable" } }));
 
 test("single-project list survives a failed poll", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install();
   await login(page, "/p/beta");
   const row = page.getByRole("button", { name: /Beta migration/ });
   await expect(row).toBeVisible();
   await failSessions(page, "beta");
-  await expect(page.getByRole("alert")).toContainText("Synthetic unavailable", { timeout: 15000 });
+  await afterPolls(page, POLL_MS.sessions, () => expect(page.getByRole("alert")).toContainText("Synthetic unavailable", soon));
   await expect(row).toBeVisible();
   await expect(page.getByRole("status")).toContainText("Lista poate fi veche");
 });
 
 test("single-project list survives going offline", async ({ page, context }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install();
   await login(page, "/p/beta");
   const row = page.getByRole("button", { name: /Beta migration/ });
   await expect(row).toBeVisible();
   await context.setOffline(true);
-  await expect(page.getByRole("status")).toContainText("Lista poate fi veche", { timeout: 15000 });
+  await afterPolls(page, POLL_MS.sessions, () => expect(page.getByRole("status")).toContainText("Lista poate fi veche", soon));
   await expect(row).toBeVisible();
 });
 
 test("All omits every failed project's rows when all polls fail", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.install();
   await login(page, "/?view=all");
   await expect(page.getByRole("button", { name: /Beta migration/ })).toBeVisible();
   await failSessions(page, "alpha");
   await failSessions(page, "beta");
-  await expect(page.getByRole("alert")).toContainText("beta", { timeout: 15000 });
+  await afterPolls(page, POLL_MS.sessions, () => expect(page.getByRole("alert")).toContainText("beta", soon));
   await expect(page.getByRole("button", { name: /Beta migration/ })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /Refactor auth/ })).toHaveCount(0);
 });

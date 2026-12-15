@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from "@playwright/test";
-import { test, changeBoard, login, noHorizontalOverflow, setBehaviour, shot } from "./helpers";
+import { test, afterPolls, changeBoard, login, noHorizontalOverflow, POLL_MS, setBehaviour, shot, soon } from "./helpers";
 
 function addCard(number: number, title: string, stage: string, blockedBy: string[] = []) {
   changeBoard((board) => board.cards.push({ ...board.cards[1], id: `01JD${String(number).padStart(22, "0")}`, number,
@@ -73,12 +73,14 @@ test("the away digest reads the decisions it names once, not every page on every
   const decisionReads: string[] = [];
   page.on("request", (r) => { if (new URL(r.url()).pathname === "/api/decisions") decisionReads.push(r.url()); });
   await awayFrom(page);
+  await page.clock.install();
   await login(page, "/board");
   const digest = page.getByRole("region", { name: "De când ai lipsit" });
   await expect(digest.getByText("Copy published files")).toBeVisible();
   for (const [i, stage] of ["next", "doing"].entries()) {
     const polled = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/board" && r.ok() && r.request().url().includes("since"));
     addCard(30 + i, `Board change to ${stage}`, stage);
+    await page.clock.runFor(POLL_MS.board);
     await polled;
     await expect(tile(page, `Board change to ${stage}`)).toBeVisible();
   }
@@ -139,15 +141,16 @@ test("a project's Decisions route lists only that project's decisions", async ({
 test("a failed card read is retried on the next poll, and a stale detail is marked stale", async ({ page }) => {
   let fail = true;
   await page.route("**/api/cards/**", (route) => fail ? route.fulfill({ status: 503, body: "{}" }) : route.continue());
+  await page.clock.install();
   await login(page, "/board?peek=12%40leaseweb");
   const peek = page.getByRole("dialog", { name: "Keep verification results" });
   await expect(peek.getByRole("alert")).toBeVisible();
   fail = false;
-  await expect(peek.getByText("Started on leaseweb")).toBeVisible();
+  await afterPolls(page, POLL_MS.board, () => expect(peek.getByText("Started on leaseweb")).toBeVisible(soon));
   await expect(peek.getByRole("status")).toHaveCount(0);
   fail = true;
   addCard(14, "Bumps the version", "backlog");
-  await expect(peek.getByRole("status").filter({ hasText: "Date neactualizate" })).toBeVisible();
+  await afterPolls(page, POLL_MS.board, () => expect(peek.getByRole("status").filter({ hasText: "Date neactualizate" })).toBeVisible(soon));
   await expect(peek.getByText("Started on leaseweb")).toBeVisible();
 });
 
@@ -177,18 +180,21 @@ test("sidebar counts and quiet projects", async ({ page }) => {
 });
 
 test("poll picks up a new version", async ({ page }) => {
+  await page.clock.install();
   await login(page, "/board");
   await expect(tile(page, "Keep verification results")).toBeVisible();
-  const unchanged = await page.waitForResponse(async (r) => r.url().includes("/api/board?since=") && (await r.json()).unchanged === true);
-  expect(unchanged.ok()).toBe(true);
+  const polled = page.waitForResponse(async (r) => r.url().includes("/api/board?since=") && (await r.json()).unchanged === true);
+  await page.clock.runFor(POLL_MS.board);
+  expect((await polled).ok()).toBe(true);
   await expect(tile(page, "Keep verification results")).toBeVisible();
   addCard(14, "Arrived by poll", "backlog");
-  await expect(tile(column(page, "Backlog"), "Arrived by poll")).toBeVisible();
+  await afterPolls(page, POLL_MS.board, () => expect(tile(column(page, "Backlog"), "Arrived by poll")).toBeVisible(soon));
   setBehaviour("fail");
-  await expect(page.getByRole("status").filter({ hasText: "Date neactualizate" })).toBeVisible();
+  const stale = page.getByRole("status").filter({ hasText: "Date neactualizate" });
+  await afterPolls(page, POLL_MS.board, () => expect(stale).toBeVisible(soon));
   await expect(tile(page, "Arrived by poll")).toBeVisible();
   setBehaviour("ok");
-  await expect(page.getByRole("status").filter({ hasText: "Date neactualizate" })).toHaveCount(0);
+  await afterPolls(page, POLL_MS.board, () => expect(stale).toHaveCount(0, soon));
 });
 
 test("a board read that spans two pages shows the cards of both", async ({ page }) => {
