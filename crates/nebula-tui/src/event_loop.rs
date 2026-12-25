@@ -1,11 +1,11 @@
 //! The main TUI loop: terminal setup/teardown, message routing, update logic.
 
 use crate::app::{
-    AfterCheckout, App, AttachedTerm, ConfirmDialog, ConnState, ContextMenu, DiffView, FileFinder,
-    Focus, GrepView, HitTarget, MenuAction, MenuItem, MetricsView, OpenStage, Overlay, Palette,
-    PaletteTarget, PanelEntry, PanelRow, PendingAction, PendingIntent, PointerShape, ProjectRow,
-    PromptDialog, PromptKind, SessionRow, SettingsView, SplitterDrag, SubmenuKind, TermSelection,
-    ViewTab, WorktreeRollback,
+    follow_window, AfterCheckout, App, AttachedTerm, ConfirmDialog, ConnState, ContextMenu,
+    DiffView, FileFinder, Focus, GrepView, HitTarget, MenuAction, MenuItem, MetricsView, OpenStage,
+    Overlay, Palette, PaletteTarget, PanelEntry, PanelRow, PendingAction, PendingIntent,
+    PointerShape, ProjectRow, PromptDialog, PromptKind, SessionRow, SettingsView, SplitterDrag,
+    SubmenuKind, TermSelection, ViewTab, WorktreeRollback,
 };
 use crate::pull_request::PullRequest;
 use crate::text_input::TextInput;
@@ -7961,17 +7961,17 @@ fn pointer_wants_hand(app: &App, column: u16, row: u16) -> bool {
         ),
         Some(Overlay::Palette(p)) => list_row(
             p.list_area,
-            p.window_start(p.list_area.height as usize),
+            follow_window(p.selected, p.list_area.height as usize),
             p.matches.len(),
         ),
         Some(Overlay::Files(f)) => list_row(
             f.list_area,
-            f.window_start(f.list_area.height as usize),
+            follow_window(f.selected, f.list_area.height as usize),
             f.matches.len(),
         ),
         Some(Overlay::Grep(g)) => list_row(
             g.list_area,
-            g.window_start(g.list_area.height as usize),
+            follow_window(g.selected, g.list_area.height as usize),
             g.hits.len(),
         ),
         Some(Overlay::Diff(v)) => {
@@ -7987,12 +7987,12 @@ fn pointer_wants_hand(app: &App, column: u16, row: u16) -> bool {
         }
         Some(Overlay::Tree(t)) => list_row(
             t.list_area,
-            t.window_start(t.list_area.height as usize),
+            follow_window(t.selected, t.list_area.height as usize),
             t.rows.len(),
         ),
         Some(Overlay::Hosts(h)) => list_row(
             h.list_area,
-            h.window_start(h.list_area.height as usize),
+            follow_window(h.selected, h.list_area.height as usize),
             h.hosts.len(),
         ),
         Some(Overlay::Metrics(m)) => list_row(m.list_area, m.scroll, m.rows.len()),
@@ -8385,7 +8385,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     && mouse.row >= area.y
                     && mouse.row < area.y + area.height;
                 if inside_list {
-                    let start = palette.window_start(list.height as usize);
+                    let start = follow_window(palette.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
                     if index < palette.matches.len() {
                         palette.select(index as i64);
@@ -8430,7 +8430,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     && mouse.row >= area.y
                     && mouse.row < area.y + area.height;
                 if inside_list {
-                    let start = finder.window_start(list.height as usize);
+                    let start = follow_window(finder.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
                     if index < finder.matches.len() {
                         finder.select(index as i64);
@@ -8471,7 +8471,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     && mouse.row >= area.y
                     && mouse.row < area.y + area.height;
                 if inside_list {
-                    let start = view.window_start(list.height as usize);
+                    let start = follow_window(view.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
                     if index < view.hits.len() {
                         view.select(index as i64);
@@ -8557,7 +8557,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     && mouse.row >= area.y
                     && mouse.row < area.y + area.height;
                 if inside_list {
-                    let start = view.window_start(list.height as usize);
+                    let start = follow_window(view.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
                     if index < view.rows.len() {
                         view.select(index as i64);
@@ -8610,7 +8610,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     && mouse.row >= area.y
                     && mouse.row < area.y + area.height;
                 if inside_list {
-                    let start = view.window_start(list.height as usize);
+                    let start = follow_window(view.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
                     if let Some(entry) = view.hosts.get(index).cloned() {
                         view.selected = index;

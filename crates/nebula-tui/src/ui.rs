@@ -2,8 +2,8 @@
 //! hit regions for mouse interaction.
 
 use crate::app::{
-    App, ConnState, Focus, HitTarget, Overlay, PaletteTarget, PanelRow, ProjectRow, SessionRow,
-    TermSelection, ViewTab,
+    follow_window, App, ConnState, Focus, HitTarget, Overlay, PaletteTarget, PanelRow, ProjectRow,
+    SessionRow, TermSelection, ViewTab,
 };
 use crate::git_diff::{classify_diff_line, DiffBase, DiffLineKind};
 use crate::keymap::Action;
@@ -2012,7 +2012,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App) {
                     );
                 }
             }
-            let start = palette.window_start(list_inner.height as usize);
+            let start = follow_window(palette.selected, list_inner.height as usize);
             for (row, (i, m)) in palette.matches.iter().enumerate().skip(start).enumerate() {
                 let Some(row_area) = row_rect(list_inner, row) else {
                     break;
@@ -2122,7 +2122,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App) {
                     );
                 }
             }
-            let start = finder.window_start(list_inner.height as usize);
+            let start = follow_window(finder.selected, list_inner.height as usize);
             for (row, (i, m)) in finder.matches.iter().enumerate().skip(start).enumerate() {
                 let Some(row_area) = row_rect(list_inner, row) else {
                     break;
@@ -2228,7 +2228,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App) {
                 f.render_widget(Paragraph::new(span), row_area);
             }
 
-            let start = view.window_start(list_inner.height as usize);
+            let start = follow_window(view.selected, list_inner.height as usize);
             for (row, (i, hit)) in view.hits.iter().enumerate().skip(start).enumerate() {
                 let Some(row_area) = row_rect(list_inner, row) else {
                     break;
@@ -2370,7 +2370,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App) {
             let start = if adding {
                 list_rows.saturating_sub(inner.height as usize)
             } else {
-                view.window_start(inner.height as usize)
+                follow_window(view.selected, inner.height as usize)
             };
             let now = crate::hosts::now_ms();
             for (i, entry) in view.hosts.iter().enumerate().skip(start) {
@@ -2570,7 +2570,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App) {
                     );
                 }
             }
-            let start = view.window_start(list_inner.height as usize);
+            let start = follow_window(view.selected, list_inner.height as usize);
             for (row, (i, r)) in view.rows.iter().enumerate().skip(start).enumerate() {
                 let Some(row_area) = row_rect(list_inner, row) else {
                     break;
@@ -5722,7 +5722,7 @@ fn fmt_mem(bytes: u64) -> String {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {

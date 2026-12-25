@@ -172,20 +172,10 @@ pub fn parse_grep_z(bytes: &[u8]) -> (Vec<GrepHit>, bool) {
         hits.push(GrepHit {
             path: String::from_utf8_lossy(path).into_owned(),
             line,
-            text: clip(text, MAX_TEXT_LEN),
+            text: crate::ui::truncate(text, MAX_TEXT_LEN),
         });
     }
     (hits, false)
-}
-
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
 }
 
 #[cfg(test)]

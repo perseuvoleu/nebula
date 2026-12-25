@@ -1290,12 +1290,6 @@ impl Palette {
         }
     }
 
-    /// First visible row of the result list's stateless follow-window for a
-    /// list of `height` rows.
-    pub fn window_start(&self, height: usize) -> usize {
-        (self.selected + 1).saturating_sub(height)
-    }
-
     /// Clamped absolute selection in the filtered list.
     pub fn select(&mut self, index: i64) {
         let max = self.matches.len().saturating_sub(1) as i64;
@@ -1424,12 +1418,6 @@ impl FileFinder {
         };
         finder.apply_filter();
         finder
-    }
-
-    /// First visible row of the result list's stateless follow-window for a
-    /// list of `height` rows.
-    pub fn window_start(&self, height: usize) -> usize {
-        (self.selected + 1).saturating_sub(height)
     }
 
     /// Clamped absolute selection in the filtered list.
@@ -1593,12 +1581,6 @@ impl GrepView {
             Some((self.preview_top(self.view_height) as i32 + delta).clamp(0, max) as u16);
     }
 
-    /// First visible row of the result list's stateless follow-window for a
-    /// list of `height` rows.
-    pub fn window_start(&self, height: usize) -> usize {
-        (self.selected + 1).saturating_sub(height)
-    }
-
     /// Clamped absolute selection.
     pub fn select(&mut self, index: i64) {
         let max = self.hits.len().saturating_sub(1) as i64;
@@ -1642,12 +1624,12 @@ impl HostsView {
             list_area: Rect::default(),
         }
     }
+}
 
-    /// First visible row of the list's stateless follow-window for a list of
-    /// `height` rows.
-    pub fn window_start(&self, height: usize) -> usize {
-        (self.selected + 1).saturating_sub(height)
-    }
+/// First visible row of a list `height` rows tall that follows its selection
+/// and stores no scroll offset.
+pub fn follow_window(selected: usize, height: usize) -> usize {
+    (selected + 1).saturating_sub(height)
 }
 
 /// A live rebind in the Hotkeys tab: the overlay is holding still, waiting

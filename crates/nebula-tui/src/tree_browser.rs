@@ -162,12 +162,6 @@ impl TreeBrowser {
         self.files_width = want.clamp(MIN_DIFF_FILES_W, max);
     }
 
-    /// First visible row of the tree's stateless follow-window for a list of
-    /// `height` rows.
-    pub fn window_start(&self, height: usize) -> usize {
-        (self.selected + 1).saturating_sub(height)
-    }
-
     /// Clamped absolute selection; reloads the preview when it moved.
     pub fn select(&mut self, index: i64) {
         let max = self.rows.len().saturating_sub(1) as i64;
