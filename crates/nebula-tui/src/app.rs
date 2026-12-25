@@ -2591,6 +2591,11 @@ pub struct AttachedTerm {
     pub links: crate::links::ScreenLinks,
 }
 
+/// From this size on two threads were measured to beat one; at 128 KiB they
+/// did not.
+#[cfg(feature = "ghostty")]
+const PARALLEL_FEED: usize = 512 * 1024;
+
 impl AttachedTerm {
     pub fn new(sref: SessionRef, cols: u16, rows: u16) -> Self {
         Self {
@@ -2642,14 +2647,25 @@ impl AttachedTerm {
 
     /// Feed PTY bytes to the parser.
     pub fn feed(&mut self, data: &[u8]) {
+        #[cfg(feature = "ghostty")]
+        match &mut self.gh {
+            // An attach replay: neither engine reads the other's state.
+            Some(gh) if data.len() >= PARALLEL_FEED => std::thread::scope(|s| {
+                s.spawn(|| self.parser.process(data));
+                gh.feed(data);
+            }),
+            gh => {
+                self.parser.process(data);
+                if let Some(gh) = gh {
+                    gh.feed(data);
+                }
+            }
+        }
+        #[cfg(not(feature = "ghostty"))]
         self.parser.process(data);
         if !self.has_content && !self.parser.screen().contents().trim().is_empty() {
             self.has_content = true;
             self.attach_preview = None;
-        }
-        #[cfg(feature = "ghostty")]
-        if let Some(gh) = &mut self.gh {
-            gh.feed(data);
         }
     }
 
