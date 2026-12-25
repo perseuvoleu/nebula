@@ -16,7 +16,8 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 const INPUT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(100);
 const RING_CAPACITY: usize = 1024 * 1024;
@@ -29,9 +30,8 @@ const COALESCE_HOLD: std::time::Duration = std::time::Duration::from_millis(5);
 /// Output smaller than this that follows a client's key is taken for its echo
 /// and skips the hold. An agent's redraw is larger and stays in one piece.
 const ECHO_BYTES: usize = 1024;
-/// Reader thread → pump channel bound; blocking_send gives natural
-/// backpressure against a fire-hosing child.
-const READER_CHANNEL_BOUND: usize = 64;
+/// How soon to retry a reply while a client's frame holds the PTY writer.
+const REPLY_RETRY: Duration = Duration::from_millis(5);
 /// After the polite SIGHUP, how long the child gets to exit before its whole
 /// process group is SIGKILLed.
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -68,11 +68,6 @@ pub enum PtyEvent {
     Protocol(protocols::ProtocolChange),
 }
 
-enum ReaderMsg {
-    Data(Vec<u8>),
-    Eof { exit_code: Option<i32> },
-}
-
 pub struct PtySession {
     pub sref: SessionRef,
     pub(crate) submission: tokio::sync::Mutex<()>,
@@ -102,7 +97,7 @@ pub struct PtySession {
     pub events: broadcast::Sender<PtyEvent>,
     /// Last applied size, for the attach-time SIGWINCH jiggle.
     last_size: Mutex<(u16, u16)>,
-    /// Kitty keyboard negotiation state, fed by the pump from live output.
+    /// Kitty keyboard negotiation state, fed by the reader from live output.
     kitty: Mutex<kitty::KittyScanner>,
     /// OSC protocol state (9;4 busy/idle, 7501 status), likewise fed from live output.
     protocols: Mutex<protocols::Protocols>,
@@ -168,12 +163,12 @@ pub struct SpawnSpec {
 }
 
 impl PtySession {
-    /// Spawn the child in a fresh PTY and start its reader thread + pump task.
+    /// Spawn the child in a fresh PTY and start its reader thread.
     pub fn spawn(sref: SessionRef, spec: SpawnSpec) -> Result<Arc<Self>> {
         Self::spawn_watched(sref, spec).map(|(session, _)| session)
     }
 
-    /// Returns a receiver subscribed before the pump publishes its first event.
+    /// Returns a receiver subscribed before the reader publishes its first event.
     pub(crate) fn spawn_watched(
         sref: SessionRef,
         spec: SpawnSpec,
@@ -226,7 +221,7 @@ impl PtySession {
         let session = Arc::new(Self {
             sref,
             submission: tokio::sync::Mutex::new(()),
-            io: io.clone(),
+            io,
             writer: parking_lot::Mutex::new(writer),
             master: Mutex::new(pair.master),
             killer: Mutex::new(killer),
@@ -247,9 +242,7 @@ impl PtySession {
             killed: std::sync::atomic::AtomicBool::new(false),
         });
 
-        let (tx, rx) = mpsc::channel::<ReaderMsg>(READER_CHANNEL_BOUND);
-        spawn_reader_thread(io, child, spec.redactor, tx);
-        tokio::spawn(pump(session.clone(), rx));
+        spawn_reader_thread(session.clone(), child, spec.redactor);
         Ok((session, receiver))
     }
 
@@ -332,8 +325,8 @@ impl PtySession {
 
     /// SIGHUP the child, then SIGKILL its whole process group if it hasn't
     /// exited within [`KILL_GRACE`]. The group kill also reaps grandchildren
-    /// that would otherwise hold the slave fd open (no EOF → reader thread,
-    /// pump task, and the 1MB ring all pinned forever).
+    /// that would otherwise hold the slave fd open (no EOF → reader thread
+    /// and the 1MB ring pinned forever).
     /// The caller can join the watchdog to wait for exit or escalation.
     pub fn kill(&self) -> Option<std::thread::JoinHandle<()>> {
         if self.killed.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -467,6 +460,40 @@ impl PtySession {
     pub fn take_resume_reports(&self) -> Vec<protocols::resume::VerifiedReport> {
         self.protocols.lock().unwrap().take_resume_reports()
     }
+
+    /// Answer the child's queries in `pending`, keep it in the ring and send
+    /// it to the attached clients.
+    fn publish(&self, pending: &mut Vec<u8>, replies: &mut Replies) {
+        if pending.is_empty() {
+            return;
+        }
+        let effects = self
+            .protocols
+            .lock()
+            .unwrap()
+            .feed(pending, crate::board::now_ms());
+        // Kitty keyboard negotiation rides in the output stream; nothing else
+        // would ever answer the child's queries (tmux does the same).
+        let actions = self.kitty.lock().unwrap().feed(pending);
+        replies.send(&effects.reply);
+        replies.send(&actions.reply);
+        let seq = self.ring.lock().unwrap().append(pending);
+        let _ = self.events.send(PtyEvent::Output {
+            seq,
+            data: std::mem::take(pending),
+        });
+        if let Some(flags) = actions.flags_changed {
+            tracing::debug!(session = ?self.sref, flags, "child kitty flags changed");
+            let _ = self.events.send(PtyEvent::KittyFlags { flags });
+        }
+        if let Some(busy) = effects.busy_edge {
+            tracing::debug!(session = ?self.sref, busy, "child progress state changed");
+            let _ = self.events.send(PtyEvent::Progress { busy });
+        }
+        if effects.change.any() {
+            let _ = self.events.send(PtyEvent::Protocol(effects.change));
+        }
+    }
 }
 
 /// A sent message the CLI did not take, the input text it showed, and the
@@ -527,144 +554,163 @@ fn write_frame(
     Ok(())
 }
 
-/// PTY reads are blocking → dedicated thread per session. After EOF it reaps
-/// the child to get the exit code. Redaction runs here so no unmasked byte
-/// reaches the pump, the ring or a client.
+/// Output read but not yet flushed, and when it has to be.
+struct Batch {
+    pending: Vec<u8>,
+    deadline: Instant,
+    /// The first pause in this batch was already checked for a key's echo.
+    paused: bool,
+    /// Client inputs whose echo went out without the hold.
+    answered: u64,
+}
+
+impl Batch {
+    fn new(typed: u64) -> Self {
+        Self {
+            pending: Vec::new(),
+            deadline: Instant::now(),
+            paused: false,
+            answered: typed,
+        }
+    }
+
+    /// Whether the batch is full or has been held long enough.
+    fn add(&mut self, data: &[u8], now: Instant) -> bool {
+        if self.pending.is_empty() {
+            self.deadline = now + COALESCE_HOLD;
+            self.paused = false;
+        }
+        self.pending.extend_from_slice(data);
+        self.pending.len() >= COALESCE_BYTES || now >= self.deadline
+    }
+
+    /// The child has nothing more to read for now: how much longer to hold
+    /// the batch, or `None` when it is empty.
+    fn hold(&mut self, typed: u64, now: Instant) -> Option<Duration> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let first_pause = !std::mem::replace(&mut self.paused, true);
+        if first_pause && typed != self.answered && self.pending.len() < ECHO_BYTES {
+            self.answered = typed;
+            return Some(Duration::ZERO);
+        }
+        Some(self.deadline.saturating_duration_since(now))
+    }
+}
+
+/// Answers to the child's queries that it has not taken yet. Never waited
+/// for: a child blocked on its own output would not read them.
+struct Replies<'a> {
+    session: &'a PtySession,
+    unsent: Vec<u8>,
+    /// Kept while a reply is cut, so no client frame lands inside it.
+    writer: Option<parking_lot::MutexGuard<'a, Box<dyn Write + Send>>>,
+}
+
+impl Replies<'_> {
+    fn send(&mut self, reply: &[u8]) {
+        self.unsent.extend_from_slice(reply);
+        while !self.unsent.is_empty() {
+            if self.writer.is_none() {
+                self.writer = self.session.writer.try_lock();
+            }
+            let Some(writer) = &mut self.writer else {
+                return;
+            };
+            match writer.write(&self.unsent) {
+                Ok(n) if n > 0 => drop(self.unsent.drain(..n)),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                other => {
+                    tracing::warn!(result = ?other, "terminal query reply write failed");
+                    self.unsent.clear();
+                }
+            }
+        }
+        self.writer = None;
+    }
+
+    /// Wait up to `hold` for output, or for room to send what is unsent.
+    fn wait(&mut self, hold: Option<Duration>) -> nix::Result<()> {
+        let (events, hold) = match (&self.writer, self.unsent.is_empty()) {
+            (_, true) => (PollFlags::POLLIN, hold),
+            (Some(_), false) => (PollFlags::POLLIN | PollFlags::POLLOUT, hold),
+            (None, false) => (
+                PollFlags::POLLIN,
+                Some(hold.map_or(REPLY_RETRY, |hold| hold.min(REPLY_RETRY))),
+            ),
+        };
+        // poll counts whole milliseconds; rounding down would spin.
+        let timeout = hold.map_or(PollTimeout::NONE, |hold| {
+            PollTimeout::try_from(hold.as_micros().div_ceil(1000)).unwrap_or(PollTimeout::MAX)
+        });
+        let mut fd = [PollFd::new(self.session.io.as_fd(), events)];
+        match poll(&mut fd, timeout) {
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(e) => return Err(e),
+        }
+        self.send(&[]);
+        Ok(())
+    }
+}
+
+/// PTY reads are blocking → dedicated thread per session: it batches bursts,
+/// appends them to the ring (always — detach is free) and broadcasts them to
+/// whoever is attached. After EOF it reaps the child to get the exit code.
+/// Redaction runs before anything else sees the output.
 fn spawn_reader_thread(
-    reader: Arc<File>,
+    session: Arc<PtySession>,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     mut redactor: Option<redact::Redactor>,
-    tx: mpsc::Sender<ReaderMsg>,
 ) {
     std::thread::Builder::new()
         .name("pty-reader".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            let typed = || {
+                session
+                    .client_input_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let mut batch = Batch::new(typed());
+            let mut replies = Replies {
+                session: &session,
+                unsent: Vec::new(),
+                writer: None,
+            };
             let mut buf = [0u8; 16 * 1024];
             loop {
-                match (&*reader).read(&mut buf) {
+                match (&*session.io).read(&mut buf) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        let mut fd = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
-                        match poll(&mut fd, PollTimeout::NONE) {
-                            Ok(_) | Err(Errno::EINTR) => continue,
-                            Err(_) => break,
+                        let hold = batch.hold(typed(), Instant::now());
+                        if hold == Some(Duration::ZERO) {
+                            session.publish(&mut batch.pending, &mut replies);
+                        } else if replies.wait(hold).is_err() {
+                            break;
                         }
                     }
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let data = match redactor.as_mut() {
-                            Some(r) => r.feed(&buf[..n]),
-                            None => buf[..n].to_vec(),
-                        };
-                        if !data.is_empty() && tx.blocking_send(ReaderMsg::Data(data)).is_err() {
-                            break;
+                        let masked = redactor.as_mut().map(|r| r.feed(&buf[..n]));
+                        let data = masked.as_deref().unwrap_or(&buf[..n]);
+                        if !data.is_empty() && batch.add(data, Instant::now()) {
+                            session.publish(&mut batch.pending, &mut replies);
                         }
                     }
                 }
             }
-            if let Some(held) = redactor.as_mut().map(redact::Redactor::finish) {
-                if !held.is_empty() {
-                    let _ = tx.blocking_send(ReaderMsg::Data(held));
-                }
+            if let Some(redactor) = &mut redactor {
+                batch.pending.extend(redactor.finish());
             }
+            session.publish(&mut batch.pending, &mut replies);
+            drop(replies);
             let exit_code = child.wait().ok().map(|st| st.exit_code() as i32);
-            let _ = tx.blocking_send(ReaderMsg::Eof { exit_code });
+            let _ = session.events.send(PtyEvent::Exited { exit_code });
+            tracing::info!(session = ?session.sref, "pty reader ended");
         })
         .expect("spawn pty reader thread");
-}
-
-/// Drains the reader channel: append to the ring (always — detach is free),
-/// coalesce bursts, broadcast to whoever is attached.
-async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
-    let mut pending: Vec<u8> = Vec::new();
-    let typed_count = || {
-        session
-            .client_input_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-    };
-    let mut answered = typed_count();
-
-    let flush = |session: &PtySession, pending: &mut Vec<u8>| {
-        if pending.is_empty() {
-            return;
-        }
-        let effects = session
-            .protocols
-            .lock()
-            .unwrap()
-            .feed(pending, crate::board::now_ms());
-        if !effects.reply.is_empty() {
-            if let Err(e) = session.write_input(&effects.reply) {
-                tracing::warn!(error = %e, "OSC 7501 reply write failed");
-            }
-        }
-        // Kitty keyboard negotiation rides in the output stream; nothing else
-        // would ever answer the child's queries (tmux does the same).
-        let actions = session.kitty.lock().unwrap().feed(pending);
-        if !actions.reply.is_empty() {
-            if let Err(e) = session.write_input(&actions.reply) {
-                tracing::warn!(error = %e, "kitty/DA reply write failed");
-            }
-        }
-        let seq = session.ring.lock().unwrap().append(pending);
-        let _ = session.events.send(PtyEvent::Output {
-            seq,
-            data: std::mem::take(pending),
-        });
-        if let Some(flags) = actions.flags_changed {
-            tracing::debug!(session = ?session.sref, flags, "child kitty flags changed");
-            let _ = session.events.send(PtyEvent::KittyFlags { flags });
-        }
-        if let Some(busy) = effects.busy_edge {
-            tracing::debug!(session = ?session.sref, busy, "child progress state changed");
-            let _ = session.events.send(PtyEvent::Progress { busy });
-        }
-        if effects.change.any() {
-            let _ = session.events.send(PtyEvent::Protocol(effects.change));
-        }
-    };
-
-    'outer: loop {
-        if pending.is_empty() {
-            match rx.recv().await {
-                Some(ReaderMsg::Data(d)) => pending.extend_from_slice(&d),
-                Some(ReaderMsg::Eof { exit_code }) => {
-                    let _ = session.events.send(PtyEvent::Exited { exit_code });
-                    break;
-                }
-                None => break,
-            }
-        }
-        let typed = typed_count();
-        if typed != answered && pending.len() < ECHO_BYTES && rx.is_empty() {
-            answered = typed;
-            flush(&session, &mut pending);
-            continue;
-        }
-        // Coalesce until the deadline or the size cap; the deadline is fixed
-        // at the first pending byte so continuous streams still flush on time.
-        let deadline = tokio::time::Instant::now() + COALESCE_HOLD;
-        while pending.len() < COALESCE_BYTES {
-            tokio::select! {
-                msg = rx.recv() => match msg {
-                    Some(ReaderMsg::Data(d)) => pending.extend_from_slice(&d),
-                    Some(ReaderMsg::Eof { exit_code }) => {
-                        flush(&session, &mut pending);
-                        let _ = session.events.send(PtyEvent::Exited { exit_code });
-                        break 'outer;
-                    }
-                    None => {
-                        flush(&session, &mut pending);
-                        break 'outer;
-                    }
-                },
-                _ = tokio::time::sleep_until(deadline) => break,
-            }
-        }
-        flush(&session, &mut pending);
-    }
-    tracing::info!(session = ?session.sref, "pty pump ended");
 }
 
 fn gets_resume_token(sref: &SessionRef, euid: nix::libc::uid_t) -> bool {
@@ -674,7 +720,6 @@ fn gets_resume_token(sref: &SessionRef, euid: nix::libc::uid_t) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn skip_if_root(test_name: &str) -> bool {
         if unsafe { nix::libc::geteuid() } == 0 {
@@ -973,116 +1018,149 @@ mod tests {
         );
     }
 
-    /// A pump fed by the test on tokio's paused clock, so a hold is exact.
+    /// The reader's batching on a clock the test moves, so a hold is exact.
     struct PumpRig {
-        session: Arc<PtySession>,
-        events: broadcast::Receiver<PtyEvent>,
-        out: mpsc::Sender<ReaderMsg>,
+        batch: Batch,
+        typed: u64,
+        now: Instant,
+        written: std::collections::VecDeque<Vec<u8>>,
     }
 
     impl PumpRig {
-        async fn new() -> Self {
-            let (session, events) = PtySession::spawn_watched(
-                SessionRef::Terminal(nebula_core::TerminalId("pump".into())),
-                SpawnSpec {
-                    program: "/bin/sleep".into(),
-                    args: vec!["600".into()],
-                    cwd: std::env::temp_dir(),
-                    env: Vec::new(),
-                    scrub_env: Vec::new(),
-                    redactor: None,
-                    cols: 80,
-                    rows: 24,
-                },
-            )
-            .unwrap();
-            let (out, rx) = mpsc::channel(READER_CHANNEL_BOUND);
-            tokio::spawn(pump(session.clone(), rx));
-            tokio::task::yield_now().await;
+        fn new() -> Self {
             Self {
-                session,
-                events,
-                out,
+                batch: Batch::new(0),
+                typed: 0,
+                now: Instant::now(),
+                written: Default::default(),
             }
         }
 
-        fn type_key(&self) {
-            self.session
-                .client_input_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fn type_key(&mut self) {
+            self.typed += 1;
         }
 
-        fn child_writes(&self, data: &[u8]) {
-            self.out
-                .try_send(ReaderMsg::Data(data.to_vec()))
-                .unwrap_or_else(|_| panic!("reader channel full"));
+        fn child_writes(&mut self, data: &[u8]) {
+            self.written.push_back(data.to_vec());
         }
 
-        /// The next message for clients, and how long the pump held it.
-        async fn next(&mut self) -> (Vec<u8>, Duration) {
-            let asked = tokio::time::Instant::now();
-            match self.events.recv().await.unwrap() {
-                PtyEvent::Output { data, .. } => (data, asked.elapsed()),
-                other => panic!("expected output, got {other:?}"),
+        /// The reader takes what the child wrote, then `time` passes.
+        fn sleep(&mut self, time: Duration) {
+            while let Some(data) = self.written.pop_front() {
+                assert!(!self.batch.add(&data, self.now), "flushed before the sleep");
+            }
+            let held = self.batch.hold(self.typed, self.now);
+            assert!(held.is_none_or(|held| held > time), "flushed in the sleep");
+            self.now += time;
+        }
+
+        /// The next message for clients, and how long the reader held it.
+        fn next(&mut self) -> (Vec<u8>, Duration) {
+            let asked = self.now;
+            loop {
+                let full = match self.written.pop_front() {
+                    Some(data) => self.batch.add(&data, self.now),
+                    None => {
+                        let hold = self.batch.hold(self.typed, self.now);
+                        self.now += hold.expect("expected output");
+                        hold == Some(Duration::ZERO)
+                    }
+                };
+                if full {
+                    return (std::mem::take(&mut self.batch.pending), self.now - asked);
+                }
             }
         }
     }
 
-    impl Drop for PumpRig {
-        fn drop(&mut self) {
-            self.session.kill();
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_echo_of_a_key_is_sent_without_the_hold() {
-        let mut rig = PumpRig::new().await;
+    #[test]
+    fn the_echo_of_a_key_is_sent_without_the_hold() {
+        let mut rig = PumpRig::new();
         for key in [b"a", b"b"] {
             rig.type_key();
             rig.child_writes(key);
-            assert_eq!(rig.next().await, (key.to_vec(), Duration::ZERO));
+            assert_eq!(rig.next(), (key.to_vec(), Duration::ZERO));
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn output_no_key_caused_is_still_batched() {
-        let mut rig = PumpRig::new().await;
+    #[test]
+    fn output_no_key_caused_is_still_batched() {
+        let mut rig = PumpRig::new();
         rig.child_writes(b"one ");
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        rig.sleep(Duration::from_millis(2));
         rig.child_writes(b"two");
-        let (data, held) = rig.next().await;
+        let (data, held) = rig.next();
         assert_eq!(data, b"one two");
         assert!(held >= Duration::from_millis(3), "{held:?}");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn one_key_sends_only_one_message_early() {
-        let mut rig = PumpRig::new().await;
+    #[test]
+    fn one_key_sends_only_one_message_early() {
+        let mut rig = PumpRig::new();
         rig.type_key();
         rig.child_writes(b"echo");
-        assert_eq!(rig.next().await.0, b"echo");
+        assert_eq!(rig.next().0, b"echo");
         rig.child_writes(b"more ");
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        rig.sleep(Duration::from_millis(2));
         rig.child_writes(b"output");
-        assert_eq!(rig.next().await.0, b"more output");
+        assert_eq!(rig.next().0, b"more output");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_key_during_a_flood_does_not_split_its_batches() {
-        let mut rig = PumpRig::new().await;
+    #[test]
+    fn a_key_during_a_flood_does_not_split_its_batches() {
+        let mut rig = PumpRig::new();
         for _ in 0..4 {
             rig.type_key();
             // Small writes already queued behind the first one.
             for _ in 0..32 {
                 rig.child_writes(&[b'x'; 256]);
             }
-            assert_eq!(rig.next().await.0.len(), COALESCE_BYTES);
+            assert_eq!(rig.next().0.len(), COALESCE_BYTES);
             // One large write with nothing behind it yet.
             rig.child_writes(&[b'x'; 2 * 1024]);
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            rig.sleep(Duration::from_millis(2));
             rig.child_writes(&[b'x'; 2 * 1024]);
-            assert_eq!(rig.next().await.0.len(), 4 * 1024);
+            assert_eq!(rig.next().0.len(), 4 * 1024);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_reply_the_child_cannot_take_yet_does_not_stop_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "stty raw -echo; printf ready; until [ -e go ]; do sleep 0.02; done; \
+             printf '\\033[c'; head -c 3000000 /dev/zero | tr '\\0' x; printf flooded; exec cat > received";
+        let session = PtySession::spawn(
+            SessionRef::Terminal(nebula_core::TerminalId("reply".into())),
+            SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: dir.path().into(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: None,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+        let shows = |end: &str| session.snapshot(None).1.ends_with(end.as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !shows("ready") {
+            assert!(Instant::now() < deadline, "the child never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while session.type_input(b"k").is_ok() {}
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        while !shows("flooded") {
+            assert!(Instant::now() < deadline, "the output stopped at the query");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let received = || std::fs::read(dir.path().join("received")).unwrap_or_default();
+        while !received().ends_with(b"k\x1b[?6c") {
+            assert!(Instant::now() < deadline, "the reply never arrived");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.kill();
     }
 
     /// A session whose output the test writes straight into the ring.
