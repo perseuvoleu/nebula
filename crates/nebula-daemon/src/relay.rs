@@ -132,9 +132,13 @@ impl Relay {
     /// A relay with no run loop, for tests that fill its mirror by hand.
     #[cfg(test)]
     pub(crate) fn detached(host: &str) -> (Arc<Relay>, mpsc::Receiver<QueuedRequest>) {
+        Self::unstarted(host.into())
+    }
+
+    fn unstarted(host: String) -> (Arc<Relay>, mpsc::Receiver<QueuedRequest>) {
         let (out, out_rx) = mpsc::channel(256);
         let relay = Arc::new(Relay {
-            host: host.into(),
+            host,
             out,
             admission: Mutex::new(()),
             mirror: Mutex::new(Mirror::default()),
@@ -152,22 +156,7 @@ impl Relay {
     }
 
     pub fn spawn(daemon: Arc<Daemon>, host: String) -> Arc<Relay> {
-        let (out, out_rx) = mpsc::channel(256);
-        let relay = Arc::new(Relay {
-            host,
-            out,
-            admission: Mutex::new(()),
-            mirror: Mutex::new(Mirror::default()),
-            attached: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-            next_req: AtomicU64::new(1),
-            connected: AtomicBool::new(false),
-            synced: AtomicBool::new(false),
-            pending_adds: Mutex::new(HashMap::new()),
-            adopted: Mutex::new(HashSet::new()),
-            host_tree: Mutex::new(Mirror::default()),
-            task: Mutex::new(None),
-        });
+        let (relay, out_rx) = Self::unstarted(host);
         let task = tokio::spawn(run(relay.clone(), daemon, out_rx));
         *relay.task.lock().unwrap() = Some(task);
         relay
