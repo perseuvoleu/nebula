@@ -4,7 +4,7 @@
 //! why everything lives in one DB (see docs/specs/rag.md).
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{ffi, Connection, TransactionBehavior};
+use rusqlite::{ffi, Connection, OpenFlags, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 /// Embedding model the index is built with. Changing it means re-embedding
@@ -137,6 +137,44 @@ pub fn open(path: &Path) -> Result<Connection> {
     setup(conn)
 }
 
+/// Read-only open for query commands: skips WAL/write PRAGMAs and WAL
+/// checkpoint on close when the DB already exists at the current schema.
+/// Falls back to [`open`] if the DB is missing or needs migration.
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    if !path.exists() {
+        return open(path);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(path, flags) else {
+        return open(path);
+    };
+    register_vec(&conn)?;
+    conn.execute_batch("PRAGMA busy_timeout = 10000;")?;
+    let applied = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+    if applied > MIGRATIONS.len() {
+        bail!(
+            "rag.db schema v{applied} is newer than this nebula (v{}) — upgrade nebula",
+            MIGRATIONS.len()
+        );
+    }
+    if applied < MIGRATIONS.len() {
+        drop(conn);
+        return open(path);
+    }
+    match conn.query_row("SELECT value FROM meta WHERE key = 'model'", [], |r| {
+        r.get::<_, String>(0)
+    }) {
+        Ok(model) if model == MODEL => Ok(conn),
+        Ok(model) => bail!(
+            "rag.db was embedded with {model}, this nebula uses {MODEL}: re-embedding is required"
+        ),
+        Err(_) => {
+            drop(conn);
+            open(path)
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn open_memory() -> Result<Connection> {
     setup(Connection::open_in_memory()?)
@@ -214,7 +252,11 @@ pub fn now() -> i64 {
 }
 
 pub fn vec_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
 }
 
 #[cfg(test)]

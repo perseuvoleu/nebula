@@ -102,6 +102,10 @@ impl Rag {
         Ok(Self::with_conn(db::open(path)?, embedder))
     }
 
+    pub fn open_readonly(path: &std::path::Path, embedder: Box<dyn Embedder>) -> Result<Self> {
+        Ok(Self::with_conn(db::open_readonly(path)?, embedder))
+    }
+
     pub fn with_conn(conn: Connection, embedder: Box<dyn Embedder>) -> Self {
         let neuron_cap = std::env::var("NEBULA_RAG_NEURON_CAP")
             .ok()
@@ -656,10 +660,7 @@ impl Rag {
                 Ok((r.get(0)?, 1.0 - r.get::<_, f64>(1)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        ranked
-            .into_iter()
-            .map(|(id, score)| self.hit(id, score))
-            .collect()
+        self.hits(&ranked)
     }
 
     /// FTS5 exact-term mode. A query wrapped in double quotes is one phrase;
@@ -676,33 +677,34 @@ impl Rag {
             Some(ids) => format!("AND c.ws_id IN ({})", id_list(ids)),
         };
         let sql = format!(
-            "SELECT f.rowid, -bm25(chunk_fts) FROM chunk_fts f JOIN chunks c ON c.id = f.rowid
-             WHERE chunk_fts MATCH ?1 {filter} ORDER BY bm25(chunk_fts) LIMIT ?2"
+            "SELECT f.rowid, -f.rank FROM chunk_fts f JOIN chunks c ON c.id = f.rowid
+             WHERE chunk_fts MATCH ?1 {filter} ORDER BY f.rank LIMIT ?2"
         );
         let mut st = self.conn.prepare(&sql)?;
         let ranked: Vec<(i64, f64)> = st
             .query_map(params![expr, k as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        ranked
-            .into_iter()
-            .map(|(id, score)| self.hit(id, score))
-            .collect()
+        self.hits(&ranked)
     }
 
-    fn hit(&self, chunk_id: i64, score: f64) -> Result<Hit> {
-        self.conn
-            .query_row(
-                "SELECT w.path, d.kind, d.app, d.path, d.id, d.title, d.updated, c.heading, c.text
-                 FROM chunks c JOIN documents d ON d.id = c.doc_id JOIN workspaces w ON w.id = c.ws_id
-                 WHERE c.id = ?1",
-                [chunk_id],
-                |r| {
+    fn hits(&self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT w.path, d.kind, d.app, d.path, d.id, d.title, d.updated, c.heading, c.text
+             FROM chunks c JOIN documents d ON d.id = c.doc_id JOIN workspaces w ON w.id = c.ws_id
+             WHERE c.id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(ranked.len());
+        for &(chunk_id, score) in ranked {
+            let hit = st
+                .query_row([chunk_id], |r| {
                     let kind: String = r.get(1)?;
                     let app: Option<String> = r.get(2)?;
                     let path: Option<String> = r.get(3)?;
                     let doc_id: i64 = r.get(4)?;
                     let heading: String = r.get(7)?;
-                    let anchor = anchor_of(&heading).map(|a| format!("#{a}")).unwrap_or_default();
+                    let anchor = anchor_of(&heading)
+                        .map(|a| format!("#{a}"))
+                        .unwrap_or_default();
                     let source = match (kind.as_str(), app, path) {
                         ("note", ..) => format!("note:{doc_id}"),
                         ("doc", Some(app), Some(path)) => format!("{app}/{path}{anchor}"),
@@ -720,9 +722,11 @@ impl Rag {
                         heading,
                         text: r.get(8)?,
                     })
-                },
-            )
-            .with_context(|| format!("chunk {chunk_id}"))
+                })
+                .with_context(|| format!("chunk {chunk_id}"))?;
+            out.push(hit);
+        }
+        Ok(out)
     }
 }
 

@@ -423,3 +423,48 @@ fn usage_falls_back_to_the_estimate_when_the_api_reports_no_cost() {
     let want = estimate_neurons(&texts[..32]) + estimate_neurons(&texts[32..]);
     assert!((r.neurons_today().unwrap() - want).abs() < 1e-9);
 }
+
+#[test]
+fn search_exact_rank_matches_bm25_order_and_scores_with_many_ties() {
+    let mut r = rag();
+    let ws_a = r.ws_ensure("apps/a/docs").unwrap();
+    let ws_b = r.ws_ensure("apps/b/docs").unwrap();
+    for i in 0..30 {
+        let ws = if i % 2 == 0 {
+            "apps/a/docs"
+        } else {
+            "apps/b/docs"
+        };
+        let body = if i % 3 == 0 {
+            "alpha beta"
+        } else {
+            "alpha beta gamma delta"
+        };
+        doc(&mut r, ws, &format!("d{i}.md"), body);
+    }
+    let expr = fts_expr("alpha beta").unwrap();
+    for scope in [None, Some(vec![ws_a]), Some(vec![ws_b])] {
+        let filter = match &scope {
+            None => String::new(),
+            Some(ids) => format!("AND c.ws_id IN ({})", id_list(ids)),
+        };
+        let old_sql = format!(
+            "SELECT c.doc_id, -bm25(chunk_fts) FROM chunk_fts f JOIN chunks c ON c.id = f.rowid
+             WHERE chunk_fts MATCH ?1 {filter} ORDER BY bm25(chunk_fts) LIMIT ?2"
+        );
+        let mut st = r.conn.prepare(&old_sql).unwrap();
+        let old_rows: Vec<(i64, f64)> = st
+            .query_map(params![&expr, 5i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let got: Vec<(i64, f64)> = r
+            .search_exact("alpha beta", scope.as_deref(), 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.doc_id, h.score))
+            .collect();
+        assert_eq!(got.len(), 5);
+        assert_eq!(got, old_rows, "mismatch for scope={scope:?}");
+    }
+}

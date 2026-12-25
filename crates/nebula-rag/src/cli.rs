@@ -309,24 +309,32 @@ pub fn run(args: RagArgs) -> Result<()> {
             exe,
         });
     }
-    let mut rag = Rag::open(&crate::db::db_path(), Box::new(LazyWorkersAi::default()))?;
-    let origin = args
-        .origin
-        .clone()
-        .or_else(|| std::env::current_dir().ok().and_then(|d| origin_of(&d)));
-    let source = Some(args.source.clone().unwrap_or_else(default_source));
-    // A repo not registered as an app still scopes to apps/<repo> (which
-    // may not exist yet) + shared, as the spec's default says.
-    let app = match &origin {
-        Some(url) => rag.app_for_remote(url)?.or_else(|| {
-            crate::apps::remote_key(url)
-                .rsplit('/')
-                .next()
-                .map(str::to_string)
-        }),
-        None => None,
+    let readonly = match &args.command {
+        RagCommand::Search { query, exact, .. } => *exact || is_quoted_query(&query.join(" ")),
+        RagCommand::Ws {
+            command: WsCommand::List { .. },
+        }
+        | RagCommand::Note {
+            command: NoteCommand::List { .. } | NoteCommand::Show { .. },
+        }
+        | RagCommand::Obs {
+            command: ObsCommand::List { .. } | ObsCommand::Show { .. } | ObsCommand::Stats { .. },
+        }
+        | RagCommand::App {
+            command: AppCommand::List { .. },
+        } => true,
+        _ => false,
     };
-    let ctx = Ctx { app, source };
+    let mut rag = if readonly {
+        Rag::open_readonly(&crate::db::db_path(), Box::new(LazyWorkersAi::default()))?
+    } else {
+        Rag::open(&crate::db::db_path(), Box::new(LazyWorkersAi::default()))?
+    };
+    let ctx = Ctx {
+        origin: args.origin,
+        app: OnceCell::new(),
+        source: args.source,
+    };
     match args.command {
         RagCommand::Search {
             query,
@@ -351,21 +359,54 @@ pub fn run(args: RagArgs) -> Result<()> {
     }
 }
 
+fn is_quoted_query(query: &str) -> bool {
+    let q = query.trim();
+    q.len() >= 2 && q.starts_with('"') && q.ends_with('"')
+}
+
 struct Ctx {
-    app: Option<String>,
+    origin: Option<String>,
+    app: OnceCell<Option<String>>,
     source: Option<String>,
 }
 
 impl Ctx {
-    /// `--ws` if given, else this app + shared, else everything.
-    fn scope(&self, ws: Vec<String>) -> Vec<String> {
-        if !ws.is_empty() {
-            return ws;
+    fn app(&self, rag: &Rag) -> Result<Option<&str>> {
+        if let Some(cached) = self.app.get() {
+            return Ok(cached.as_deref());
         }
-        match &self.app {
+        let origin = self
+            .origin
+            .clone()
+            .or_else(|| std::env::current_dir().ok().and_then(|d| origin_of(&d)));
+        // A repo not registered as an app still scopes to apps/<repo> (which
+        // may not exist yet) + shared, as the spec's default says.
+        let resolved = match &origin {
+            Some(url) => rag.app_for_remote(url)?.or_else(|| {
+                crate::apps::remote_key(url)
+                    .rsplit('/')
+                    .next()
+                    .map(str::to_string)
+            }),
+            None => None,
+        };
+        let _ = self.app.set(resolved);
+        Ok(self.app.get().and_then(|o| o.as_deref()))
+    }
+
+    fn source(&self) -> String {
+        self.source.clone().unwrap_or_else(default_source)
+    }
+
+    /// `--ws` if given, else this app + shared, else everything.
+    fn scope(&self, rag: &Rag, ws: Vec<String>) -> Result<Vec<String>> {
+        if !ws.is_empty() {
+            return Ok(ws);
+        }
+        Ok(match self.app(rag)? {
             Some(app) => vec![format!("apps/{app}"), "shared".into()],
             None => vec!["/".into()],
-        }
+        })
     }
 }
 
@@ -534,10 +575,9 @@ fn search(
     json: bool,
     exact: bool,
 ) -> Result<()> {
-    let paths = ctx.scope(ws);
+    let paths = ctx.scope(rag, ws)?;
     let scope = resolve_scope(rag, &paths)?;
-    let quoted =
-        query.trim().len() >= 2 && query.trim().starts_with('"') && query.trim().ends_with('"');
+    let quoted = is_quoted_query(query);
     let hits = if exact || quoted {
         rag.search_exact(query, scope.as_deref(), k)?
     } else {
@@ -587,8 +627,9 @@ fn add(
     name: Option<String>,
 ) -> Result<()> {
     let single = (target.len() == 1).then(|| target[0].clone());
-    let default_ws = |leaf: &str| -> Result<String> {
-        match (&ws_arg, &ctx.app) {
+    let source = ctx.source();
+    let default_ws = |rag: &Rag, leaf: &str| -> Result<String> {
+        match (&ws_arg, ctx.app(rag)?) {
             (Some(w), _) => Ok(w.clone()),
             (None, Some(app)) => Ok(format!("apps/{app}/{leaf}")),
             (None, None) => bail!("pass --ws <path> (not inside a registered app's checkout; see `nebula rag ws list`)"),
@@ -633,7 +674,7 @@ fn add(
                 title: &title,
                 body: &body,
                 blob: None,
-                source: ctx.source.as_deref(),
+                source: Some(&source),
             },
             &path,
         )?;
@@ -650,16 +691,10 @@ fn add(
     } else {
         target.join(" ")
     };
-    let ws_path = default_ws("notes")?;
+    let ws_path = default_ws(rag, "notes")?;
     let ws_id = rag.ws_require(&ws_path)?;
     let ws_name = rag.ws_path(ws_id)?;
-    match rag.add_note(
-        ws_id,
-        title.as_deref(),
-        &text,
-        ctx.source.as_deref(),
-        !no_dedup,
-    )? {
+    match rag.add_note(ws_id, title.as_deref(), &text, Some(&source), !no_dedup)? {
         NoteAdded::Created(id) => println!("saved note:{id} → {ws_name}"),
         NoteAdded::Updated(id, sim) => {
             println!("updated note:{id} → {ws_name} (similar {sim:.2} to the new text, which replaced it)")
@@ -869,7 +904,7 @@ fn note_id(s: &str) -> Result<i64> {
 fn note_cmd(rag: &mut Rag, ctx: &Ctx, cmd: NoteCommand) -> Result<()> {
     match cmd {
         NoteCommand::List { ws, deleted, json } => {
-            let paths = ctx.scope(ws);
+            let paths = ctx.scope(rag, ws)?;
             let scope = resolve_scope(rag, &paths)?;
             let notes = rag.notes(scope.as_deref(), deleted)?;
             if json {
@@ -921,7 +956,8 @@ fn note_cmd(rag: &mut Rag, ctx: &Ctx, cmd: NoteCommand) -> Result<()> {
                 (None, None) if !std::io::stdin().is_terminal() => Some(read_stdin()?),
                 (None, None) => Some(edit_in_editor(&rag.note(id)?.body)?),
             };
-            rag.note_edit(id, title.as_deref(), text.as_deref(), ctx.source.as_deref())?;
+            let source = ctx.source();
+            rag.note_edit(id, title.as_deref(), text.as_deref(), Some(&source))?;
             println!("updated note:{id}");
             Ok(())
         }
@@ -956,12 +992,17 @@ fn obs_cmd(rag: &mut Rag, ctx: &Ctx, cmd: ObsCommand) -> Result<()> {
             title,
             app,
         } => {
+            let resolved_app = match app {
+                Some(a) => Some(a),
+                None => ctx.app(rag)?.map(str::to_string),
+            };
+            let source = ctx.source();
             let o = rag.obs_add(
-                app.as_deref().or(ctx.app.as_deref()),
+                resolved_app.as_deref(),
                 category,
                 title.as_deref(),
                 &text.join(" "),
-                ctx.source.as_deref(),
+                Some(&source),
             )?;
             println!("saved obs:{} → {}", o.id, o.ws);
             Ok(())
@@ -1234,16 +1275,25 @@ mod tests {
 
     #[test]
     fn default_scope_is_the_app_and_shared() {
+        let rag = Rag::with_conn(
+            crate::db::open_memory().unwrap(),
+            Box::new(crate::embed::fake::FakeEmbedder::default()),
+        );
         let ctx = Ctx {
-            app: Some("nebula".into()),
+            origin: None,
+            app: OnceCell::from(Some("nebula".into())),
             source: None,
         };
-        assert_eq!(ctx.scope(vec![]), vec!["apps/nebula", "shared"]);
-        assert_eq!(ctx.scope(vec!["/".into()]), vec!["/"]);
+        assert_eq!(
+            ctx.scope(&rag, vec![]).unwrap(),
+            vec!["apps/nebula", "shared"]
+        );
+        assert_eq!(ctx.scope(&rag, vec!["/".into()]).unwrap(), vec!["/"]);
         let none = Ctx {
-            app: None,
+            origin: None,
+            app: OnceCell::from(None),
             source: None,
         };
-        assert_eq!(none.scope(vec![]), vec!["/"]);
+        assert_eq!(none.scope(&rag, vec![]).unwrap(), vec!["/"]);
     }
 }
