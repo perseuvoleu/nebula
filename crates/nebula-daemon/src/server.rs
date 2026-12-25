@@ -41,8 +41,14 @@ async fn write_event(
                 head.extend((len as u32).to_be_bytes());
             }
         }
-        let len = (head.len() - 4 + data.len()) as u32;
-        head[..4].copy_from_slice(&len.to_le_bytes());
+        let len = head.len() - 4 + data.len();
+        if len > nebula_core::MAX_FRAME_LEN as usize {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        head[..4].copy_from_slice(&(len as u32).to_le_bytes());
     }
     let mut parts = &mut [IoSlice::new(&head), IoSlice::new(&data)][..];
     while !parts.is_empty() {
@@ -1070,6 +1076,31 @@ mod tests {
                 .unwrap();
             sent.await.unwrap().unwrap();
             assert!(received == framed, "{} bytes differ", framed.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_too_large_for_a_frame_is_refused_before_its_first_byte() {
+        let output = |len| ServerEvent::Output {
+            session: SessionRef::Agent(nebula_core::AgentId("a".into())),
+            seq: 7,
+            data: vec![b'x'; len],
+        };
+        let mut small = Vec::new();
+        write_frame(&mut small, &output(0x10000)).await.unwrap();
+        let largest = nebula_core::MAX_FRAME_LEN as usize - (small.len() - 4 - 0x10000);
+        for (len, fits) in [(largest, true), (largest + 1, false)] {
+            let (mut framed, mut sent) = (Vec::new(), Vec::new());
+            let expected = write_frame(&mut framed, &output(len)).await;
+            let result = write_event(&mut sent, output(len)).await;
+            assert_eq!(expected.is_ok(), fits);
+            assert_eq!(format!("{result:?}"), format!("{expected:?}"));
+            assert!(
+                sent == framed,
+                "{} bytes sent, not {}",
+                sent.len(),
+                framed.len()
+            );
         }
     }
 }
