@@ -15,7 +15,7 @@ const MAX_STACK: usize = 32;
 /// A real kitty sequence has short params; anything longer is not for us.
 const MAX_PARAMS: usize = 16;
 
-/// What the pump should do in response to scanned output.
+/// What the reader thread should do in response to scanned output.
 #[derive(Debug, Default, PartialEq)]
 pub struct ScanActions {
     /// Bytes to write to the child's stdin (query/DA1 replies).

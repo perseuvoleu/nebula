@@ -21384,7 +21384,11 @@ mod tests {
                 }),
                 86 => change(app, |app| app.focus_tint = !app.focus_tint),
                 87 => change(app, |app| {
-                    let name = if pick % 2 == 0 { "sumi" } else { "default" };
+                    let name = if pick.is_multiple_of(2) {
+                        "sumi"
+                    } else {
+                        "default"
+                    };
                     app.theme = crate::theme::Theme::by_name(name);
                 }),
                 88 => change(app, |app| app.collapsed = !app.collapsed),

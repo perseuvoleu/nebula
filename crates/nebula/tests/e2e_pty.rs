@@ -974,7 +974,7 @@ async fn hook_post_from_agent_pty_drives_status() {
 /// suppressed precisely because the user just pressed a key. What it does
 /// still do is clear its OSC 9;4 progress bar, so nebula reads busy/idle
 /// straight off the PTY. This drives the whole path — raw bytes out of the
-/// child, through the pump's scanner, into the status machine — with no HTTP
+/// child, through the reader's scanner, into the status machine — with no HTTP
 /// hook involved at all.
 #[tokio::test]
 async fn pty_progress_sequence_drives_status_without_any_hook() {

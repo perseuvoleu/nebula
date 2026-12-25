@@ -1264,7 +1264,7 @@ mod tests {
         assert!(diff.contains("+one") && diff.contains("+two"), "{diff}");
     }
 
-    fn branch_with_one_commit(repo: &PathBuf) {
+    fn branch_with_one_commit(repo: &Path) {
         git(repo, &["checkout", "-b", "feat", "main"]);
         std::fs::write(repo.join("mine.txt"), "one\n").unwrap();
         git(repo, &["add", "."]);

@@ -80,7 +80,7 @@ impl Protocols {
     ///
     /// A chunk that flips the state and back reports only where it ended up.
     /// That is the right answer — the intermediate state is already stale by
-    /// the time the caller sees it — and the pump's ~5ms/8KB coalescing means
+    /// the time the caller sees it — and the reader's ~5ms/8KB coalescing means
     /// a whole turn never lands in one chunk anyway.
     pub fn feed(&mut self, data: &[u8], now_ms: i64) -> Effects {
         let before = self.busy;
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn survives_chunk_boundaries() {
-        // The pump coalesces on a byte budget, so a sequence can be split
+        // The reader coalesces on a byte budget, so a sequence can be split
         // absolutely anywhere.
         let full = b"\x1b]9;4;3;\x07";
         for split in 0..full.len() {
