@@ -2642,10 +2642,18 @@ impl AttachedTerm {
         #[cfg(feature = "ghostty")]
         match &mut self.gh {
             // An attach replay: neither engine reads the other's state.
-            Some(gh) if data.len() >= PARALLEL_FEED => std::thread::scope(|s| {
-                s.spawn(|| self.parser.process(data));
-                gh.feed(data);
-            }),
+            Some(gh) if data.len() >= PARALLEL_FEED => {
+                let parser = &mut self.parser;
+                let started = std::thread::scope(|s| {
+                    let thread = std::thread::Builder::new();
+                    let thread = thread.spawn_scoped(s, || parser.process(data));
+                    gh.feed(data);
+                    thread.is_ok()
+                });
+                if !started {
+                    self.parser.process(data);
+                }
+            }
             gh => {
                 self.parser.process(data);
                 if let Some(gh) = gh {
@@ -5179,6 +5187,30 @@ mod tests {
             program_msg: None,
             code_mode_off: false,
         }
+    }
+
+    /// A thread the system refuses is no reason to lose the replay. The child
+    /// asks for more stack than there is, which is how one gets refused.
+    #[cfg(feature = "ghostty")]
+    #[test]
+    fn a_big_replay_is_fed_when_no_thread_starts() {
+        const NAME: &str = "app::tests::a_big_replay_is_fed_when_no_thread_starts";
+        if std::env::var_os("RUST_MIN_STACK").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+        let mut term = AttachedTerm::new(SessionRef::Agent(AgentId("a1".into())), 20, 3);
+        let mut replay = vec![b' '; PARALLEL_FEED];
+        replay.extend_from_slice(b"\x1b[2J\x1b[Hreplayed");
+        term.feed(&replay);
+        assert_eq!(term.parser.screen().contents(), "replayed");
     }
 
     #[test]
