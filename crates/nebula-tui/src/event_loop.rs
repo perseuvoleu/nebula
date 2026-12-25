@@ -528,18 +528,8 @@ async fn main_loop(
             }
             answer = git_rx.recv() => {
                 // Never None: `git_tx` lives as long as the loop.
-                if let Some((worktree, count)) = answer {
-                    app.git_inflight = false;
-                    let next = Some((worktree, count));
-                    if app.git_changes != next {
-                        app.git_changes = next;
-                        app.dirty = true;
-                    }
-                    // The selection moved while the read ran: ask again for
-                    // where the cursor is now.
-                    if app.git_changes_stale() {
-                        spawn_git_changes(&mut app, &git_tx);
-                    }
+                if let Some(answer) = answer {
+                    apply_git_answer(&mut app, answer, &git_tx);
                 }
             }
             answer = rag_rx.recv() => {
@@ -722,20 +712,21 @@ fn spawn_git_changes(
     });
 }
 
-/// The synchronous reference for `spawn_git_changes` — same read, same
-/// cache write, minus the off-loop hop; tests drive the cache through it.
-#[cfg(test)]
-fn refresh_git_changes(app: &mut App) {
-    let next = app
-        .selected_worktree()
-        .map(|w| (w.id.clone(), w.path.clone()))
-        .map(|(id, path)| {
-            let count = crate::git_diff::changed_files(&path).ok().map(|f| f.len());
-            (id, count)
-        });
+fn apply_git_answer(
+    app: &mut App,
+    answer: (WorktreeId, Option<usize>),
+    git_tx: &tokio::sync::mpsc::UnboundedSender<(WorktreeId, Option<usize>)>,
+) {
+    app.git_inflight = false;
+    let next = Some(answer);
     if app.git_changes != next {
         app.git_changes = next;
         app.dirty = true;
+    }
+    // The selection moved while the read ran: ask again for where the cursor
+    // is now.
+    if app.git_changes_stale() {
+        spawn_git_changes(app, git_tx);
     }
 }
 
@@ -21869,18 +21860,26 @@ mod tests {
         assert_eq!(app.flash.as_deref(), Some("no git remote on this repo"));
     }
 
+    async fn refresh_git_changes(app: &mut App) {
+        let (git_tx, mut git_rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_git_changes(app, &git_tx);
+        let answer = git_rx.recv().await.unwrap();
+        apply_git_answer(app, answer, &git_tx);
+        assert!(!app.git_inflight, "the answer ends the read");
+    }
+
     /// The badge cache follows the checkout: dirty counts (staged, unstaged
     /// and untracked alike), clean clears, an unreadable path shows nothing,
     /// and every value change marks the app dirty so a frame gets drawn.
-    #[test]
-    fn refresh_git_changes_tracks_the_checkout() {
+    #[tokio::test]
+    async fn refresh_git_changes_tracks_the_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
 
         app.dirty = false;
-        refresh_git_changes(&mut app);
+        refresh_git_changes(&mut app).await;
         assert_eq!(app.selected_worktree_changes(), Some(0), "clean tree");
         assert!(app.dirty, "first computation redraws");
         assert!(!app.git_changes_stale(), "cache matches the selection");
@@ -21888,28 +21887,46 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
         std::fs::write(repo.join("z.txt"), "fresh\n").unwrap();
         app.dirty = false;
-        refresh_git_changes(&mut app);
+        refresh_git_changes(&mut app).await;
         assert_eq!(app.selected_worktree_changes(), Some(2), "dirty tree");
         assert!(app.dirty, "count change redraws");
 
         app.dirty = false;
-        refresh_git_changes(&mut app);
+        refresh_git_changes(&mut app).await;
         assert!(!app.dirty, "an unchanged count skips the redraw");
 
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-m", "wip"]);
-        refresh_git_changes(&mut app);
+        refresh_git_changes(&mut app).await;
         assert_eq!(app.selected_worktree_changes(), Some(0), "commit clears");
     }
 
-    #[test]
-    fn refresh_git_changes_survives_a_missing_repo() {
+    #[tokio::test]
+    async fn refresh_git_changes_survives_a_missing_repo() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new();
         seed_repo_tree(&mut app, &dir.path().join("nope"));
-        refresh_git_changes(&mut app);
+        refresh_git_changes(&mut app).await;
         assert_eq!(app.selected_worktree_changes(), None);
         assert!(!app.git_changes_stale(), "the failed read is still cached");
+    }
+
+    #[tokio::test]
+    async fn a_git_answer_for_a_checkout_left_behind_asks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = make_repo(&dir, "a.txt", "orig\n");
+        std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        let mut app = App::new();
+        seed_repo_tree(&mut app, &repo);
+        let (git_tx, mut git_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        app.git_inflight = true;
+        apply_git_answer(&mut app, (WorktreeId("elsewhere".into()), Some(9)), &git_tx);
+        assert_eq!(app.selected_worktree_changes(), None, "not this checkout's");
+        let answer = git_rx.recv().await.unwrap();
+        apply_git_answer(&mut app, answer, &git_tx);
+        assert_eq!(app.selected_worktree_changes(), Some(1));
+        assert!(git_rx.try_recv().is_err(), "nothing left to ask");
     }
 
     /// The worktree panel badge renders only for a dirty selected checkout.
