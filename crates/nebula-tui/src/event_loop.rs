@@ -1327,9 +1327,7 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
                 return;
             }
             // Escape hatch: also expands collapsed sidebars.
-            app.collapsed = false;
-            app.term_locked = false;
-            app.focus = Focus::Sessions;
+            leave_terminal(app);
             return;
         }
         // These chords still fire inside a locked session: they are
@@ -1384,30 +1382,22 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
                     return;
                 }
                 Some(crate::keymap::Action::NewAgent) => {
-                    app.collapsed = false;
-                    app.term_locked = false;
-                    app.focus = Focus::Sessions;
+                    leave_terminal(app);
                     new_agent_shortcut(app);
                     return;
                 }
                 Some(crate::keymap::Action::GitDiff) => {
-                    app.collapsed = false;
-                    app.term_locked = false;
-                    app.focus = Focus::Sessions;
+                    leave_terminal(app);
                     open_diff_view(app);
                     return;
                 }
                 Some(crate::keymap::Action::ViewFile) => {
-                    app.collapsed = false;
-                    app.term_locked = false;
-                    app.focus = Focus::Sessions;
+                    leave_terminal(app);
                     open_file_view(app);
                     return;
                 }
                 Some(crate::keymap::Action::CommandPalette) => {
-                    app.collapsed = false;
-                    app.term_locked = false;
-                    app.focus = Focus::Sessions;
+                    leave_terminal(app);
                     open_command_palette(app);
                     return;
                 }
@@ -1424,9 +1414,7 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
                         return;
                     }
                     let attached = app.term.as_ref().map(|t| t.sref.clone());
-                    app.collapsed = false;
-                    app.term_locked = false;
-                    app.focus = Focus::Sessions;
+                    leave_terminal(app);
                     if let Some(sref) = attached {
                         close_session(app, sref, out);
                     }
@@ -1479,9 +1467,7 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
         // keys. Esc/Enter/q go back to the session list; everything else
         // falls through to panel navigation.
         if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-            app.collapsed = false;
-            app.term_locked = false;
-            app.focus = Focus::Sessions;
+            leave_terminal(app);
             return;
         }
     }
@@ -1840,11 +1826,16 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
     }
 }
 
+/// Out of the locked terminal pane, to the session list beside it.
+fn leave_terminal(app: &mut App) {
+    app.collapsed = false;
+    app.term_locked = false;
+    app.focus = Focus::Sessions;
+}
+
 fn toggle_terminal_fullscreen(app: &mut App) {
     if app.collapsed {
-        app.collapsed = false;
-        app.term_locked = false;
-        app.focus = Focus::Sessions;
+        leave_terminal(app);
     } else if app.term.is_some() {
         app.collapsed = true;
         app.focus = Focus::Terminal;
@@ -5281,11 +5272,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>
                 KeyCode::Char('y') if ctrl => {
                     if let Some(path) = finder.selected_path().map(str::to_string) {
                         app.overlay = None;
-                        app.flash = Some(if copy_to_clipboard(&path) {
-                            format!("copied {path}")
-                        } else {
-                            "copy failed (clipboard unavailable)".into()
-                        });
+                        copy_text(app, &path, &path);
                     }
                 }
                 // Everything else edits the query like a terminal line
@@ -5358,11 +5345,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>
                     let path = view.path.as_str().to_string();
                     if !path.is_empty() {
                         app.overlay = None;
-                        app.flash = Some(if copy_to_clipboard(&path) {
-                            format!("copied {path}")
-                        } else {
-                            "copy failed (clipboard unavailable)".into()
-                        });
+                        copy_text(app, &path, &path);
                     }
                 }
                 _ => {
@@ -5418,11 +5401,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>
                 KeyCode::Char('y') if ctrl => {
                     if let Some(path) = view.selected_node().map(|n| n.path.clone()) {
                         app.overlay = None;
-                        app.flash = Some(if copy_to_clipboard(&path) {
-                            format!("copied {path}")
-                        } else {
-                            "copy failed (clipboard unavailable)".into()
-                        });
+                        copy_text(app, &path, &path);
                     }
                 }
                 // Everything else feeds the always-on fuzzy filter, which
@@ -7780,12 +7759,16 @@ fn finish_selection(app: &mut App) {
 /// Copy the current selection's text to the clipboard, flashing the result.
 fn copy_selection(app: &mut App) {
     if let Some(text) = selection_text(app) {
-        app.flash = Some(if copy_to_clipboard(&text) {
-            format!("copied {} chars", text.chars().count())
-        } else {
-            "copy failed (clipboard unavailable)".into()
-        });
+        copy_text(app, &text, &format!("{} chars", text.chars().count()));
     }
+}
+
+fn copy_text(app: &mut App, text: &str, what: &str) {
+    app.flash = Some(if copy_to_clipboard(text) {
+        format!("copied {what}")
+    } else {
+        "copy failed (clipboard unavailable)".into()
+    });
 }
 
 /// Select the maximal run of non-blank cells around `cell` on its row (a
@@ -8426,10 +8409,6 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
         }
         return;
     }
-    // Tree browser: the wheel scrolls the preview, a click selects a row
-    // (folding/unfolding directories), a drag on the tree/preview border
-    // resizes the tree panel, a click outside the modal closes; everything
-    // else is swallowed.
     if let Some(Overlay::FileView(view)) = &mut app.overlay {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -8460,6 +8439,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
         }
         return;
     }
+    // Tree browser: the wheel scrolls the preview, a click selects a row
+    // (folding/unfolding directories), a drag on the tree/preview border
+    // resizes the tree panel, a click outside the modal closes; everything
+    // else is swallowed.
     if let Some(Overlay::Tree(view)) = &mut app.overlay {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -8735,27 +8718,16 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     }
                     app.focus = Focus::Projects;
                 }
-                Some(HitTarget::Worktree(i)) => {
+                // A branch row is selection only — `restore_session` previews a
+                // parked chat when the branch has one; Enter/right-click open
+                // its menu.
+                Some(HitTarget::Worktree(i) | HitTarget::WorktreeBranch(i)) => {
                     let section_changed = app.focus != Focus::Worktrees;
                     app.focus = Focus::Worktrees;
                     if app.sel_worktree != i || section_changed {
                         app.select_worktree_when_seen = None;
                         remember_context(app);
                         app.sel_worktree = i;
-                        restore_session(app, out);
-                    }
-                }
-                Some(HitTarget::WorktreeBranch(i)) => {
-                    // Selection only — `restore_session` previews a parked
-                    // chat when the branch has one; Enter/right-click open
-                    // its menu.
-                    let target = i;
-                    let section_changed = app.focus != Focus::Worktrees;
-                    app.focus = Focus::Worktrees;
-                    if app.sel_worktree != target || section_changed {
-                        app.select_worktree_when_seen = None;
-                        remember_context(app);
-                        app.sel_worktree = target;
                         restore_session(app, out);
                     }
                 }
@@ -8847,16 +8819,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     app.rag_sel = i;
                     app.dirty = true;
                 }
-                Some(HitTarget::ToggleLocal) => {
-                    toggle_host_filter(app, HitTarget::ToggleLocal, out)
-                }
-                Some(HitTarget::ToggleRemote) => {
-                    toggle_host_filter(app, HitTarget::ToggleRemote, out)
-                }
-                Some(HitTarget::ToggleAll) => toggle_host_filter(app, HitTarget::ToggleAll, out),
-                Some(HitTarget::ToggleActive) => {
-                    toggle_host_filter(app, HitTarget::ToggleActive, out)
-                }
+                Some(
+                    target @ (HitTarget::ToggleLocal
+                    | HitTarget::ToggleRemote
+                    | HitTarget::ToggleAll
+                    | HitTarget::ToggleActive),
+                ) => toggle_host_filter(app, target, out),
                 Some(HitTarget::CheckoutBranch) => {
                     if let Some(project) = app.selected_project().map(|p| p.id.clone()) {
                         open_checkout_picker(app, project, Some((mouse.column, mouse.row + 1)));
@@ -9026,17 +8994,18 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                 // The wheel over a sidebar section walks its rows, same
                 // as j/k there — the draw keeps the moved selection
                 // visible, which is what scrolls an overflowing section.
-                let section =
-                    match &over {
-                        Some(HitTarget::Project(_)) | Some(HitTarget::PanelBg(Focus::Projects)) => {
-                            Some(Focus::Projects)
-                        }
-                        Some(HitTarget::Worktree(_))
-                        | Some(HitTarget::PanelBg(Focus::Worktrees)) => Some(Focus::Worktrees),
-                        Some(HitTarget::WorktreeSession(_, _))
-                        | Some(HitTarget::WorktreeBranch(_)) => Some(Focus::Worktrees),
-                        _ => None,
-                    };
+                let section = match over {
+                    Some(HitTarget::Project(_) | HitTarget::PanelBg(Focus::Projects)) => {
+                        Some(Focus::Projects)
+                    }
+                    Some(
+                        HitTarget::Worktree(_)
+                        | HitTarget::PanelBg(Focus::Worktrees)
+                        | HitTarget::WorktreeSession(_, _)
+                        | HitTarget::WorktreeBranch(_),
+                    ) => Some(Focus::Worktrees),
+                    _ => None,
+                };
                 if let Some(section) = section {
                     app.focus = section;
                     move_selection(app, if up { -1 } else { 1 }, out);
@@ -9054,7 +9023,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                         app.selected_project_row()
                     {
                         let id = app.tree.projects[project].id.clone();
-                        open_menu_at(app, divider_row_menu(id, before), at);
+                        open_menu(app, divider_row_menu(id, before), at);
                     } else if let Some(p) = app.selected_project() {
                         let items = vec![
                             MenuItem {
@@ -9084,7 +9053,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                                 destructive: true,
                             },
                         ];
-                        open_menu_at(app, items, at);
+                        open_menu(app, items, at);
                     }
                 }
                 Some(HitTarget::Worktree(i)) => {
@@ -9122,7 +9091,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                                 destructive: true,
                             });
                         }
-                        open_menu_at(app, items, at);
+                        open_menu(app, items, at);
                     }
                 }
                 Some(HitTarget::WorktreeSession(_, _)) => {}
@@ -9133,7 +9102,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                         .selected_branch_target()
                         .zip(app.selected_project().map(|p| p.id.clone()))
                     {
-                        open_menu_at(app, branch_row_menu(project, owner, branch), at);
+                        open_menu(app, branch_row_menu(project, owner, branch), at);
                     }
                 }
                 Some(HitTarget::Session(i)) => {
@@ -9141,12 +9110,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     app.focus = Focus::Sessions;
                     match app.selected_session_row() {
                         Some(SessionRow::Agent(a)) => {
-                            open_menu_at(app, menu_items_for_session(&a), at)
+                            open_menu(app, menu_items_for_session(&a), at)
                         }
                         Some(SessionRow::Terminal(t)) => {
-                            open_menu_at(app, menu_items_for_terminal(&t), at)
+                            open_menu(app, menu_items_for_terminal(&t), at)
                         }
-                        Some(SessionRow::Link(l)) => open_menu_at(app, menu_items_for_link(&l), at),
+                        Some(SessionRow::Link(l)) => open_menu(app, menu_items_for_link(&l), at),
                         None => {}
                     }
                 }
@@ -9194,7 +9163,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                             .unwrap_or_default(),
                         Focus::Terminal => vec![],
                     };
-                    open_menu_at(app, items, at);
+                    open_menu(app, items, at);
                 }
                 _ => {}
             }
@@ -9202,10 +9171,6 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
         }
         _ => {}
     }
-}
-
-fn open_menu_at(app: &mut App, items: Vec<MenuItem>, at: (u16, u16)) {
-    open_menu(app, items, at);
 }
 
 /// One agent won't post again within this window, however its status flaps.
