@@ -468,12 +468,22 @@ impl Builder {
     }
 }
 
+/// Claude Code's directory slug for a session cwd: the absolute path with
+/// every non-alphanumeric character flattened to `-` (verified against
+/// `~/.claude/projects/`, where `/` and `.` both arrive as `-`).
+fn slug(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
 fn claude_file(home: &Path, cwd: &Path, id: &str) -> Result<PathBuf> {
     let projects = home.join("projects");
     let name = format!("{id}.jsonl");
     let real = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     for dir in [&real, &cwd.to_path_buf()] {
-        let file = projects.join(crate::transcript::slug(dir)).join(&name);
+        let file = projects.join(slug(dir)).join(&name);
         if file.is_file() {
             return Ok(file);
         }
@@ -1117,6 +1127,15 @@ mod tests {
 
     fn tool<'a>(h: &'a History, id: &str) -> &'a Item {
         h.items.iter().find(|i| i.id() == id).unwrap()
+    }
+
+    #[test]
+    fn slug_flattens_every_non_alphanumeric_to_a_dash() {
+        assert_eq!(
+            slug(Path::new("/Users/x/Desktop/nebula")),
+            "-Users-x-Desktop-nebula"
+        );
+        assert_eq!(slug(Path::new("/a/.her_dr v2")), "-a--her-dr-v2");
     }
 
     #[test]
