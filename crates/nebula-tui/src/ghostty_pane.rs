@@ -17,6 +17,7 @@
 //! [`PaneEngine`]: crate::pane_engine::PaneEngine
 
 use crate::links::{RowStamp, ScreenLinks};
+use crate::pane_engine::SCROLLBACK;
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator};
 use libghostty_vt::screen::{self, CellContentTag, CellWide};
 use libghostty_vt::style::{RgbColor, Style as GStyle, StyleColor, Underline};
@@ -25,8 +26,6 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use std::hash::{DefaultHasher, Hash, Hasher};
-
-const SCROLLBACK: usize = 10_000;
 
 /// What [`GhosttyPane::glyphs`] holds for a cell without text, as Ghostty does.
 const BLANK: u32 = 0;
@@ -75,13 +74,18 @@ impl GhosttyPane {
     /// `None` if the engine refuses to allocate — the caller falls back to
     /// vt100 rather than losing the pane.
     pub fn new(cols: u16, rows: u16) -> Option<Self> {
+        Self::with_scrollback(cols, rows, SCROLLBACK)
+    }
+
+    /// Keeps at least `lines` lines above a screen that stays `cols` wide.
+    fn with_scrollback(cols: u16, rows: u16, lines: usize) -> Option<Self> {
         // libghostty-vt discards its own log messages unless a logger is
         // installed; leaving it that way keeps its "unimplemented mode"
         // warnings off the tty the alternate screen is drawn on.
         let term = Terminal::new(Options {
             cols: cols.max(1),
             rows: rows.max(1),
-            max_scrollback: SCROLLBACK,
+            max_scrollback: scrollback_bytes(cols, lines),
         })
         .ok()?;
         let render = RenderState::new().ok()?;
@@ -425,6 +429,15 @@ impl GhosttyPane {
     }
 }
 
+/// Ghostty's limit on the scrollback is in bytes, whatever the documentation
+/// of `Options` says. It allocates and drops pages of about 384 KiB, in which a row
+/// takes 8 bytes per cell and 8 of its own; the ninth byte pays for what else
+/// is in a page. Two more pages hold the screen and the page being filled.
+fn scrollback_bytes(cols: u16, lines: usize) -> usize {
+    const PAGE: usize = 384 * 1024;
+    lines * 9 * (usize::from(cols) + 1) + 2 * PAGE
+}
+
 fn stamp(glyphs: &[u32], wraps: bool) -> RowStamp {
     let mut hasher = DefaultHasher::new();
     (glyphs, wraps).hash(&mut hasher);
@@ -561,6 +574,26 @@ mod tests {
                 ("x", plain),
             ]
         );
+    }
+
+    /// Fewer lines than a pane keeps, for the time a debug build of Ghostty
+    /// takes: the limit grows by the line.
+    #[test]
+    fn the_scrollback_is_as_deep_as_asked() {
+        let depth = |cols| {
+            let mut pane = GhosttyPane::with_scrollback(cols, 24, 2_000).unwrap();
+            pane.feed(&b"line\r\n".repeat(3_500));
+            pane.set_scroll(usize::MAX);
+            pane.scrolled_back()
+        };
+        std::thread::scope(|s| {
+            for cols in [80, 200, 400] {
+                s.spawn(move || {
+                    let depth = depth(cols);
+                    assert!((2_000..3_400).contains(&depth), "{depth} at {cols} columns");
+                });
+            }
+        });
     }
 
     #[test]

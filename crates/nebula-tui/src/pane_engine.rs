@@ -14,8 +14,8 @@ use ratatui::widgets::Widget;
 #[cfg(feature = "ghostty")]
 use crate::ghostty_pane::{self, GhosttyPane};
 
-/// How many lines vt100 keeps above the screen.
-const SCROLLBACK: usize = 10_000;
+/// How many lines a pane keeps above the screen.
+pub const SCROLLBACK: usize = 10_000;
 
 pub enum PaneEngine {
     #[cfg(feature = "ghostty")]
