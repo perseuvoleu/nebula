@@ -355,87 +355,12 @@ fn parse_argv(raw: &[u8]) -> Result<Vec<String>, RejectReason> {
 }
 
 fn decode_b64_text(raw: &[u8]) -> Result<String, RejectReason> {
-    let bytes = decode_b64(raw)?;
+    let bytes = super::b64::decode(raw).ok_or(RejectReason::Base64)?;
     let text = String::from_utf8(bytes).map_err(|_| RejectReason::Utf8)?;
     if text.chars().any(char::is_control) {
         return Err(RejectReason::ControlChar);
     }
     Ok(text)
-}
-
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn decode_b64(input: &[u8]) -> Result<Vec<u8>, RejectReason> {
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-    let has_pad = input.contains(&b'=');
-    let data = if has_pad {
-        if !input.len().is_multiple_of(4) {
-            return Err(RejectReason::Base64);
-        }
-        let trimmed = match input {
-            [rest @ .., b'=', b'='] => rest,
-            [rest @ .., b'='] => rest,
-            _ => return Err(RejectReason::Base64),
-        };
-        if trimmed.contains(&b'=') {
-            return Err(RejectReason::Base64);
-        }
-        trimmed
-    } else {
-        input
-    };
-
-    if data.len() % 4 == 1 {
-        return Err(RejectReason::Base64);
-    }
-
-    let mut out = Vec::with_capacity((data.len() * 3) / 4);
-    let (chunks, remainder) = data.as_chunks::<4>();
-    for &[c0, c1, c2, c3] in chunks {
-        let a = b64_val(c0).ok_or(RejectReason::Base64)?;
-        let b = b64_val(c1).ok_or(RejectReason::Base64)?;
-        let c = b64_val(c2).ok_or(RejectReason::Base64)?;
-        let d = b64_val(c3).ok_or(RejectReason::Base64)?;
-        out.push((a << 2) | (b >> 4));
-        out.push((b << 4) | (c >> 2));
-        out.push((c << 6) | d);
-    }
-
-    match remainder {
-        [] => {}
-        [c0, c1] => {
-            let a = b64_val(*c0).ok_or(RejectReason::Base64)?;
-            let b = b64_val(*c1).ok_or(RejectReason::Base64)?;
-            if b & 0x0f != 0 {
-                return Err(RejectReason::Base64);
-            }
-            out.push((a << 2) | (b >> 4));
-        }
-        [c0, c1, c2] => {
-            let a = b64_val(*c0).ok_or(RejectReason::Base64)?;
-            let b = b64_val(*c1).ok_or(RejectReason::Base64)?;
-            let c = b64_val(*c2).ok_or(RejectReason::Base64)?;
-            if c & 0x03 != 0 {
-                return Err(RejectReason::Base64);
-            }
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        }
-        _ => unreachable!(),
-    }
-
-    Ok(out)
 }
 
 #[cfg(test)]
