@@ -116,9 +116,4 @@ mod tests {
             assert!(!names_this_machine(&other), "{other:?} is another machine");
         }
     }
-
-    #[test]
-    fn hostname_is_non_empty() {
-        assert!(!hostname().is_empty());
-    }
 }

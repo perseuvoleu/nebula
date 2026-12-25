@@ -9,6 +9,9 @@
 //!   create an agent (auto-attach) → per-worktree session isolation →
 //!   j/k toggling between projects updates the worktree panel.
 
+mod common;
+
+use common::{nebula_cmd, poll_until, LIVE_SESSION_ENV};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -279,24 +282,6 @@ fn launch(
     }
 
     (writer, parser, output, child)
-}
-
-/// Polls `probe` every 50ms until it yields a value; `None` once `timeout` passes.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one poll loop: every wait in this file goes through it"
-)]
-fn poll_until<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(value) = probe() {
-            return Some(value);
-        }
-        if Instant::now() > deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 impl Drop for TuiHarness {
@@ -998,24 +983,6 @@ fn tui_reloads_in_place_from_the_palette() {
     tui.wait_for_text("proj");
     tui.send(b"?");
     tui.wait_for_text("NAVIGATE & SEARCH");
-}
-
-/// Session identity a test run inherits when started from inside a live
-/// nebula session; the isolated TUI, its daemon and CLI calls must not carry it.
-const LIVE_SESSION_ENV: [&str; 5] = [
-    "NEBULA_AGENT_ID",
-    "NEBULA_API_URL",
-    "NEBULA_API_TOKEN",
-    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
-    "OSC7577_TOKEN",
-];
-
-fn nebula_cmd() -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
-    for k in LIVE_SESSION_ENV {
-        cmd.env_remove(k);
-    }
-    cmd
 }
 
 fn nebula_cli(tui: &TuiHarness, args: &[&str]) -> std::process::Output {

@@ -2,6 +2,9 @@
 //! attach/detach with scrollback replay, git worktree ops, and persistence
 //! across a daemon restart.
 
+mod common;
+
+use common::{git, nebula_cmd};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::{
     AgentKind, ClientRequest, Entity, EntityId, ServerEvent, SessionRef, WriterClaim,
@@ -16,27 +19,6 @@ nebula_core::isolate_test_git_env!();
 struct TestEnv {
     tmp: tempfile::TempDir,
     runtime_dir: PathBuf,
-}
-
-/// Session identity a test run inherits when started from inside a live
-/// nebula session; a test daemon must not carry it.
-const LIVE_SESSION_ENV: [&str; 5] = [
-    "NEBULA_AGENT_ID",
-    "NEBULA_API_URL",
-    "NEBULA_API_TOKEN",
-    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
-    "OSC7577_TOKEN",
-];
-
-/// The nebula binary with the caller's live-session identity removed, so a
-/// call reaches the test daemon as a fresh caller; a test that means to act
-/// as a session sets NEBULA_AGENT_ID itself.
-fn nebula_cmd() -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nebula"));
-    for k in LIVE_SESSION_ENV {
-        cmd.env_remove(k);
-    }
-    cmd
 }
 
 /// A test daemon that is killed when dropped, so a test that panics before
@@ -5129,7 +5111,7 @@ async fn claude_agent_stays_running_while_its_background_command_runs() {
     };
     let events = read_events_until(&mut c, Duration::from_secs(40), finished).await;
     assert!(
-        turn_ended.elapsed() >= Duration::from_secs(4) + Duration::from_secs(15),
+        turn_ended.elapsed() >= Duration::from_secs(4) + nebula_daemon::status::COMMAND_GRACE,
         "finished only after the command exited plus the grace, got {:?}: {events:#?}",
         turn_ended.elapsed()
     );
@@ -5764,73 +5746,60 @@ async fn worktree_new_seeds_node_modules_when_lockfile_matches() {
 }
 
 /// Dependency state from a different lockfile must never leak into the new
-/// checkout, even when the primary checkout has `node_modules` available.
+/// checkout, and users can disable dependency seeding globally without
+/// changing normal worktree creation behavior.
 #[tokio::test]
-async fn worktree_new_skips_node_modules_when_lockfile_differs() {
-    let env = TestEnv::new();
-    let repo = env.make_repo();
-    commit_file(&repo, "pnpm-lock.yaml", "lockfileVersion: '8.0'\n");
-    std::fs::write(repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-    std::fs::create_dir(repo.join("node_modules")).unwrap();
-    std::fs::write(repo.join("node_modules/primary-only"), "must not copy\n").unwrap();
+async fn worktree_new_skips_node_modules_when_ineligible() {
+    let cases = [
+        (
+            "mismatch",
+            None,
+            "lockfileVersion: '8.0'\n",
+            Some("lockfileVersion: '9.0'\n"),
+            "different lockfiles must leave node_modules absent",
+        ),
+        (
+            "disabled",
+            Some(r#"{"seed_node_modules": false}"#),
+            "lockfileVersion: '9.0'\n",
+            None,
+            "disabled seeding must leave node_modules absent",
+        ),
+    ];
 
-    let mut daemon = env.spawn_daemon();
-    let mut c = connect(&env.sock()).await;
-    handshake(&mut c).await;
-    let _main = add_project_get_main_worktree(&mut c, &repo).await;
+    for (branch, config, committed_lock, dirty_lock, msg) in cases {
+        let env = TestEnv::new();
+        if let Some(cfg) = config {
+            env.write_config(cfg);
+        }
+        let repo = env.make_repo();
+        commit_file(&repo, "pnpm-lock.yaml", committed_lock);
+        if let Some(dirty) = dirty_lock {
+            std::fs::write(repo.join("pnpm-lock.yaml"), dirty).unwrap();
+        }
+        std::fs::create_dir(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join("node_modules/primary-only"), "must not copy\n").unwrap();
 
-    let out = nebula_cmd()
-        .args(["worktree", "new", "mismatch", "--project", "repo"])
-        .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "worktree new failed: {out:?}");
+        let mut daemon = env.spawn_daemon();
+        let mut c = connect(&env.sock()).await;
+        handshake(&mut c).await;
+        let _main = add_project_get_main_worktree(&mut c, &repo).await;
 
-    let node_modules = repo
-        .parent()
-        .unwrap()
-        .join("repo-worktrees/mismatch/node_modules");
-    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
-    wait_for_exit(&mut daemon);
-    assert!(
-        !node_modules.exists(),
-        "different lockfiles must leave node_modules absent"
-    );
-}
+        let out = nebula_cmd()
+            .args(["worktree", "new", branch, "--project", "repo"])
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree new failed: {out:?}");
 
-/// Users can disable dependency seeding globally without changing normal
-/// worktree creation behavior.
-#[tokio::test]
-async fn worktree_new_skips_node_modules_when_seeding_is_disabled() {
-    let env = TestEnv::new();
-    env.write_config(r#"{"seed_node_modules": false}"#);
-    let repo = env.make_repo();
-    commit_file(&repo, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
-    std::fs::create_dir(repo.join("node_modules")).unwrap();
-    std::fs::write(repo.join("node_modules/primary-only"), "must not copy\n").unwrap();
-
-    let mut daemon = env.spawn_daemon();
-    let mut c = connect(&env.sock()).await;
-    handshake(&mut c).await;
-    let _main = add_project_get_main_worktree(&mut c, &repo).await;
-
-    let out = nebula_cmd()
-        .args(["worktree", "new", "disabled", "--project", "repo"])
-        .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "worktree new failed: {out:?}");
-
-    let node_modules = repo
-        .parent()
-        .unwrap()
-        .join("repo-worktrees/disabled/node_modules");
-    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
-    wait_for_exit(&mut daemon);
-    assert!(
-        !node_modules.exists(),
-        "disabled seeding must leave node_modules absent"
-    );
+        let node_modules = repo
+            .parent()
+            .unwrap()
+            .join(format!("repo-worktrees/{branch}/node_modules"));
+        write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+        wait_for_exit(&mut daemon);
+        assert!(!node_modules.exists(), "{msg}");
+    }
 }
 
 /// `nebula add <dir>` and the bare `nebula <dir>` shorthand: the one-shot CLI
@@ -6545,20 +6514,7 @@ done
 async fn branch_sessions_keep_independent_execution_directories() {
     let env = TestEnv::new();
     let repo = env.make_repo();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    };
+    let git = |args: &[&str]| git(&repo, args);
     git(&["branch", "other"]);
     git(&["checkout", "-b", "feature"]);
     commit_file(&repo, "README.md", "feature content\n");
@@ -6809,20 +6765,7 @@ async fn branch_sessions_keep_independent_execution_directories() {
 async fn branch_primary_cli_switch_and_agent_destinations() {
     let env = TestEnv::new();
     let repo = env.make_repo().canonicalize().unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
+    let git = |args: &[&str]| git(&repo, args);
     git(&["checkout", "-b", "feature"]);
     commit_file(&repo, "README.md", "feature files\n");
     git(&["checkout", "main"]);
@@ -7318,20 +7261,7 @@ async fn a_parked_agent_resumes_its_conversation_once_primary_is_back_on_its_bra
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let repo = env.make_repo().canonicalize().unwrap();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
+    let git = |args: &[&str]| git(&repo, args);
     git(&["branch", "other"]);
     let bin = env.tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -8396,16 +8326,7 @@ async fn agent_new_writer_exits_2_naming_the_live_holder_unless_forced() {
 async fn switch_and_worktree_checkout_exit_non_zero_naming_the_primary_writer() {
     let env = TestEnv::new();
     let repo = env.make_repo();
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let git = |args: &[&str]| git(&repo, args);
     git(&["branch", "feat"]);
     git(&["commit", "--allow-empty", "-m", "second base"]);
     let second_base = git(&["rev-parse", "main"]);

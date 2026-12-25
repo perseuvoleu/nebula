@@ -1,6 +1,9 @@
 //! Cards on the board host: the `nebula todo` verbs against a daemon whose
 //! config says `board = "local"`, through the real CLI and its --json.
 
+mod common;
+
+use common::{git, nebula_cmd, poll_until, LIVE_SESSION_ENV};
 use nebula_core::board::{
     BoardOp, BoardResult, CardRef, Dispatch, DispatchState, HostCheckout, HostReport, Role,
     SessionRow,
@@ -12,13 +15,6 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 nebula_core::isolate_test_git_env!();
-
-const LIVE_SESSION_ENV: [&str; 4] = [
-    "NEBULA_AGENT_ID",
-    "NEBULA_API_URL",
-    "NEBULA_API_TOKEN",
-    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE",
-];
 
 struct Env {
     tmp: tempfile::TempDir,
@@ -73,7 +69,7 @@ impl Env {
     }
 
     fn start(mut self, envs: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(["daemon", "--foreground"])
             .env("NEBULA_RUNTIME_DIR", self.runtime_dir())
             .env("NEBULA_DATA_DIR", self.data_dir())
@@ -81,9 +77,6 @@ impl Env {
             .env("NEBULA_AGENT_CMD", "/bin/sh")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         cmd.env_remove("NEBULA_RAG_ENV")
             .env("NEBULA_RAG_LOCAL", "1")
             .env("CF_ACCOUNT_ID", "")
@@ -104,14 +97,11 @@ impl Env {
     }
 
     fn cli_env(&self, args: &[&str], agent: Option<&str>, envs: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(args)
             .env("NEBULA_RUNTIME_DIR", self.runtime_dir())
             .env("NEBULA_DATA_DIR", self.data_dir())
             .current_dir(self.tmp.path());
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         if let Some(id) = agent {
             cmd.env("NEBULA_AGENT_ID", id);
         }
@@ -125,16 +115,13 @@ impl Env {
     }
 
     fn spawn_cli(&self, args: &[String]) -> Child {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(args)
             .env("NEBULA_RUNTIME_DIR", self.runtime_dir())
             .env("NEBULA_DATA_DIR", self.data_dir())
             .current_dir(self.tmp.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         cmd.spawn().unwrap()
     }
 
@@ -169,23 +156,6 @@ impl Env {
         let added = self.cli(&["add", repo.to_str().unwrap()], None);
         assert!(added.status.success(), "{}", stderr(&added));
         repo
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one poll loop: every wait in this file goes through it"
-)]
-fn poll_until<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(value) = probe() {
-            return Some(value);
-        }
-        if std::time::Instant::now() > deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -741,17 +711,6 @@ fn agent_names(env: &Env) -> Vec<String> {
         .iter()
         .map(|a| a["name"].as_str().unwrap().to_string())
         .collect()
-}
-
-fn git(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 #[test]
@@ -2294,16 +2253,13 @@ fn link_concurrent_replies() {
     let board = board_env();
     let here = viewer(&proxy_to(&board));
     let spawn = |title: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nebula"));
+        let mut cmd = nebula_cmd();
         cmd.args(["todo", "add", "--json", "--project", "nebula", title])
             .env("NEBULA_RUNTIME_DIR", here.runtime_dir())
             .env("NEBULA_DATA_DIR", here.data_dir())
             .current_dir(here.tmp.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for k in LIVE_SESSION_ENV {
-            cmd.env_remove(k);
-        }
         cmd.spawn().unwrap()
     };
     let children: Vec<_> = (0..4)
@@ -4670,29 +4626,7 @@ fn decision_reaches_rag() {
     })
     .expect("the decision never got its rag_note once RAG answered");
 
-    let search = Command::new(env!("CARGO_BIN_EXE_nebula"))
-        .args([
-            "rag",
-            "search",
-            "--exact",
-            "--ws",
-            "/",
-            "--json",
-            "disposable",
-        ])
-        .env("NEBULA_DATA_DIR", env.data_dir())
-        .env("NEBULA_RAG_LOCAL", "1")
-        .env_remove("NEBULA_RAG_ENV")
-        .current_dir(env.tmp.path())
-        .output()
-        .unwrap();
-    let hits = json_of(search, &["rag", "search"]);
-    let hit = hits
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|h| h["doc_id"].as_i64() == Some(note))
-        .unwrap_or_else(|| panic!("note {note} not among {hits}"));
+    let hit = rag_hit(&env, "disposable", note);
     assert_eq!(hit["ws"], "apps/repo/notes");
     assert!(
         hit["text"]

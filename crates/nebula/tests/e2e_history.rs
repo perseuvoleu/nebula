@@ -4,6 +4,9 @@
 
 nebula_core::isolate_test_git_env!();
 
+mod common;
+
+use common::poll_until;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -33,23 +36,6 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the one poll loop: every wait in this file goes through it"
-)]
-fn poll_until<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(value) = probe() {
-            return Some(value);
-        }
-        if std::time::Instant::now() > deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
