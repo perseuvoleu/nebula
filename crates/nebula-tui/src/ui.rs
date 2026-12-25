@@ -12,7 +12,7 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use nebula_core::{AgentStatus, SessionRef};
 use ratatui::backend::{Backend, ClearType};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -2833,6 +2833,32 @@ fn fill_unpainted(buf: &mut ratatui::buffer::Buffer, area: Rect, bg: Color) {
     }
 }
 
+/// What `Paragraph::new(line).style(style)` draws in a left-aligned row,
+/// without its list of every grapheme first.
+fn draw_line<'a>(f: &mut Frame, area: Rect, line: impl Into<Line<'a>>, style: Style) {
+    let buf = f.buffer_mut();
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
+    buf.set_style(area, style);
+    let line = line.into();
+    let mut x = area.left();
+    for grapheme in line.styled_graphemes(style) {
+        let width = grapheme.symbol.cell_width();
+        if width == 0 || width > area.width {
+            continue;
+        }
+        if width > area.right() - x {
+            break;
+        }
+        buf[(x, area.y)]
+            .set_symbol(grapheme.symbol)
+            .set_style(grapheme.style);
+        x += width;
+    }
+}
+
 /// A one-row selection with `ROUND_CAPS` at both ends: the caps take the
 /// fill as foreground over the column's background, the cells between
 /// carry `style` (whose background is the fill).
@@ -2850,13 +2876,15 @@ fn render_rounded_row(f: &mut Frame, area: Rect, spans: Vec<Span>, style: Style,
             ..area
         },
     );
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(style),
+    draw_line(
+        f,
         Rect {
             x: area.x + 1,
             width: area.width - 2,
             ..area
         },
+        spans,
+        style,
     );
 }
 
@@ -3171,7 +3199,7 @@ fn draw_column(
                 spans.push(Span::styled(label, Style::default().fg(th.dim)));
             }
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        draw_line(f, r, spans, Style::default());
     }
     // The thin rule under the header — the terminal pane's `terminal_rule`
     // on the same screen row, so the three sections share one continuous
@@ -3182,9 +3210,11 @@ fn draw_column(
         } else {
             Style::default().fg(th.edge)
         };
-        f.render_widget(
-            Paragraph::new(Span::styled("─".repeat(r.width as usize), rule_style)),
+        draw_line(
+            f,
             r,
+            Span::styled("─".repeat(r.width as usize), rule_style),
+            Style::default(),
         );
     }
     // One extra column of right padding so row text never touches the
@@ -3273,16 +3303,20 @@ fn render_pill(
         let rail = if focused { th.accent } else { th.dim };
         let mut pad = |glyph: char, cap: char, row: isize| {
             if let Some(r) = row_rect_at(inner, row) {
-                f.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
+                draw_line(
+                    f,
+                    r,
+                    Span::styled(
                         glyph.to_string().repeat(inner.width as usize),
                         Style::default().fg(fill),
-                    ))),
-                    r,
+                    ),
+                    Style::default(),
                 );
-                f.render_widget(
-                    Paragraph::new(Span::styled(cap.to_string(), Style::default().fg(rail))),
+                draw_line(
+                    f,
                     Rect { width: 1, ..r },
+                    Span::styled(cap.to_string(), Style::default().fg(rail)),
+                    Style::default(),
                 );
             }
         };
@@ -3297,10 +3331,7 @@ fn render_pill(
         Span::raw(" ")
     };
     spans.insert(0, marker);
-    f.render_widget(
-        Paragraph::new(Line::from(spans)).style(row_bar(selected, focused, th)),
-        text_area,
-    );
+    draw_line(f, text_area, spans, row_bar(selected, focused, th));
 }
 
 /// `▾ n` at the right end of the PROJECTS header when the user has hidden
@@ -3322,9 +3353,11 @@ fn draw_hidden_projects_chip(f: &mut Frame, app: &mut App, inner: Rect) {
         width: w,
         height: 1,
     };
-    f.render_widget(
-        Paragraph::new(Span::styled(label, Style::default().fg(app.theme.dim))),
+    draw_line(
+        f,
         r,
+        Span::styled(label, Style::default().fg(app.theme.dim)),
+        Style::default(),
     );
     app.hits.push((r, HitTarget::HiddenProjects));
 }
@@ -3387,7 +3420,7 @@ fn draw_local_model_chip(f: &mut Frame, app: &mut App, inner: Rect) {
         width: width(&spans),
         height: 1,
     };
-    f.render_widget(Paragraph::new(Line::from(spans)), r);
+    draw_line(f, r, spans, Style::default());
     app.hits.push((r, HitTarget::LocalModel));
 }
 
@@ -3576,14 +3609,16 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
         if !sessions.is_empty() {
             spans.push(Span::styled(format!(" · {}", sessions.len()), dim));
         }
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        draw_line(f, r, spans, Style::default());
     }
     screen_row += 2;
     if sessions.is_empty() {
         if let Some(r) = row_rect(inner, screen_row) {
-            f.render_widget(
-                Paragraph::new(Span::styled(format!("{ROW_GUTTER}no sessions yet"), dim)),
+            draw_line(
+                f,
                 r,
+                Span::styled(format!("{ROW_GUTTER}no sessions yet"), dim),
+                Style::default(),
             );
         }
         return;
@@ -3609,9 +3644,11 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
         // The blank row between the header and the list carries the
         // "there's more above" hint while scrolled.
         if let Some(r) = row_rect(inner, screen_row - 1) {
-            f.render_widget(
-                Paragraph::new(Span::styled(format!("{ROW_GUTTER}… {scroll} above"), dim)),
+            draw_line(
+                f,
                 r,
+                Span::styled(format!("{ROW_GUTTER}… {scroll} above"), dim),
+                Style::default(),
             );
         }
     }
@@ -3622,12 +3659,11 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
         if row_rect(inner, screen_row + entry_h - 1).is_none() {
             // Say how many didn't fit instead of cutting silently.
             if let Some(r) = row_rect(inner, screen_row) {
-                f.render_widget(
-                    Paragraph::new(Span::styled(
-                        format!("{ROW_GUTTER}… {} more", total - i),
-                        dim,
-                    )),
+                draw_line(
+                    f,
                     r,
+                    Span::styled(format!("{ROW_GUTTER}… {} more", total - i), dim),
+                    Style::default(),
                 );
             }
             break;
@@ -3681,9 +3717,11 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
                 r,
             );
             if selected {
-                f.render_widget(
-                    Paragraph::new(Span::styled("▌", dim)),
+                draw_line(
+                    f,
                     Rect { width: 1, ..r },
+                    Span::styled("▌", dim),
+                    Style::default(),
                 );
             }
         }
@@ -3711,12 +3749,14 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
 /// height accounting below stays theirs.
 fn render_section_rule(f: &mut Frame, inner: Rect, screen_row: usize, th: Theme) {
     if let Some(r) = row_rect(inner, screen_row) {
-        f.render_widget(
-            Paragraph::new(Span::styled(
+        draw_line(
+            f,
+            r,
+            Span::styled(
                 "─".repeat(inner.width as usize),
                 Style::default().fg(th.dim),
-            )),
-            r,
+            ),
+            Style::default(),
         );
     }
 }
@@ -3854,13 +3894,15 @@ fn draw_host_filters(f: &mut Frame, app: &mut App, area: Rect) -> Rect {
         if y < area.bottom() && width > CHROME as u16 {
             let rect = Rect::new(x, y, width.min(controls_area.right() - x), 1);
             let th = app.theme;
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
+            draw_line(
+                f,
+                rect,
+                vec![
                     Span::styled("⎇ ", Style::default().fg(th.warn)),
                     Span::styled(name, Style::default().fg(CURRENT_BRANCH)),
                     Span::styled(" ▾", Style::default().fg(th.dim)),
-                ])),
-                rect,
+                ],
+                Style::default(),
             );
             app.hits.push((rect, HitTarget::CheckoutBranch));
         }
@@ -4036,18 +4078,25 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect) {
     let mut screen_row = 0usize;
     let header = |f: &mut Frame, text: String, screen_row: &mut usize| {
         if let Some(r) = row_rect(inner, *screen_row) {
-            f.render_widget(Paragraph::new(Span::styled(format!(" {text}"), dim)), r);
+            draw_line(
+                f,
+                r,
+                Span::styled(format!(" {text}"), dim),
+                Style::default(),
+            );
             *screen_row += 1;
         }
     };
     if rows.is_empty() {
         if let Some(r) = row_rect(inner, screen_row) {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
+            draw_line(
+                f,
+                r,
+                vec![
                     Span::styled(format!("{ROW_GUTTER}n"), Style::default().fg(th.accent)),
                     Span::styled(" starts a worktree", dim),
-                ])),
-                r,
+                ],
+                Style::default(),
             );
         }
         push_section_backgrounds(app);
@@ -4078,9 +4127,11 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect) {
         if let Some(r) = row_rect(inner, row) {
             let x = r.x + 1 + 2 * (level as u16 - 1);
             if x < r.x + r.width {
-                f.render_widget(
-                    Paragraph::new(Span::styled("│", guide)),
+                draw_line(
+                    f,
                     Rect { x, width: 1, ..r },
+                    Span::styled("│", guide),
+                    Style::default(),
                 );
             }
         }
@@ -4222,12 +4273,14 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect) {
                     r,
                 );
                 if selected {
-                    f.render_widget(
-                        Paragraph::new(Span::styled(
+                    draw_line(
+                        f,
+                        Rect { width: 1, ..r },
+                        Span::styled(
                             "▌",
                             Style::default().fg(if worktrees_focused { th.accent } else { th.dim }),
-                        )),
-                        Rect { width: 1, ..r },
+                        ),
+                        Style::default(),
                     );
                 }
                 // The guides run through the sub-line too: ancestor
@@ -4347,16 +4400,18 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(msg, dim));
             }
             spans.extend(remote);
-            f.render_widget(Paragraph::new(Line::from(spans)), r);
+            draw_line(f, r, spans, Style::default());
             if attached && r.width > 1 {
                 // Right side of the frame, flush with the panel edge.
-                f.render_widget(
-                    Paragraph::new(Span::styled("▐", Style::default().fg(th.text))),
+                draw_line(
+                    f,
                     Rect {
                         x: r.x + r.width - 1,
                         width: 1,
                         ..r
                     },
+                    Span::styled("▐", Style::default().fg(th.text)),
+                    Style::default(),
                 );
             }
             app.hits
@@ -4394,7 +4449,7 @@ fn terminal_frame(
             vec![Span::styled("  TERMINAL".to_string(), header_style)]
         };
         spans.extend(left);
-        f.render_widget(Paragraph::new(Line::from(spans)), r);
+        draw_line(f, r, spans, Style::default());
         if let Some(tag) = right {
             f.render_widget(
                 Paragraph::new(Line::from(vec![tag, Span::raw(" ")]))
@@ -4420,9 +4475,11 @@ fn terminal_rule(f: &mut Frame, area: Rect, focused: bool, th: Theme) {
         } else {
             Style::default().fg(th.edge)
         };
-        f.render_widget(
-            Paragraph::new(Span::styled("─".repeat(area.width as usize), rule_style)),
+        draw_line(
+            f,
             r,
+            Span::styled("─".repeat(area.width as usize), rule_style),
+            Style::default(),
         );
     }
 }
@@ -4621,14 +4678,16 @@ fn draw_session_tabs(f: &mut Frame, app: &mut App, area: Rect, right: Option<Spa
     let avail = (r.width as usize).saturating_sub(cluster_w + 1);
     if rows.is_empty() {
         if app.selected_worktree().is_some() {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
+            draw_line(
+                f,
+                r,
+                vec![
                     Span::styled("  n", Style::default().fg(th.accent)),
                     Span::styled(" agent · ", dim),
                     Span::styled("t", Style::default().fg(th.accent)),
                     Span::styled(" terminal", dim),
-                ])),
-                r,
+                ],
+                Style::default(),
             );
         }
         app.hits
@@ -4699,12 +4758,9 @@ fn draw_session_tabs(f: &mut Frame, app: &mut App, area: Rect, right: Option<Spa
         ..r
     };
     if let Some(sub_r) = sub_r {
-        f.render_widget(
-            Paragraph::new(Line::from(line2)),
-            Rect { y: sub_r.y, ..bar },
-        );
+        draw_line(f, Rect { y: sub_r.y, ..bar }, line2, Style::default());
     }
-    f.render_widget(Paragraph::new(Line::from(line1)), bar);
+    draw_line(f, bar, line1, Style::default());
     // Bare header background focuses the tab strip, like the old panel bg.
     app.hits
         .push((Rect { height: 2, ..r }, HitTarget::PanelBg(Focus::Sessions)));
@@ -5381,15 +5437,17 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         width: area.width.saturating_sub(right_w + heartbeat_w),
         ..area
     };
-    f.render_widget(Paragraph::new(Line::from(spans)), left);
+    draw_line(f, left, spans, Style::default());
     if let Some(heartbeat) = heartbeat {
-        f.render_widget(
-            Paragraph::new(Line::from(heartbeat.style(Style::default().fg(th.dim)))),
+        draw_line(
+            f,
             Rect {
                 x: area.x + left.width,
                 width: heartbeat_w,
                 ..area
             },
+            heartbeat.style(Style::default().fg(th.dim)),
+            Style::default(),
         );
     }
     if let Some(usage) = usage {
@@ -5733,6 +5791,41 @@ mod tests {
             })
             .map(|cell| cell.fg)
             .collect()
+    }
+
+    #[test]
+    fn a_drawn_line_is_the_paragraph_of_that_line() {
+        let base = Style::default().bg(Color::Blue);
+        let line = || {
+            Line::from(vec![
+                Span::styled("ab\t漢", Style::default().fg(Color::Red)),
+                Span::raw("e\u{301}\u{200b}⚠\u{fe0f}"),
+                Span::styled("字 tail", Style::default().add_modifier(Modifier::BOLD)),
+            ])
+            .style(Style::default().fg(Color::Green))
+        };
+        for width in 0..16 {
+            for (height, x) in [(0, 1), (1, 1), (2, 1), (1, 9)] {
+                let area = Rect::new(x, 0, width, height);
+                let shown = |render: &dyn Fn(&mut Frame)| {
+                    let mut terminal =
+                        Terminal::new(ratatui::backend::TestBackend::new(14, 2)).unwrap();
+                    let frame = terminal.draw(|f| {
+                        f.render_widget(
+                            Paragraph::new("################\n################"),
+                            f.area(),
+                        );
+                        render(f);
+                    });
+                    frame.unwrap().buffer.clone()
+                };
+                assert_eq!(
+                    shown(&|f| draw_line(f, area, line(), base)),
+                    shown(&|f| f.render_widget(Paragraph::new(line()).style(base), area)),
+                    "width {width}, height {height}, x {x}"
+                );
+            }
+        }
     }
 
     #[test]
