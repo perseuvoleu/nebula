@@ -2567,8 +2567,6 @@ pub struct AttachedTerm {
     /// Size the engine (and daemon PTY) currently uses.
     pub cols: u16,
     pub rows: u16,
-    /// Scrollback offset; 0 = live tail.
-    pub scroll: usize,
     /// The child's kitty keyboard flags (daemon-tracked); picks the key
     /// encoding dialect. 0 = legacy.
     pub kitty_flags: u8,
@@ -2594,7 +2592,6 @@ impl AttachedTerm {
             exited: false,
             cols,
             rows,
-            scroll: 0,
             kitty_flags: 0,
             end_seq: 0,
             links: Default::default(),
@@ -2609,11 +2606,14 @@ impl AttachedTerm {
         self.engine = PaneEngine::new(self.cols, self.rows);
         self.links = Default::default();
         self.exited = false;
-        self.scroll = 0;
+    }
+
+    /// Scrollback offset; 0 = live tail.
+    pub fn scroll(&self) -> usize {
+        self.engine.scroll()
     }
 
     pub fn set_scroll(&mut self, scroll: usize) {
-        self.scroll = scroll;
         self.engine.set_scroll(scroll);
     }
 
@@ -6010,7 +6010,7 @@ mod tests {
 
             term.set_scroll(5);
             assert_eq!(
-                term.engine.scrolled_back(),
+                term.scroll(),
                 5,
                 "{name}: rows scrolled out of a top-anchored region must be recallable"
             );
@@ -6039,7 +6039,7 @@ mod tests {
 
             term.set_scroll(5);
             assert_eq!(
-                term.engine.scrolled_back(),
+                term.scroll(),
                 0,
                 "{name}: alternate screen must not accumulate scrollback"
             );

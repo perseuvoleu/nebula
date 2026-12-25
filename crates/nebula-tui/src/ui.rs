@@ -149,7 +149,9 @@ impl<B: Backend> Screen<B> {
 fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> {
     let area = app.bare_pane?;
     let fill = pane_fill(app);
-    let term = app.term.as_mut()?;
+    // A program that leaves the alternate screen can bring back a view that
+    // was scrolled back, which the header has to say.
+    let term = app.term.as_mut().filter(|term| term.scroll() == 0)?;
     let gh = term.engine.by_row()?;
     gh.refresh(area, true)?;
     if gh.update_links(&mut term.links) {
@@ -4899,8 +4901,8 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
             "exited".to_string(),
             Style::default().fg(th.err).add_modifier(Modifier::BOLD),
         )),
-        Some(t) if t.scroll > 0 => Some(Span::styled(
-            format!("scroll {}", t.scroll),
+        Some(t) if t.scroll() > 0 => Some(Span::styled(
+            format!("scroll {}", t.scroll()),
             Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
         )),
         Some(_) if app.term_locked => Some(Span::styled(
@@ -5027,7 +5029,9 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
         || app.term_selection.is_some_and(|s| s.active)
         || app.overlay.is_some()
         || app.vim.is_some();
-    if app.term.is_some() && !starting && !covered && !inner.is_empty() {
+    // The header says how far back the view is, which output changes.
+    let at_tail = app.term.as_ref().is_some_and(|t| t.scroll() == 0);
+    if at_tail && !starting && !covered && !inner.is_empty() {
         app.bare_pane = Some(inner);
     }
     for (term, rect) in [

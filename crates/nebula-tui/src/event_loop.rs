@@ -1444,7 +1444,7 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
             };
             if let Some(term) = term {
                 // Typing exits scroll mode (tmux behavior).
-                if term.scroll > 0 {
+                if term.scroll() > 0 {
                     term.set_scroll(0);
                     changed = true;
                 }
@@ -7612,9 +7612,9 @@ fn wheel_into_pane(
         });
     } else {
         let new_scroll = if up {
-            term.scroll.saturating_add(3)
+            term.scroll().saturating_add(3)
         } else {
-            term.scroll.saturating_sub(3)
+            term.scroll().saturating_sub(3)
         };
         term.set_scroll(new_scroll);
     }
@@ -9951,6 +9951,7 @@ fn clamp_selections(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pane_engine::PaneEngine;
     use crate::test_git::{git as run_git, make_repo};
     use nebula_core::{AgentId, ServerEvent, SessionRef};
     use ratatui::backend::TestBackend;
@@ -16134,6 +16135,129 @@ mod tests {
         }
     }
 
+    /// An app with a terminal in each half of the split, 20x4 cells, and
+    /// `engine` in the half that is tested.
+    fn split_app(engine: PaneEngine, in_split: bool) -> App {
+        let mut app = App::new();
+        let mut term = |id: &str, x, target| {
+            let area = ratatui::layout::Rect::new(x, 0, 20, 4);
+            app.hits.push((area, target));
+            let term = AttachedTerm::new(SessionRef::Agent(AgentId(id.into())), 20, 4);
+            (Some(term), area)
+        };
+        let (left, left_area) = term("tested", 0, HitTarget::TerminalPane);
+        let (right, right_area) = term("other", 30, HitTarget::SplitTerminalPane);
+        (app.term, app.split_term) = (left, right);
+        (app.term_area, app.split_term_area) = (left_area, right_area);
+        if in_split {
+            std::mem::swap(&mut app.term, &mut app.split_term);
+        }
+        tested(&mut app, in_split).engine = engine;
+        app
+    }
+
+    fn tested(app: &mut App, in_split: bool) -> &mut AttachedTerm {
+        let term = match in_split {
+            true => &mut app.split_term,
+            false => &mut app.term,
+        };
+        term.as_mut().unwrap()
+    }
+
+    fn print_lines(app: &mut App, lines: std::ops::Range<usize>) {
+        let output: String = lines.map(|n| format!("{n}\r\n")).collect();
+        let event = ServerEvent::Output {
+            session: SessionRef::Agent(AgentId("tested".into())),
+            seq: 0,
+            data: output.into_bytes(),
+        };
+        handle_server_event(app, event, &mut Vec::new());
+    }
+
+    fn turn_wheel(app: &mut App, in_split: bool, kind: MouseEventKind, steps: usize) {
+        for _ in 0..steps {
+            let column = if in_split { 35 } else { 5 };
+            handle_mouse(app, mev(kind, column, 1), &mut Vec::new());
+        }
+    }
+
+    /// The number in the top row, which `print_lines` wrote.
+    fn top_line(app: &mut App, in_split: bool) -> usize {
+        let screen = tested(app, in_split).engine.contents();
+        screen.lines().next().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn a_scrolled_back_pane_holds_its_lines_while_output_arrives() {
+        use MouseEventKind::{ScrollDown, ScrollUp};
+        for in_split in [false, true] {
+            for (name, engine) in PaneEngine::each(20, 4) {
+                let when = format!("{name}, in the split: {in_split}");
+                let app = &mut split_app(engine, in_split);
+                print_lines(app, 0..20);
+                assert_eq!(top_line(app, in_split), 17, "{when}");
+                print_lines(app, 20..30);
+                assert_eq!(top_line(app, in_split), 27, "the tail moves, {when}");
+
+                turn_wheel(app, in_split, ScrollUp, 2);
+                assert_eq!(top_line(app, in_split), 21, "{when}");
+                print_lines(app, 30..37);
+                assert_eq!(top_line(app, in_split), 21, "held, {when}");
+                turn_wheel(app, in_split, ScrollUp, 1);
+                assert_eq!(top_line(app, in_split), 18, "one step up, {when}");
+                print_lines(app, 37..40);
+                turn_wheel(app, in_split, ScrollDown, 1);
+                assert_eq!(top_line(app, in_split), 21, "one step down, {when}");
+
+                turn_wheel(app, in_split, ScrollUp, 20);
+                assert_eq!(top_line(app, in_split), 0, "past the first line, {when}");
+                print_lines(app, 40..45);
+                assert_eq!(top_line(app, in_split), 0, "{when}");
+                turn_wheel(app, in_split, ScrollDown, 1);
+                assert_eq!(top_line(app, in_split), 3, "{when}");
+
+                turn_wheel(app, in_split, ScrollDown, 20);
+                assert_eq!(top_line(app, in_split), 42, "back at the tail, {when}");
+                print_lines(app, 45..50);
+                assert_eq!(top_line(app, in_split), 47, "{when}");
+            }
+        }
+    }
+
+    /// Wide, so that the pages in which Ghostty drops lines hold few.
+    #[test]
+    fn a_view_of_lines_that_are_dropped_moves_to_the_oldest_kept() {
+        for (name, engine) in PaneEngine::each_keeping(500, 4, 50) {
+            let app = &mut split_app(engine, false);
+            print_lines(app, 0..60);
+            tested(app, false).set_scroll(40);
+            let held = top_line(app, false);
+            print_lines(app, 60..600);
+            let oldest = top_line(app, false);
+            assert!(oldest > held, "{name}: {held} was dropped, {oldest} shown");
+            turn_wheel(app, false, MouseEventKind::ScrollUp, 1);
+            assert_eq!(top_line(app, false), oldest, "{name}: nothing above");
+            turn_wheel(app, false, MouseEventKind::ScrollDown, 1);
+            assert_eq!(top_line(app, false), oldest + 3, "{name}");
+        }
+    }
+
+    #[test]
+    fn typing_returns_to_the_tail_after_a_full_screen_program() {
+        for (name, engine) in PaneEngine::each(20, 4) {
+            let app = &mut split_app(engine, false);
+            app.focus = Focus::Terminal;
+            app.term_locked = true;
+            print_lines(app, 0..20);
+            turn_wheel(app, false, MouseEventKind::ScrollUp, 1);
+            tested(app, false).feed(b"\x1b[?1049hfull screen");
+            tested(app, false).feed(b"\x1b[?1049l");
+            let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+            handle_terminal_event(app, Event::Key(key), &mut Vec::new());
+            assert_eq!(top_line(app, false), 17, "{name}");
+        }
+    }
+
     #[test]
     fn splitter_drag_resizes_panel() {
         let mut app = App::new();
@@ -21516,9 +21640,9 @@ mod tests {
         let term = app.term.as_mut().unwrap();
         term.feed(&b"line\r\n".repeat(100));
         term.set_scroll(5);
-        assert!(term.scroll > 0);
+        assert!(term.scroll() > 0);
         type_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
-        assert_eq!(app.term.as_ref().unwrap().scroll, 0);
+        assert_eq!(app.term.as_ref().unwrap().scroll(), 0);
         assert!(app.dirty);
 
         // The unlock hatch is not forwarded and changes focus.

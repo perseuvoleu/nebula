@@ -47,8 +47,6 @@ pub struct GhosttyPane {
     render: RenderState<'static>,
     cols: u16,
     rows: u16,
-    /// Scrollback offset in rows; 0 = live tail. Mirrors `AttachedTerm::scroll`.
-    scroll: usize,
     /// The visible screen as of the last [`Self::sync`], styled, without the
     /// cursor.
     drawn: Buffer,
@@ -78,7 +76,7 @@ impl GhosttyPane {
     }
 
     /// Keeps at least `lines` lines above a screen that stays `cols` wide.
-    fn with_scrollback(cols: u16, rows: u16, lines: usize) -> Option<Self> {
+    pub fn with_scrollback(cols: u16, rows: u16, lines: usize) -> Option<Self> {
         // libghostty-vt discards its own log messages unless a logger is
         // installed; leaving it that way keeps its "unimplemented mode"
         // warnings off the tty the alternate screen is drawn on.
@@ -94,7 +92,6 @@ impl GhosttyPane {
             render,
             cols: cols.max(1),
             rows: rows.max(1),
-            scroll: 0,
             drawn: Buffer::default(),
             drawn_defaults: (Color::Reset, Color::Reset),
             glyphs: Vec::new(),
@@ -108,11 +105,6 @@ impl GhosttyPane {
 
     pub fn feed(&mut self, data: &[u8]) {
         self.term.vt_write(data);
-        // Output scrolls the viewport back to the tail; re-apply the offset
-        // the pane is holding so scrollback stays put while a session streams.
-        if self.scroll > 0 {
-            self.apply_scroll();
-        }
     }
 
     pub fn set_size(&mut self, cols: u16, rows: u16) {
@@ -132,16 +124,17 @@ impl GhosttyPane {
 
     /// Rows scrolled back from the live tail; 0 = tail.
     pub fn set_scroll(&mut self, scroll: usize) {
-        self.scroll = scroll;
-        self.apply_scroll();
-    }
-
-    fn apply_scroll(&mut self) {
         self.term.scroll_viewport(ScrollViewport::Bottom);
-        if self.scroll > 0 {
-            let delta = -(self.scroll.min(isize::MAX as usize) as isize);
+        if scroll > 0 {
+            let delta = -(scroll.min(isize::MAX as usize) as isize);
             self.term.scroll_viewport(ScrollViewport::Delta(delta));
         }
+    }
+
+    /// Output moves the tail, not the lines in view, so this grows with it.
+    pub fn scroll(&self) -> usize {
+        let bar = self.term.scrollbar();
+        bar.map_or(0, |bar| (bar.total - bar.len - bar.offset) as usize)
     }
 
     /// Draw the pane into `area`. The cursor is painted as a styled cell the
@@ -371,12 +364,6 @@ impl GhosttyPane {
         matches!(self.term.active_screen(), Ok(screen::Screen::Alternate))
     }
 
-    #[cfg(test)]
-    pub fn scrolled_back(&self) -> usize {
-        let bar = self.term.scrollbar().unwrap();
-        (bar.total - bar.len - bar.offset) as usize
-    }
-
     /// Where the cells of `row` are in `drawn` and `glyphs`.
     fn line(&self, row: u16) -> std::ops::Range<usize> {
         let cols = usize::from(self.drawn.area.width);
@@ -584,7 +571,7 @@ mod tests {
             let mut pane = GhosttyPane::with_scrollback(cols, 24, 2_000).unwrap();
             pane.feed(&b"line\r\n".repeat(3_500));
             pane.set_scroll(usize::MAX);
-            pane.scrolled_back()
+            pane.scroll()
         };
         std::thread::scope(|s| {
             for cols in [80, 200, 400] {
@@ -749,7 +736,7 @@ mod tests {
         let check = |pane: &mut GhosttyPane, fed: &[u8], area: Rect, when: &str| {
             let mut fresh = GhosttyPane::new(pane.cols, pane.rows).unwrap();
             fresh.feed(fed);
-            fresh.set_scroll(pane.scroll);
+            fresh.set_scroll(pane.scroll());
             let screen = Rect::new(0, 0, 40, 10);
             let (mut got, mut want) = (Buffer::empty(screen), Buffer::empty(screen));
             let cursor = pane.render(area, &mut got, true);

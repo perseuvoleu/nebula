@@ -43,11 +43,11 @@ impl PaneEngine {
                 return Self::Ghostty(Box::new(pane));
             }
         }
-        Self::vt100(cols, rows)
+        Self::vt100(cols, rows, SCROLLBACK)
     }
 
-    fn vt100(cols: u16, rows: u16) -> Self {
-        Self::Vt100(Box::new(vt100::Parser::new(rows, cols, SCROLLBACK)), 0)
+    fn vt100(cols: u16, rows: u16, scrollback: usize) -> Self {
+        Self::Vt100(Box::new(vt100::Parser::new(rows, cols, scrollback)), 0)
     }
 
     pub fn feed(&mut self, data: &[u8]) {
@@ -84,6 +84,16 @@ impl PaneEngine {
             #[cfg(feature = "ghostty")]
             Self::Ghostty(pane) => pane.set_scroll(scroll),
             Self::Vt100(parser, _) => parser.screen_mut().set_scrollback(scroll),
+        }
+    }
+
+    /// How far the view is from the live tail now. Output that arrives while
+    /// it is scrolled back leaves the same lines in view, further from it.
+    pub fn scroll(&self) -> usize {
+        match self {
+            #[cfg(feature = "ghostty")]
+            Self::Ghostty(pane) => pane.scroll(),
+            Self::Vt100(parser, _) => parser.screen().scrollback(),
         }
     }
 
@@ -211,12 +221,19 @@ impl PaneEngine {
 impl PaneEngine {
     /// Every engine of this build, whatever `NEBULA_GHOSTTY` says.
     pub fn each(cols: u16, rows: u16) -> Vec<(&'static str, Self)> {
+        Self::each_keeping(cols, rows, SCROLLBACK)
+    }
+
+    /// [`Self::each`], with at least `lines` lines above the screen.
+    pub fn each_keeping(cols: u16, rows: u16, lines: usize) -> Vec<(&'static str, Self)> {
         vec![
-            ("vt100", Self::vt100(cols, rows)),
+            ("vt100", Self::vt100(cols, rows, lines)),
             #[cfg(feature = "ghostty")]
             (
                 "ghostty",
-                Self::Ghostty(Box::new(GhosttyPane::new(cols, rows).unwrap())),
+                Self::Ghostty(Box::new(
+                    GhosttyPane::with_scrollback(cols, rows, lines).unwrap(),
+                )),
             ),
         ]
     }
@@ -229,15 +246,6 @@ impl PaneEngine {
     pub fn contents(&mut self) -> String {
         let text = self.text_between((0, 0), (u16::MAX, u16::MAX));
         text.trim_end_matches('\n').to_string()
-    }
-
-    /// How far the view is from the live tail.
-    pub fn scrolled_back(&self) -> usize {
-        match self {
-            #[cfg(feature = "ghostty")]
-            Self::Ghostty(pane) => pane.scrolled_back(),
-            Self::Vt100(parser, _) => parser.screen().scrollback(),
-        }
     }
 }
 
