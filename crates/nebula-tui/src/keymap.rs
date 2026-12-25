@@ -1195,12 +1195,6 @@ impl Keymap {
         }
     }
 
-    pub fn is_default(&self, index: usize) -> bool {
-        ACTIONS
-            .get(index)
-            .is_some_and(|spec| self.binds[index] == parse_list(spec.defaults))
-    }
-
     /// A row sharing a chord with another action in the same scope. The
     /// overlay warns before it lets you make one, so this only comes from a
     /// hand-edited config — but when it does, [`Keymap::lookup`] silently

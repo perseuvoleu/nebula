@@ -3485,11 +3485,6 @@ impl App {
         nebula_core::remote::replace_all(entries.flatten());
     }
 
-    /// Index into `visible_worktrees()`.
-    pub fn selected_worktree_index(&self) -> Option<usize> {
-        Some(self.sel_worktree)
-    }
-
     /// Panel index of worktree `id`'s row.
     pub fn worktree_row_index(&self, id: &WorktreeId) -> Option<usize> {
         self.projection()
@@ -3685,16 +3680,6 @@ impl App {
             .collect()
     }
 
-    /// The compact session sub-list for a worktree row. It uses the same
-    /// ordering and row kinds as [`Self::visible_session_rows`], but never
-    /// includes archived agents.
-    pub fn worktree_session_rows(&self, worktree: &WorktreeId) -> Vec<SessionRow> {
-        self.session_rows_for_home(&SessionHome::Worktree(worktree.clone()), false)
-            .into_iter()
-            .map(|(row, _)| row)
-            .collect()
-    }
-
     /// Each row with its spawn-nest depth; terminals and links sit at 0.
     fn session_rows_for_home(
         &self,
@@ -3817,14 +3802,6 @@ impl App {
             Some(SessionRow::Agent(a)) => Some(a),
             _ => None,
         }
-    }
-
-    /// Shell terminals of the selected row, in tree order.
-    pub fn visible_terminals(&self) -> Vec<TerminalTab> {
-        let Some(home) = self.selected_home() else {
-            return vec![];
-        };
-        self.terminals_for_home(&home)
     }
 
     fn terminals_for_home(&self, home: &SessionHome) -> Vec<TerminalTab> {
@@ -4909,7 +4886,7 @@ mod tests {
             .map(|row| row.name().to_string())
             .collect();
         let sublist: Vec<String> = app
-            .worktree_session_rows(&worktree)
+            .sessions_for_panel_row(&PanelRow::Worktree(worktree.clone()))
             .iter()
             .map(|row| row.name().to_string())
             .collect();
@@ -5616,7 +5593,6 @@ mod tests {
             app.visible_session_rows();
             app.selected_session_row();
             app.session_group_counts();
-            app.visible_terminals();
             app.git_changes_stale();
             app.worktree_row_index(&WorktreeId("w-feature".into()));
             app.worktree_rollup(&WorktreeId("w-feature".into()));
@@ -5729,7 +5705,8 @@ mod tests {
         app.show_archived = true;
         assert_eq!(session_names(&app), ["t-main", "on-main"]);
         assert_eq!(
-            app.worktree_session_rows(&local).len(),
+            app.sessions_for_panel_row(&PanelRow::Worktree(local.clone()))
+                .len(),
             1,
             "sublists never show archived"
         );

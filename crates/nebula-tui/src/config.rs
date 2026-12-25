@@ -419,16 +419,6 @@ pub fn locate(kind: SettingKind) -> Option<(usize, usize)> {
     })
 }
 
-/// Every value setting, tab by tab, for coverage checks.
-pub fn all_settings() -> impl Iterator<Item = (usize, usize, &'static SettingSpec)> {
-    SETTINGS_TABS.iter().enumerate().flat_map(|(t, tab)| {
-        tab_settings(t).iter().enumerate().map(move |(i, s)| {
-            let _ = tab;
-            (t, i, s)
-        })
-    })
-}
-
 /// The one-line hint under the selected row, whatever kind of row it is.
 pub fn hint_at(tab: usize, index: usize) -> &'static str {
     match SETTINGS_TABS.get(tab).map(|t| t.body) {
@@ -1216,7 +1206,10 @@ mod tests {
     #[test]
     fn tabs_cover_every_setting_once_and_rows_match() {
         // Every SettingKind appears exactly once across the tabs.
-        let mut kinds: Vec<SettingKind> = all_settings().map(|(_, _, s)| s.kind).collect();
+        let mut kinds: Vec<SettingKind> = (0..SETTINGS_TABS.len())
+            .flat_map(tab_settings)
+            .map(|s| s.kind)
+            .collect();
         let total = kinds.len();
         kinds.sort_by_key(|k| format!("{k:?}"));
         kinds.dedup();

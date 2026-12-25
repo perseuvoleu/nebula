@@ -13824,7 +13824,7 @@ mod tests {
         assert_eq!(buffer[(tab.x + 3, tab.y)].fg, th.info, "tab name is blue");
         // The worktree sub-list row under w1 (indent + dot + kind + name).
         let a1_row = app
-            .worktree_session_rows(&WorktreeId("w1".into()))
+            .sessions_for_panel_row(&PanelRow::Worktree(WorktreeId("w1".into())))
             .iter()
             .position(|r| matches!(r, SessionRow::Agent(a) if a.id.as_str() == "a1"))
             .unwrap();
@@ -17559,7 +17559,7 @@ mod tests {
             "the split session is a normal session row"
         );
         assert!(
-            app.worktree_session_rows(&nebula_core::WorktreeId("w1".into()))
+            app.sessions_for_panel_row(&PanelRow::Worktree(nebula_core::WorktreeId("w1".into())))
                 .iter()
                 .any(|r| r.sref().as_ref() == Some(&split)),
             "the split session shows in the worktree sub-list"
