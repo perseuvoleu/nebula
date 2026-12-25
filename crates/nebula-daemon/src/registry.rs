@@ -1805,27 +1805,8 @@ impl Daemon {
         if row.branch != branch {
             bail!("source checkout changed branch; refresh and retry");
         }
-        let ServerEvent::Snapshot {
-            worktrees,
-            agents,
-            terminals,
-            ..
-        } = self.snapshot()?
-        else {
-            unreachable!()
-        };
-        let owns = |wid: &WorktreeId, remembered: Option<&str>| {
-            wid == worktree
-                || worktrees.iter().any(|w| {
-                    &w.id == wid
-                        && w.project_id == row.project_id
-                        && (w.branch == branch || remembered == Some(branch))
-                })
-        };
-        let owners: Vec<_> = agents
-            .iter()
-            .filter(|a| a.alive && !a.archived && owns(&a.worktree_id, a.branch.as_deref()))
-            .collect();
+        let (agents, terminals) = self.writers_on(&row, branch)?;
+        let owners: Vec<_> = agents.iter().filter(|a| a.alive && !a.archived).collect();
         if owners.len() > 1
             || owners.iter().any(|a| {
                 self.collect_owners.lock().unwrap().contains(&a.id)
@@ -1833,13 +1814,40 @@ impl Daemon {
                     || a.status != AgentStatus::Finished
                     || a.branch.as_deref().is_some_and(|b| b != branch)
             })
-            || terminals
-                .iter()
-                .any(|t| owns(&t.worktree_id, t.branch.as_deref()))
+            || !terminals.is_empty()
         {
             bail!("source has busy, ambiguous, or parked writers; settle its sessions before collecting");
         }
         Ok(())
+    }
+
+    /// Every session on `checkout`, or on another checkout of its project
+    /// while that one or the session's memory is on `branch`.
+    fn writers_on(
+        &self,
+        checkout: &Worktree,
+        branch: &str,
+    ) -> Result<(Vec<Agent>, Vec<TerminalTab>)> {
+        let ServerEvent::Snapshot {
+            worktrees,
+            mut agents,
+            mut terminals,
+            ..
+        } = self.snapshot()?
+        else {
+            unreachable!()
+        };
+        let owns = |wid: &WorktreeId, remembered: Option<&str>| {
+            wid == &checkout.id
+                || worktrees.iter().any(|w| {
+                    &w.id == wid
+                        && w.project_id == checkout.project_id
+                        && (w.branch == branch || remembered == Some(branch))
+                })
+        };
+        agents.retain(|a| owns(&a.worktree_id, a.branch.as_deref()));
+        terminals.retain(|t| owns(&t.worktree_id, t.branch.as_deref()));
+        Ok((agents, terminals))
     }
 
     /// Validate source ownership and atomically check status before writing
@@ -1873,29 +1881,8 @@ impl Daemon {
         if row.branch != branch || agent.branch.as_deref().is_some_and(|b| b != branch) {
             bail!("source checkout/owner changed branch; retry after inspecting ownership");
         }
-        let ServerEvent::Snapshot {
-            worktrees,
-            agents,
-            terminals,
-            ..
-        } = self.snapshot()?
-        else {
-            unreachable!()
-        };
-        let owns = |wid: &WorktreeId, remembered: Option<&str>| {
-            wid == worktree
-                || worktrees.iter().any(|w| {
-                    &w.id == wid
-                        && w.project_id == row.project_id
-                        && (w.branch == branch || remembered == Some(branch))
-                })
-        };
-        if agents.iter().any(|a| {
-            &a.id != id && a.alive && !a.archived && owns(&a.worktree_id, a.branch.as_deref())
-        }) || terminals
-            .iter()
-            .any(|t| owns(&t.worktree_id, t.branch.as_deref()))
-        {
+        let (agents, terminals) = self.writers_on(&row, branch)?;
+        if agents.iter().any(|a| &a.id != id && a.alive && !a.archived) || !terminals.is_empty() {
             bail!("multiple source writers; settle ownership before collecting");
         }
         self.session(&SessionRef::Agent(id.clone()))
@@ -2542,14 +2529,8 @@ impl Daemon {
         let (all_projects, worktrees, agents, terminals) = self.store.load_tree()?;
         // Divider bookkeeping is per-workspace: the list clients see is the
         // removed project's workspace, so its neighbors are found there.
-        let removed = all_projects.iter().find(|p| &p.id == id);
-        let workspace = removed.map(|p| p.workspace_id.clone());
-        let remote = removed.is_some_and(|p| p.host.is_some());
-        let projects: Vec<Project> = all_projects
-            .iter()
-            .filter(|p| Some(&p.workspace_id) == workspace.as_ref())
-            .cloned()
-            .collect();
+        let projects = in_workspace_of(id, all_projects);
+        let remote = projects.iter().any(|p| &p.id == id && p.host.is_some());
         // The leading divider belongs to the list, not the top project:
         // removing that project hands it down to the next one.
         if let (Some(first), Some(second)) = (projects.first(), projects.get(1)) {
@@ -2568,18 +2549,7 @@ impl Daemon {
             .filter(|w| &w.project_id == id)
             .map(|w| w.id)
             .collect();
-        for a in agents.iter().filter(|a| wt_ids.contains(&a.worktree_id)) {
-            let sref = SessionRef::Agent(a.id.clone());
-            self.kill_session(&sref);
-            Self::forget_screen(&sref);
-        }
-        for t in terminals.iter().filter(|t| wt_ids.contains(&t.worktree_id)) {
-            let sref = SessionRef::Terminal(t.id.clone());
-            self.kill_session(&sref);
-            Self::forget_screen(&sref);
-            self.forget_resume(&t.id);
-        }
-        self.kill_prewarmed_in(&wt_ids);
+        self.end_sessions_in(&wt_ids, &agents, &terminals);
         // Removing a project only forgets it in nebula — never touches disk.
         self.store.delete_project(id)?;
         if remote {
@@ -2590,6 +2560,30 @@ impl Daemon {
             id: EntityId::Project(id.clone()),
         });
         Ok(())
+    }
+
+    /// Kill every session of these checkouts, warm ones included, for good.
+    fn end_sessions_in(
+        &self,
+        checkouts: &[WorktreeId],
+        agents: &[Agent],
+        terminals: &[TerminalTab],
+    ) {
+        for a in agents.iter().filter(|a| checkouts.contains(&a.worktree_id)) {
+            let sref = SessionRef::Agent(a.id.clone());
+            self.kill_session(&sref);
+            Self::forget_screen(&sref);
+        }
+        for t in terminals
+            .iter()
+            .filter(|t| checkouts.contains(&t.worktree_id))
+        {
+            let sref = SessionRef::Terminal(t.id.clone());
+            self.kill_session(&sref);
+            Self::forget_screen(&sref);
+            self.forget_resume(&t.id);
+        }
+        self.kill_prewarmed_in(checkouts);
     }
 
     /// Move a project `delta` rows in the displayed list, where dividers
@@ -2606,14 +2600,7 @@ impl Daemon {
         // actually see. Other workspaces' rows keep their sort orders; the
         // rewrite below only renumbers this workspace's slice, which stays
         // correctly interleaved because clients filter before ordering.
-        let workspace = all_projects
-            .iter()
-            .find(|p| &p.id == id)
-            .map(|p| p.workspace_id.clone());
-        let projects: Vec<Project> = all_projects
-            .into_iter()
-            .filter(|p| Some(&p.workspace_id) == workspace.as_ref())
-            .collect();
+        let projects = in_workspace_of(id, all_projects);
         #[derive(Clone, PartialEq)]
         enum Row {
             Project(ProjectId),
@@ -2773,14 +2760,7 @@ impl Daemon {
         }
         let all_projects = self.store.projects()?;
         // Neighbors live in the project's workspace — the list clients see.
-        let workspace = all_projects
-            .iter()
-            .find(|p| &p.id == id)
-            .map(|p| p.workspace_id.clone());
-        let projects: Vec<Project> = all_projects
-            .into_iter()
-            .filter(|p| Some(&p.workspace_id) == workspace.as_ref())
-            .collect();
+        let projects = in_workspace_of(id, all_projects);
         let Some(index) = projects.iter().position(|p| &p.id == id) else {
             bail!("project not found");
         };
@@ -3286,7 +3266,7 @@ impl Daemon {
         if worktree.for_branch
             && worktree.path != git::worktree_dir(&project.repo_path, &worktree.branch)
         {
-            self.require_checkout_unoccupied(id, None)?;
+            self.require_checkout_unoccupied(id)?;
             let base = worktree.created_from.clone();
             let target = base.as_deref().unwrap_or("-");
             // A dirty checkout can make the plain revert refuse (changes
@@ -3319,18 +3299,7 @@ impl Daemon {
 
         // Kill sessions living in this worktree.
         let (_, _, agents, terminals) = self.store.load_tree()?;
-        for a in agents.iter().filter(|a| &a.worktree_id == id) {
-            let sref = SessionRef::Agent(a.id.clone());
-            self.kill_session(&sref);
-            Self::forget_screen(&sref);
-        }
-        for t in terminals.iter().filter(|t| &t.worktree_id == id) {
-            let sref = SessionRef::Terminal(t.id.clone());
-            self.kill_session(&sref);
-            Self::forget_screen(&sref);
-            self.forget_resume(&t.id);
-        }
-        self.kill_prewarmed_in(std::slice::from_ref(id));
+        self.end_sessions_in(std::slice::from_ref(id), &agents, &terminals);
 
         git::remove_worktree(&project.repo_path, &worktree.path, force).await?;
         self.store.delete_worktree(id)?;
@@ -3666,11 +3635,7 @@ impl Daemon {
     }
 
     /// Refuse to invalidate any live PTY, including finished agents and warm sessions.
-    fn require_checkout_unoccupied(
-        &self,
-        id: &WorktreeId,
-        mover: Option<&SessionRef>,
-    ) -> Result<()> {
+    fn require_checkout_unoccupied(&self, id: &WorktreeId) -> Result<()> {
         let (_, _, agents, terminals) = self.store.load_tree()?;
         let occupied = agents
             .iter()
@@ -3682,7 +3647,7 @@ impl Daemon {
                     .filter(|t| &t.worktree_id == id)
                     .map(|t| SessionRef::Terminal(t.id.clone())),
             )
-            .any(|s| Some(&s) != mover && self.is_alive(&s));
+            .any(|s| self.is_alive(&s));
         let warm = self
             .prewarmed
             .lock()
@@ -5372,6 +5337,16 @@ fn sanitize_title(raw: &str) -> String {
         title.truncate(title.trim_end().len());
     }
     title
+}
+
+/// The projects of `id`'s workspace, in list order.
+fn in_workspace_of(id: &ProjectId, mut projects: Vec<Project>) -> Vec<Project> {
+    let workspace = projects
+        .iter()
+        .find(|p| &p.id == id)
+        .map(|p| p.workspace_id.clone());
+    projects.retain(|p| Some(&p.workspace_id) == workspace.as_ref());
+    projects
 }
 
 /// Working directory of a live process, read from the kernel: the shell
