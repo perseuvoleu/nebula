@@ -6,8 +6,9 @@ const MAX_NUM_DIGITS: u8 = 5;
 /// `data` from its first ESC on, empty without one. Looks at 32 bytes at a
 /// time, which the compiler turns into vector compares.
 pub(crate) fn from_escape(data: &[u8]) -> &[u8] {
-    let clean = data
-        .chunks_exact(32)
+    let (blocks, _) = data.as_chunks::<32>();
+    let clean = blocks
+        .iter()
         .take_while(|block| !block.iter().fold(false, |found, &b| found | (b == ESC)))
         .count();
     let rest = &data[clean * 32..];
