@@ -33,6 +33,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "3", features = ["serde"] }
 directories = "6"
 
+# Backtraces keep file:line; a debugger loses local variables (set
+# CARGO_PROFILE_DEV_DEBUG=full for one build). The binary drops from 297 to
+# 132 MB, and every e2e daemon reads and hashes it at start.
+[profile.dev]
+debug = "line-tables-only"
+
 # The daemon hashes its own binary at start (lifecycle::fingerprint_file).
 [profile.dev.package.sha2]
 opt-level = 3
