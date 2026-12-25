@@ -39,29 +39,22 @@ fn spawn_err(e: std::io::Error) -> anyhow::Error {
     }
 }
 
-/// `git -C repo args…` where the repo lives: locally, or over `ssh host`
-/// for a remote project (`nebula_core::remote` knows which paths are
-/// which). A remote hop that fails to connect surfaces ssh's own stderr,
-/// which names the host — the right explanation there.
+/// `git -C repo args…`, always on this machine: a remote project's git runs
+/// in its own host's daemon.
 async fn git(repo: &Path, args: &[&str]) -> Result<String> {
     git_with_input(repo, args, "").await
 }
 
 async fn git_with_input(repo: &Path, args: &[&str], input: &str) -> Result<String> {
-    let (program, argv) = nebula_core::remote::git_command(repo, args);
-    let mut child = Command::new(&program)
-        .args(&argv)
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            if program == "ssh" {
-                anyhow::Error::new(e).context("run ssh")
-            } else {
-                spawn_err(e)
-            }
-        })?;
+        .map_err(spawn_err)?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     stdin.write_all(input.as_bytes()).await?;
     drop(stdin);
@@ -70,26 +63,6 @@ async fn git_with_input(repo: &Path, args: &[&str], input: &str) -> Result<Strin
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// A plain command on the host owning `repo` (remote projects only).
-async fn ssh_run(repo: &Path, words: &[&str]) -> Result<()> {
-    let host = nebula_core::remote::host_for(repo)
-        .ok_or_else(|| anyhow!("{} is not a remote checkout", repo.display()))?;
-    let mut argv: Vec<String> = nebula_core::remote::ssh_batch_opts()
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    argv.extend([
-        "--".to_string(),
-        host,
-        nebula_core::remote::join_quoted(words.iter().copied()),
-    ]);
-    let output = Command::new("ssh").args(&argv).output().await?;
-    if !output.status.success() {
-        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    Ok(())
 }
 
 /// `$HOME` on `host`, for expanding a `~/…` spelling in `nebula add
@@ -329,19 +302,11 @@ pub fn worktree_dir(repo: &Path, branch: &str) -> PathBuf {
 /// existing branch when `-b` fails because it already exists.
 pub async fn add_worktree(repo: &Path, branch: &str, base: Option<&str>) -> Result<PathBuf> {
     let path = worktree_dir(repo, branch);
-    let remote = nebula_core::remote::is_remote(repo);
-    if !remote && path.exists() {
+    if path.exists() {
         bail!("worktree path already exists: {}", path.display());
     }
     if let Some(parent) = path.parent() {
-        if remote {
-            // The parent dir is on the far side; `git worktree add` creates
-            // the leaf but not missing ancestors, so make them there.
-            let parent = parent.to_string_lossy().into_owned();
-            ssh_run(repo, &["mkdir", "-p", &parent]).await?;
-        } else {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(parent)?;
     }
     let path_str = path.to_string_lossy().into_owned();
     let mut args = vec!["worktree", "add", &path_str, "-b", branch];
@@ -359,7 +324,7 @@ pub async fn add_worktree(repo: &Path, branch: &str, base: Option<&str>) -> Resu
     }
 }
 
-/// The git-ignored env files of `repo` (local or remote), repo-relative.
+/// The git-ignored env files of `repo`, repo-relative.
 pub async fn env_files(repo: &Path) -> Result<Vec<PathBuf>> {
     use nebula_core::envfiles::{env_paths_from_listing, unwalked_dirs, LIST_IGNORED};
     let list = |args: Vec<String>| async move {
@@ -379,32 +344,15 @@ pub async fn env_files(repo: &Path) -> Result<Vec<PathBuf>> {
 
 /// Copy the primary checkout's env files into a fresh worktree, same
 /// relative paths — a worktree is a bare clone of the tree, and `.env`
-/// is exactly what git leaves out. Works where the checkout lives: a
-/// remote primary seeds its remote worktree over one ssh hop. Returns
-/// what was copied.
+/// is exactly what git leaves out. Returns what was copied.
 pub async fn seed_env_files(primary: &Path, worktree: &Path) -> Result<Vec<PathBuf>> {
     let files = env_files(primary).await?;
-    if files.is_empty() {
-        return Ok(files);
-    }
-    if nebula_core::remote::is_remote(primary) {
-        let src = primary.to_string_lossy();
-        let dst = worktree.to_string_lossy();
-        let script = format!(
-            "cd {} && tar -cf - {} | tar -C {} -xf -",
-            nebula_core::remote::ssh_quote(&src),
-            nebula_core::remote::join_quoted(files.iter().map(|f| f.to_str().unwrap_or(""))),
-            nebula_core::remote::ssh_quote(&dst),
-        );
-        ssh_run(primary, &["sh", "-c", &script]).await?;
-    } else {
-        for rel in &files {
-            let to = worktree.join(rel);
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(primary.join(rel), &to)?;
+    for rel in &files {
+        let to = worktree.join(rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        std::fs::copy(primary.join(rel), &to)?;
     }
     Ok(files)
 }
@@ -635,10 +583,8 @@ fn ignored_user_data(primary: &Path, root: &Path, rel: &Path, found: &mut Vec<St
 
 /// Untracked and modified files refuse, except disposable leftovers and
 /// `.scratch/`, which `keep_scratch` copies into the primary before removal;
-/// ignored ones only when they are user data (a remote checkout can't be
-/// inspected, so all of them, `.scratch/` included).
+/// ignored ones only when they are user data.
 pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
-    let remote = nebula_core::remote::is_remote(path);
     let mut scratch = false;
     let status = git(
         path,
@@ -653,7 +599,7 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
         }
         let rel = entry.get(3..).unwrap_or(entry);
         let untracked = entry.starts_with("??");
-        if untracked && !remote && Path::new(rel).starts_with(SCRATCH) {
+        if untracked && Path::new(rel).starts_with(SCRATCH) {
             scratch = true;
             continue;
         }
@@ -681,12 +627,8 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
         .collect();
     let mut user_data = Vec::new();
     for rel in &ignored {
-        if remote {
-            user_data.push(rel.to_string());
-        } else {
-            scratch |= Path::new(rel).starts_with(SCRATCH);
-            ignored_user_data(primary, path, Path::new(rel), &mut user_data);
-        }
+        scratch |= Path::new(rel).starts_with(SCRATCH);
+        ignored_user_data(primary, path, Path::new(rel), &mut user_data);
     }
     if !dirty.is_empty() || !user_data.is_empty() {
         let mut parts = Vec::new();
@@ -728,9 +670,6 @@ pub async fn removal_files(primary: &Path, path: &Path) -> Result<Verdict> {
 /// `removal_files` let pass, so `git worktree remove` finds the checkout
 /// clean. Returns how many files were copied.
 pub async fn keep_scratch(primary: &Path, path: &Path) -> Result<usize> {
-    if nebula_core::remote::is_remote(path) {
-        return Ok(0);
-    }
     let copied = copy_newer(&path.join(SCRATCH), &primary.join(SCRATCH))
         .with_context(|| format!("copying .scratch/ into {}", primary.display()))?;
     let status = git(
@@ -1127,9 +1066,10 @@ async fn merge_keeps_tree(path: &Path, base: &str) -> bool {
     let Ok(base_tree) = git(path, &["rev-parse", &format!("{base}^{{tree}}")]).await else {
         return false;
     };
-    let (program, argv) =
-        nebula_core::remote::git_command(path, &["merge-tree", "--write-tree", base, "HEAD"]);
-    let Ok(out) = Command::new(&program).args(&argv).output().await else {
+    let mut merge = Command::new("git");
+    merge.arg("-C").arg(path);
+    merge.args(["merge-tree", "--write-tree", base, "HEAD"]);
+    let Ok(out) = merge.output().await else {
         return false;
     };
     match out.status.code() {
@@ -1202,10 +1142,8 @@ pub async fn safe_remove_worktree(repo: &Path, path: &Path, delete: bool) -> Res
 pub async fn remove_worktree(repo: &Path, worktree_path: &Path, force: bool) -> Result<()> {
     // Checkout already gone (manual rm -rf): `git worktree remove` would fail,
     // but the user's intent is already satisfied — just drop git's stale
-    // bookkeeping so the entry leaves `git worktree list`. (A remote
-    // checkout can't be stat'ed from here; git's own "does not exist"
-    // below covers it.)
-    if !nebula_core::remote::is_remote(repo) && !worktree_path.exists() {
+    // bookkeeping so the entry leaves `git worktree list`.
+    if !worktree_path.exists() {
         let _ = git(repo, &["worktree", "prune"]).await;
         return Ok(());
     }

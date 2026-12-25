@@ -2,15 +2,13 @@
 //!
 //! A project added as `host:/path` (`nebula add findl:/srv/app`) is a
 //! *remote project*: its rows carry the ssh destination, and its checkout
-//! paths mean "on that host". Everything that would touch such a checkout —
-//! git for the panels and the daemon's worktree ops, the agent CLI, a
-//! shell tab — runs through `ssh host …` instead.
+//! paths mean "on that host". The host's own daemon runs its sessions and
+//! worktree ops; the TUI's panels reach its git through `ssh host …`.
 //!
-//! **Path → host registry.** Dozens of helpers on both sides of the socket
-//! only know a checkout by its path (`git -C root …`). Rather than thread a
-//! host through every one of them, this module keeps a process-wide map
-//! from checkout path to host, filled from the tree (daemon: the store;
-//! TUI: the snapshot), and the shared `git_command` consults it. A path
+//! **Path → host registry.** Dozens of TUI helpers only know a checkout by
+//! its path (`git -C root …`). Rather than thread a host through every one
+//! of them, this module keeps a process-wide map from checkout path to
+//! host, filled from the snapshot, and `git_command` consults it. A path
 //! with no entry is local — the default, and the whole pre-remote
 //! behaviour. Lookup is longest-prefix, so files and subdirectories under a
 //! registered checkout resolve to its host too.
@@ -27,14 +25,6 @@ use std::sync::{OnceLock, RwLock};
 fn registry() -> &'static RwLock<HashMap<PathBuf, String>> {
     static REG: OnceLock<RwLock<HashMap<PathBuf, String>>> = OnceLock::new();
     REG.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// Record that `path` (a checkout root or worktree) lives on `host`.
-pub fn register(path: &Path, host: &str) {
-    registry()
-        .write()
-        .unwrap()
-        .insert(path.to_path_buf(), host.to_string());
 }
 
 /// Replace the whole map — the tree-sync entry point.
@@ -206,7 +196,7 @@ mod tests {
 
     #[test]
     fn git_command_hops_over_ssh_for_registered_prefixes() {
-        register(Path::new("/remote/repo"), "findl");
+        replace_all([(PathBuf::from("/remote/repo"), "findl".to_string())]);
         let (prog, argv) = git_command(Path::new("/remote/repo/sub dir"), &["log", "-1"]);
         assert_eq!(prog, "ssh");
         assert_eq!(

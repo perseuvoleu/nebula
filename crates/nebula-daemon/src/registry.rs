@@ -610,7 +610,6 @@ impl Daemon {
             {
                 self.store.delete_project(&anchor.id)?;
             }
-            self.refresh_remote_hosts();
             self.ensure_relays();
             Ok(())
         })())
@@ -641,25 +640,6 @@ impl Daemon {
             .values()
             .map(|r| r.mirror.lock().unwrap().clone())
             .collect()
-    }
-
-    /// Rebuild the process-wide checkout→host map from the store: every
-    /// remote project's root plus each of its worktrees. Called at boot and
-    /// after anything that adds a project or worktree row, so the git
-    /// runner and the spawners route by path without being told a host.
-    pub fn refresh_remote_hosts(&self) {
-        let Ok((projects, worktrees, _, _)) = self.store.load_tree() else {
-            return;
-        };
-        let mut entries = Vec::new();
-        for project in projects.iter().filter(|p| p.host.is_some()) {
-            let host = project.host.clone().unwrap_or_default();
-            entries.push((project.repo_path.clone(), host.clone()));
-            for w in worktrees.iter().filter(|w| w.project_id == project.id) {
-                entries.push((w.path.clone(), host.clone()));
-            }
-        }
-        nebula_core::remote::replace_all(entries);
     }
 
     // ---- status machine plumbing ----
@@ -2405,7 +2385,6 @@ impl Daemon {
                 host: Some(host),
             };
             self.store.insert_project(&project)?;
-            self.refresh_remote_hosts();
             self.ensure_relays();
             // A local checkout of the same project lends the new anchor
             // its `.env`s — the host's clone has none — in the background,
@@ -2513,7 +2492,6 @@ impl Daemon {
             };
             first = false;
             self.store.insert_worktree(&worktree)?;
-            self.refresh_remote_hosts();
             self.broadcast(ServerEvent::EntityUpserted {
                 entity: Entity::Worktree(worktree),
             });
@@ -2553,7 +2531,6 @@ impl Daemon {
         // Removing a project only forgets it in nebula — never touches disk.
         self.store.delete_project(id)?;
         if remote {
-            self.refresh_remote_hosts();
             self.ensure_relays();
         }
         self.broadcast(ServerEvent::EntityRemoved {
@@ -2865,6 +2842,9 @@ impl Daemon {
             .store
             .get_project(project_id)?
             .context("project not found")?;
+        if project.host.is_some() {
+            bail!("host checkout is unavailable; reconnect the host and retry");
+        }
         let seed_primary = if crate::config::Config::load().seed_node_modules {
             match self.store.get_primary_worktree_path(project_id) {
                 Ok(Some(primary)) => Some(primary),
@@ -2926,7 +2906,7 @@ impl Daemon {
                 tracing::warn!(project = %project.name, error = %error, "env files not seeded")
             }
         }
-        if let Some(primary) = seed_primary.filter(|_| project.host.is_none()) {
+        if let Some(primary) = seed_primary {
             git::seed_node_modules_in_background(&primary, &path);
         }
         let created_from = match display_base {
@@ -2951,7 +2931,6 @@ impl Daemon {
             sort_order: 0,
         };
         self.store.insert_worktree(&worktree)?;
-        self.refresh_remote_hosts();
         self.broadcast(ServerEvent::EntityUpserted {
             entity: Entity::Worktree(worktree.clone()),
         });
@@ -3121,7 +3100,7 @@ impl Daemon {
             .store
             .get_project(project_id)?
             .context("Project unavailable")?;
-        if nebula_core::remote::is_remote(&project.repo_path) {
+        if project.host.is_some() {
             bail!("prune runs on the host that owns the checkouts; use the remote project's own nebula");
         }
         let entries = git::list_worktrees(&project.repo_path).await?;
@@ -3183,10 +3162,7 @@ impl Daemon {
             let Some(p) = projects.iter().find(|p| p.id == w.project_id) else {
                 continue;
             };
-            if w.is_main
-                || project.is_some_and(|id| *id != p.id)
-                || nebula_core::remote::is_remote(&p.repo_path)
-            {
+            if w.is_main || project.is_some_and(|id| *id != p.id) || p.host.is_some() {
                 continue;
             }
             let idle = now - last_activity(w, &agents, &terminals);
@@ -3819,7 +3795,6 @@ impl Daemon {
                 sort_order: 0,
             };
             self.store.insert_worktree(&worktree)?;
-            self.refresh_remote_hosts();
             adopted = true;
             self.broadcast(ServerEvent::EntityUpserted {
                 entity: Entity::Worktree(worktree),
@@ -12393,6 +12368,48 @@ exec sleep 60
             .await
             .unwrap_err();
         assert!(err.to_string().contains("host checkout is unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_remote_project_at_the_same_path_leaves_the_local_ones_git_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-qb", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let daemon = Daemon::new(
+            Arc::new(Store::open(&tmp.path().join("state.sqlite")).unwrap()),
+            HookEnv {
+                port: 0,
+                token: String::new(),
+            },
+        );
+        let EntityId::Project(local) = daemon.add_project(&repo, None, false, None).await.unwrap()
+        else {
+            panic!("no project id");
+        };
+        let path = daemon.store.get_project(&local).unwrap().unwrap().repo_path;
+        let EntityId::Project(anchor) = daemon
+            .add_project(&path, None, false, Some("findl.nebula-test.invalid".into()))
+            .await
+            .unwrap()
+        else {
+            panic!("no project id");
+        };
+
+        let EntityId::Worktree(id) = daemon.create_worktree(&local, "feat", None).await.unwrap()
+        else {
+            panic!("no worktree id");
+        };
+        let checkout = daemon.store.get_worktree(&id).unwrap().unwrap().path;
+        assert_eq!(git::current_branch(&checkout).await.unwrap(), "feat");
+
+        let err = daemon
+            .create_worktree(&anchor, "other", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("host checkout is unavailable"));
+        assert!(!git::branch_exists(&path, "other").await);
     }
 
     /// A checkout is host + absolute path: the same path on two hosts is

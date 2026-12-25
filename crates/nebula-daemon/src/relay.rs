@@ -706,7 +706,6 @@ fn apply_scope(relay: &Relay, daemon: &Daemon, fresh: Mirror, announce_all: bool
     for p in &fresh.projects {
         normalize_anchor(daemon, &relay.host, p);
     }
-    register_paths(&fresh, &relay.host);
 }
 
 /// Recompute scope from the host tree (after the adopted set or the
@@ -867,7 +866,6 @@ async fn handle_event(
                 p.host = Some(relay.host.clone());
             }
             mirror.upsert(entity.clone());
-            register_paths(&mirror, &relay.host);
             drop(mirror);
             daemon.broadcast(ServerEvent::EntityUpserted { entity });
             None
@@ -1081,17 +1079,6 @@ impl Mirror {
             EntityId::Terminal(i) => self.terminals.retain(|x| &x.id != i),
             EntityId::Workspace(_) => {}
         }
-    }
-}
-
-/// Teach the path→host map every mirrored checkout, so the panels' git
-/// hops for it go over ssh.
-fn register_paths(m: &Mirror, host: &str) {
-    for p in &m.projects {
-        nebula_core::remote::register(&p.repo_path, host);
-    }
-    for w in &m.worktrees {
-        nebula_core::remote::register(&w.path, host);
     }
 }
 
