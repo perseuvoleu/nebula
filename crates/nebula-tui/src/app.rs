@@ -2677,12 +2677,8 @@ impl AttachedTerm {
     pub fn links(&mut self) -> (Vec<crate::links::TermLink>, Vec<crate::links::FileLink>) {
         let fresh = matches!(&self.links_cache, Some((g, ..)) if *g == self.screen_gen);
         if !fresh {
-            let screen = self.parser.screen();
-            self.links_cache = Some((
-                self.screen_gen,
-                crate::links::visible_links(screen),
-                crate::links::visible_file_links(screen),
-            ));
+            let (urls, files) = crate::links::visible_links(self.parser.screen());
+            self.links_cache = Some((self.screen_gen, urls, files));
         }
         let (_, links, files) = self.links_cache.as_ref().unwrap();
         (links.clone(), files.clone())

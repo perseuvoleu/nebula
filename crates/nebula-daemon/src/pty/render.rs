@@ -14,7 +14,12 @@ const SCROLLBACK_ROWS: usize = 10_000;
 pub fn ring_to_text(data: &[u8], cols: u16, rows: u16, lines: Option<usize>) -> String {
     let mut parser = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
     parser.process(data);
-    let screen = parser.screen_mut();
+    last_lines(parser.screen_mut(), lines).0.join("\n")
+}
+
+/// The lines [`ring_to_text`] joins, and how many scrollback rows `screen` holds.
+pub(super) fn last_lines(screen: &mut vt100::Screen, lines: Option<usize>) -> (Vec<String>, usize) {
+    let (rows, cols) = screen.size();
 
     // How much scrollback the grid actually kept (0 on the alternate
     // screen, where full-screen CLIs live).
@@ -53,7 +58,7 @@ pub fn ring_to_text(data: &[u8], cols: u16, rows: u16, lines: Option<usize>) -> 
             text.drain(..text.len() - keep);
         }
     }
-    text.join("\n")
+    (text, retained)
 }
 
 #[cfg(test)]
