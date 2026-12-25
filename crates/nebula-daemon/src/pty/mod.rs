@@ -32,6 +32,8 @@ const COALESCE_HOLD: std::time::Duration = std::time::Duration::from_millis(5);
 const ECHO_BYTES: usize = 1024;
 /// How soon to retry a reply while a client's frame holds the PTY writer.
 const REPLY_RETRY: Duration = Duration::from_millis(5);
+/// How many bytes of replies wait for a child that does not read them.
+const REPLY_BACKLOG: usize = 64 * 1024;
 /// After the polite SIGHUP, how long the child gets to exit before its whole
 /// process group is SIGKILLed.
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -618,13 +620,21 @@ impl Batch {
 struct Replies<'a> {
     session: &'a PtySession,
     unsent: Vec<u8>,
+    /// Replies were dropped since the child last took all it was owed.
+    dropping: bool,
     /// Kept while a reply is cut, so no client frame lands inside it.
     writer: Option<parking_lot::MutexGuard<'a, Box<dyn Write + Send>>>,
 }
 
 impl Replies<'_> {
+    /// `reply` holds whole replies, and it is queued or dropped as one, so
+    /// the child never reads part of one.
     fn send(&mut self, reply: &[u8]) {
-        self.unsent.extend_from_slice(reply);
+        if self.unsent.is_empty() || self.unsent.len() + reply.len() <= REPLY_BACKLOG {
+            self.unsent.extend_from_slice(reply);
+        } else if !std::mem::replace(&mut self.dropping, true) {
+            tracing::warn!(session = ?self.session.sref, "child reads no query replies; dropping new ones");
+        }
         while !self.unsent.is_empty() {
             if self.writer.is_none() {
                 self.writer = self.session.writer.try_lock();
@@ -643,6 +653,7 @@ impl Replies<'_> {
             }
         }
         self.writer = None;
+        self.dropping = false;
     }
 
     /// Wait up to `hold` for output, or for room to send what is unsent.
@@ -691,6 +702,7 @@ fn spawn_reader_thread(
             let mut replies = Replies {
                 session: &session,
                 unsent: Vec::new(),
+                dropping: false,
                 writer: None,
             };
             let mut buf = [0u8; 16 * 1024];
@@ -1176,6 +1188,60 @@ mod tests {
             assert!(Instant::now() < deadline, "the reply never arrived");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        session.kill();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_that_floods_queries_without_reading_gets_a_bounded_backlog_of_whole_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        // 100,000 queries are owed 8 MB of answers.
+        let script = "stty raw -echo; exec 3<&0; \
+             yes \"$(printf '\\033]7501;?\\007')\" | head -n 100000; printf flooded; \
+             until [ -e read ]; do sleep 0.02; done; cat <&3 > received & \
+             until [ -e ask ]; do sleep 0.02; done; printf '\\033[c'; wait";
+        let session = PtySession::spawn(
+            SessionRef::Terminal(nebula_core::TerminalId("flood".into())),
+            SpawnSpec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: dir.path().into(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: None,
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !session.snapshot(None).1.ends_with(b"flooded") {
+            assert!(Instant::now() < deadline, "the output stopped");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(dir.path().join("read"), "").unwrap();
+        let received = || std::fs::read(dir.path().join("received")).unwrap_or_default();
+        let mut backlog = received();
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = received();
+            if !now.is_empty() && now.len() == backlog.len() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the backlog never arrived");
+            backlog = now;
+        }
+        assert!(backlog.len() < 512 * 1024, "{} bytes", backlog.len());
+        let whole = backlog
+            .chunks(protocols::STATUS_REPLY.len())
+            .all(|reply| reply == protocols::STATUS_REPLY);
+        assert!(whole, "a reply was cut");
+
+        std::fs::write(dir.path().join("ask"), "").unwrap();
+        while received().len() == backlog.len() {
+            assert!(Instant::now() < deadline, "replies never resumed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(received()[backlog.len()..], *b"\x1b[?6c");
         session.kill();
     }
 

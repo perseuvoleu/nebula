@@ -10,7 +10,7 @@ use status::{RecordSet, StatusView};
 
 /// Spelling out the default lists makes the reply differ from the query, so a
 /// line discipline echoing it back does not trigger another reply.
-const STATUS_REPLY: &[u8] =
+pub(crate) const STATUS_REPLY: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
 /// What changed in a PTY's protocol state. Carries no data: readers pull the
