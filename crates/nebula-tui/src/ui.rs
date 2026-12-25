@@ -12,7 +12,7 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use nebula_core::{AgentStatus, SessionRef};
 use ratatui::backend::{Backend, ClearType};
-use ratatui::buffer::{Buffer, Cell};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -107,15 +107,20 @@ impl<B: Backend> Screen<B> {
     /// Draw a frame in which only the output of the attached session is new.
     /// False when that takes a whole frame.
     pub fn draw_pane(&mut self, app: &mut App) -> Result<bool, B::Error> {
-        let Some(changed) = draw_pane_output(self.terminal.current_buffer_mut(), app) else {
-            return Ok(false);
+        // Taken out so its cells can go to the backend, the terminal's too.
+        let mut frame = std::mem::take(self.terminal.current_buffer_mut());
+        let changed = draw_pane_output(&mut frame, app);
+        let drawn = changed.is_some();
+        let sent = match changed {
+            Some(cells) if !cells.is_empty() => {
+                let backend = self.terminal.backend_mut();
+                let cells = cells.into_iter().map(|(x, y)| (x, y, &frame[(x, y)]));
+                backend.draw(cells).and_then(|()| backend.flush())
+            }
+            _ => Ok(()),
         };
-        if !changed.is_empty() {
-            let backend = self.terminal.backend_mut();
-            backend.draw(changed.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
-            backend.flush()?;
-        }
-        Ok(true)
+        *self.terminal.current_buffer_mut() = frame;
+        sent.map(|()| drawn)
     }
 
     /// Wipe the screen and make the next frame paint every cell — what closing
@@ -130,10 +135,10 @@ impl<B: Backend> Screen<B> {
 }
 
 /// Bring the attached pane up to date in `buf`, the frame on screen, and
-/// return the cells that changed. None, with `buf` as it was, when the pane
+/// return where cells changed. None, with `buf` as it was, when the pane
 /// can not be repainted alone.
 #[cfg(feature = "ghostty")]
-fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16, Cell)>> {
+fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> {
     let area = app.bare_pane?;
     let term = app.term.as_mut()?;
     let gh = term.gh.as_mut()?;
@@ -156,19 +161,21 @@ fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16, Ce
             area: line,
             content: shown.to_vec(),
         };
-        let mut next = was.clone();
+        let mut next = Buffer {
+            area: line,
+            content: shown.iter_mut().map(std::mem::take).collect(),
+        };
         gh.paint_row(row, area, &mut next);
         let segments = link_segments(&app.term_links, &app.term_file_links);
         underline_links(&mut next, segments.filter(|s| s.0 == row), area);
-        let cells = was.diff_iter(&next);
-        changed.extend(cells.map(|(x, y, cell)| (x, y, cell.clone())));
+        changed.extend(was.diff_iter(&next).map(|(x, y, _)| (x, y)));
         shown.swap_with_slice(&mut next.content);
     }
     Some(changed)
 }
 
 #[cfg(not(feature = "ghostty"))]
-fn draw_pane_output(_: &mut Buffer, _: &mut App) -> Option<Vec<(u16, u16, Cell)>> {
+fn draw_pane_output(_: &mut Buffer, _: &mut App) -> Option<Vec<(u16, u16)>> {
     None
 }
 
