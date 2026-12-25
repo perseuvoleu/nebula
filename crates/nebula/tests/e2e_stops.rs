@@ -60,3 +60,18 @@ fn stops_registered_from_the_cli_are_listed_and_dropped_for_the_calling_session(
     assert_eq!(left.len(), 1);
     assert_eq!(left[0]["label"], "backup");
 }
+
+#[test]
+fn a_reader_that_leaves_early_ends_the_command_without_a_panic() {
+    let data = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_nebula"))
+        .args(["stops", "list", "--json", "--session", "s"])
+        .env("NEBULA_DATA_DIR", data.path())
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(141));
+}

@@ -1345,9 +1345,29 @@ enum WorkspaceCommand {
 #[cfg(test)]
 nebula_core::isolate_test_git_env!();
 
+/// `nebula agent list | head` closes the pipe early, which `println!` can only
+/// panic on. End quietly instead, with the status SIGPIPE gives other tools;
+/// SIGPIPE itself stays ignored, since it would also kill on a closed socket.
+fn exit_quietly_on_closed_stdout() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if panic.payload_as_str().is_some_and(|why| {
+            why.starts_with("failed printing to stdout") && why.contains("Broken pipe")
+        }) {
+            std::process::exit(141);
+        }
+        report(panic);
+    }));
+}
+
 fn main() -> Result<()> {
     nebula_core::build_id::set(env!("NEBULA_BUILD_ID"));
     let cli = Cli::parse();
+    // Never in the daemon: a panic in one of its tasks must not exit the
+    // process that holds every session.
+    if !matches!(cli.command, Some(Command::Daemon { .. })) {
+        exit_quietly_on_closed_stdout();
+    }
     match cli.command {
         Some(Command::Status { json }) => nebula_tui::run_heartbeat_status(json),
         Some(Command::Preview(Deferred(args))) => preview::run(args),
