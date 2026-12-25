@@ -2221,7 +2221,7 @@ fn nest_by_parent<T>(rows: Vec<T>, mut parent: Vec<Option<usize>>) -> Vec<(T, us
     out
 }
 
-fn nest_by_spawner(rows: Vec<Agent>) -> Vec<(Agent, usize)> {
+fn nest_by_spawner(rows: Vec<&Agent>) -> Vec<(&Agent, usize)> {
     let parent: Vec<Option<usize>> = rows
         .iter()
         .enumerate()
@@ -3686,13 +3686,9 @@ impl App {
         show_archived: bool,
     ) -> Vec<(SessionRow, usize)> {
         let agents = self.sessions_for_home(home, show_archived);
-        let (pinned, unpinned, _) = self.session_group_counts_for_home(home);
-        let active = (pinned + unpinned).min(agents.len());
-        let mut rows: Vec<(SessionRow, usize)> = agents[..active]
-            .iter()
-            .cloned()
-            .map(|(a, depth)| (SessionRow::Agent(a), depth))
-            .collect();
+        let active = agents.partition_point(|(a, _)| !a.archived);
+        let agent_row = |&(a, depth): &(&Agent, usize)| (SessionRow::Agent(a.clone()), depth);
+        let mut rows: Vec<(SessionRow, usize)> = agents[..active].iter().map(agent_row).collect();
         rows.extend(
             self.terminals_for_home(home)
                 .into_iter()
@@ -3703,12 +3699,7 @@ impl App {
                 .into_iter()
                 .map(|l| (SessionRow::Link(l), 0)),
         );
-        rows.extend(
-            agents[active..]
-                .iter()
-                .cloned()
-                .map(|(a, depth)| (SessionRow::Agent(a), depth)),
-        );
+        rows.extend(agents[active..].iter().map(agent_row));
         // The ⌘D split's session is a normal row/tab like any other — it's
         // an independent session that happens to render in the right pane.
         // `attach` guards the one hazard: selecting its row focuses the
@@ -4388,10 +4379,10 @@ impl App {
     /// Every live (non-archived) session across every project of the open
     /// workspace, most recent activity first — working sessions lead.
     /// Feeds the Projects panel's all-projects SESSIONS section.
-    pub fn global_sessions(&self) -> Vec<Agent> {
+    pub fn global_sessions(&self) -> Vec<&Agent> {
         let now = now_ms();
-        let mut working: Vec<Agent> = Vec::new();
-        let mut rest: Vec<Agent> = Vec::new();
+        let mut working: Vec<&Agent> = Vec::new();
+        let mut rest: Vec<&Agent> = Vec::new();
         for a in self.tree.agents.iter().filter(|a| {
             !a.archived
                 && self.project_of_agent(a).is_some_and(|p| {
@@ -4399,9 +4390,9 @@ impl App {
                 })
         }) {
             if matches!(a.status, AgentStatus::Running | AgentStatus::NeedsFeedback) {
-                working.push(a.clone());
+                working.push(a);
             } else {
-                rest.push(a.clone());
+                rest.push(a);
             }
         }
         working.sort_by_key(|a| recency_key(a, now));
@@ -4424,6 +4415,7 @@ impl App {
                     || (asks_on_finish(a)
                         && self.ask_probe.get(&a.id) == Some(&(a.status_changed_at, Some(true))))
             })
+            .cloned()
             .collect()
     }
 
@@ -4440,7 +4432,7 @@ impl App {
         };
         self.sessions_for_home(&home, self.show_archived)
             .into_iter()
-            .map(|(a, _)| a)
+            .map(|(a, _)| a.clone())
             .collect()
     }
 
@@ -4448,15 +4440,11 @@ impl App {
     /// archived agents. Most recent activity first within each live group:
     /// working sessions lead, then whichever finished last. Never-run
     /// sessions keep tree order at the bottom (stable sort).
-    fn sessions_for_home(&self, home: &SessionHome, show_archived: bool) -> Vec<(Agent, usize)> {
+    fn sessions_for_home(&self, home: &SessionHome, show_archived: bool) -> Vec<(&Agent, usize)> {
         let projection = self.projection();
         let listed = self.agents_listed(&projection.homes, home);
-        let collect = |keep: &dyn Fn(&Agent) -> bool| -> Vec<Agent> {
-            listed
-                .iter()
-                .filter(|a| keep(a))
-                .map(|a| (*a).clone())
-                .collect()
+        let collect = |keep: &dyn Fn(&Agent) -> bool| -> Vec<&Agent> {
+            listed.iter().copied().filter(|a| keep(a)).collect()
         };
         let now = now_ms();
         let mut rows = collect(&|a| !a.archived && a.pinned);

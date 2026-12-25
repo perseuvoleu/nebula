@@ -3594,6 +3594,13 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
     let scroll = app
         .global_sessions_scroll
         .min(sessions.len().saturating_sub(fit));
+    let total = sessions.len();
+    // One past what fits: it turns into the "… more" line.
+    let shown: Vec<nebula_core::Agent> = sessions[scroll..]
+        .iter()
+        .take(fit + 1)
+        .map(|a| (*a).clone())
+        .collect();
     app.global_sessions_scroll = scroll;
     if scroll > 0 {
         // The blank row between the header and the list carries the
@@ -3607,14 +3614,14 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
     }
     let now = crate::app::now_ms();
     let selected_id = app.selected_session().map(|a| a.id);
-    for (i, a) in sessions.iter().enumerate().skip(scroll) {
+    for (i, a) in (scroll..).zip(&shown) {
         // Pill row + the project/ago sub-line under it.
         if row_rect(inner, screen_row + entry_h - 1).is_none() {
             // Say how many didn't fit instead of cutting silently.
             if let Some(r) = row_rect(inner, screen_row) {
                 f.render_widget(
                     Paragraph::new(Span::styled(
-                        format!("{ROW_GUTTER}… {} more", sessions.len() - i),
+                        format!("{ROW_GUTTER}… {} more", total - i),
                         dim,
                     )),
                     r,
