@@ -162,6 +162,7 @@ impl<B: Backend> Screen<B> {
 #[cfg(feature = "ghostty")]
 fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> {
     let area = app.bare_pane?;
+    let fill = pane_fill(app);
     let term = app.term.as_mut()?;
     let gh = term.gh.as_mut()?;
     gh.refresh(area, true)?;
@@ -206,6 +207,9 @@ fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> 
         gh.paint_cursor(row, area, &mut next);
         let segments = link_segments(&app.term_links, &app.term_file_links);
         underline_links(&mut next, segments.filter(|s| s.0 == row), area);
+        if let Some(fill) = fill {
+            fill_unpainted(&mut next, line, fill);
+        }
         changed.extend(was.diff_iter(&next).map(|(x, y, _)| (x, y)));
         shown.swap_with_slice(&mut next.content);
     }
@@ -296,12 +300,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         } else {
             draw_terminal(f, app, body);
         }
-        if app.focus_tint && app.focus == Focus::Terminal {
-            draw_focus_tint(f.buffer_mut(), body, app.theme);
+        if let Some(fill) = pane_fill(app) {
+            fill_unpainted(f.buffer_mut(), body, fill);
         }
         draw_footer(f, app, footer);
-        if let Some([s1, _, s3]) = app.theme.surfaces {
-            fill_unpainted(f.buffer_mut(), body, s3);
+        if let Some([s1, ..]) = app.theme.surfaces {
             fill_unpainted(f.buffer_mut(), footer, s1);
         }
         draw_quick_terminal(f, app);
@@ -384,21 +387,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     // panel.
     if app.focus_tint {
         let tinted = match app.focus {
-            Focus::Projects => shrink_r(projects_a),
-            Focus::Worktrees => shrink_r(worktrees_a),
-            // The session tabs live in the terminal header, so their focus
-            // tints the terminal pane too.
-            Focus::Sessions | Focus::Terminal => term_a,
+            Focus::Projects => Some(shrink_r(projects_a)),
+            Focus::Worktrees => Some(shrink_r(worktrees_a)),
+            // `pane_fill` has the tint of the terminal pane.
+            Focus::Sessions | Focus::Terminal => None,
         };
-        draw_focus_tint(f.buffer_mut(), tinted, app.theme);
+        if let Some(tinted) = tinted {
+            draw_focus_tint(f.buffer_mut(), tinted, app.theme);
+        }
+    }
+    if let Some(fill) = pane_fill(app) {
+        fill_unpainted(f.buffer_mut(), term_a, fill);
     }
     draw_footer(f, app, footer);
     // Overlays come later and keep the terminal's own background.
-    if let Some([s1, s2, s3]) = app.theme.surfaces {
+    if let Some([s1, s2, _]) = app.theme.surfaces {
         let buf = f.buffer_mut();
         fill_unpainted(buf, projects_a, s1);
         fill_unpainted(buf, worktrees_a, s2);
-        fill_unpainted(buf, term_a, s3);
         fill_unpainted(buf, footer, s1);
     }
     // The ⌘T floating terminal sits above the panels but below overlays
@@ -2868,6 +2874,21 @@ fn draw_splitter_grips(buf: &mut ratatui::buffer::Buffer, app: &App, body: Rect)
             }
         }
     }
+}
+
+/// What fills the unpainted cells of the terminal panel, in a whole frame and
+/// when its pane is repainted alone. The focus tint wins over the surface.
+fn pane_fill(app: &App) -> Option<Color> {
+    let focused = match app.focus {
+        Focus::Terminal => true,
+        // The session tabs live in the terminal header.
+        Focus::Sessions => !app.collapsed,
+        Focus::Projects | Focus::Worktrees => false,
+    };
+    if app.focus_tint && focused {
+        return Some(app.theme.focus_tint);
+    }
+    app.theme.surfaces.map(|[.., pane]| pane)
 }
 
 fn draw_focus_tint(buf: &mut ratatui::buffer::Buffer, area: Rect, th: Theme) {
@@ -6418,6 +6439,42 @@ mod tests {
             .expect("a right cap on the same row");
         assert_eq!(right.fg, app.theme.sel_bg, "focused panel fill");
         assert_eq!(right.bg, s1, "the cap's corner shows the column tone");
+    }
+
+    /// What a session leaves on the default background is the theme's to fill,
+    /// and what it painted is not.
+    #[test]
+    fn a_session_pane_takes_the_fill_of_its_theme() {
+        let surface = |theme: &Theme| theme.surfaces.unwrap()[2];
+        for (theme, focus_tint, fill) in [
+            ("default", false, Color::Reset),
+            ("sumi", false, surface(&Theme::by_name("sumi"))),
+            ("sumi", true, Theme::by_name("sumi").focus_tint),
+            ("ocean", true, Theme::by_name("ocean").focus_tint),
+        ] {
+            for collapsed in [false, true] {
+                let mut app = host_project_app(&[None]);
+                app.theme = Theme::by_name(theme);
+                app.focus_tint = focus_tint;
+                app.focus = Focus::Terminal;
+                app.collapsed = collapsed;
+                let session = SessionRef::Agent(nebula_core::AgentId("a1".into()));
+                let mut term = crate::app::AttachedTerm::new(session, 80, 24);
+                term.feed(b"plain \x1b[41mred");
+                app.term = Some(term);
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 35)).unwrap();
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = terminal.backend().buffer();
+                let (x, y) = (app.term_area.x, app.term_area.y);
+                let when = format!("{theme}, tint {focus_tint}, collapsed {collapsed}");
+                assert_eq!(buf[(x, y)].symbol(), "p", "{when}");
+                assert_eq!(buf[(x, y)].fg, Color::Reset, "{when}");
+                assert_eq!(buf[(x, y)].bg, fill, "{when}");
+                assert_eq!(buf[(x, y + 1)].bg, fill, "{when}");
+                assert_eq!(buf[(x + 6, y)].bg, Color::Indexed(1), "{when}");
+            }
+        }
     }
 
     /// Each grip sits on its rule column (one left of the boundary), three

@@ -21175,13 +21175,28 @@ mod tests {
         ];
         let sizes = (0..=50).map(|width| (width, 30));
         let sizes = sizes.chain((0..=12).map(|height| (100, height)));
+        // A surface, a focus tint, both, and the tint of another panel.
+        let looks = [
+            ("default", false, Focus::Terminal),
+            ("sumi", false, Focus::Terminal),
+            ("ocean", true, Focus::Terminal),
+            ("sumi", true, Focus::Sessions),
+            ("sumi", true, Focus::Projects),
+        ];
         let mut alone = 0;
-        for ((width, height), collapsed) in sizes.flat_map(|size| [(size, false), (size, true)]) {
+        let layouts = sizes
+            .zip(looks.into_iter().cycle())
+            .flat_map(|(size, look)| [(size, look, false), (size, look, true)]);
+        for ((width, height), look, collapsed) in layouts {
+            let (theme, focus_tint, focus) = look;
             let new_app = || {
                 let mut app = App::new();
                 seed_tree(&mut app);
                 app.animations = false;
                 app.collapsed = collapsed;
+                app.theme = crate::theme::Theme::by_name(theme);
+                app.focus_tint = focus_tint;
+                app.focus = focus;
                 let session = SessionRef::Agent(AgentId("a1".into()));
                 app.term = Some(AttachedTerm::new(session, 80, 24));
                 app
@@ -21199,7 +21214,7 @@ mod tests {
                     screen.draw(|f| ui::draw(f, &mut app)).unwrap();
                 }
                 plain.draw(|f| ui::draw(f, &mut reference)).unwrap();
-                let when = format!("{width}x{height}, collapsed {collapsed}, {text:?}");
+                let when = format!("{width}x{height}, collapsed {collapsed}, {look:?}, {text:?}");
                 assert_eq!(screen.backend_mut().cells, plain.backend().cells, "{when}");
                 for app in [&mut app, &mut reference] {
                     sync_pty_size(app, &mut Vec::new());

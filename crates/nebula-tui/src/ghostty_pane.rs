@@ -18,7 +18,7 @@
 
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator};
 use libghostty_vt::style::{RgbColor, Style as GStyle, StyleColor, Underline};
-use libghostty_vt::terminal::{Options, ScrollViewport, Terminal};
+use libghostty_vt::terminal::{Mode, Options, ScrollViewport, Terminal};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -46,7 +46,8 @@ pub struct GhosttyPane {
     /// The cells of the last frame, without its cursor. A frame reads from
     /// the engine only the rows that changed since.
     drawn: Buffer,
-    /// The default colors `drawn` was styled with.
+    /// The default colors `drawn` was styled with: `Color::Reset`, which
+    /// follows the host terminal and the theme, until the program sets its own.
     drawn_defaults: (Color, Color),
     /// Where the last frame painted the cursor, and how.
     cursor: Option<(Position, Modifier)>,
@@ -132,8 +133,16 @@ impl GhosttyPane {
     /// frame of `area` has to paint again are then [`Self::stale_rows`].
     pub fn refresh(&mut self, area: Rect, focused: bool) -> Option<()> {
         let snapshot = self.render.update(&self.term).ok()?;
-        let colors = snapshot.colors().ok()?;
-        let defaults = (rgb(colors.foreground), rgb(colors.background));
+        let defaults = if self.term.mode(Mode::REVERSE_COLORS).unwrap_or(false) {
+            let colors = snapshot.colors().ok()?;
+            (rgb(colors.foreground), rgb(colors.background))
+        } else {
+            let or_reset = |set: Option<RgbColor>| set.map_or(Color::Reset, rgb);
+            (
+                or_reset(self.term.fg_color().ok()?),
+                or_reset(self.term.bg_color().ok()?),
+            )
+        };
 
         let size = Rect::new(0, 0, area.width.min(self.cols), area.height.min(self.rows));
         let dirty = snapshot.dirty().unwrap_or(Dirty::Full);
@@ -391,6 +400,84 @@ mod tests {
         assert_eq!(draw(&mut pane, area)[0], "line 5");
         pane.set_scroll(0);
         assert_eq!(draw(&mut pane, area)[0], "line 8");
+    }
+
+    /// The foreground and background of the first two cells after `output`.
+    fn colors_after(output: &str) -> [(Color, Color); 2] {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut pane = GhosttyPane::new(10, 1).unwrap();
+        // A frame before the change, so the kept rows have to follow it.
+        pane.feed(b"x");
+        draw(&mut pane, area);
+        pane.feed(output.as_bytes());
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, false);
+        [0u16, 1].map(|x| (buf[(x, 0u16)].fg, buf[(x, 0u16)].bg))
+    }
+
+    #[test]
+    fn default_colors_are_the_terminals_until_the_program_sets_them() {
+        let reset = (Color::Reset, Color::Reset);
+        let (fg, bg) = (Color::Rgb(0xa0, 0xb0, 0xc0), Color::Rgb(0x10, 0x20, 0x30));
+        assert_eq!(colors_after(""), [reset; 2]);
+        assert_eq!(colors_after("\x1b[31;44mred\x1b[m\r"), {
+            [reset, (Color::Indexed(1), Color::Indexed(4))]
+        });
+        let set_fg = "\x1b]10;#a0b0c0\x07";
+        let set_bg = "\x1b]11;#102030\x07";
+        assert_eq!(colors_after(set_fg), [(fg, Color::Reset); 2]);
+        assert_eq!(colors_after(set_bg), [(Color::Reset, bg); 2]);
+        assert_eq!(colors_after(&[set_fg, set_bg].concat()), [(fg, bg); 2]);
+        let put_back = [set_fg, set_bg, "\x1b]110\x07\x1b]111\x07"].concat();
+        assert_eq!(colors_after(&put_back), [reset; 2]);
+    }
+
+    /// `Reset` has no opposite to swap with, so reverse video names colors.
+    /// Ghostty swaps them only when the program has set both.
+    #[test]
+    fn reverse_video_names_the_default_colors() {
+        let (white, black) = (Color::Rgb(255, 255, 255), Color::Rgb(0, 0, 0));
+        assert_eq!(colors_after("\x1b[?5h"), [(white, black); 2]);
+        assert_eq!(
+            colors_after("\x1b[?5h\x1b[?5l"),
+            [(Color::Reset, Color::Reset); 2]
+        );
+        let set = "\x1b]10;#a0b0c0\x07\x1b]11;#102030\x07\x1b[?5h";
+        let (fg, bg) = (Color::Rgb(0xa0, 0xb0, 0xc0), Color::Rgb(0x10, 0x20, 0x30));
+        assert_eq!(colors_after(set), [(bg, fg); 2]);
+    }
+
+    #[test]
+    fn colors_are_those_vt100_draws() {
+        let output = [
+            "plain \x1b[31mred\x1b[39m \x1b[42mon green\x1b[49m \x1b[1;94mbright\x1b[m",
+            "\x1b[38;5;200;48;5;17mpalette\x1b[m \x1b[38;2;1;2;3;48;2;4;5;6mrgb\x1b[m",
+            "\x1b[7minverse\x1b[27m \x1b[103;30mbright ground\x1b[m",
+            "\x1b[41m会話\x1b[m",
+        ]
+        .join("\r\n");
+        let area = Rect::new(0, 0, 40, 8);
+        let mut pane = GhosttyPane::new(40, 8).unwrap();
+        pane.feed(output.as_bytes());
+        let mut parser = vt100::Parser::new(8, 40, 0);
+        parser.process(output.as_bytes());
+        let (mut got, mut want) = (Buffer::empty(area), Buffer::empty(area));
+        pane.render(area, &mut got, false);
+        let mut cursor = tui_term::widget::Cursor::default();
+        cursor.hide();
+        let widget = tui_term::widget::PseudoTerminal::new(parser.screen()).cursor(cursor);
+        ratatui::widgets::Widget::render(widget, area, &mut want);
+        let covered = |x, y| {
+            let cell = parser.screen().cell(y, x).unwrap();
+            cell.is_wide_continuation()
+        };
+        for (x, y) in (0..8).flat_map(|y| (0..40).map(move |x| (x, y))) {
+            if covered(x, y) {
+                continue;
+            }
+            let colors = |buf: &Buffer| (buf[(x, y)].fg, buf[(x, y)].bg);
+            assert_eq!(colors(&got), colors(&want), "column {x}, row {y}");
+        }
     }
 
     /// Ghostty reflows on resize; vt100 truncates. This is the behaviour
