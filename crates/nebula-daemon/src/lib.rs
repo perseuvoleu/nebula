@@ -38,6 +38,14 @@ use nebula_core::paths;
 
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A duration in milliseconds that tests shorten through the environment.
+fn env_ms(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 /// Entry point for the daemon process (already detached by the launcher,
 /// or running with --foreground).
 pub fn run_daemon() -> Result<()> {
@@ -136,11 +144,7 @@ async fn serve() -> Result<()> {
     {
         let daemon = daemon.clone();
         tokio::spawn(async move {
-            let period = std::env::var("NEBULA_STATUS_TICK_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(30_000)
-                .max(50);
+            let period = env_ms("NEBULA_STATUS_TICK_MS", 30_000).max(50);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(period));
             loop {
                 tokio::select! {
@@ -159,11 +163,7 @@ async fn serve() -> Result<()> {
     if std::env::var("NEBULA_AUTO_SWEEP_WORKTREES").as_deref() != Ok("0") {
         let daemon = daemon.clone();
         tokio::spawn(async move {
-            let period = std::env::var("NEBULA_AUTO_SWEEP_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(15 * 60_000)
-                .max(50);
+            let period = env_ms("NEBULA_AUTO_SWEEP_MS", 15 * 60_000).max(50);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(period));
             interval.tick().await;
             loop {
@@ -182,11 +182,7 @@ async fn serve() -> Result<()> {
     {
         let daemon = daemon.clone();
         tokio::spawn(async move {
-            let period = std::env::var("NEBULA_IDLE_REAP_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(15_000)
-                .max(50);
+            let period = env_ms("NEBULA_IDLE_REAP_MS", 15_000).max(50);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(period));
             loop {
                 tokio::select! {
@@ -205,11 +201,7 @@ async fn serve() -> Result<()> {
     {
         let daemon = daemon.clone();
         tokio::spawn(async move {
-            let period = std::env::var("NEBULA_WORKTREE_SYNC_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(2_000)
-                .max(50);
+            let period = env_ms("NEBULA_WORKTREE_SYNC_MS", 2_000).max(50);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(period));
             let mut seen: std::collections::HashMap<
                 nebula_core::ProjectId,

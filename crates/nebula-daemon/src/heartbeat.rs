@@ -76,11 +76,7 @@ impl Heartbeat {
 
 pub(crate) fn start(daemon: Arc<Daemon>) -> tokio::task::JoinHandle<()> {
     let mut triggers = daemon.heartbeat.trigger.subscribe();
-    let period = std::env::var("NEBULA_HEARTBEAT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(300_000)
-        .max(50);
+    let period = crate::env_ms("NEBULA_HEARTBEAT_MS", 300_000).max(50);
     let policy = crate::heartbeat_actions::Policy::from_env();
     tokio::spawn(async move {
         let mut pass: (_, Option<Wake>) = (TriggerReason::Boot, None);

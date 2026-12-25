@@ -28,17 +28,8 @@ pub fn kick() {
 }
 
 pub fn start(store: Arc<Store>, shutdown: CancellationToken) -> JoinHandle<()> {
-    let period = std::env::var("NEBULA_RAG_COPY_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(60_000)
-        .max(50);
-    let bound = Duration::from_millis(
-        std::env::var("NEBULA_RAG_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(120_000),
-    );
+    let period = crate::env_ms("NEBULA_RAG_COPY_MS", 60_000).max(50);
+    let bound = Duration::from_millis(crate::env_ms("NEBULA_RAG_TIMEOUT_MS", 120_000));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(period));
         loop {
