@@ -20990,6 +20990,135 @@ mod tests {
         );
     }
 
+    /// A test terminal that keeps every cell it was sent, and fails a write
+    /// when told to.
+    struct Sent {
+        screen: TestBackend,
+        cells: Vec<(u16, u16, ratatui::buffer::Cell)>,
+        fail: bool,
+    }
+
+    impl Sent {
+        fn new(width: u16, height: u16) -> Self {
+            Self {
+                screen: TestBackend::new(width, height),
+                cells: Vec::new(),
+                fail: false,
+            }
+        }
+    }
+
+    impl ratatui::backend::Backend for Sent {
+        type Error = std::io::Error;
+
+        /// A failing write gets half of the cells out.
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            let cells: Vec<_> = content.collect();
+            let out = if self.fail {
+                cells.len() / 2
+            } else {
+                cells.len()
+            };
+            let sent = &cells[..out];
+            self.cells
+                .extend(sent.iter().map(|&(x, y, cell)| (x, y, cell.clone())));
+            let Ok(()) = self.screen.draw(sent.iter().copied());
+            match std::mem::take(&mut self.fail) {
+                true => Err(std::io::Error::other("the terminal is gone")),
+                false => Ok(()),
+            }
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            let Ok(()) = self.screen.hide_cursor();
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            let Ok(()) = self.screen.show_cursor();
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            let Ok(position) = self.screen.get_cursor_position();
+            Ok(position)
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> std::io::Result<()> {
+            let Ok(()) = self.screen.set_cursor_position(position);
+            Ok(())
+        }
+
+        fn clear(&mut self) -> std::io::Result<()> {
+            let Ok(()) = self.screen.clear();
+            Ok(())
+        }
+
+        fn clear_region(&mut self, region: ratatui::backend::ClearType) -> std::io::Result<()> {
+            let Ok(()) = self.screen.clear_region(region);
+            Ok(())
+        }
+
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            let Ok(size) = self.screen.size();
+            Ok(size)
+        }
+
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            let Ok(size) = self.screen.window_size();
+            Ok(size)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let Ok(()) = self.screen.flush();
+            Ok(())
+        }
+    }
+
+    /// After a write that failed nobody knows what the terminal shows, so the
+    /// next frame paints all of it, whichever of the two draws failed.
+    #[test]
+    fn a_frame_after_a_failed_write_repaints_the_screen() {
+        for whole in [false, true] {
+            let mut app = App::new();
+            seed_tree(&mut app);
+            app.animations = false;
+            let session = SessionRef::Agent(AgentId("a1".into()));
+            app.term = Some(AttachedTerm::new(session, 80, 24));
+            let mut screen = ui::Screen::new(Terminal::new(Sent::new(100, 30)).unwrap());
+            for text in ["\x1b[41mbefore", "\r\nmore"] {
+                app.term.as_mut().unwrap().feed(text.as_bytes());
+                screen.draw(|f| ui::draw(f, &mut app)).unwrap();
+                sync_pty_size(&mut app, &mut Vec::new());
+            }
+
+            app.term.as_mut().unwrap().feed(b"\x1b[2J\x1b[Hafter");
+            screen.backend_mut().fail = true;
+            let failed = match whole || !cfg!(feature = "ghostty") {
+                true => screen.draw(|f| ui::draw(f, &mut app)),
+                false => screen.draw_pane(&mut app).map(|_| ()),
+            };
+            assert!(failed.is_err());
+
+            if !screen.draw_pane(&mut app).unwrap() {
+                screen.draw(|f| ui::draw(f, &mut app)).unwrap();
+            }
+            let mut plain = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            plain.draw(|f| ui::draw(f, &mut app)).unwrap();
+            assert_eq!(
+                screen.backend_mut().screen.buffer(),
+                plain.backend().buffer(),
+                "whole {whole}"
+            );
+        }
+    }
+
     /// Two apps live through the same events. One repaints the pane alone when
     /// it may, the other draws every frame from nothing; the screens, the
     /// click targets and the links must never differ.

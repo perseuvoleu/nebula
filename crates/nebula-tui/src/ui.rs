@@ -78,11 +78,16 @@ pub struct Screen<B: Backend> {
     /// `Terminal::draw` would leave a blank one: that is what lets
     /// [`Self::draw_pane`] change a few rows in place.
     terminal: Terminal<B>,
+    /// The last write failed, so nobody knows what the terminal shows.
+    lost: bool,
 }
 
 impl<B: Backend> Screen<B> {
     pub fn new(terminal: Terminal<B>) -> Self {
-        Self { terminal }
+        Self {
+            terminal,
+            lost: false,
+        }
     }
 
     pub fn backend_mut(&mut self) -> &mut B {
@@ -96,17 +101,28 @@ impl<B: Backend> Screen<B> {
 
     /// Draw a whole frame, as `Terminal::draw` does.
     pub fn draw(&mut self, render: impl FnOnce(&mut Frame)) -> Result<(), B::Error> {
+        if self.lost {
+            // Drawing nothing puts back the colors the failed write left on.
+            self.terminal.backend_mut().draw(std::iter::empty())?;
+            self.wipe()?;
+        }
+        self.lost = true;
         self.terminal.swap_buffers();
         self.terminal.autoresize()?;
         render(&mut self.terminal.get_frame());
         self.terminal.flush()?;
         self.terminal.hide_cursor()?;
-        self.terminal.backend_mut().flush()
+        self.terminal.backend_mut().flush()?;
+        self.lost = false;
+        Ok(())
     }
 
     /// Draw a frame in which only the output of the attached session is new.
     /// False when that takes a whole frame.
     pub fn draw_pane(&mut self, app: &mut App) -> Result<bool, B::Error> {
+        if self.lost {
+            return Ok(false);
+        }
         // Taken out so its cells can go to the backend, the terminal's too.
         let mut frame = std::mem::take(self.terminal.current_buffer_mut());
         let changed = draw_pane_output(&mut frame, app);
@@ -120,6 +136,7 @@ impl<B: Backend> Screen<B> {
             _ => Ok(()),
         };
         *self.terminal.current_buffer_mut() = frame;
+        self.lost = sent.is_err();
         sent.map(|()| drawn)
     }
 
