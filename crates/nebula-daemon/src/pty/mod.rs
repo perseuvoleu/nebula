@@ -26,6 +26,9 @@ const COALESCE_BYTES: usize = 8 * 1024;
 /// deadline (not a quiet-gap timer): a child streaming continuously in small
 /// chunks must still flush on time, or output arrives in laggy 8KB lumps.
 const COALESCE_HOLD: std::time::Duration = std::time::Duration::from_millis(5);
+/// Output smaller than this that follows a client's key is taken for its echo
+/// and skips the hold. An agent's redraw is larger and stays in one piece.
+const ECHO_BYTES: usize = 1024;
 /// Reader thread → pump channel bound; blocking_send gives natural
 /// backpressure against a fire-hosing child.
 const READER_CHANNEL_BOUND: usize = 64;
@@ -521,6 +524,12 @@ fn spawn_reader_thread(
 /// coalesce bursts, broadcast to whoever is attached.
 async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
     let mut pending: Vec<u8> = Vec::new();
+    let typed_count = || {
+        session
+            .client_input_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut answered = typed_count();
 
     let flush = |session: &PtySession, pending: &mut Vec<u8>| {
         if pending.is_empty() {
@@ -572,6 +581,12 @@ async fn pump(session: Arc<PtySession>, mut rx: mpsc::Receiver<ReaderMsg>) {
                 }
                 None => break,
             }
+        }
+        let typed = typed_count();
+        if typed != answered && pending.len() < ECHO_BYTES && rx.is_empty() {
+            answered = typed;
+            flush(&session, &mut pending);
+            continue;
         }
         // Coalesce until the deadline or the size cap; the deadline is fixed
         // at the first pending byte so continuous streams still flush on time.
@@ -902,5 +917,117 @@ mod tests {
             !text.contains("secret-0123456789"),
             "vault value leaked: {text:?}"
         );
+    }
+
+    /// A pump fed by the test on tokio's paused clock, so a hold is exact.
+    struct PumpRig {
+        session: Arc<PtySession>,
+        events: broadcast::Receiver<PtyEvent>,
+        out: mpsc::Sender<ReaderMsg>,
+    }
+
+    impl PumpRig {
+        async fn new() -> Self {
+            let (session, events) = PtySession::spawn_watched(
+                SessionRef::Terminal(nebula_core::TerminalId("pump".into())),
+                SpawnSpec {
+                    program: "/bin/sleep".into(),
+                    args: vec!["600".into()],
+                    cwd: std::env::temp_dir(),
+                    env: Vec::new(),
+                    scrub_env: Vec::new(),
+                    redactor: None,
+                    cols: 80,
+                    rows: 24,
+                },
+            )
+            .unwrap();
+            let (out, rx) = mpsc::channel(READER_CHANNEL_BOUND);
+            tokio::spawn(pump(session.clone(), rx));
+            tokio::task::yield_now().await;
+            Self {
+                session,
+                events,
+                out,
+            }
+        }
+
+        fn type_key(&self) {
+            self.session
+                .client_input_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn child_writes(&self, data: &[u8]) {
+            self.out
+                .try_send(ReaderMsg::Data(data.to_vec()))
+                .unwrap_or_else(|_| panic!("reader channel full"));
+        }
+
+        /// The next message for clients, and how long the pump held it.
+        async fn next(&mut self) -> (Vec<u8>, Duration) {
+            let asked = tokio::time::Instant::now();
+            match self.events.recv().await.unwrap() {
+                PtyEvent::Output { data, .. } => (data, asked.elapsed()),
+                other => panic!("expected output, got {other:?}"),
+            }
+        }
+    }
+
+    impl Drop for PumpRig {
+        fn drop(&mut self) {
+            self.session.kill();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_echo_of_a_key_is_sent_without_the_hold() {
+        let mut rig = PumpRig::new().await;
+        for key in [b"a", b"b"] {
+            rig.type_key();
+            rig.child_writes(key);
+            assert_eq!(rig.next().await, (key.to_vec(), Duration::ZERO));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_no_key_caused_is_still_batched() {
+        let mut rig = PumpRig::new().await;
+        rig.child_writes(b"one ");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        rig.child_writes(b"two");
+        let (data, held) = rig.next().await;
+        assert_eq!(data, b"one two");
+        assert!(held >= Duration::from_millis(3), "{held:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_key_sends_only_one_message_early() {
+        let mut rig = PumpRig::new().await;
+        rig.type_key();
+        rig.child_writes(b"echo");
+        assert_eq!(rig.next().await.0, b"echo");
+        rig.child_writes(b"more ");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        rig.child_writes(b"output");
+        assert_eq!(rig.next().await.0, b"more output");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_during_a_flood_does_not_split_its_batches() {
+        let mut rig = PumpRig::new().await;
+        for _ in 0..4 {
+            rig.type_key();
+            // Small writes already queued behind the first one.
+            for _ in 0..32 {
+                rig.child_writes(&[b'x'; 256]);
+            }
+            assert_eq!(rig.next().await.0.len(), COALESCE_BYTES);
+            // One large write with nothing behind it yet.
+            rig.child_writes(&[b'x'; 2 * 1024]);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            rig.child_writes(&[b'x'; 2 * 1024]);
+            assert_eq!(rig.next().await.0.len(), 4 * 1024);
+        }
     }
 }
