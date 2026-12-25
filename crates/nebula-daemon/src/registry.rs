@@ -1207,14 +1207,7 @@ impl Daemon {
             tracing::info!(%parent, count = parked.len(), "parent wake waits for its host");
             parked_wakes.extend(parked.into_iter().map(|edge| (parent.clone(), edge)));
         }
-        if batch.edges.is_empty() {
-            batches.remove(parent);
-            Settled::Removed
-        } else if batch.settled == 0 {
-            Settled::Waiting
-        } else {
-            Settled::Ready
-        }
+        settled_state(&mut batches, parent)
     }
 
     /// Add an edge to its lead's batch: a `settled` one joins the prefix
@@ -1373,14 +1366,7 @@ impl Daemon {
         batch.settled = batch.edges.len();
         batch.edges.extend(later);
         batch.withdraw_superseded();
-        if batch.edges.is_empty() {
-            batches.remove(parent);
-            Settled::Removed
-        } else if batch.settled == 0 {
-            Settled::Waiting
-        } else {
-            Settled::Ready
-        }
+        settled_state(&mut batches, parent)
     }
 
     async fn filter_quiet_finishes(self: &Arc<Self>, mut edges: Vec<WakeEdge>) -> Vec<WakeEdge> {
@@ -5312,6 +5298,19 @@ fn sanitize_title(raw: &str) -> String {
         title.truncate(title.trim_end().len());
     }
     title
+}
+
+/// Where the parent's batch stands; an empty one is dropped.
+fn settled_state(batches: &mut HashMap<AgentId, ParentBatch>, parent: &AgentId) -> Settled {
+    let batch = &batches[parent];
+    if batch.edges.is_empty() {
+        batches.remove(parent);
+        Settled::Removed
+    } else if batch.settled == 0 {
+        Settled::Waiting
+    } else {
+        Settled::Ready
+    }
 }
 
 /// The projects of `id`'s workspace, in list order.
