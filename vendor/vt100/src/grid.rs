@@ -97,6 +97,7 @@ impl Grid {
         if self.saved_pos.col > self.size.cols - 1 {
             self.saved_pos.col = self.size.cols - 1;
         }
+        self.unpack_visible_rows();
     }
 
     pub fn pos(&self) -> Pos {
@@ -214,6 +215,17 @@ impl Grid {
 
     pub fn set_scrollback(&mut self, rows: usize) {
         self.scrollback_offset = rows.min(self.scrollback.len());
+        self.unpack_visible_rows();
+    }
+
+    // NEBULA PATCH: rows are packed while they are out of sight. Call it
+    // after anything that shows more of the scrollback.
+    fn unpack_visible_rows(&mut self) {
+        let first = self.scrollback.len() - self.scrollback_offset;
+        let visible = self.scrollback.iter_mut().skip(first);
+        for row in visible.take(self.rows.len()) {
+            row.unpack();
+        }
     }
 
     pub fn write_contents(&self, contents: &mut String) {
@@ -577,9 +589,10 @@ impl Grid {
 
     pub fn scroll_up(&mut self, count: u16) {
         for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
-            let removed = self.rows.remove(usize::from(self.scroll_top));
+            let region = usize::from(self.scroll_top)
+                ..=usize::from(self.scroll_bottom);
+            self.rows[region].rotate_left(1);
+            let removed = &mut self.rows[usize::from(self.scroll_bottom)];
             // NEBULA PATCH: upstream only saves scrolled-out rows when no
             // DECSTBM region is active. Real terminals also keep rows that
             // scroll out of a TOP-ANCHORED region (top == row 0) — ratatui
@@ -588,14 +601,17 @@ impl Grid {
             // alternate grid has scrollback_len == 0, so full-screen apps
             // (vim, htop) are unaffected.
             if self.scrollback_len > 0 && self.scroll_top == 0 {
-                self.scrollback.push_back(removed);
+                self.scrollback.push_back(removed.pack());
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();
                 }
                 if self.scrollback_offset > 0 {
                     self.scrollback_offset =
                         self.scrollback.len().min(self.scrollback_offset + 1);
+                    self.unpack_visible_rows();
                 }
+            } else {
+                removed.clear(crate::attrs::Attrs::default());
             }
         }
     }

@@ -5198,6 +5198,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scrollback_shows_every_row_as_it_left_the_screen() {
+        let lines = [
+            "plain",
+            "",
+            "\x1b[44mblue to the end\x1b[K\x1b[m",
+            "wide 漢字 and more than fits, so it wraps",
+            "\x1b[31mred\x1b[m   ",
+            "full width of twenty",
+            "\x1b[42m \x1b[m",
+        ];
+        let line = |i: usize| format!("{i} {}\r\n", lines[i % lines.len()]);
+        let row = |p: &vt100::Parser, y: u16| {
+            let cells = (0..20).map(|x| p.screen().cell(y, x).cloned());
+            (cells.collect::<Vec<_>>(), p.screen().row_wrapped(y))
+        };
+        let mut whole = vt100::Parser::new(200, 20, 0);
+        let mut pane = vt100::Parser::new(4, 20, 150);
+        for i in 0..58 {
+            whole.process(line(i).as_bytes());
+            pane.process(line(i).as_bytes());
+        }
+        // Rows that leave from here on enter the view.
+        let held = 2;
+        pane.screen_mut().set_scrollback(held);
+        for i in 58..70 {
+            whole.process(line(i).as_bytes());
+            pane.process(line(i).as_bytes());
+        }
+        assert!(pane.screen().scrollback() > held, "the view did not hold");
+        for (scroll, height) in [
+            (None, 4),
+            (None, 9),
+            (Some(3), 9),
+            (Some(60), 9),
+            (Some(60), 2),
+        ] {
+            if height != pane.screen().size().0 {
+                pane.screen_mut().set_size(height, 20);
+            }
+            if let Some(scroll) = scroll {
+                pane.screen_mut().set_scrollback(scroll);
+            }
+            let held = pane.screen().scrollback() as u16;
+            let first = whole.screen().cursor_position().0 - 3 - held;
+            for y in 0..height.min(held) {
+                assert_eq!(
+                    row(&pane, y),
+                    row(&whole, first + y),
+                    "scrolled {scroll:?}, row {y} of {height}"
+                );
+            }
+        }
+    }
+
     fn projections() -> usize {
         PANEL_PROJECTIONS.with(|count| count.get())
     }

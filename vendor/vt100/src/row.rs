@@ -7,6 +7,8 @@ pub struct Row {
     // NEBULA PATCH: names the current contents, 0 since the last change. Every
     // method that hands out or takes a mutable cell resets it.
     stamp: u64,
+    // NEBULA PATCH: blank cells at the end that `pack` took out of `cells`.
+    packed: u16,
 }
 
 impl Row {
@@ -15,7 +17,34 @@ impl Row {
             cells: vec![crate::Cell::new(); usize::from(cols)],
             wrapped: false,
             stamp: 0,
+            packed: 0,
         }
+    }
+
+    // NEBULA PATCH: most of a scrollback is blank row ends, 32 bytes a cell.
+    /// Leave a blank row in place of this one and return this one for the
+    /// scrollback, without the blank cells at its end. Only `unpack` may
+    /// touch a row in that state.
+    pub fn pack(&mut self) -> Self {
+        let blank = crate::Cell::new();
+        let end = self.cells.iter().rposition(|cell| *cell != blank);
+        let kept = end.map_or(0, |end| end + 1);
+        let packed = Self {
+            cells: self.cells[..kept].to_vec(),
+            wrapped: self.wrapped,
+            stamp: self.stamp,
+            // we limit the number of cols to a u16 (see Size)
+            packed: (self.cells.len() - kept).try_into().unwrap(),
+        };
+        self.clear(crate::attrs::Attrs::default());
+        packed
+    }
+
+    /// Put back the blank cells that `pack` left out.
+    pub fn unpack(&mut self) {
+        let cols = self.cells.len() + usize::from(self.packed);
+        self.cells.resize(cols, crate::Cell::new());
+        self.packed = 0;
     }
 
     /// The name of the current contents: `next` moves on and gives a new one
