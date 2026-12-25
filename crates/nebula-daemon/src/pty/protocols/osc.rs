@@ -3,6 +3,18 @@ const BEL: u8 = 0x07;
 const ST_LEN: usize = 2;
 const MAX_NUM_DIGITS: u8 = 5;
 
+/// `data` from its first ESC on, empty without one. Looks at 32 bytes at a
+/// time, which the compiler turns into vector compares.
+pub(crate) fn from_escape(data: &[u8]) -> &[u8] {
+    let clean = data
+        .chunks_exact(32)
+        .take_while(|block| !block.iter().fold(false, |found, &b| found | (b == ESC)))
+        .count();
+    let rest = &data[clean * 32..];
+    let at = rest.iter().position(|&b| b == ESC);
+    &rest[at.unwrap_or(rest.len())..]
+}
+
 /// OSC numbers we buffer; every other number is dropped at its first `;` and
 /// skipped without allocating.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +90,14 @@ impl OscScanner {
 
     /// Frames in stream order; chunk boundaries are invisible.
     pub fn feed(&mut self, data: &[u8], mut on_frame: impl FnMut(Frame<'_>)) {
-        for &b in data {
+        let mut rest = data;
+        while let Some((&b, after)) = rest.split_first() {
+            if matches!(self.state, State::Ground) && b != ESC {
+                rest = from_escape(after);
+                continue;
+            }
             self.step(b, &mut on_frame);
+            rest = after;
         }
     }
 
@@ -192,6 +210,22 @@ mod tests {
             let mut seen = scan(&mut s, &stream[..split]);
             seen.extend(scan(&mut s, &stream[split..]));
             assert_eq!(seen, want, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn a_sequence_is_found_at_every_offset_in_plain_output() {
+        for before in 0..100 {
+            let mut data = vec![b'x'; before];
+            data.extend_from_slice(b"\x1b]9;4;3;\x07");
+            data.extend_from_slice(&[b'y'; 40]);
+            data.extend_from_slice(b"\x1bc");
+            let mut s = OscScanner::new();
+            assert_eq!(
+                scan(&mut s, &data),
+                vec![progress(b"4;3;"), Seen::Ris],
+                "{before} bytes before it"
+            );
         }
     }
 

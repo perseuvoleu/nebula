@@ -8,6 +8,8 @@
 //! kitty query then DA1, protocol is supported iff the kitty reply arrives
 //! before the DA1 reply", which needs a DA1 reply to terminate promptly.
 
+use super::protocols::osc::from_escape;
+
 /// Max nesting the spec suggests implementations may cap the stack at.
 const MAX_STACK: usize = 32;
 /// A real kitty sequence has short params; anything longer is not for us.
@@ -64,8 +66,14 @@ impl KittyScanner {
     pub fn feed(&mut self, data: &[u8]) -> ScanActions {
         let mut actions = ScanActions::default();
         let before = self.flags();
-        for &b in data {
+        let mut rest = data;
+        while let Some((&b, after)) = rest.split_first() {
+            if matches!(self.state, State::Ground) && b != 0x1b {
+                rest = from_escape(after);
+                continue;
+            }
             self.step(b, &mut actions);
+            rest = after;
         }
         let after = self.flags();
         if after != before {
