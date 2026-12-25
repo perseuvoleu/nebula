@@ -21132,6 +21132,8 @@ mod tests {
             "\x1b[2;999Hx\u{115f}\u{115f}\u{115f}\x1b[5;1H",
             "\x1b[3;1Hy\x1b[5;1H",
             "\x1b[2;999Hz",
+            "\x1b[2;999Hx\u{115f}\u{115f}\u{115f}\x1b[3;1Hboth\x1b[5;1H",
+            "\x1b[2;999Hz",
             "\x1b[999;999H\u{2764}\u{fe0f}",
             "\x1b[999;999Hz",
             "\x1b[1;999H\u{1f1f7}\u{1f1f4}\x1b[2;999H会",
@@ -21399,7 +21401,7 @@ mod tests {
             let (mut app, mut reference) = (new_app(), new_app());
             let mut screen = ui::Screen::new(Terminal::new(Sent::new(100, 30)).unwrap());
             let mut plain = Terminal::new(Sent::new(100, 30)).unwrap();
-            for turn in 0..250 {
+            for turn in 0..350 {
                 for _ in 0..=random(2) {
                     let (step, pick) = (random(100), random(1000));
                     let mut same = size;
