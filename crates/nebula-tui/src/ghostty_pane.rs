@@ -159,20 +159,35 @@ impl GhosttyPane {
                 let Ok(mut cell_iter) = cells.update(row) else {
                     continue;
                 };
+                // Within a row an equal raw cell looks the same, and an equal
+                // style id names the same style; most of a row repeats one or
+                // the other. A cluster of several code points is the
+                // exception: the raw cell names only its first.
+                let mut same_as = None;
+                let mut styled = None;
                 for x in 0..size.width {
                     let Some(cell) = cell_iter.next() else { break };
-                    symbol.clear();
-                    if cell.graphemes_len().is_ok_and(|len| len > 0) {
-                        symbol.extend(cell.graphemes().unwrap_or_default());
+                    let raw = cell.raw_cell().ok();
+                    if raw.is_some() && raw == same_as {
+                        self.drawn[(x, y)] = self.drawn[(x - 1, y)].clone();
+                        continue;
                     }
+                    symbol.clear();
+                    let _ = cell.graphemes_utf8(&mut symbol);
+                    same_as = raw.filter(|_| symbol.chars().nth(1).is_none());
+                    let id = raw.and_then(|raw| raw.style_id().ok());
+                    let style = match styled {
+                        Some((known, style)) if id == Some(known) => style,
+                        _ => cell
+                            .style()
+                            .map(|s| to_ratatui(&s, defaults.0, defaults.1))
+                            .unwrap_or_default(),
+                    };
+                    styled = id.map(|id| (id, style));
                     let target = &mut self.drawn[(x, y)];
                     target.reset();
                     target.set_symbol(if symbol.is_empty() { " " } else { &symbol });
-                    target.set_style(
-                        cell.style()
-                            .map(|s| to_ratatui(&s, defaults.0, defaults.1))
-                            .unwrap_or_default(),
-                    );
+                    target.set_style(style);
                 }
                 let _ = row.set_dirty(false);
             }
@@ -321,6 +336,34 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_that_share_a_code_point_or_a_style_keep_their_own() {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut pane = GhosttyPane::new(10, 1).unwrap();
+        pane.feed("e\u{301}e\u{300}ee\x1b[31mee\x1b[32mex\x1b[mx".as_bytes());
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, false);
+        let cells: Vec<(&str, Color)> = (0..9)
+            .map(|x| (buf[(x, 0)].symbol(), buf[(x, 0)].fg))
+            .collect();
+        let plain = buf[(9u16, 0u16)].fg;
+        let (red, green) = (Color::Indexed(1), Color::Indexed(2));
+        assert_eq!(
+            cells,
+            [
+                ("e\u{301}", plain),
+                ("e\u{300}", plain),
+                ("e", plain),
+                ("e", plain),
+                ("e", red),
+                ("e", red),
+                ("e", green),
+                ("x", green),
+                ("x", plain),
+            ]
+        );
+    }
+
+    #[test]
     fn scrollback_offset_moves_the_viewport() {
         let area = Rect::new(0, 0, 20, 3);
         let mut pane = GhosttyPane::new(20, 3).unwrap();
@@ -374,6 +417,10 @@ mod tests {
             ("only the cursor moves", b"\x1b[2;2H"),
             ("wide text", "\x1b[4;1H会話 🚀 e\u{301}".as_bytes()),
             ("wide text overwritten", b"\x1b[4;2Hab"),
+            (
+                "clusters that share a first code point",
+                "\x1b[5;1He\u{301}e\u{300}eee\u{301}  \x1b[1mee\x1b[2me\x1b[me".as_bytes(),
+            ),
             ("erased", b"\x1b[2;1H\x1b[K"),
             ("scrolled", b"\x1b[6;1Ha\r\nb\r\nc"),
             ("scrolled inside a region", b"\x1b[2;4r\x1b[4;1H\nin\x1b[r"),
