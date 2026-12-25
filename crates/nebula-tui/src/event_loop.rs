@@ -10243,6 +10243,7 @@ fn clamp_selections(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_git::{git as run_git, make_repo};
     use nebula_core::{AgentId, ServerEvent, SessionRef};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -12165,7 +12166,7 @@ mod tests {
     #[test]
     fn worktree_base_picker_hovers_the_default_and_fuzzy_picks_others() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(&repo, &["checkout", "-b", "feature"]);
         // A far-future commit pins `feature` above `main` under
         // --sort=-committerdate regardless of how fast the fixture ran.
@@ -12224,7 +12225,7 @@ mod tests {
     #[test]
     fn branch_base_picker_hovers_the_selected_worktree() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(&repo, &["branch", "feature"]);
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
@@ -19492,33 +19493,6 @@ mod tests {
         handle_key(app, KeyEvent::new(code, mods), out);
     }
 
-    fn run_git(repo: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// `git init` + one commit containing a.txt.
-    fn test_repo(dir: &tempfile::TempDir) -> std::path::PathBuf {
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]);
-        run_git(&repo, &["config", "user.email", "t@t"]);
-        run_git(&repo, &["config", "user.name", "t"]);
-        std::fs::write(repo.join("a.txt"), "orig\n").unwrap();
-        run_git(&repo, &["add", "."]);
-        run_git(&repo, &["commit", "-m", "init"]);
-        repo
-    }
-
     /// Like `seed_tree`, but the worktree points at a real checkout.
     fn seed_repo_tree(app: &mut App, path: &std::path::Path) {
         use nebula_core::{Entity, Project, ProjectId, Worktree, WorktreeId};
@@ -19589,7 +19563,7 @@ mod tests {
     #[test]
     fn g_opens_diff_modal_and_esc_closes() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
         std::fs::write(repo.join("z.txt"), "fresh\n").unwrap();
 
@@ -19616,7 +19590,7 @@ mod tests {
     #[test]
     fn cmd_g_opens_the_diff_viewer_from_any_panel() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
 
         let mut app = App::new();
@@ -19634,7 +19608,7 @@ mod tests {
     #[test]
     fn cmd_g_inside_a_locked_session_opens_the_diff_viewer() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
 
         let mut app = App::new();
@@ -21026,7 +21000,7 @@ mod tests {
     #[test]
     fn command_palette_alias_b_creates_a_branch_from_the_primary_base() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
         let mut out = Vec::new();
@@ -21145,7 +21119,7 @@ mod tests {
     #[test]
     fn deleting_a_branch_row_confirms_then_deletes_even_unmerged() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(&repo, &["branch", "merged"]);
         run_git(&repo, &["checkout", "-b", "unmerged"]);
         std::fs::write(repo.join("b.txt"), "x\n").unwrap();
@@ -21226,7 +21200,7 @@ mod tests {
     #[test]
     fn d_on_a_branch_row_opens_the_delete_confirm() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(&repo, &["branch", "merged"]);
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
@@ -21570,7 +21544,7 @@ mod tests {
     #[test]
     fn g_with_clean_repo_opens_an_empty_viewer() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
         let mut out = Vec::new();
@@ -21651,7 +21625,7 @@ mod tests {
     #[test]
     fn ctrl_g_picks_a_commit_to_diff() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("a.txt"), "committed\n").unwrap();
         run_git(&repo, &["commit", "-am", "second"]);
         std::fs::write(repo.join("z.txt"), "fresh\n").unwrap();
@@ -21722,7 +21696,7 @@ mod tests {
     #[test]
     fn tab_steps_through_the_commit_strip() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("a.txt"), "committed\n").unwrap();
         run_git(&repo, &["commit", "-am", "second"]);
         std::fs::write(repo.join("z.txt"), "fresh\n").unwrap();
@@ -21818,7 +21792,7 @@ mod tests {
     #[test]
     fn ctrl_g_tab_picks_a_branch_to_diff() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(&repo, &["branch", "dev"]);
         std::fs::write(repo.join("a.txt"), "committed\n").unwrap();
         run_git(&repo, &["commit", "-am", "second"]);
@@ -21870,7 +21844,7 @@ mod tests {
     #[test]
     fn shift_g_opens_the_repos_remote_in_the_browser() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(
             &repo,
             &["remote", "add", "origin", "git@github.com:o/r.git"],
@@ -21887,7 +21861,7 @@ mod tests {
     #[test]
     fn shift_g_without_a_remote_says_so() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
         let mut out = Vec::new();
@@ -21901,7 +21875,7 @@ mod tests {
     #[test]
     fn refresh_git_changes_tracks_the_checkout() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
 
@@ -22108,7 +22082,7 @@ mod tests {
     fn ctrl_r_toggles_reviewed_and_marks_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
         crate::review::with_store_path(dir.path().join("reviewed.json"), || {
-            let repo = test_repo(&dir);
+            let repo = make_repo(&dir, "a.txt", "orig\n");
             std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
             std::fs::write(repo.join("z.txt"), "fresh\n").unwrap();
 
@@ -22172,7 +22146,7 @@ mod tests {
     fn editing_a_reviewed_file_drops_its_mark_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
         crate::review::with_store_path(dir.path().join("reviewed.json"), || {
-            let repo = test_repo(&dir);
+            let repo = make_repo(&dir, "a.txt", "orig\n");
             std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
 
             let mut app = App::new();
@@ -22201,7 +22175,7 @@ mod tests {
     fn a_commit_resets_reviewed_marks() {
         let dir = tempfile::tempdir().unwrap();
         crate::review::with_store_path(dir.path().join("reviewed.json"), || {
-            let repo = test_repo(&dir);
+            let repo = make_repo(&dir, "a.txt", "orig\n");
             std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
 
             let mut app = App::new();
@@ -22233,7 +22207,7 @@ mod tests {
         use nebula_core::{Entity, ProjectId, Worktree, WorktreeId};
         let dir = tempfile::tempdir().unwrap();
         crate::review::with_store_path(dir.path().join("reviewed.json"), || {
-            let repo = test_repo(&dir);
+            let repo = make_repo(&dir, "a.txt", "orig\n");
             run_git(&repo, &["checkout", "-b", "feat"]);
             std::fs::write(repo.join("a.txt"), "feat\n").unwrap();
             std::fs::write(repo.join("b.txt"), "new\n").unwrap();
@@ -22333,7 +22307,7 @@ mod tests {
         use nebula_core::WorktreeId;
         let dir = tempfile::tempdir().unwrap();
         crate::review::with_store_path(dir.path().join("reviewed.json"), || {
-            let repo = test_repo(&dir);
+            let repo = make_repo(&dir, "a.txt", "orig\n");
             let mut app = App::new();
             seed_repo_tree(&mut app, &repo);
             seed_feature_checkouts(&mut app, &dir, &repo);
@@ -22392,7 +22366,7 @@ mod tests {
         use nebula_core::WorktreeId;
         let dir = tempfile::tempdir().unwrap();
         crate::review::with_store_path(dir.path().join("reviewed.json"), || {
-            let repo = test_repo(&dir);
+            let repo = make_repo(&dir, "a.txt", "orig\n");
             let mut app = App::new();
             seed_repo_tree(&mut app, &repo);
             seed_feature_checkouts(&mut app, &dir, &repo);
@@ -24120,7 +24094,7 @@ mod tests {
     #[test]
     fn f_opens_file_finder_listing_tracked_and_untracked() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("fresh.txt"), "hello\n").unwrap();
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
@@ -24198,7 +24172,7 @@ mod tests {
     #[test]
     fn file_overlays_launch_the_configured_editor() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let cfg_dir = tempfile::tempdir().unwrap();
         crate::config::with_config_path(cfg_dir.path().join("config.json"), || {
             let mut cfg = crate::config::Config::load();
@@ -24274,7 +24248,7 @@ mod tests {
     #[test]
     fn t_opens_tree_browser_folds_dirs_and_filters_hierarchies() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::create_dir_all(repo.join("src/sub")).unwrap();
         std::fs::write(repo.join("src/lib.rs"), "hello tree\n").unwrap();
         std::fs::write(repo.join("src/sub/deep.rs"), "deep\n").unwrap();
@@ -24354,7 +24328,7 @@ mod tests {
     #[test]
     fn file_view_reads_a_path_from_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::create_dir_all(repo.join(".scratch")).unwrap();
         std::fs::write(repo.join(".gitignore"), ".scratch/\n").unwrap();
         let body: String = (1..=50).map(|i| format!("line {i}\n")).collect();
@@ -24402,7 +24376,7 @@ mod tests {
     #[test]
     fn tree_browser_ctrl_u_clears_filter() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/lib.rs"), "hello tree\n").unwrap();
         let mut app = App::new();
@@ -24455,7 +24429,7 @@ mod tests {
     #[test]
     fn tree_browser_renders_tree_and_preview_panes() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir); // commits a.txt containing "orig"
+        let repo = make_repo(&dir, "a.txt", "orig\n"); // commits a.txt containing "orig"
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
         let mut out = Vec::new();
@@ -24477,7 +24451,7 @@ mod tests {
     #[test]
     fn file_preview_gets_a_line_number_gutter_but_listings_dont() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::write(repo.join("src/lib.rs"), "one\ntwo\nthree\n").unwrap();
         let mut app = App::new();
@@ -24514,7 +24488,7 @@ mod tests {
     #[test]
     fn embedded_editor_takes_over_the_preview_pane() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -24575,7 +24549,7 @@ mod tests {
     #[test]
     fn shift_f_opens_grep_and_typing_searches() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         std::fs::write(repo.join("hay.txt"), "one\nneedle here\n").unwrap();
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
@@ -24606,7 +24580,7 @@ mod tests {
     }
 
     fn grep_preview_app(dir: &tempfile::TempDir) -> App {
-        let repo = test_repo(dir);
+        let repo = make_repo(dir, "a.txt", "orig\n");
         let long: String = (1..=100)
             .map(|i| {
                 if i == 30 {
@@ -24774,7 +24748,7 @@ mod tests {
     #[test]
     fn grep_preview_reaches_a_hit_past_the_preview_caps() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let filler = "x".repeat(200);
         let big: String = (1..=12_000)
             .map(|i| {
@@ -24809,7 +24783,7 @@ mod tests {
     #[test]
     fn grep_preview_follows_a_hit_past_the_first_window_of_the_same_file() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let big: String = (1..=12_000)
             .map(|i| {
                 if i == 1 || i == 10_001 {
@@ -24871,7 +24845,7 @@ mod tests {
     #[test]
     fn grep_enter_spawns_editor_and_ctrl_q_closes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         let mut app = App::new();
         seed_repo_tree(&mut app, &repo);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -26612,7 +26586,7 @@ mod tests {
     }
 
     fn app_on_unchecked_out_branch(dir: &tempfile::TempDir) -> (App, std::path::PathBuf) {
-        let repo = test_repo(dir);
+        let repo = make_repo(dir, "a.txt", "orig\n");
         run_git(&repo, &["checkout", "-q", "-b", "feature"]);
         std::fs::write(repo.join("only-on-feature.txt"), "feature line\n").unwrap();
         run_git(&repo, &["add", "."]);
@@ -27134,7 +27108,7 @@ mod tests {
     fn g_on_a_checkout_cut_from_a_remote_tracking_branch_compares_with_it() {
         use nebula_core::{Entity, ProjectId, Worktree, WorktreeId};
         let dir = tempfile::tempdir().unwrap();
-        let repo = test_repo(&dir);
+        let repo = make_repo(&dir, "a.txt", "orig\n");
         run_git(
             &repo,
             &[

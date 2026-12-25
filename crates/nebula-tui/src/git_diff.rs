@@ -1029,7 +1029,7 @@ pub fn load_selected_diff(view: &mut DiffView) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::test_git::{git, make_repo};
 
     #[test]
     fn parse_status_z_handles_all_statuses() {
@@ -1074,36 +1074,10 @@ mod tests {
         Source::Checkout(root.to_path_buf())
     }
 
-    fn git(repo: &PathBuf, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn make_repo(dir: &tempfile::TempDir) -> PathBuf {
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.email", "t@t"]);
-        git(&repo, &["config", "user.name", "t"]);
-        std::fs::write(repo.join("tracked.txt"), "old line\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "init"]);
-        repo
-    }
-
     #[test]
     fn changed_files_and_diff_for_from_real_repo() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         std::fs::write(repo.join("tracked.txt"), "new line\n").unwrap();
         std::fs::write(repo.join("fresh.txt"), "hello\n").unwrap();
 
@@ -1125,7 +1099,7 @@ mod tests {
     #[test]
     fn list_files_includes_untracked_and_respects_gitignore() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         std::fs::write(repo.join("fresh.txt"), "hello\n").unwrap();
         std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(repo.join("ignored.txt"), "nope\n").unwrap();
@@ -1146,7 +1120,7 @@ mod tests {
     #[test]
     fn head_oid_moves_with_commits() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         let first = head_oid(&repo).expect("committed repo has a HEAD");
         std::fs::write(repo.join("tracked.txt"), "new line\n").unwrap();
         git(&repo, &["commit", "-am", "second"]);
@@ -1178,7 +1152,7 @@ mod tests {
     #[test]
     fn recent_commits_and_commit_files_walk_history() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         std::fs::write(repo.join("tracked.txt"), "new line\n").unwrap();
         std::fs::write(repo.join("added.txt"), "added\n").unwrap();
         git(&repo, &["add", "."]);
@@ -1236,7 +1210,7 @@ mod tests {
     #[test]
     fn upstream_base_diffs_the_working_tree_against_the_tracking_ref() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         assert!(upstream_name(&checkout(&repo)).is_none(), "no remote yet");
         // A local "remote": branch `base` tracked as the upstream of main.
         git(&repo, &["branch", "base"]);
@@ -1265,7 +1239,7 @@ mod tests {
     #[test]
     fn branch_base_diffs_against_the_merge_base_not_the_branch_tip() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         // `dev` moves on after `feat` is cut from it.
         git(&repo, &["branch", "-m", "dev"]);
         git(&repo, &["checkout", "-b", "feat"]);
@@ -1300,7 +1274,7 @@ mod tests {
     #[test]
     fn a_committed_branch_opens_on_the_branch_it_was_cut_from() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         branch_with_one_commit(&repo);
 
         let (base, files) = opening_diff(&checkout(&repo), "feat", None, None).unwrap();
@@ -1312,7 +1286,7 @@ mod tests {
     #[test]
     fn a_recorded_base_named_like_a_commit_id_is_the_branch_of_that_name() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         git(&repo, &["branch", "cafe1234"]);
         branch_with_one_commit(&repo);
 
@@ -1325,7 +1299,7 @@ mod tests {
     #[test]
     fn the_recorded_base_wins_over_the_reflog() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         git(&repo, &["branch", "release"]);
         branch_with_one_commit(&repo);
 
@@ -1336,7 +1310,7 @@ mod tests {
     #[test]
     fn an_uncommitted_edit_opens_on_the_working_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
         branch_with_one_commit(&repo);
         std::fs::write(repo.join("tracked.txt"), "new line\n").unwrap();
 
@@ -1349,7 +1323,7 @@ mod tests {
     #[test]
     fn a_clean_branch_with_no_known_base_opens_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "old line\n");
 
         let (base, files) = opening_diff(&checkout(&repo), "main", None, None).unwrap();
         assert_eq!(base, DiffBase::WorkingTree);

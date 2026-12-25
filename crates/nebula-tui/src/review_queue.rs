@@ -232,23 +232,9 @@ pub fn marks_on_unchanged_diffs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_git::git;
     use nebula_core::ProjectId;
     use std::path::PathBuf;
-    use std::process::Command;
-
-    fn git(repo: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 
     fn checkout(id: &str, path: PathBuf, branch: &str, created_from: Option<&str>) -> Worktree {
         Worktree {

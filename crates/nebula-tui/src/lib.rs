@@ -45,6 +45,8 @@ pub mod session_open;
 pub mod splash;
 pub mod sync_cli;
 pub mod syntax;
+#[cfg(test)]
+mod test_git;
 pub mod text_input;
 pub mod theme;
 pub mod tree_browser;

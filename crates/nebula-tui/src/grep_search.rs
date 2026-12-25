@@ -181,7 +181,7 @@ pub fn parse_grep_z(bytes: &[u8]) -> (Vec<GrepHit>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::test_git::make_repo;
 
     #[test]
     fn parse_grep_z_splits_path_line_text() {
@@ -207,36 +207,10 @@ mod tests {
         assert!(truncated);
     }
 
-    fn git(repo: &PathBuf, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn make_repo(dir: &tempfile::TempDir) -> PathBuf {
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.email", "t@t"]);
-        git(&repo, &["config", "user.name", "t"]);
-        std::fs::write(repo.join("tracked.txt"), "needle in a haystack\n").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-m", "init"]);
-        repo
-    }
-
     #[test]
     fn search_finds_tracked_and_untracked() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "needle in a haystack\n");
         std::fs::write(repo.join("fresh.txt"), "another Needle here\n").unwrap();
 
         // Lowercase query is case-insensitive (smart case): both files hit.
@@ -261,7 +235,7 @@ mod tests {
     #[test]
     fn every_word_must_appear_on_the_line_in_any_order() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "needle in a haystack\n");
         std::fs::write(repo.join("both.txt"), "beta comes before alpha\n").unwrap();
         std::fs::write(repo.join("only.txt"), "alpha alone\n").unwrap();
 
@@ -273,7 +247,7 @@ mod tests {
     #[test]
     fn text_after_two_spaces_filters_by_glob_or_path_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = make_repo(&dir);
+        let repo = make_repo(&dir, "tracked.txt", "needle in a haystack\n");
         std::fs::create_dir(repo.join("sub")).unwrap();
         for file in ["top.rs", "top.txt", "sub/deep.rs", "sub/deep.txt"] {
             std::fs::write(repo.join(file), "alpha\n").unwrap();
