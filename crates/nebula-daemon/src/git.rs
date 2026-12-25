@@ -379,20 +379,20 @@ async fn add_worktree_inner(
 
 /// The git-ignored env files of `repo` (local or remote), repo-relative.
 pub async fn env_files(repo: &Path) -> Result<Vec<PathBuf>> {
-    let out = git(
-        repo,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-        ],
-    )
-    .await?;
-    Ok(nebula_core::envfiles::env_paths_from_listing(
-        out.as_bytes(),
-    ))
+    use nebula_core::envfiles::{env_paths_from_listing, unwalked_dirs, LIST_IGNORED};
+    let list = |args: Vec<String>| async move {
+        let mut argv = vec!["--literal-pathspecs"];
+        argv.extend(LIST_IGNORED);
+        argv.extend(args.iter().map(String::as_str));
+        git(repo, &argv).await
+    };
+    let mut listing = list(vec!["--directory".into()]).await?;
+    let dirs = unwalked_dirs(listing.as_bytes());
+    if !dirs.is_empty() {
+        let args = std::iter::once("--".into()).chain(dirs).collect();
+        listing.push_str(&list(args).await?);
+    }
+    Ok(env_paths_from_listing(listing.as_bytes()))
 }
 
 /// Copy the primary checkout's env files into a fresh worktree, same
