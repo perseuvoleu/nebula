@@ -3,18 +3,21 @@
 
 use crate::app::{
     App, ConnState, Focus, HitTarget, Overlay, PaletteTarget, PanelRow, ProjectRow, SessionRow,
-    ViewTab,
+    TermSelection, ViewTab,
 };
 use crate::git_diff::{classify_diff_line, DiffBase, DiffLineKind};
 use crate::keymap::Action;
+use crate::links::{FileLink, TermLink};
 use crate::text_input::TextInput;
 use crate::theme::Theme;
 use nebula_core::{AgentStatus, SessionRef};
+use ratatui::backend::{Backend, ClearType};
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
-use ratatui::Frame;
+use ratatui::{Frame, Terminal};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -69,8 +72,150 @@ pub const VIM_MODAL_PCT: (u16, u16) = (94, 92);
 const MIN_PREVIEW_TEXT_W: usize = 16;
 const GREP_PREVIEW_MIN_W: u16 = 100;
 
+/// The terminal, and the last frame drawn on it.
+pub struct Screen<B: Backend> {
+    /// Its current buffer holds the frame on screen between draws, where
+    /// `Terminal::draw` would leave a blank one: that is what lets
+    /// [`Self::draw_pane`] change a few rows in place.
+    terminal: Terminal<B>,
+}
+
+impl<B: Backend> Screen<B> {
+    pub fn new(terminal: Terminal<B>) -> Self {
+        Self { terminal }
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        self.terminal.backend_mut()
+    }
+
+    #[cfg(test)]
+    pub fn shown(&mut self) -> &Buffer {
+        self.terminal.current_buffer_mut()
+    }
+
+    /// Draw a whole frame, as `Terminal::draw` does.
+    pub fn draw(&mut self, render: impl FnOnce(&mut Frame)) -> Result<(), B::Error> {
+        self.terminal.swap_buffers();
+        self.terminal.autoresize()?;
+        render(&mut self.terminal.get_frame());
+        self.terminal.flush()?;
+        self.terminal.hide_cursor()?;
+        self.terminal.backend_mut().flush()
+    }
+
+    /// Draw a frame in which only the output of the attached session is new.
+    /// False when that takes a whole frame.
+    pub fn draw_pane(&mut self, app: &mut App) -> Result<bool, B::Error> {
+        let Some(changed) = draw_pane_output(self.terminal.current_buffer_mut(), app) else {
+            return Ok(false);
+        };
+        if !changed.is_empty() {
+            let backend = self.terminal.backend_mut();
+            backend.draw(changed.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
+            backend.flush()?;
+        }
+        Ok(true)
+    }
+
+    /// Wipe the screen and make the next frame paint every cell — what closing
+    /// the diagram viewer needs, since its image sat on top of the UI. Not
+    /// `Terminal::clear`: that asks the terminal for the cursor position first,
+    /// and a reply lost to the input stream is a 2 s stall and a fatal error.
+    pub fn wipe(&mut self) -> Result<(), B::Error> {
+        self.terminal.backend_mut().clear_region(ClearType::All)?;
+        self.terminal.current_buffer_mut().reset();
+        Ok(())
+    }
+}
+
+/// Bring the attached pane up to date in `buf`, the frame on screen, and
+/// return the cells that changed. None, with `buf` as it was, when the pane
+/// can not be repainted alone.
+#[cfg(feature = "ghostty")]
+fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16, Cell)>> {
+    let area = app.bare_pane?;
+    let term = app.term.as_mut()?;
+    let gh = term.gh.as_mut()?;
+    gh.refresh(area, true)?;
+    if term.links.update(term.parser.screen_mut()) {
+        for &(row, ..) in link_segments(&app.term_links, &app.term_file_links)
+            .chain(link_segments(&term.links.urls, &term.links.files))
+        {
+            gh.mark_stale(row);
+        }
+        app.term_links.clone_from(&term.links.urls);
+        app.term_file_links.clone_from(&term.links.files);
+    }
+    let mut changed = Vec::new();
+    for row in gh.stale_rows() {
+        let line = Rect::new(area.x, area.y + row, area.width, 1);
+        let start = buf.index_of(line.x, line.y);
+        let shown = &mut buf.content[start..start + usize::from(line.width)];
+        let was = Buffer {
+            area: line,
+            content: shown.to_vec(),
+        };
+        let mut next = was.clone();
+        gh.paint_row(row, area, &mut next);
+        let segments = link_segments(&app.term_links, &app.term_file_links);
+        underline_links(&mut next, segments.filter(|s| s.0 == row), area);
+        let cells = was.diff_iter(&next);
+        changed.extend(cells.map(|(x, y, cell)| (x, y, cell.clone())));
+        shown.swap_with_slice(&mut next.content);
+    }
+    Some(changed)
+}
+
+#[cfg(not(feature = "ghostty"))]
+fn draw_pane_output(_: &mut Buffer, _: &mut App) -> Option<Vec<(u16, u16, Cell)>> {
+    None
+}
+
+/// The `(row, first column, last column)` stretches the links cover.
+fn link_segments<'a>(
+    urls: &'a [TermLink],
+    files: &'a [FileLink],
+) -> impl Iterator<Item = &'a (u16, u16, u16)> {
+    let urls = urls.iter().flat_map(|l| &l.segments);
+    urls.chain(files.iter().flat_map(|l| &l.segments))
+}
+
+/// Underline the links of the pane at `area`, so ⌥click has a visible
+/// affordance.
+fn underline_links<'a>(
+    buf: &mut Buffer,
+    segments: impl Iterator<Item = &'a (u16, u16, u16)>,
+    area: Rect,
+) {
+    let underline = Style::default().add_modifier(Modifier::UNDERLINED);
+    for &(row, c0, c1) in segments {
+        let seg = Rect::new(area.x + c0, area.y + row, c1 - c0 + 1, 1).intersection(area);
+        buf.set_style(seg, underline);
+    }
+}
+
+/// Selection highlight: reverse the selected cells of the pane at `area`
+/// (stream selection — full rows between the endpoints).
+fn highlight_selection(buf: &mut Buffer, selection: Option<TermSelection>, area: Rect) {
+    let Some(sel) = selection.filter(|s| s.active) else {
+        return;
+    };
+    let ((start_col, start_row), (end_col, end_row)) = sel.bounds();
+    let reversed = Style::default().add_modifier(Modifier::REVERSED);
+    let last_col = area.width.saturating_sub(1);
+    for row in start_row..=end_row {
+        let from = if row == start_row { start_col } else { 0 };
+        let to = if row == end_row { end_col } else { last_col };
+        let width = to.saturating_sub(from) + 1;
+        let line = Rect::new(area.x + from, area.y + row, width, 1).intersection(area);
+        buf.set_style(line, reversed);
+    }
+}
+
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    app.bare_pane = None;
 
     // The bar gets a blank row above it so it breathes off the panel
     // borders, matching the terminal's own padding below the last row.
@@ -4696,30 +4841,7 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
                 let widget = tui_term::widget::PseudoTerminal::new(screen);
                 f.render_widget(widget, inner);
             }
-            // Selection highlight: overlay REVERSED on the selected cells
-            // (stream selection — full rows between the endpoints).
-            if let Some(sel) = app.term_selection.filter(|s| s.active) {
-                let ((start_col, start_row), (end_col, end_row)) = sel.bounds();
-                let reversed = Style::default().add_modifier(Modifier::REVERSED);
-                let last_col = inner.width.saturating_sub(1);
-                for row in start_row..=end_row {
-                    let (from, to) = if start_row == end_row {
-                        (start_col, end_col)
-                    } else if row == start_row {
-                        (start_col, last_col)
-                    } else if row == end_row {
-                        (0, end_col)
-                    } else {
-                        (0, last_col)
-                    };
-                    let width = to.saturating_sub(from) + 1;
-                    let line =
-                        Rect::new(inner.x + from, inner.y + row, width, 1).intersection(inner);
-                    f.buffer_mut().set_style(line, reversed);
-                }
-            }
-            // Memoized on the screen generation — rescanning every cell on
-            // every frame of a streaming agent dominated the draw cost.
+            highlight_selection(f.buffer_mut(), app.term_selection, inner);
             term.links()
         }
         None => {
@@ -4766,21 +4888,22 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
             (Vec::new(), Vec::new())
         }
     };
+    // Kept on the App for click-time hit-testing against the drawn frame.
     let (links, file_links) = links;
-    // Underline detected URLs and file paths so ⌥click has a visible
-    // affordance; kept on the App for click-time hit-testing against the
-    // drawn frame.
-    let underline = Style::default().add_modifier(Modifier::UNDERLINED);
-    let segments = links
-        .iter()
-        .flat_map(|l| l.segments.iter())
-        .chain(file_links.iter().flat_map(|l| l.segments.iter()));
-    for &(row, c0, c1) in segments {
-        let seg = Rect::new(inner.x + c0, inner.y + row, c1 - c0 + 1, 1).intersection(inner);
-        f.buffer_mut().set_style(seg, underline);
-    }
+    underline_links(f.buffer_mut(), link_segments(&links, &file_links), inner);
     app.term_links = links;
     app.term_file_links = file_links;
+    let starting = app
+        .term
+        .as_ref()
+        .is_some_and(|t| !t.has_content && !t.exited);
+    let covered = app.split_term.is_some()
+        || app.term_selection.is_some_and(|s| s.active)
+        || app.overlay.is_some()
+        || app.vim.is_some();
+    if app.term.is_some() && !starting && !covered {
+        app.bare_pane = Some(inner);
+    }
     for (term, rect) in [
         (app.term.as_ref(), inner),
         (app.split_term.as_ref(), app.split_term_area),
@@ -4793,6 +4916,7 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
                     .centered(),
                 rect,
             );
+            app.bare_pane = None;
         }
     }
 }
@@ -4847,38 +4971,9 @@ fn draw_quick_terminal(f: &mut Frame, app: &mut App) {
                 let screen = term.parser.screen();
                 f.render_widget(tui_term::widget::PseudoTerminal::new(screen), inner);
             }
-            // Selection highlight, same stream-selection fill the pane draws.
-            if let Some(sel) = app.term_selection.filter(|s| s.active) {
-                let ((start_col, start_row), (end_col, end_row)) = sel.bounds();
-                let reversed = Style::default().add_modifier(Modifier::REVERSED);
-                let last_col = inner.width.saturating_sub(1);
-                for row in start_row..=end_row {
-                    let (from, to) = if start_row == end_row {
-                        (start_col, end_col)
-                    } else if row == start_row {
-                        (start_col, last_col)
-                    } else if row == end_row {
-                        (0, end_col)
-                    } else {
-                        (0, last_col)
-                    };
-                    let width = to.saturating_sub(from) + 1;
-                    let line =
-                        Rect::new(inner.x + from, inner.y + row, width, 1).intersection(inner);
-                    f.buffer_mut().set_style(line, reversed);
-                }
-            }
+            highlight_selection(f.buffer_mut(), app.term_selection, inner);
             let (links, file_links) = term.links();
-            let underline = Style::default().add_modifier(Modifier::UNDERLINED);
-            let segments = links
-                .iter()
-                .flat_map(|l| l.segments.iter())
-                .chain(file_links.iter().flat_map(|l| l.segments.iter()));
-            for &(row, c0, c1) in segments {
-                let seg =
-                    Rect::new(inner.x + c0, inner.y + row, c1 - c0 + 1, 1).intersection(inner);
-                f.buffer_mut().set_style(seg, underline);
-            }
+            underline_links(f.buffer_mut(), link_segments(&links, &file_links), inner);
             app.term_links = links;
             app.term_file_links = file_links;
         }

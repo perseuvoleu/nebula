@@ -123,8 +123,8 @@ pub async fn run_app(open_at: Option<crate::app::OpenAt>) -> Result<Handoff> {
     let mut channels = ipc::split_connection(conn);
     channels.tx.send(ClientRequest::Subscribe).await?;
 
-    let mut terminal = setup_terminal()?;
-    let result = main_loop(&mut terminal, &mut channels, open_at).await;
+    let mut screen = ui::Screen::new(setup_terminal()?);
+    let result = main_loop(&mut screen, &mut channels, open_at).await;
     restore_terminal();
     result
 }
@@ -192,7 +192,7 @@ pub fn restore_terminal() {
 }
 
 async fn main_loop(
-    terminal: &mut Terminal<CrosstermBackend<BufWriter<Stdout>>>,
+    screen: &mut ui::Screen<CrosstermBackend<BufWriter<Stdout>>>,
     channels: &mut ipc::IpcChannels,
     open_at: Option<crate::app::OpenAt>,
 ) -> Result<Handoff> {
@@ -269,13 +269,14 @@ async fn main_loop(
                 spawn_git_changes(&mut app, &git_tx);
             }
             if let Some(html) = &mut html_viewer {
-                terminal.draw(|f| {
+                screen.draw(|f| {
                     ui::draw(f, &mut app);
                     html.draw(f, &app.theme);
                 })?;
-                html.paint(terminal.backend_mut())?;
-            } else {
-                terminal.draw(|f| ui::draw(f, &mut app))?;
+                app.bare_pane = None;
+                html.paint(screen.backend_mut())?;
+            } else if !screen.draw_pane(&mut app)? {
+                screen.draw(|f| ui::draw(f, &mut app))?;
             }
             app.dirty = false;
             next_draw = tokio::time::Instant::now() + FRAME_INTERVAL;
@@ -284,6 +285,9 @@ async fn main_loop(
         }
 
         let focus_before = app.focus;
+        // Whatever this turn does may show outside the attached pane, except
+        // where an arm below says otherwise.
+        let bare_pane = app.bare_pane.take();
         let preview_deadline = [app.term.as_ref(), app.split_term.as_ref()]
             .into_iter()
             .flatten()
@@ -310,7 +314,7 @@ async fn main_loop(
             }
             // Pending redraw: wake at the frame boundary even if no new
             // events arrive.
-            _ = tokio::time::sleep_until(next_draw), if app.dirty => {}
+            _ = tokio::time::sleep_until(next_draw), if app.dirty => app.bare_pane = bare_pane,
             // Fixed deadline (not a fresh sleep per iteration) so heavy PTY
             // traffic can't starve the badge refresh.
             _ = tokio::time::sleep_until(next_git_poll) => {
@@ -447,7 +451,7 @@ async fn main_loop(
                 {
                     // Replaces an open viewer: the request names the page.
                     if html_viewer.take().is_some() {
-                        repaint_everything(terminal)?;
+                        screen.wipe()?;
                     }
                     match crate::html_viewer::HtmlViewer::start(checkout, slug.as_deref()) {
                         Ok(html) => html_viewer = Some(html),
@@ -460,7 +464,7 @@ async fn main_loop(
                 {
                     // The session is what was asked for: nothing stays over it.
                     if html_viewer.take().is_some() {
-                        repaint_everything(terminal)?;
+                        screen.wipe()?;
                     }
                     app.overlay = None;
                     let id = request.agent.clone();
@@ -486,7 +490,7 @@ async fn main_loop(
                     if let Some(html) = &mut html_viewer {
                         if html.event(event) {
                             html_viewer = None;
-                            repaint_everything(terminal)?;
+                            screen.wipe()?;
                         }
                         app.dirty = true;
                     } else if crate::html_viewer::toggle(&event) {
@@ -496,6 +500,7 @@ async fn main_loop(
                         }
                         app.dirty = true;
                     } else {
+                        app.bare_pane = bare_pane;
                         handle_terminal_event(&mut app, event, &mut out);
                     }
                 }
@@ -505,9 +510,8 @@ async fn main_loop(
             // and an unguarded arm would spin the loop hot while down.
             ev = channels.rx.recv(), if app.conn == ConnState::Connected => match ev {
                 Some(server_event) => {
-                    log_server_event(&server_event);
-                    handle_server_event(&mut app, server_event, &mut out);
-                    probe_asking(&mut app, &mut out);
+                    app.bare_pane = bare_pane;
+                    receive_server_event(&mut app, server_event, &mut out);
                 }
                 None => {
                     app.conn = ConnState::Disconnected;
@@ -574,9 +578,7 @@ async fn main_loop(
         // Drain whatever else is immediately ready before redrawing once
         // (burst coalescing for PTY output).
         while let Ok(ev) = channels.rx.try_recv() {
-            log_server_event(&ev);
-            handle_server_event(&mut app, ev, &mut out);
-            probe_asking(&mut app, &mut out);
+            receive_server_event(&mut app, ev, &mut out);
         }
         while let Ok(ev) = vim_rx.try_recv() {
             handle_vim_event(&mut app, ev);
@@ -588,7 +590,7 @@ async fn main_loop(
         if app.pointer_shape != pointer_sent {
             pointer_sent = app.pointer_shape;
             use std::io::Write;
-            let backend = terminal.backend_mut();
+            let backend = screen.backend_mut();
             let _ = write!(backend, "\x1b]22;{}\x1b\\", pointer_sent.osc_name());
             let _ = backend.flush();
         }
@@ -597,7 +599,7 @@ async fn main_loop(
         // the host terminal (Ghostty) posts them natively.
         if !app.notify_queue.is_empty() {
             use std::io::Write;
-            let backend = terminal.backend_mut();
+            let backend = screen.backend_mut();
             for (title, body) in app.notify_queue.drain(..) {
                 let _ = write!(
                     backend,
@@ -615,6 +617,7 @@ async fn main_loop(
                     app.conn = ConnState::Disconnected;
                     next_reconnect = tokio::time::Instant::now() + Duration::from_millis(500);
                 }
+                app.bare_pane = None;
                 app.dirty = true;
             }
         }
@@ -637,18 +640,6 @@ async fn main_loop(
             });
         }
     }
-}
-
-/// Wipe the screen and make the next draw paint every cell — what closing
-/// the diagram viewer needs, since its image sat on top of the UI. Not
-/// `Terminal::clear`: that asks the terminal for the cursor position first,
-/// and a reply lost to the input stream is a 2 s stall and a fatal error.
-fn repaint_everything(terminal: &mut Terminal<CrosstermBackend<BufWriter<Stdout>>>) -> Result<()> {
-    use ratatui::backend::{Backend, ClearType};
-    terminal.backend_mut().clear_region(ClearType::All)?;
-    // The diff base is now as blank as the screen.
-    terminal.swap_buffers();
-    Ok(())
 }
 
 /// Whose diagrams ⌘X shows: the selected row's checkout, else the project
@@ -1164,6 +1155,7 @@ fn close_vim(app: &mut App) {
 }
 
 fn handle_terminal_event(app: &mut App, event: Event, out: &mut Vec<ClientRequest>) {
+    let bare_pane = app.bare_pane.take();
     if app.parked_placeholder_branch().is_some() {
         show_parked_placeholder(app, out);
     }
@@ -1173,10 +1165,14 @@ fn handle_terminal_event(app: &mut App, event: Event, out: &mut Vec<ClientReques
             // PTY (it lowers `dirty` there): nothing on screen moved, and
             // the echo draws when it comes back as `Output`. A frame that
             // was already owed, or a flash this key dismissed, still draws.
-            let owed = app.dirty || app.flash.take().is_some();
+            let owed = app.dirty;
+            let dismissed = !owed && app.flash.take().is_some();
             app.dirty = true;
             handle_key(app, key, out);
-            app.dirty |= owed;
+            if !app.dirty && !dismissed {
+                app.bare_pane = bare_pane;
+            }
+            app.dirty |= owed || dismissed;
             spawn_rag_list(app);
         }
         Event::Mouse(mouse) => {
@@ -9443,6 +9439,16 @@ fn probe_asking(app: &mut App, out: &mut Vec<ClientRequest>) {
             lines: Some(30),
         });
     }
+}
+
+fn receive_server_event(app: &mut App, event: ServerEvent, out: &mut Vec<ClientRequest>) {
+    log_server_event(&event);
+    // Output changes a pane's screen and nothing else.
+    if !matches!(event, ServerEvent::Output { .. }) {
+        app.bare_pane = None;
+    }
+    handle_server_event(app, event, out);
+    probe_asking(app, out);
 }
 
 fn handle_server_event(app: &mut App, event: ServerEvent, out: &mut Vec<ClientRequest>) {
@@ -21266,6 +21272,226 @@ mod tests {
     /// A key that only travels to the PTY changes nothing on screen — the
     /// echo repaints when it arrives as `Output` — so it must not cost a
     /// frame. Anything the key visibly changes still does.
+    /// Two apps live through the same events. One repaints the pane alone when
+    /// it may, the other draws every frame from nothing; the screens, the
+    /// click targets and the links must never differ.
+    #[test]
+    fn a_frame_of_pane_output_alone_equals_a_whole_frame() {
+        const OUTPUT: &[&str] = &[
+            "x",
+            "word ",
+            "\r\n",
+            "\r\nsee https://a.dev/x and src/app.rs:12",
+            " https://example.com/a/path/long/enough/to/wrap/at/the/edge/of/this/pane/for/sure",
+            "\x1b[3;1H\x1b[K",
+            "\x1b[2;5H\x1b[31;44mpainted\x1b[m",
+            "\x1b[1;1H\x1b[7mtop\x1b[m",
+            "\x1b[5;1H会話 🚀 e\u{301} ❤\u{fe0f}",
+            "\x1b[5;2Hab",
+            "\x1b[2;6r\x1b[6;1H\n\n\x1b[r",
+            "\x1b[?25l",
+            "\x1b[?25h",
+            "\x1b[4 q",
+            "\x1b[?1049h\x1b[Hvim",
+            "\x1b[?1049l",
+            "\x1b[2J\x1b[H",
+            "\x1b]11;#102030\x07",
+            "\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9",
+        ];
+        fn new_app() -> App {
+            let mut app = App::new();
+            seed_tree(&mut app);
+            app.animations = false;
+            app.focus = Focus::Terminal;
+            app.term_locked = true;
+            app.term = Some(AttachedTerm::new(a1(), 80, 24));
+            app
+        }
+        fn a1() -> SessionRef {
+            SessionRef::Agent(AgentId("a1".into()))
+        }
+        /// One turn of the main loop that is not an event of its own there.
+        fn change(app: &mut App, change: impl Fn(&mut App)) {
+            change(app);
+            app.bare_pane = None;
+            app.dirty = true;
+        }
+        fn live(app: &mut App, step: u64, pick: u64, size: &mut (u16, u16)) {
+            let mut out = Vec::new();
+            let mut terminal = |app: &mut App, event| handle_terminal_event(app, event, &mut out);
+            let key = |code, mods| Event::Key(KeyEvent::new(code, mods));
+            let mouse = |kind, column, row| {
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                })
+            };
+            let server = |app: &mut App, event| receive_server_event(app, event, &mut Vec::new());
+            match step {
+                0..=59 => {
+                    let data = OUTPUT[pick as usize % OUTPUT.len()].as_bytes().to_vec();
+                    let session = match pick % 23 {
+                        0 => SessionRef::Terminal(nebula_core::TerminalId("split".into())),
+                        _ => a1(),
+                    };
+                    server(
+                        app,
+                        ServerEvent::Output {
+                            session,
+                            seq: 0,
+                            data,
+                        },
+                    );
+                }
+                60..=69 => terminal(app, key(KeyCode::Char('k'), KeyModifiers::NONE)),
+                70 => terminal(app, key(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+                71 => terminal(app, key(KeyCode::Tab, KeyModifiers::NONE)),
+                72 => terminal(app, key(KeyCode::Char('?'), KeyModifiers::NONE)),
+                73..=74 => terminal(app, key(KeyCode::Esc, KeyModifiers::NONE)),
+                75..=76 => {
+                    let wheel = [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown];
+                    terminal(app, mouse(wheel[pick as usize % 2], size.0 - 8, 9));
+                }
+                77 => {
+                    let button = MouseButton::Left;
+                    terminal(app, mouse(MouseEventKind::Down(button), size.0 - 9, 7));
+                    terminal(app, mouse(MouseEventKind::Drag(button), size.0 - 5, 9));
+                    app.last_term_click = None;
+                }
+                78 => terminal(app, mouse(MouseEventKind::Moved, pick as u16 % size.0, 8)),
+                79..=80 => {
+                    let statuses = [AgentStatus::Running, AgentStatus::Finished];
+                    server(
+                        app,
+                        ServerEvent::StatusChanged {
+                            agent: AgentId("a1".into()),
+                            status: statuses[pick as usize % 2],
+                            changed_at: 0,
+                        },
+                    );
+                }
+                81 => {
+                    server(
+                        app,
+                        ServerEvent::Scrollback {
+                            session: a1(),
+                            base_seq: 1 << 40,
+                            data: b"replayed src/lib.rs".to_vec(),
+                        },
+                    );
+                }
+                82 => server(
+                    app,
+                    ServerEvent::KittyFlags {
+                        session: a1(),
+                        flags: 0,
+                    },
+                ),
+                83 => server(
+                    app,
+                    ServerEvent::SessionExited {
+                        session: a1(),
+                        exit_code: None,
+                    },
+                ),
+                84..=85 => change(app, |app| {
+                    app.focus = Focus::Terminal;
+                    app.term_locked = true;
+                    let attach = || AttachedTerm::new(a1(), 80, 24);
+                    app.term.get_or_insert_with(attach).exited = false;
+                }),
+                86 => change(app, |app| app.focus_tint = !app.focus_tint),
+                87 => change(app, |app| {
+                    let name = if pick % 2 == 0 { "sumi" } else { "default" };
+                    app.theme = crate::theme::Theme::by_name(name);
+                }),
+                88 => change(app, |app| app.collapsed = !app.collapsed),
+                89 => change(app, |app| app.flash = Some("flash".into())),
+                90 => change(app, |app| {
+                    app.split_term = match app.split_term.take() {
+                        Some(_) => None,
+                        None => Some(AttachedTerm::new(
+                            SessionRef::Terminal(nebula_core::TerminalId("split".into())),
+                            30,
+                            10,
+                        )),
+                    }
+                }),
+                91 => change(app, |app| app.quick_term = !app.quick_term),
+                92 => change(app, |app| app.view_tab = ViewTab::Decisions),
+                93..=94 => change(app, |app| app.view_tab = ViewTab::Code),
+                95 => change(app, |app| app.overlay = None),
+                96 => {
+                    *size = [(100, 30), (120, 24), (90, 34)][pick as usize % 3];
+                    terminal(app, Event::Resize(size.0, size.1));
+                }
+                97 => change(app, |app| app.quick_term = false),
+                98 => change(app, |app| app.split_term = None),
+                // An event that changed something shown without asking for a frame.
+                _ => {
+                    app.hostname = format!("host{pick}");
+                    app.is_remote = true;
+                    app.bare_pane = None;
+                }
+            }
+        }
+
+        let (mut alone, mut whole) = (0, 0);
+        for seed in 1..=4 {
+            let mut state: u64 = seed;
+            let mut random = |below: u64| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) % below
+            };
+            let mut size = (100, 30);
+            let (mut app, mut reference) = (new_app(), new_app());
+            let mut screen = ui::Screen::new(Terminal::new(TestBackend::new(100, 30)).unwrap());
+            let mut plain = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            for turn in 0..250 {
+                for _ in 0..=random(2) {
+                    let (step, pick) = (random(100), random(1000));
+                    let mut same = size;
+                    live(&mut app, step, pick, &mut size);
+                    live(&mut reference, step, pick, &mut same);
+                    screen.backend_mut().resize(size.0, size.1);
+                    plain.backend_mut().resize(size.0, size.1);
+                }
+                if !app.dirty {
+                    continue;
+                }
+                if screen.draw_pane(&mut app).unwrap() {
+                    alone += 1;
+                } else {
+                    screen.draw(|f| ui::draw(f, &mut app)).unwrap();
+                    whole += 1;
+                }
+                let frame = plain.draw(|f| ui::draw(f, &mut reference)).unwrap();
+                let when = format!("seed {seed}, turn {turn}");
+                assert_eq!(screen.shown(), frame.buffer, "{when}");
+                assert_eq!(
+                    screen.backend_mut().buffer(),
+                    plain.backend().buffer(),
+                    "{when}"
+                );
+                assert_eq!(app.hits, reference.hits, "{when}");
+                assert_eq!(app.term_links, reference.term_links, "{when}");
+                assert_eq!(app.term_file_links, reference.term_file_links, "{when}");
+                assert_eq!(app.term_area, reference.term_area, "{when}");
+                for app in [&mut app, &mut reference] {
+                    app.dirty = false;
+                    sync_pty_size(app, &mut Vec::new());
+                }
+            }
+        }
+        if cfg!(feature = "ghostty") {
+            assert!(alone > 100 && whole > 100, "{alone} alone, {whole} whole");
+        }
+    }
+
     #[test]
     fn a_key_only_forwarded_to_the_pty_does_not_request_a_redraw() {
         fn locked_app() -> App {

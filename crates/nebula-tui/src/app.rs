@@ -2815,6 +2815,11 @@ pub struct App {
     /// Inner rect of the terminal pane from the last draw.
     pub term_area: Rect,
     pub dirty: bool,
+    /// Where the attached pane is while the frame on screen lacks nothing but
+    /// this pane's output, so the next frame may repaint the pane alone. Set
+    /// by a frame that draws the pane with nothing over it, cleared by
+    /// whatever may change anything else.
+    pub bare_pane: Option<Rect>,
     pub should_quit: bool,
     /// Set with `should_quit` when the hosts picker chose a destination:
     /// after teardown the binary execs `nebula ssh` at it, replacing this
@@ -3075,6 +3080,7 @@ impl App {
             hits: Vec::new(),
             term_area: Rect::default(),
             dirty: true,
+            bare_pane: None,
             should_quit: false,
             pending_ssh: None,
             pending_reload: false,

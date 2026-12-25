@@ -48,6 +48,10 @@ pub struct GhosttyPane {
     drawn: Buffer,
     /// The default colors `drawn` was styled with.
     drawn_defaults: (Color, Color),
+    /// Where the last frame painted the cursor, and how.
+    cursor: Option<(Position, Modifier)>,
+    /// The rows that differ from the last frame painted.
+    stale: Vec<bool>,
 }
 
 impl GhosttyPane {
@@ -72,6 +76,8 @@ impl GhosttyPane {
             scroll: 0,
             drawn: Buffer::default(),
             drawn_defaults: (Color::Reset, Color::Reset),
+            cursor: None,
+            stale: Vec::new(),
         })
     }
 
@@ -113,6 +119,18 @@ impl GhosttyPane {
     /// way tui-term does it on the vt100 path — nebula never places a
     /// hardware cursor. Returns its absolute position when visible.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, focused: bool) -> Option<(u16, u16)> {
+        self.refresh(area, focused)?;
+        for row in 0..area.height {
+            self.paint_row(row, area, buf);
+        }
+        let (cursor, _) = self.cursor?;
+        let pos = Position::new(area.x + cursor.x, area.y + cursor.y);
+        buf.area().contains(pos).then_some((pos.x, pos.y))
+    }
+
+    /// Read from the engine what changed since the last call. The rows a
+    /// frame of `area` has to paint again are then [`Self::stale_rows`].
+    pub fn refresh(&mut self, area: Rect, focused: bool) -> Option<()> {
         let snapshot = self.render.update(&self.term).ok()?;
         let colors = snapshot.colors().ok()?;
         let defaults = (rgb(colors.foreground), rgb(colors.background));
@@ -121,9 +139,11 @@ impl GhosttyPane {
         let dirty = snapshot.dirty().unwrap_or(Dirty::Full);
         let all =
             dirty == Dirty::Full || self.drawn.area != size || self.drawn_defaults != defaults;
+        self.stale.resize(usize::from(area.height), true);
         if all {
             self.drawn = Buffer::empty(size);
             self.drawn_defaults = defaults;
+            self.stale.fill(true);
         }
         if all || dirty == Dirty::Partial {
             let mut rows = RowIterator::new().ok()?;
@@ -135,6 +155,7 @@ impl GhosttyPane {
                 if !all && !row.dirty().unwrap_or(true) {
                     continue;
                 }
+                self.stale[usize::from(y)] = true;
                 let Ok(mut cell_iter) = cells.update(row) else {
                     continue;
                 };
@@ -157,29 +178,57 @@ impl GhosttyPane {
             }
             let _ = snapshot.set_dirty(Dirty::Clean);
         }
-        let shown = Rect::new(area.x, area.y, size.width, size.height).intersection(*buf.area());
-        for y in shown.top()..shown.bottom() {
-            for x in shown.left()..shown.right() {
-                buf[(x, y)] = self.drawn[(x - area.x, y - area.y)].clone();
+
+        let visible = focused && snapshot.cursor_visible().unwrap_or(false);
+        let cursor = visible
+            .then(|| snapshot.cursor_viewport().ok().flatten())
+            .flatten()
+            .filter(|c| !c.at_wide_tail && c.x < area.width && c.y < area.height)
+            .map(|c| {
+                let modifier = match snapshot.cursor_visual_style().ok() {
+                    Some(CursorVisualStyle::Underline) => Modifier::UNDERLINED,
+                    _ => Modifier::REVERSED,
+                };
+                (Position::new(c.x, c.y), modifier)
+            });
+        if cursor != self.cursor {
+            for (at, _) in [self.cursor, cursor].into_iter().flatten() {
+                self.mark_stale(at.y);
+            }
+            self.cursor = cursor;
+        }
+        Some(())
+    }
+
+    pub fn mark_stale(&mut self, row: u16) {
+        if let Some(stale) = self.stale.get_mut(usize::from(row)) {
+            *stale = true;
+        }
+    }
+
+    pub fn stale_rows(&self) -> Vec<u16> {
+        let rows = (0..).zip(&self.stale);
+        rows.filter(|(_, stale)| **stale).map(|(y, _)| y).collect()
+    }
+
+    /// Paint one row as of the last [`Self::refresh`], cursor included, over
+    /// blank cells of `buf`.
+    pub fn paint_row(&mut self, row: u16, area: Rect, buf: &mut Buffer) {
+        if let Some(stale) = self.stale.get_mut(usize::from(row)) {
+            *stale = false;
+        }
+        let y = area.y + row;
+        if row < self.drawn.area.height && y < buf.area().bottom() {
+            let line = Rect::new(area.x, y, self.drawn.area.width, 1).intersection(*buf.area());
+            for x in line.left()..line.right() {
+                buf[(x, y)] = self.drawn[(x - area.x, row)].clone();
             }
         }
-
-        if !focused || !snapshot.cursor_visible().unwrap_or(false) {
-            return None;
+        if let Some((at, modifier)) = self.cursor.filter(|(at, _)| at.y == row) {
+            if let Some(cell) = buf.cell_mut((area.x + at.x, y)) {
+                cell.modifier |= modifier;
+            }
         }
-        let cursor = snapshot.cursor_viewport().ok().flatten()?;
-        if cursor.at_wide_tail || cursor.x >= area.width || cursor.y >= area.height {
-            return None;
-        }
-        let pos = (area.x + cursor.x, area.y + cursor.y);
-        if buf.area().contains(Position::new(pos.0, pos.1)) {
-            let modifier = match snapshot.cursor_visual_style().ok() {
-                Some(CursorVisualStyle::Underline) => Modifier::UNDERLINED,
-                _ => Modifier::REVERSED,
-            };
-            buf[pos].modifier |= modifier;
-        }
-        Some(pos)
     }
 }
 
