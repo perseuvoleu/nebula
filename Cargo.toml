@@ -38,5 +38,5 @@ lto = "thin"
 # Keep the symbol table (drop only debug info) so the crash-log panic
 # backtraces show function names instead of bare addresses.
 strip = "debuginfo"
-opt-level = "z"
+opt-level = 3
 codegen-units = 1
