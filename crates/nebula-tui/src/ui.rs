@@ -159,13 +159,16 @@ fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> 
         let shown = &mut buf.content[start..start + usize::from(line.width)];
         let was = Buffer {
             area: line,
-            content: shown.to_vec(),
-        };
-        let mut next = Buffer {
-            area: line,
             content: shown.iter_mut().map(std::mem::take).collect(),
         };
-        gh.paint_row(row, area, &mut next);
+        let cells = gh.row(row);
+        let cells = &cells[..cells.len().min(shown.len())];
+        let rest = &was.content[cells.len()..];
+        let mut next = Buffer {
+            area: line,
+            content: cells.iter().chain(rest).cloned().collect(),
+        };
+        gh.paint_cursor(row, area, &mut next);
         let segments = link_segments(&app.term_links, &app.term_file_links);
         underline_links(&mut next, segments.filter(|s| s.0 == row), area);
         changed.extend(was.diff_iter(&next).map(|(x, y, _)| (x, y)));

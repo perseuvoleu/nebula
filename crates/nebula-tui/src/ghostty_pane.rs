@@ -19,7 +19,7 @@
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator};
 use libghostty_vt::style::{RgbColor, Style as GStyle, StyleColor, Underline};
 use libghostty_vt::terminal::{Options, ScrollViewport, Terminal};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
@@ -141,7 +141,9 @@ impl GhosttyPane {
             dirty == Dirty::Full || self.drawn.area != size || self.drawn_defaults != defaults;
         self.stale.resize(usize::from(area.height), true);
         if all {
-            self.drawn = Buffer::empty(size);
+            if self.drawn.area != size {
+                self.drawn = Buffer::empty(size);
+            }
             self.drawn_defaults = defaults;
             self.stale.fill(true);
         }
@@ -174,7 +176,8 @@ impl GhosttyPane {
                     }
                     symbol.clear();
                     let _ = cell.graphemes_utf8(&mut symbol);
-                    same_as = raw.filter(|_| symbol.chars().nth(1).is_none());
+                    let first = symbol.chars().next().map_or(0, char::len_utf8);
+                    same_as = raw.filter(|_| symbol.len() == first);
                     let id = raw.and_then(|raw| raw.style_id().ok());
                     let style = match styled {
                         Some((known, style)) if id == Some(known) => style,
@@ -229,16 +232,29 @@ impl GhosttyPane {
     /// Paint one row as of the last [`Self::refresh`], cursor included, over
     /// blank cells of `buf`.
     pub fn paint_row(&mut self, row: u16, area: Rect, buf: &mut Buffer) {
+        let y = area.y + row;
+        if y < buf.area().bottom() {
+            let shown = usize::from(buf.area().right().saturating_sub(area.x));
+            for (x, cell) in (area.x..).zip(self.row(row).iter().take(shown)) {
+                buf[(x, y)] = cell.clone();
+            }
+        }
+        self.paint_cursor(row, area, buf);
+    }
+
+    /// The cells of `row` without the cursor; none below the last one.
+    pub fn row(&self, row: u16) -> &[Cell] {
+        let width = usize::from(self.drawn.area.width);
+        let start = usize::from(row) * width;
+        self.drawn.content.get(start..start + width).unwrap_or(&[])
+    }
+
+    /// The last step of painting `row`, which is not stale after it.
+    pub fn paint_cursor(&mut self, row: u16, area: Rect, buf: &mut Buffer) {
         if let Some(stale) = self.stale.get_mut(usize::from(row)) {
             *stale = false;
         }
         let y = area.y + row;
-        if row < self.drawn.area.height && y < buf.area().bottom() {
-            let line = Rect::new(area.x, y, self.drawn.area.width, 1).intersection(*buf.area());
-            for x in line.left()..line.right() {
-                buf[(x, y)] = self.drawn[(x - area.x, row)].clone();
-            }
-        }
         if let Some((at, modifier)) = self.cursor.filter(|(at, _)| at.y == row) {
             if let Some(cell) = buf.cell_mut((area.x + at.x, y)) {
                 cell.modifier |= modifier;
