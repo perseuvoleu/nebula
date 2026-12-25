@@ -9,7 +9,7 @@ mod ssh;
 mod upgrade;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand};
 use nebula_core::board::{Role, Stage};
 
 #[derive(Parser)]
@@ -27,6 +27,45 @@ struct Cli {
     dir: Option<String>,
 }
 
+/// `T`'s arguments, built only once the parser enters its subcommand: most
+/// of a short command's run time went into describing the others. `T` carries
+/// no doc comment of its own: being applied last, it would replace the
+/// variant's in the help.
+struct Deferred<T>(T);
+
+impl<T: FromArgMatches> FromArgMatches for Deferred<T> {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        T::from_arg_matches(matches).map(Self)
+    }
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        T::from_arg_matches_mut(matches).map(Self)
+    }
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        self.0.update_from_arg_matches(matches)
+    }
+}
+
+impl<T: Args> Args for Deferred<T> {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.defer(T::augment_args)
+    }
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        cmd.defer(T::augment_args_for_update)
+    }
+}
+
+impl<T: Subcommand> Subcommand for Deferred<T> {
+    fn augment_subcommands(cmd: clap::Command) -> clap::Command {
+        cmd.defer(T::augment_subcommands)
+    }
+    fn augment_subcommands_for_update(cmd: clap::Command) -> clap::Command {
+        cmd.defer(T::augment_subcommands_for_update)
+    }
+    fn has_subcommand(name: &str) -> bool {
+        T::has_subcommand(name)
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show orchestration checkpoints observed by the local daemon.
@@ -36,7 +75,7 @@ enum Command {
         json: bool,
     },
     /// Manage private previews on this host without contacting the daemon.
-    Preview(preview::Args),
+    Preview(Deferred<preview::Args>),
     /// Add a directory as a project, named after the repo's root directory
     /// (`nebula add .` for the current one; bare `nebula <dir>` works too).
     Add {
@@ -104,13 +143,13 @@ enum Command {
     /// the TUI scopes its project list (and `/` search) to it.
     Workspace {
         #[command(subcommand)]
-        command: WorkspaceCommand,
+        command: Deferred<WorkspaceCommand>,
     },
     /// Create worktrees from the command line — the orchestration surface
     /// agents use from inside their sessions (any shell works too).
     Worktree {
         #[command(subcommand)]
-        command: WorktreeCommand,
+        command: Deferred<WorktreeCommand>,
     },
     /// Move this shell onto a branch. A branch lives where the project
     /// is: it is checked out in the primary checkout (created first like
@@ -140,7 +179,7 @@ enum Command {
     /// session delegates work to and manages its workers.
     Agent {
         #[command(subcommand)]
-        command: AgentCommand,
+        command: Deferred<AgentCommand>,
     },
     /// The sessions and worktrees as JSON Lines: a snapshot line of
     /// `agent list` and `worktree list` rows, then with --follow agent,
@@ -170,40 +209,40 @@ enum Command {
     /// them with `new`, edit the file, then `open` it for the user.
     Diagram {
         #[command(subcommand)]
-        command: DiagramCommand,
+        command: Deferred<DiagramCommand>,
     },
     /// Cards on the board: add, move and work them (--json for agents).
     /// A daemon without a `board` key refuses every card verb.
     Todo {
         #[command(subcommand)]
-        command: Option<TodoCommand>,
+        command: Option<Deferred<TodoCommand>>,
     },
     /// Publish what a session produced (recap, e2e run, diagram, ticket,
     /// prototype, link): copied into this daemon's data dir, so it outlives
     /// the worktree, and linked to the caller's card, session and checkout.
     Artifact {
         #[command(subcommand)]
-        command: ArtifactCommand,
+        command: Deferred<ArtifactCommand>,
     },
     /// Record why a choice was made, on the caller's card: an artifact of
     /// kind decision that the board host also copies to RAG.
     Decision {
         #[command(subcommand)]
-        command: DecisionCommand,
+        command: Deferred<DecisionCommand>,
     },
     /// Programs this session started, registered to end when it is
     /// archived: each stop's command runs then, newest first, in the folder
     /// it was registered from. A keep outlives a session that finished.
     Stops {
         #[command(subcommand)]
-        command: StopsCommand,
+        command: Deferred<StopsCommand>,
     },
     /// Install an agent CLI's nebula status hooks into a checkout — what
     /// the daemon does before every spawn; run on the far host by a remote
     /// session's ssh spawn, where this daemon's installer can't reach.
     Hooks {
         #[command(subcommand)]
-        command: HooksCommand,
+        command: Deferred<HooksCommand>,
     },
     /// The host-side view of remote projects: what runs on a server, its
     /// nebula, orphaned agent processes; sync skills and checkouts; upgrade.
@@ -211,12 +250,12 @@ enum Command {
         /// ssh destination, or comma-separated hosts for `sync` (an alias from ~/.ssh/config works).
         host: String,
         #[command(subcommand)]
-        command: RemoteCommand,
+        command: Deferred<RemoteCommand>,
     },
     /// Knowledge base for agents: notes, shared know-how and every app's
     /// markdown docs, searched semantically. Lives on leaseweb; elsewhere this
     /// runs `ssh leaseweb nebula rag …`.
-    Rag(nebula_rag::cli::RagArgs),
+    Rag(Deferred<nebula_rag::cli::RagArgs>),
     /// Collect a settled remote checkout through origin, preserving both
     /// checkouts and all sessions. Prints JSON on success, dry-run, and refusal.
     Collect {
@@ -290,10 +329,10 @@ enum Command {
     /// This host's checkouts against their upstream.
     Checkout {
         #[command(subcommand)]
-        command: CheckoutCommand,
+        command: Deferred<CheckoutCommand>,
     },
     /// Enrol machines into the fleet and list the Nebula Home host registry.
-    Host(host::Args),
+    Host(Deferred<host::Args>),
     /// Open nebula on a remote host over ssh (installs it there if missing).
     Ssh {
         /// ssh destination, passed verbatim (e.g. user@server).
@@ -1311,7 +1350,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Status { json }) => nebula_tui::run_heartbeat_status(json),
-        Some(Command::Preview(args)) => preview::run(args),
+        Some(Command::Preview(Deferred(args))) => preview::run(args),
         Some(Command::Daemon { foreground }) => {
             // Sessions and worktrees span every project; a GIT_DIR from the
             // shell that started the daemon would point them all at one repo.
@@ -1325,9 +1364,11 @@ fn main() -> Result<()> {
             )
         }
         Some(Command::Add { path }) => nebula_tui::run_add_project(path),
-        Some(Command::Stops { command }) => run_stops(command),
+        Some(Command::Stops {
+            command: Deferred(command),
+        }) => run_stops(command),
         Some(Command::Hooks {
-            command: HooksCommand::Install { kind, dir },
+            command: Deferred(HooksCommand::Install { kind, dir }),
         }) => {
             let kind = nebula_core::AgentKind::parse(&kind)
                 .ok_or_else(|| anyhow::anyhow!("unknown agent kind: {kind}"))?;
@@ -1373,7 +1414,9 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&path));
             run_tui_and_handoff(Some(nebula_tui::app::OpenAt::Dir(dir)))
         }
-        Some(Command::Workspace { command }) => {
+        Some(Command::Workspace {
+            command: Deferred(command),
+        }) => {
             use nebula_tui::WorkspaceOp;
             let op = match command {
                 WorkspaceCommand::Add { name } => WorkspaceOp::Add { name },
@@ -1386,7 +1429,9 @@ fn main() -> Result<()> {
             };
             nebula_tui::run_workspace(op)
         }
-        Some(Command::Worktree { command }) => match command {
+        Some(Command::Worktree {
+            command: Deferred(command),
+        }) => match command {
             WorktreeCommand::List { project, all } => nebula_tui::run_worktree_list(project, all),
             WorktreeCommand::New {
                 name,
@@ -1431,7 +1476,7 @@ fn main() -> Result<()> {
             } => nebula_tui::run_worktree_checkout(branch, project, stop_busy),
         },
         Some(Command::Checkout {
-            command: CheckoutCommand::Ff { repo, skills, json },
+            command: Deferred(CheckoutCommand::Ff { repo, skills, json }),
         }) => nebula_tui::run_checkout_ff(repo, skills, json),
         Some(Command::Switch {
             branch,
@@ -1440,7 +1485,9 @@ fn main() -> Result<()> {
             project,
             stop_busy,
         }) => nebula_tui::run_switch(branch, from, worktree, project, stop_busy),
-        Some(Command::Agent { command }) => match command {
+        Some(Command::Agent {
+            command: Deferred(command),
+        }) => match command {
             AgentCommand::New {
                 worktree,
                 project,
@@ -1535,7 +1582,9 @@ fn main() -> Result<()> {
                 nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Restart, name, project)
             }
         },
-        Some(Command::Diagram { command }) => {
+        Some(Command::Diagram {
+            command: Deferred(command),
+        }) => {
             use nebula_tui::DiagramOp;
             nebula_tui::run_diagram(match command {
                 DiagramCommand::New {
@@ -1561,7 +1610,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Todo { command }) => {
             use nebula_tui::board_cli::TodoVerb;
-            let (verb, json) = match command {
+            let (verb, json) = match command.map(|c| c.0) {
                 None => (
                     TodoVerb::List {
                         scope: Default::default(),
@@ -1772,7 +1821,9 @@ fn main() -> Result<()> {
             };
             nebula_tui::run_board(verb, json)
         }
-        Some(Command::Artifact { command }) => {
+        Some(Command::Artifact {
+            command: Deferred(command),
+        }) => {
             use nebula_tui::artifact_cli::{AddArgs, ArtifactVerb, CardChoice};
             let (verb, json) = match command {
                 ArtifactCommand::Add {
@@ -1820,7 +1871,9 @@ fn main() -> Result<()> {
             };
             nebula_tui::run_artifact(verb, json)
         }
-        Some(Command::Decision { command }) => {
+        Some(Command::Decision {
+            command: Deferred(command),
+        }) => {
             use nebula_tui::decision_cli::DecisionVerb;
             let (verb, json) = match command {
                 DecisionCommand::Add {
@@ -1861,7 +1914,10 @@ fn main() -> Result<()> {
         }
         Some(Command::Kill) => nebula_tui::run_kill(),
         Some(Command::Rename { title, force }) => nebula_tui::run_rename(title.join(" "), force),
-        Some(Command::Remote { host, command }) => nebula_tui::run_remote(
+        Some(Command::Remote {
+            host,
+            command: Deferred(command),
+        }) => nebula_tui::run_remote(
             host,
             match command {
                 RemoteCommand::Status => nebula_tui::RemoteOp::Status,
@@ -1888,7 +1944,7 @@ fn main() -> Result<()> {
                 .trim_end()
                 .to_string(),
         ),
-        Some(Command::Rag(args)) => nebula_rag::cli::run(args),
+        Some(Command::Rag(Deferred(args))) => nebula_rag::cli::run(args),
         Some(Command::Collect {
             selector,
             branch,
@@ -1946,7 +2002,7 @@ fn main() -> Result<()> {
                 worktree,
             })
         }
-        Some(Command::Host(args)) => host::run(args),
+        Some(Command::Host(Deferred(args))) => host::run(args),
         Some(Command::Ssh { host, path }) => ssh::run_ssh(&host, path.as_deref()),
         Some(Command::Upgrade { force }) => upgrade::run_upgrade(force),
         Some(Command::Proxy { connect_only }) => nebula_tui::run_proxy(connect_only),
@@ -2070,6 +2126,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deferred_arguments_keep_each_commands_help_text() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let mut built = cmd.clone();
+        built.build();
+        for listed in cmd.get_subcommands() {
+            let entered = built.find_subcommand(listed.get_name()).unwrap();
+            let text = |c: &clap::Command| {
+                [c.get_about(), c.get_long_about()].map(|t| t.map(|t| t.to_string()))
+            };
+            assert_eq!(text(listed), text(entered), "{}", listed.get_name());
+        }
+    }
+
+    #[test]
     fn client_request_id_requires_a_value_and_accepts_an_explicit_leading_dash() {
         let missing =
             Cli::try_parse_from(["nebula", "agent", "new", "--client-request-id", "--json"]);
@@ -2078,7 +2149,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["nebula", "agent", "new", "--client-request-id=-x"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Agent {
-            command: AgentCommand::New { client_request_id: Some(id), .. },
+            command: Deferred(AgentCommand::New { client_request_id: Some(id), .. }),
         }) if id == "-x"));
     }
 }

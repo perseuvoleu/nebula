@@ -14,7 +14,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Host-local preview lifecycle and policy selection.
 #[derive(ClapArgs)]
 pub struct Args {
     /// Root-provisioned host policy. Custom policies require --offline.
