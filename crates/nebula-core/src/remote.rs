@@ -142,11 +142,6 @@ fn ssh_batch_opts_for(dir: &Path, expected_uid: u32) -> &'static [&'static str] 
     }
 }
 
-pub fn ensure_ssh_control_dir() -> bool {
-    let dir = crate::paths::ssh_control_dir();
-    ensure_ssh_control_dir_at(&dir, crate::paths::effective_uid())
-}
-
 /// `program` + argv for `git -C root args…`, run wherever `root` lives:
 /// locally as-is, or as one quoted command line under `ssh host`.
 pub fn git_command(root: &Path, args: &[&str]) -> (String, Vec<String>) {
@@ -190,7 +185,9 @@ mod tests {
 
     #[test]
     fn ssh_quote_escapes_single_quotes() {
+        assert_eq!(ssh_quote(""), "''");
         assert_eq!(ssh_quote("plain"), "'plain'");
+        assert_eq!(ssh_quote("'''"), "''\\'''\\'''\\'''");
         assert_eq!(ssh_quote("it's"), "'it'\\''s'");
         assert_eq!(join_quoted(["a b", "c"]), "'a b' 'c'");
     }

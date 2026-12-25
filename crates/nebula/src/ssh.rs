@@ -11,6 +11,7 @@
 //! POSIX-single-quoted. csh/tcsh login shells are the one unsupported case.
 
 use anyhow::{bail, Context, Result};
+use nebula_core::remote::ssh_quote;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -67,18 +68,13 @@ fn remote_command(install_url: &str, path: Option<&str>) -> String {
     let mut cmd = format!(
         "sh -c '{}' nebula-ssh {}",
         REMOTE_SCRIPT,
-        shell_single_quote(install_url)
+        ssh_quote(install_url)
     );
     if let Some(path) = path {
         cmd.push(' ');
-        cmd.push_str(&shell_single_quote(path));
+        cmd.push_str(&ssh_quote(path));
     }
     cmd
-}
-
-/// POSIX-quote for a remote shell: `it's` -> `'it'\''s'`.
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -134,12 +130,5 @@ mod tests {
     fn path_with_single_quote_is_escaped() {
         let cmd = remote_command(URL, Some("/tmp/it's here"));
         assert!(cmd.ends_with("'/tmp/it'\\''s here'"));
-    }
-
-    #[test]
-    fn single_quote_edge_cases() {
-        assert_eq!(shell_single_quote(""), "''");
-        assert_eq!(shell_single_quote("plain"), "'plain'");
-        assert_eq!(shell_single_quote("'''"), "''\\'''\\'''\\'''");
     }
 }
