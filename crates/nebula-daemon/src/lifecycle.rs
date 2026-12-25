@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Guard holding the exclusive pidfile flock for the daemon's lifetime.
 /// Lock possession — not file existence — is the liveness test.
@@ -64,16 +64,28 @@ fn libc_flock(fd: i32) -> i32 {
     unsafe { flock(fd, LOCK_EX | LOCK_NB) }
 }
 
+/// How long a daemon may take to hash its binary, a debug build's included.
+const STAMP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Record this process's binary fingerprint so installers can tell whether
 /// the running daemon is already on the build they just installed, and its
 /// git build id for `nebula _daemon-build`. Called by
 /// the daemon at startup; best-effort (staleness checks treat a missing
-/// stamp as "unknown build", which reads as stale).
+/// stamp as "unknown build", which reads as stale). Hashing the binary takes
+/// longer than the rest of the start, so the fingerprint follows in the
+/// background; the previous daemon's goes first, so nobody reads it as ours.
 pub fn write_buildstamp() {
-    if let Some(stamp) = exe_buildstamp() {
-        let _ = fs::write(paths::buildstamp_path(), stamp);
-    }
+    stamp_in_background(paths::buildstamp_path());
     let _ = fs::write(paths::daemon_build_id_path(), nebula_core::build_id::get());
+}
+
+fn stamp_in_background(path: PathBuf) {
+    let _ = fs::remove_file(&path);
+    std::thread::spawn(move || {
+        if let Some(stamp) = exe_buildstamp() {
+            let _ = fs::write(path, stamp);
+        }
+    });
 }
 
 /// The live daemon's git build id; None when no daemon runs or it started
@@ -93,11 +105,26 @@ pub fn daemon_is_stale() -> bool {
         return false;
     }
     match (
-        fs::read_to_string(paths::buildstamp_path()).ok(),
         exe_buildstamp(),
+        recorded_buildstamp(&paths::buildstamp_path()),
     ) {
-        (Some(recorded), Some(current)) => recorded.trim() != current,
+        (Some(current), Some(recorded)) => recorded.trim() != current,
         _ => true,
+    }
+}
+
+/// The live daemon's fingerprint, waiting out one that has just started.
+fn recorded_buildstamp(path: &Path) -> Option<String> {
+    let deadline = std::time::Instant::now() + STAMP_WAIT;
+    loop {
+        let stamp = fs::read_to_string(path).unwrap_or_default();
+        if !stamp.is_empty() {
+            return Some(stamp);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -178,6 +205,15 @@ mod tests {
         fs::write(&a, b"identical build bytes").unwrap();
         fs::write(&b, b"identical build bytes").unwrap();
         assert_eq!(fingerprint_file(&a), fingerprint_file(&b));
+    }
+
+    #[test]
+    fn a_reader_right_after_the_start_never_takes_the_old_daemons_stamp_for_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stamp");
+        fs::write(&path, "the previous build").unwrap();
+        stamp_in_background(path.clone());
+        assert_eq!(recorded_buildstamp(&path), exe_buildstamp());
     }
 
     #[test]
