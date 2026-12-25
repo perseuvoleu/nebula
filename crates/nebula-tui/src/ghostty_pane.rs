@@ -17,6 +17,7 @@
 //! [`AttachedTerm`]: crate::app::AttachedTerm
 
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator};
+use libghostty_vt::screen::{self, CellContentTag};
 use libghostty_vt::style::{RgbColor, Style as GStyle, StyleColor, Underline};
 use libghostty_vt::terminal::{Mode, Options, ScrollViewport, Terminal};
 use ratatui::buffer::{Buffer, Cell};
@@ -200,6 +201,11 @@ impl GhosttyPane {
                     target.reset();
                     target.set_symbol(if symbol.is_empty() { " " } else { &symbol });
                     target.set_style(style);
+                    if symbol.is_empty() {
+                        if let Some(bg) = raw.and_then(erased_to) {
+                            target.bg = bg;
+                        }
+                    }
                 }
                 let _ = row.set_dirty(false);
             }
@@ -283,6 +289,19 @@ fn color(c: StyleColor) -> Option<Color> {
         StyleColor::None => None,
         StyleColor::Rgb(c) => Some(rgb(c)),
         StyleColor::Palette(idx) => Some(Color::Indexed(idx.0)),
+    }
+}
+
+/// The background an erase left on a cell without text, which Ghostty keeps
+/// in the cell itself and not in its style.
+fn erased_to(cell: screen::Cell) -> Option<Color> {
+    match cell.content_tag().ok()? {
+        CellContentTag::BgColorPalette => {
+            let index = cell.bg_color_palette().ok()?;
+            Some(Color::Indexed(index.0))
+        }
+        CellContentTag::BgColorRgb => cell.bg_color_rgb().ok().map(rgb),
+        _ => None,
     }
 }
 
@@ -453,7 +472,9 @@ mod tests {
             "plain \x1b[31mred\x1b[39m \x1b[42mon green\x1b[49m \x1b[1;94mbright\x1b[m",
             "\x1b[38;5;200;48;5;17mpalette\x1b[m \x1b[38;2;1;2;3;48;2;4;5;6mrgb\x1b[m",
             "\x1b[7minverse\x1b[27m \x1b[103;30mbright ground\x1b[m",
-            "\x1b[41m会話\x1b[m",
+            "\x1b[44mto the end\x1b[K\x1b[m",
+            "\x1b[48;2;9;8;7m\x1b[2K\x1b[m",
+            "\x1b[45mab\x1b[3X\x1b[m \x1b[41m会話\x1b[m",
         ]
         .join("\r\n");
         let area = Rect::new(0, 0, 40, 8);
