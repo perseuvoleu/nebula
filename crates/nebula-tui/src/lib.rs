@@ -34,6 +34,7 @@ pub mod keymap;
 pub mod keys;
 pub mod links;
 pub mod local_model;
+pub mod pane_engine;
 pub mod pull_request;
 pub mod rag_view;
 pub mod raw_attach;

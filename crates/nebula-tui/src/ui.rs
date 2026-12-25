@@ -21,15 +21,13 @@ use ratatui::{Frame, Terminal};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Display-only attach state, shared by both pane renderers.
+/// Display-only attach state.
 fn draw_startup_preview(f: &mut Frame, term: &mut crate::app::AttachedTerm, area: Rect) -> bool {
     // Size synchronization runs after drawing; invalidate before this frame.
     if (term.cols, term.rows) != (area.width, area.height) {
         term.attach_preview = None;
     }
-    if !term.has_content && !term.parser.screen().contents().trim().is_empty() {
-        term.has_content = true;
-    }
+    term.note_content();
     if !term.has_content && !term.exited {
         let text = match &term.attach_preview {
             Some(text) => format!("Resuming {}…\n{text}", term.starting_label),
@@ -44,22 +42,10 @@ fn draw_startup_preview(f: &mut Frame, term: &mut crate::app::AttachedTerm, area
     false
 }
 
-/// Paint startup state or Ghostty; false falls back to vt100.
-fn draw_pane_ghostty(f: &mut Frame, term: &mut crate::app::AttachedTerm, area: Rect) -> bool {
-    if draw_startup_preview(f, term, area) {
-        return true;
-    }
-    #[cfg(feature = "ghostty")]
-    match &mut term.gh {
-        Some(gh) => {
-            gh.render(area, f.buffer_mut(), true);
-            true
-        }
-        None => false,
-    }
-    #[cfg(not(feature = "ghostty"))]
-    {
-        false
+/// Draw the screen of a session, or what stands in for it while it starts.
+fn draw_pane(f: &mut Frame, term: &mut crate::app::AttachedTerm, area: Rect) {
+    if !draw_startup_preview(f, term, area) {
+        term.engine.render(area, f.buffer_mut());
     }
 }
 
@@ -164,9 +150,9 @@ fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> 
     let area = app.bare_pane?;
     let fill = pane_fill(app);
     let term = app.term.as_mut()?;
-    let gh = term.gh.as_mut()?;
+    let gh = term.engine.by_row()?;
     gh.refresh(area, true)?;
-    if term.links.update(term.parser.screen_mut()) {
+    if gh.update_links(&mut term.links) {
         for &(row, ..) in link_segments(&app.term_links, &app.term_file_links)
             .chain(link_segments(&term.links.urls, &term.links.files))
         {
@@ -4974,22 +4960,13 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
         app.split_term_area = right;
         app.hits.push((right, HitTarget::SplitTerminalPane));
         if let Some(split) = &mut app.split_term {
-            if !draw_startup_preview(f, split, right) {
-                f.render_widget(
-                    tui_term::widget::PseudoTerminal::new(split.parser.screen()),
-                    right,
-                );
-            }
+            draw_pane(f, split, right);
         }
     }
 
     let links = match &mut app.term {
         Some(term) => {
-            if !draw_pane_ghostty(f, term, inner) {
-                let screen = term.parser.screen();
-                let widget = tui_term::widget::PseudoTerminal::new(screen);
-                f.render_widget(widget, inner);
-            }
+            draw_pane(f, term, inner);
             highlight_selection(f.buffer_mut(), app.term_selection, inner);
             term.links()
         }
@@ -5116,10 +5093,7 @@ fn draw_quick_terminal(f: &mut Frame, app: &mut App) {
     f.render_widget(block, area);
     match &mut app.term {
         Some(term) => {
-            if !draw_pane_ghostty(f, term, inner) {
-                let screen = term.parser.screen();
-                f.render_widget(tui_term::widget::PseudoTerminal::new(screen), inner);
-            }
+            draw_pane(f, term, inner);
             highlight_selection(f.buffer_mut(), app.term_selection, inner);
             let (links, file_links) = term.links();
             underline_links(f.buffer_mut(), link_segments(&links, &file_links), inner);
@@ -6473,6 +6447,36 @@ mod tests {
                 assert_eq!(buf[(x, y)].bg, fill, "{when}");
                 assert_eq!(buf[(x, y + 1)].bg, fill, "{when}");
                 assert_eq!(buf[(x + 6, y)].bg, Color::Indexed(1), "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_pane_shows_its_own_screen_and_cursor() {
+        let mut app = host_project_app(&[None]);
+        let term = |id: &str, output: &[u8]| {
+            let session = SessionRef::Agent(nebula_core::AgentId(id.into()));
+            let mut term = crate::app::AttachedTerm::new(session, 30, 10);
+            term.feed(output);
+            Some(term)
+        };
+        app.term = term("a1", b"left\x1b[1;1H");
+        app.split_term = term("a2", b"\x1b[32mright\x1b[1;2H");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        for (area, text, color, cursor) in [
+            (app.term_area, "left", Color::Reset, 0),
+            (app.split_term_area, "right", Color::Indexed(2), 1),
+        ] {
+            let cells = (0u16..).zip(text.chars());
+            for (x, letter) in cells {
+                let cell = &buf[(area.x + x, area.y)];
+                assert_eq!(cell.symbol(), letter.to_string(), "{text}");
+                assert_eq!(cell.fg, color, "{text}");
+                let reversed = cell.modifier.contains(Modifier::REVERSED);
+                assert_eq!(reversed, x == cursor, "{text}, column {x}");
             }
         }
     }

@@ -7,6 +7,7 @@ use crate::app::{
     PointerShape, ProjectRow, PromptDialog, PromptKind, SessionRow, SettingsView, SplitterDrag,
     SubmenuKind, TermSelection, ViewTab, WorktreeRollback,
 };
+use crate::pane_engine::Wheel;
 use crate::pull_request::PullRequest;
 use crate::text_input::TextInput;
 use crate::tree_browser::TreeBrowser;
@@ -1062,7 +1063,7 @@ fn restore_ui_state(app: &mut App, json: &str) {
     }
 }
 
-/// Keep the vt100 parser and the daemon PTY sized to the drawn pane —
+/// Keep the VT engine and the daemon PTY sized to the drawn pane —
 /// both panes when the ⌘D split is open, each to its own rect.
 fn sync_pty_size(app: &mut App, out: &mut Vec<ClientRequest>) {
     let area = app.term_area;
@@ -1085,17 +1086,13 @@ fn sync_pty_size(app: &mut App, out: &mut Vec<ClientRequest>) {
     }
 }
 
-/// Resize one attached parser + its daemon PTY to a drawn rect.
+/// Resize one attached engine + its daemon PTY to a drawn rect.
 fn resize_term(term: &mut AttachedTerm, area: ratatui::layout::Rect, out: &mut Vec<ClientRequest>) {
     term.cols = area.width;
     term.rows = area.height;
     term.attach_preview = None;
     finish_attach_preview(term, out);
-    term.parser.screen_mut().set_size(area.height, area.width);
-    #[cfg(feature = "ghostty")]
-    if let Some(gh) = &mut term.gh {
-        gh.set_size(area.width, area.height);
-    }
+    term.engine.set_size(area.width, area.height);
     out.push(ClientRequest::Resize {
         session: term.sref.clone(),
         cols: area.width,
@@ -7581,11 +7578,8 @@ fn wheel_into_pane(
     up: bool,
     out: &mut Vec<ClientRequest>,
 ) {
-    let screen = term.parser.screen();
-    let mouse_mode = screen.mouse_protocol_mode();
-    let sgr = screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr;
-    let alternate = screen.alternate_screen();
-    if mouse_mode != vt100::MouseProtocolMode::None {
+    let wheel = term.engine.wheel();
+    if let Wheel::Report { sgr } = wheel {
         let (col, row) = pane_cell(area, mouse.column, mouse.row);
         let button: u16 = if up { 64 } else { 65 };
         let data = if sgr {
@@ -7606,7 +7600,7 @@ fn wheel_into_pane(
             session: term.sref.clone(),
             data,
         });
-    } else if alternate {
+    } else if wheel == Wheel::Arrows {
         let arrow: &[u8] = if up {
             b"\x1b[A\x1b[A\x1b[A"
         } else {
@@ -7628,25 +7622,13 @@ fn wheel_into_pane(
 
 /// Text under the current selection, from the screen's visible view
 /// (respects scrollback offset and wrapped rows).
-fn selection_text(app: &App) -> Option<String> {
+fn selection_text(app: &mut App) -> Option<String> {
     let sel = app.term_selection.as_ref()?;
     if !sel.active {
         return None;
     }
-    let screen = app.term.as_ref()?.parser.screen();
-    let (rows, cols) = screen.size();
-    if rows == 0 || cols == 0 {
-        return None;
-    }
-    let ((start_col, start_row), (end_col, end_row)) = sel.bounds();
-    let text = screen.contents_between(
-        start_row.min(rows - 1),
-        start_col.min(cols - 1),
-        end_row.min(rows - 1),
-        // contents_between's end column is exclusive; the selection's head
-        // cell is inclusive.
-        (end_col + 1).min(cols),
-    );
+    let (start, end) = sel.bounds();
+    let text = app.term.as_mut()?.engine.text_between(start, end);
     (!text.is_empty()).then_some(text)
 }
 
@@ -7684,31 +7666,11 @@ fn copy_text(app: &mut App, text: &str, what: &str) {
 /// Select the maximal run of non-blank cells around `cell` on its row (a
 /// double-click "word": handles identifiers, paths, and URLs alike).
 fn select_word_at(app: &mut App, cell: (u16, u16)) {
-    let Some(term) = &app.term else {
+    let word = app.term.as_mut().and_then(|t| t.engine.word_at(cell));
+    let Some((start, end)) = word else {
         return;
     };
-    let screen = term.parser.screen();
-    let (rows, cols) = screen.size();
-    let (col, row) = cell;
-    if row >= rows || col >= cols {
-        return;
-    }
-    let is_word = |c: u16| {
-        screen
-            .cell(row, c)
-            .is_some_and(|cell| !cell.contents().trim().is_empty())
-    };
-    if !is_word(col) {
-        return;
-    }
-    let mut start = col;
-    while start > 0 && is_word(start - 1) {
-        start -= 1;
-    }
-    let mut end = col;
-    while end + 1 < cols && is_word(end + 1) {
-        end += 1;
-    }
+    let row = cell.1;
     app.term_selection = Some(TermSelection {
         anchor: (start, row),
         head: (end, row),
@@ -15698,7 +15660,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"hello world");
+        term.feed(b"hello world");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -15731,7 +15693,7 @@ mod tests {
             "leaving the anchor cell activates the selection"
         );
         assert_eq!(sel.bounds(), ((0, 0), (10, 0)));
-        assert_eq!(selection_text(&app).as_deref(), Some("hello world"));
+        assert_eq!(selection_text(&mut app).as_deref(), Some("hello world"));
 
         // A drag that wanders outside the pane clamps to the nearest edge.
         handle_mouse(
@@ -15758,7 +15720,7 @@ mod tests {
             "release copies the selection"
         );
         assert!(
-            selection_text(&app).is_some(),
+            selection_text(&mut app).is_some(),
             "persisted selection is still extractable"
         );
 
@@ -15783,7 +15745,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"hello world");
+        term.feed(b"hello world");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -15813,7 +15775,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"hello world");
+        term.feed(b"hello world");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -15837,7 +15799,7 @@ mod tests {
         let sel = app.term_selection.expect("double-click selects the word");
         assert!(sel.active && !sel.dragging);
         assert_eq!(sel.bounds(), ((0, 0), (4, 0)));
-        assert_eq!(selection_text(&app).as_deref(), Some("hello"));
+        assert_eq!(selection_text(&mut app).as_deref(), Some("hello"));
         assert!(
             app.flash
                 .as_deref()
@@ -15862,7 +15824,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"a bc");
+        term.feed(b"a bc");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -15886,7 +15848,7 @@ mod tests {
         let sel = app.term_selection.expect("single-char word selected");
         assert!(sel.active);
         assert_eq!(sel.bounds(), ((0, 0), (0, 0)));
-        assert_eq!(selection_text(&app).as_deref(), Some("a"));
+        assert_eq!(selection_text(&mut app).as_deref(), Some("a"));
     }
 
     #[test]
@@ -15897,7 +15859,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"hello world");
+        term.feed(b"hello world");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -15990,7 +15952,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"see https://example.com ok");
+        term.feed(b"see https://example.com ok");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -16042,7 +16004,7 @@ mod tests {
         // there, so the click reports it instead of spawning an editor.
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"edited src/nope.rs:12 just now");
+        term.feed(b"edited src/nope.rs:12 just now");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -16129,8 +16091,7 @@ mod tests {
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
         // Claude's alt-screen entry: 1049 + tracking modes + SGR encoding.
-        term.parser
-            .process(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        term.feed(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -16161,7 +16122,7 @@ mod tests {
 
         let sref = SessionRef::Agent(AgentId("a1".into()));
         let mut term = AttachedTerm::new(sref, 80, 24);
-        term.parser.process(b"\x1b[?1049h");
+        term.feed(b"\x1b[?1049h");
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
@@ -21081,6 +21042,12 @@ mod tests {
         }
     }
 
+    /// Whether the engine these tests run on can repaint a pane alone, which
+    /// `NEBULA_GHOSTTY` decides too.
+    fn paints_by_row() -> bool {
+        crate::pane_engine::PaneEngine::new(1, 1).is_ghostty()
+    }
+
     /// After a write that failed nobody knows what the terminal shows, so the
     /// next frame paints all of it, whichever of the two draws failed.
     #[test]
@@ -21100,7 +21067,7 @@ mod tests {
 
             app.term.as_mut().unwrap().feed(b"\x1b[2J\x1b[Hafter");
             screen.backend_mut().fail = true;
-            let failed = match whole || !cfg!(feature = "ghostty") {
+            let failed = match whole || !paints_by_row() {
                 true => screen.draw(|f| ui::draw(f, &mut app)),
                 false => screen.draw_pane(&mut app).map(|_| ()),
             };
@@ -21221,7 +21188,7 @@ mod tests {
                 }
             }
         }
-        assert!(alone > 100 || !cfg!(feature = "ghostty"), "{alone} alone");
+        assert!(alone > 100 || !paints_by_row(), "{alone} alone");
     }
 
     /// Two apps live through the same events. One repaints the pane alone when
@@ -21487,7 +21454,7 @@ mod tests {
                 }
             }
         }
-        if cfg!(feature = "ghostty") {
+        if paints_by_row() {
             assert!(alone > 100 && whole > 100, "{alone} alone, {whole} whole");
         }
     }
@@ -26451,8 +26418,8 @@ mod tests {
 
     // ---- fast session re-attach: parked parsers + scrollback deltas ----
 
-    fn term_screen(term: &crate::app::AttachedTerm) -> String {
-        term.parser.screen().contents()
+    fn term_screen(term: &mut crate::app::AttachedTerm) -> String {
+        term.engine.contents()
     }
 
     fn other_session() -> SessionRef {
@@ -26511,7 +26478,7 @@ mod tests {
             "the return visit asks for the delta past 'hello there': {out:?}"
         );
         assert!(
-            term_screen(app.term.as_ref().unwrap()).contains("hello"),
+            term_screen(app.term.as_mut().unwrap()).contains("hello"),
             "the parked screen is up before the daemon answers"
         );
 
@@ -26523,7 +26490,7 @@ mod tests {
                 data: b"world\r\n".to_vec(),
             },
         );
-        let screen = term_screen(app.term.as_ref().unwrap());
+        let screen = term_screen(app.term.as_mut().unwrap());
         assert!(
             screen.contains("hello") && screen.contains("there") && screen.contains("world"),
             "the delta appended instead of wiping the screen:\n{screen}"
@@ -26557,7 +26524,7 @@ mod tests {
                 data: b"rebuilt\r\n".to_vec(),
             },
         );
-        let screen = term_screen(app.term.as_ref().unwrap());
+        let screen = term_screen(app.term.as_mut().unwrap());
         assert!(screen.contains("rebuilt"), "{screen}");
         assert!(
             !screen.contains("stale"),
@@ -26596,7 +26563,7 @@ mod tests {
             ),
             "a size change replays: {out:?}"
         );
-        assert_eq!(term_screen(app.term.as_ref().unwrap()).trim(), "");
+        assert_eq!(term_screen(app.term.as_mut().unwrap()).trim(), "");
     }
 
     /// The cache is a small window on the sessions one walks between, and

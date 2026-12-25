@@ -1,7 +1,7 @@
-//! URL and file-path detection over the visible vt100 screen, for
+//! URL and file-path detection over the visible screen of a pane, for
 //! underlining links in the terminal pane and opening them on ⌥click (URLs
-//! in the browser, paths in the editor modal). vt100 0.15 drops OSC 8
-//! hyperlinks, so links are found by scanning the rendered cell text —
+//! in the browser, paths in the editor modal). OSC 8 hyperlinks are not
+//! read: links are found by scanning the rendered cell text —
 //! which also catches the plain `path:line` references agent CLIs print
 //! (claude, cursor, codex) that never were hyperlinks to begin with.
 
@@ -60,7 +60,15 @@ pub struct ScreenLinks {
     /// The stamps of the visible rows at the last scan, top to bottom.
     rows: Vec<u64>,
     cols: u16,
-    next_stamp: u64,
+}
+
+/// One visible row, as an engine tells it from others.
+#[derive(Clone, Copy)]
+pub struct RowStamp {
+    /// Equal stamps mean equal text and an equal `wraps`.
+    pub stamp: u64,
+    /// Whether the text goes on in the next row.
+    pub wraps: bool,
 }
 
 /// What one logical line held, with rows counted from its first.
@@ -71,19 +79,18 @@ struct ScannedLine {
 }
 
 impl ScreenLinks {
-    /// Bring the links up to date with `screen`, reading only the logical
-    /// lines that hold a changed row. False when no row changed or moved.
-    pub fn update(&mut self, screen: &mut vt100::Screen) -> bool {
-        let (_, cols) = screen.size();
+    /// Bring the links up to date with a screen of `visible` rows, reading
+    /// only the logical lines that hold a changed row. `read` gives the
+    /// columns of a row with the character each shows, `None` for a blank one,
+    /// without the second cell of a wide character. False when no row changed
+    /// or moved.
+    pub fn update<R>(&mut self, cols: u16, visible: &[RowStamp], read: impl Fn(usize) -> R) -> bool
+    where
+        R: Iterator<Item = (u16, Option<char>)>,
+    {
         let resized = self.cols != cols;
         self.cols = cols;
-
-        let mut rows: Vec<u64> = Vec::with_capacity(self.rows.len());
-        let mut cells: Vec<(&[vt100::Cell], bool)> = Vec::with_capacity(self.rows.len());
-        for (stamp, row, wrapped) in screen.stamped_rows(&mut self.next_stamp) {
-            rows.push(stamp);
-            cells.push((&row[..row.len().min(usize::from(cols))], wrapped));
-        }
+        let rows: Vec<u64> = visible.iter().map(|row| row.stamp).collect();
         if !resized && rows == self.rows {
             return false;
         }
@@ -98,7 +105,7 @@ impl ScreenLinks {
         let mut text: Vec<LineCell> = Vec::new();
         let (mut first, mut searched) = (0, 0);
         while first < rows.len() {
-            let wrapped = cells[first..].iter().take_while(|(_, wraps)| *wraps);
+            let wrapped = visible[first..].iter().take_while(|row| row.wraps);
             let end = (first + wrapped.count() + 1).min(rows.len());
             // Lines keep their order when the screen scrolls, so the search
             // resumes behind the last hit.
@@ -117,8 +124,10 @@ impl ScreenLinks {
                 }
                 None => {
                     text.clear();
-                    for (row, (cells, _)) in (0..).zip(&cells[first..end]) {
-                        read_row(cells, row, &mut text);
+                    for (row, at) in (0..).zip(first..end) {
+                        // A blank cell is a gap — it terminates any URL/path run.
+                        let cells = read(at).map(|(col, ch)| (ch.unwrap_or(' '), (col, row)));
+                        text.extend(cells);
                     }
                     let (mut urls, mut files) = (Vec::new(), Vec::new());
                     scan_line(&text, &mut urls);
@@ -154,17 +163,6 @@ fn below(segments: &[(u16, u16, u16)], top: u16) -> Vec<(u16, u16, u16)> {
         .iter()
         .map(|&(row, from, to)| (row + top, from, to));
     moved.collect()
-}
-
-fn read_row(cells: &[vt100::Cell], row: u16, line: &mut Vec<LineCell>) {
-    for (col, cell) in (0..).zip(cells) {
-        if cell.is_wide_continuation() {
-            continue;
-        }
-        // An empty cell is a gap — it terminates any URL/path run.
-        let ch = cell.contents().chars().next().unwrap_or(' ');
-        line.push((ch, (col, row)));
-    }
 }
 
 fn scan_line(line: &[LineCell], links: &mut Vec<TermLink>) {
@@ -404,13 +402,28 @@ fn is_url_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pane_engine::PaneEngine;
+
+    /// The links every engine finds after `data`.
+    fn scan(cols: u16, data: &[u8]) -> ScreenLinks {
+        let scans = PaneEngine::each(cols, 24)
+            .into_iter()
+            .map(|(name, mut engine)| {
+                engine.feed(data);
+                let mut links = ScreenLinks::default();
+                engine.update_links(&mut links);
+                (name, links)
+            });
+        let same = |one: (&'static str, ScreenLinks), other: (&'static str, ScreenLinks)| {
+            assert_eq!(one.1.urls, other.1.urls, "{} and {}", one.0, other.0);
+            assert_eq!(one.1.files, other.1.files, "{} and {}", one.0, other.0);
+            one
+        };
+        scans.reduce(same).unwrap().1
+    }
 
     fn screen_links(cols: u16, data: &[u8]) -> Vec<TermLink> {
-        let mut parser = vt100::Parser::new(24, cols, 0);
-        parser.process(data);
-        let mut links = ScreenLinks::default();
-        links.update(parser.screen_mut());
-        links.urls
+        scan(cols, data).urls
     }
 
     #[test]
@@ -458,11 +471,7 @@ mod tests {
     }
 
     fn screen_files(cols: u16, data: &[u8]) -> Vec<FileLink> {
-        let mut parser = vt100::Parser::new(24, cols, 0);
-        parser.process(data);
-        let mut links = ScreenLinks::default();
-        links.update(parser.screen_mut());
-        links.files
+        scan(cols, data).files
     }
 
     #[test]
@@ -571,27 +580,55 @@ mod tests {
             b"\x1b[?1049l",
             b"\x1b[2J\x1b[Hsrc/after.rs",
         ];
-        let mut parser = vt100::Parser::new(8, 30, 100);
-        let mut kept = ScreenLinks::default();
-        let mut check = |parser: &mut vt100::Parser, when: &str| {
-            kept.update(parser.screen_mut());
-            let mut first = ScreenLinks::default();
-            first.update(parser.screen_mut());
-            assert_eq!(kept.urls, first.urls, "{when}");
-            assert_eq!(kept.files, first.files, "{when}");
-        };
-        for (n, output) in steps.iter().cycle().take(steps.len() * 2).enumerate() {
-            parser.process(output);
-            check(&mut parser, &format!("step {n}"));
+        for (name, mut engine) in PaneEngine::each(30, 8) {
+            let mut kept = ScreenLinks::default();
+            let mut check = |engine: &mut PaneEngine, when: &str| {
+                engine.update_links(&mut kept);
+                let mut first = ScreenLinks::default();
+                engine.update_links(&mut first);
+                assert_eq!(kept.urls, first.urls, "{name}, {when}");
+                assert_eq!(kept.files, first.files, "{name}, {when}");
+            };
+            for (n, output) in steps.iter().cycle().take(steps.len() * 2).enumerate() {
+                engine.feed(output);
+                check(&mut engine, &format!("step {n}"));
+            }
+            for scroll in [1, 4, 9, 0, 6] {
+                engine.set_scroll(scroll);
+                check(&mut engine, &format!("scrolled back {scroll}"));
+            }
+            // vt100 keeps the rows of its scrollback at the width they had.
+            for (rows, cols) in [(8, 12), (8, 30), (5, 30), (9, 40)] {
+                engine.set_size(cols, rows);
+                check(&mut engine, &format!("resized to {cols}x{rows}"));
+            }
         }
-        for scroll in [1, 4, 9, 0, 6] {
-            parser.screen_mut().set_scrollback(scroll);
-            check(&mut parser, &format!("scrolled back {scroll}"));
-        }
-        // Rows in the scrollback keep the width they were written at.
-        for (rows, cols) in [(8, 12), (8, 30), (5, 30), (9, 40)] {
-            parser.screen_mut().set_size(rows, cols);
-            check(&mut parser, &format!("resized to {cols}x{rows}"));
+    }
+
+    /// A row that did not change is not read again, on its place or moved.
+    #[test]
+    fn only_changed_lines_are_read() {
+        for (name, mut engine) in PaneEngine::each(30, 6) {
+            engine.feed(b"a.rs\r\nb.rs\r\nc.rs\r\nd.rs");
+            let mut links = ScreenLinks::default();
+            engine.update_links(&mut links);
+            assert!(!engine.update_links(&mut links), "{name}: nothing new");
+            // What a line that is kept holds, as nothing on the screen would.
+            for line in &mut links.lines {
+                for file in &mut line.files {
+                    file.path.insert_str(0, "kept ");
+                }
+            }
+            let mut found = |engine: &mut PaneEngine| -> Vec<String> {
+                assert!(engine.update_links(&mut links), "{name}");
+                links.files.iter().map(|file| file.path.clone()).collect()
+            };
+            engine.feed(b"\x1b[2;1Hx");
+            let one_row = ["kept a.rs", "x.rs", "kept c.rs", "kept d.rs"];
+            assert_eq!(found(&mut engine), one_row, "{name}");
+            engine.feed(b"\x1b[6;1H\r\ne.rs");
+            let scrolled = ["x.rs", "kept c.rs", "kept d.rs", "e.rs"];
+            assert_eq!(found(&mut engine), scrolled, "{name}");
         }
     }
 }

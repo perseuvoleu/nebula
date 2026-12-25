@@ -1,10 +1,10 @@
-//! Optional pane engine backed by Ghostty's VT state machine
-//! (`libghostty-vt`), behind the `ghostty` cargo feature.
+//! Pane engine backed by Ghostty's VT state machine (`libghostty-vt`), behind
+//! the `ghostty` cargo feature. It is one of the two a pane can have; see
+//! [`PaneEngine`], through which the TUI uses it.
 //!
-//! Not a full replacement yet: [`AttachedTerm`] feeds the same bytes to both
-//! engines, because vt100 still drives links, selection, mouse modes and
-//! sizing. Only the *drawing* of the attached pane comes from Ghostty.
-//! `NEBULA_GHOSTTY=0` puts drawing back on vt100 + tui-term as well.
+//! [`GhosttyPane::sync`] keeps a copy of the visible screen, reading from the
+//! engine only the rows that changed. The frame, the links and the selections
+//! are all taken from that copy.
 //!
 //! Drawing is our own pass over the render-state iterators rather than the
 //! `ratatui-ghostty` widget, for two reasons: that crate pins libghostty-vt
@@ -14,18 +14,24 @@
 //! entries so the host terminal's own theme still colors agent output, the
 //! way vt100 + tui-term does today.
 //!
-//! [`AttachedTerm`]: crate::app::AttachedTerm
+//! [`PaneEngine`]: crate::pane_engine::PaneEngine
 
+use crate::links::{RowStamp, ScreenLinks};
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator};
-use libghostty_vt::screen::{self, CellContentTag};
+use libghostty_vt::screen::{self, CellContentTag, CellWide};
 use libghostty_vt::style::{RgbColor, Style as GStyle, StyleColor, Underline};
-use libghostty_vt::terminal::{Mode, Options, ScrollViewport, Terminal};
+use libghostty_vt::terminal::{Mode, Options, Point, PointCoordinate, ScrollViewport, Terminal};
 use ratatui::buffer::{Buffer, Cell};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// Same scrollback depth the vt100 pane keeps.
 const SCROLLBACK: usize = 10_000;
+
+/// What [`GhosttyPane::glyphs`] holds for a cell without text, as Ghostty does.
+const BLANK: u32 = 0;
+/// The same for the second cell of a wide character. It is no code point.
+const COVERED: u32 = u32::MAX;
 
 /// Is the Ghostty engine on for this process? It is, unless
 /// `NEBULA_GHOSTTY=0` opts back out to vt100 + tui-term.
@@ -44,14 +50,23 @@ pub struct GhosttyPane {
     rows: u16,
     /// Scrollback offset in rows; 0 = live tail. Mirrors `AttachedTerm::scroll`.
     scroll: usize,
-    /// The cells of the last frame, without its cursor. A frame reads from
-    /// the engine only the rows that changed since.
+    /// The visible screen as of the last [`Self::sync`], styled, without the
+    /// cursor.
     drawn: Buffer,
     /// The default colors `drawn` was styled with: `Color::Reset`, which
     /// follows the host terminal and the theme, until the program sets its own.
     drawn_defaults: (Color, Color),
-    /// Where the last frame painted the cursor, and how.
+    /// What each cell of `drawn` shows: its first code point, [`BLANK`] or
+    /// [`COVERED`].
+    glyphs: Vec<u32>,
+    /// Each row of `drawn` for the link scan: a hash of its glyphs, and
+    /// whether it wraps.
+    stamps: Vec<RowStamp>,
+    /// Where the cursor of the last sync is, if it shows, and how.
     cursor: Option<(Position, Modifier)>,
+    /// The size of the last frame painted, and its cursor.
+    painted: Size,
+    painted_cursor: Option<(Position, Modifier)>,
     /// The rows that differ from the last frame painted.
     stale: Vec<bool>,
 }
@@ -78,7 +93,11 @@ impl GhosttyPane {
             scroll: 0,
             drawn: Buffer::default(),
             drawn_defaults: (Color::Reset, Color::Reset),
+            glyphs: Vec::new(),
+            stamps: Vec::new(),
             cursor: None,
+            painted: Size::ZERO,
+            painted_cursor: None,
             stale: Vec::new(),
         })
     }
@@ -103,6 +122,10 @@ impl GhosttyPane {
         }
     }
 
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
     /// Rows scrolled back from the live tail; 0 = tail.
     pub fn set_scroll(&mut self, scroll: usize) {
         self.scroll = scroll;
@@ -125,14 +148,35 @@ impl GhosttyPane {
         for row in 0..area.height {
             self.paint_row(row, area, buf);
         }
-        let (cursor, _) = self.cursor?;
+        let (cursor, _) = self.painted_cursor?;
         let pos = Position::new(area.x + cursor.x, area.y + cursor.y);
         buf.area().contains(pos).then_some((pos.x, pos.y))
     }
 
-    /// Read from the engine what changed since the last call. The rows a
-    /// frame of `area` has to paint again are then [`Self::stale_rows`].
+    /// Bring the pane up to date for a frame of `area`. The rows that frame
+    /// has to paint again are then [`Self::stale_rows`].
     pub fn refresh(&mut self, area: Rect, focused: bool) -> Option<()> {
+        self.sync()?;
+        if self.painted != area.as_size() {
+            self.painted = area.as_size();
+            self.stale.clear();
+            self.stale.resize(usize::from(area.height), true);
+        }
+        let cursor = self
+            .cursor
+            .filter(|(at, _)| focused && at.x < area.width && at.y < area.height);
+        if cursor != self.painted_cursor {
+            for (at, _) in [self.painted_cursor, cursor].into_iter().flatten() {
+                self.mark_stale(at.y);
+            }
+            self.painted_cursor = cursor;
+        }
+        Some(())
+    }
+
+    /// Read from the engine what changed on the visible screen since the last
+    /// call.
+    fn sync(&mut self) -> Option<()> {
         let snapshot = self.render.update(&self.term).ok()?;
         let defaults = if self.term.mode(Mode::REVERSE_COLORS).unwrap_or(false) {
             let colors = snapshot.colors().ok()?;
@@ -145,14 +189,19 @@ impl GhosttyPane {
             )
         };
 
-        let size = Rect::new(0, 0, area.width.min(self.cols), area.height.min(self.rows));
+        let size = Rect::new(0, 0, self.cols, self.rows);
         let dirty = snapshot.dirty().unwrap_or(Dirty::Full);
         let all =
             dirty == Dirty::Full || self.drawn.area != size || self.drawn_defaults != defaults;
-        self.stale.resize(usize::from(area.height), true);
         if all {
             if self.drawn.area != size {
                 self.drawn = Buffer::empty(size);
+                self.glyphs = vec![BLANK; self.drawn.content.len()];
+                let blank = RowStamp {
+                    stamp: 0,
+                    wraps: false,
+                };
+                self.stamps = vec![blank; usize::from(self.rows)];
             }
             self.drawn_defaults = defaults;
             self.stale.fill(true);
@@ -164,10 +213,25 @@ impl GhosttyPane {
             let mut symbol = String::new();
             for y in 0..size.height {
                 let Some(row) = row_iter.next() else { break };
+                // A row that starts to wrap is not dirty for that alone.
+                let at = Point::Viewport(PointCoordinate {
+                    x: 0,
+                    y: u32::from(y),
+                });
+                let live = self.term.grid_ref(at).and_then(|at| at.row());
+                let wraps = live.and_then(|row| row.is_wrapped()).unwrap_or(false);
+                let line = usize::from(y) * usize::from(size.width);
+                let line = line..line + usize::from(size.width);
+                let known = &mut self.stamps[usize::from(y)];
                 if !all && !row.dirty().unwrap_or(true) {
+                    if known.wraps != wraps {
+                        *known = stamp(&self.glyphs[line], wraps);
+                    }
                     continue;
                 }
-                self.stale[usize::from(y)] = true;
+                if let Some(stale) = self.stale.get_mut(usize::from(y)) {
+                    *stale = true;
+                }
                 let Ok(mut cell_iter) = cells.update(row) else {
                     continue;
                 };
@@ -180,14 +244,16 @@ impl GhosttyPane {
                 for x in 0..size.width {
                     let Some(cell) = cell_iter.next() else { break };
                     let raw = cell.raw_cell().ok();
+                    let index = line.start + usize::from(x);
                     if raw.is_some() && raw == same_as {
                         self.drawn[(x, y)] = self.drawn[(x - 1, y)].clone();
+                        self.glyphs[index] = self.glyphs[index - 1];
                         continue;
                     }
                     symbol.clear();
                     let _ = cell.graphemes_utf8(&mut symbol);
-                    let first = symbol.chars().next().map_or(0, char::len_utf8);
-                    same_as = raw.filter(|_| symbol.len() == first);
+                    let first = symbol.chars().next();
+                    same_as = raw.filter(|_| symbol.len() == first.map_or(0, char::len_utf8));
                     let id = raw.and_then(|raw| raw.style_id().ok());
                     let style = match styled {
                         Some((known, style)) if id == Some(known) => style,
@@ -201,22 +267,31 @@ impl GhosttyPane {
                     target.reset();
                     target.set_symbol(if symbol.is_empty() { " " } else { &symbol });
                     target.set_style(style);
-                    if symbol.is_empty() {
-                        if let Some(bg) = raw.and_then(erased_to) {
-                            target.bg = bg;
+                    self.glyphs[index] = match (first, raw) {
+                        (Some(first), _) => u32::from(first),
+                        (None, Some(raw)) => {
+                            if let Some(bg) = erased_to(raw) {
+                                target.bg = bg;
+                            }
+                            match raw.wide() {
+                                Ok(CellWide::SpacerTail) => COVERED,
+                                _ => BLANK,
+                            }
                         }
-                    }
+                        (None, None) => BLANK,
+                    };
                 }
+                *known = stamp(&self.glyphs[line], wraps);
                 let _ = row.set_dirty(false);
             }
             let _ = snapshot.set_dirty(Dirty::Clean);
         }
 
-        let visible = focused && snapshot.cursor_visible().unwrap_or(false);
-        let cursor = visible
+        let visible = snapshot.cursor_visible().unwrap_or(false);
+        self.cursor = visible
             .then(|| snapshot.cursor_viewport().ok().flatten())
             .flatten()
-            .filter(|c| !c.at_wide_tail && c.x < area.width && c.y < area.height)
+            .filter(|c| !c.at_wide_tail)
             .map(|c| {
                 let modifier = match snapshot.cursor_visual_style().ok() {
                     Some(CursorVisualStyle::Underline) => Modifier::UNDERLINED,
@@ -224,13 +299,85 @@ impl GhosttyPane {
                 };
                 (Position::new(c.x, c.y), modifier)
             });
-        if cursor != self.cursor {
-            for (at, _) in [self.cursor, cursor].into_iter().flatten() {
-                self.mark_stale(at.y);
-            }
-            self.cursor = cursor;
-        }
         Some(())
+    }
+
+    pub fn has_text(&mut self) -> bool {
+        self.sync();
+        (0..self.rows).any(|row| self.shows_text(row).any(|text| text))
+    }
+
+    /// Which cells of `row` hold something else than space.
+    pub fn cells_with_text(&mut self, row: u16) -> Vec<bool> {
+        self.sync();
+        self.shows_text(row).collect()
+    }
+
+    fn shows_text(&self, row: u16) -> impl Iterator<Item = bool> + '_ {
+        let cells = self.line(row).filter_map(|at| self.drawn.content.get(at));
+        cells.map(|cell| !cell.symbol().trim().is_empty())
+    }
+
+    pub fn update_links(&mut self, links: &mut ScreenLinks) -> bool {
+        self.sync();
+        links.update(self.drawn.area.width, &self.stamps, |row| {
+            let glyphs = (0..).zip(&self.glyphs[self.line(row as u16)]);
+            let glyphs = glyphs.filter(|(_, glyph)| **glyph != COVERED);
+            glyphs.map(|(col, glyph)| (col, char::from_u32(*glyph).filter(|_| *glyph != BLANK)))
+        })
+    }
+
+    /// The text between two cells of the screen, both included; see
+    /// [`PaneEngine::text_between`](crate::pane_engine::PaneEngine::text_between).
+    pub fn text_between(&mut self, start: (u16, u16), end: (u16, u16)) -> String {
+        self.sync();
+        let mut text = String::new();
+        for row in start.1..=end.1 {
+            let line = self.line(row);
+            let from = if row == start.1 { start.0 } else { 0 };
+            let to = if row == end.1 { end.0 + 1 } else { self.cols };
+            let first = line.start + usize::from(from);
+            let mut gap = 0;
+            for at in first..line.start + usize::from(to) {
+                match self.glyphs.get(at) {
+                    Some(&BLANK) | None => gap += 1,
+                    // Its first cell has the text, unless that is not selected.
+                    Some(&COVERED) => gap += usize::from(at == first),
+                    Some(_) => {
+                        text.extend(std::iter::repeat_n(' ', std::mem::take(&mut gap)));
+                        text.push_str(self.drawn.content[at].symbol());
+                    }
+                }
+            }
+            let wraps = self.stamps.get(usize::from(row)).is_some_and(|r| r.wraps);
+            if row != end.1 && !wraps {
+                text.push('\n');
+            }
+        }
+        text
+    }
+
+    /// Whether the program asked for mouse reports, and then whether in SGR.
+    pub fn mouse_report(&self) -> Option<bool> {
+        let wanted = self.term.is_mouse_tracking().unwrap_or(false);
+        wanted.then(|| self.term.mode(Mode::SGR_MOUSE).unwrap_or(false))
+    }
+
+    pub fn alternate_screen(&self) -> bool {
+        matches!(self.term.active_screen(), Ok(screen::Screen::Alternate))
+    }
+
+    #[cfg(test)]
+    pub fn scrolled_back(&self) -> usize {
+        let bar = self.term.scrollbar().unwrap();
+        (bar.total - bar.len - bar.offset) as usize
+    }
+
+    /// Where the cells of `row` are in `drawn` and `glyphs`.
+    fn line(&self, row: u16) -> std::ops::Range<usize> {
+        let cols = usize::from(self.drawn.area.width);
+        let start = usize::from(row) * cols;
+        start..start + cols
     }
 
     pub fn mark_stale(&mut self, row: u16) {
@@ -257,11 +404,11 @@ impl GhosttyPane {
         self.paint_cursor(row, area, buf);
     }
 
-    /// The cells of `row` without the cursor; none below the last one.
+    /// The cells of `row` that the frame shows, without the cursor; none below
+    /// the last one.
     pub fn row(&self, row: u16) -> &[Cell] {
-        let width = usize::from(self.drawn.area.width);
-        let start = usize::from(row) * width;
-        self.drawn.content.get(start..start + width).unwrap_or(&[])
+        let cells = self.drawn.content.get(self.line(row)).unwrap_or(&[]);
+        &cells[..cells.len().min(usize::from(self.painted.width))]
     }
 
     /// The last step of painting `row`, which is not stale after it.
@@ -270,11 +417,20 @@ impl GhosttyPane {
             *stale = false;
         }
         let y = area.y + row;
-        if let Some((at, modifier)) = self.cursor.filter(|(at, _)| at.y == row) {
+        if let Some((at, modifier)) = self.painted_cursor.filter(|(at, _)| at.y == row) {
             if let Some(cell) = buf.cell_mut((area.x + at.x, y)) {
                 cell.modifier |= modifier;
             }
         }
+    }
+}
+
+fn stamp(glyphs: &[u32], wraps: bool) -> RowStamp {
+    let mut hasher = DefaultHasher::new();
+    (glyphs, wraps).hash(&mut hasher);
+    RowStamp {
+        stamp: hasher.finish(),
+        wraps,
     }
 }
 
@@ -501,8 +657,7 @@ mod tests {
         }
     }
 
-    /// Ghostty reflows on resize; vt100 truncates. This is the behaviour
-    /// difference the A/B is meant to show off.
+    /// Ghostty reflows on resize; vt100 truncates.
     #[test]
     fn resize_reflows() {
         let area = Rect::new(0, 0, 10, 2);

@@ -7,7 +7,9 @@ before it takes effect — TUI-only changes just need a new `ng`.
 
 ## Ghostty pane engine
 
-The attached pane is drawn by Ghostty's VT engine (`libghostty-vt`, wrapped in
+A pane has one VT engine (`PaneEngine`, `crates/nebula-tui/src/pane_engine.rs`),
+which parses its output, draws it and answers for its links, selections and
+mouse modes: Ghostty's (`libghostty-vt`, wrapped in
 `crates/nebula-tui/src/ghostty_pane.rs`). It is a default cargo feature, so
 **building nebula needs zig 0.15.2** (`brew install zig@0.15`; the Makefile
 puts the unlinked keg on PATH, CI installs it via `mlugg/setup-zig`). The
@@ -17,9 +19,9 @@ Escape hatches, both of which fall back to vt100 + tui-term: `NEBULA_GHOSTTY=0`
 at runtime, and `make build-novt` / `--no-default-features` at build time
 (what `install.sh` uses when zig is missing).
 
-vt100 is still fed every byte in parallel, because links, selection,
-mouse modes and pane sizing read `vt100::Screen`. Porting those (plus
-`daemon/pty/render.rs`) is what it takes to drop vt100 and tui-term entirely.
+A Ghostty pane creates no vt100 parser. vt100 and tui-term stay for that
+fallback, for the editor modal (`vim_term.rs`) and, vt100 alone, for the daemon
+(`pty/render.rs`).
 
 ## What runs where
 

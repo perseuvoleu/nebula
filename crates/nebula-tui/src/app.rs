@@ -1,6 +1,7 @@
 //! TUI state: the Elm-ish Model.
 
 use crate::git_diff::{CommitEntry, DiffBase, DiffFile};
+use crate::pane_engine::PaneEngine;
 use crate::pull_request::PullRequest;
 use crate::text_input::TextInput;
 use nebula_core::{
@@ -125,8 +126,8 @@ pub const MIN_PANEL_W: u16 = 10;
 /// The terminal pane always keeps at least this much width.
 pub const MIN_TERM_W: u16 = 20;
 
-/// How many parked terminal parsers [`App::term_cache`] keeps. Each holds a
-/// vt100 grid plus 10k lines of scrollback, so the cap trades memory for
+/// How many parked terminals [`App::term_cache`] keeps. Each holds a
+/// screen plus 10k lines of scrollback, so the cap trades memory for
 /// instant re-attach across the handful of sessions one walks between.
 pub const TERM_CACHE_CAP: usize = 8;
 
@@ -2561,9 +2562,9 @@ pub struct AttachedTerm {
     /// Host outage requires replacing the parser even if sequence numbers match.
     pub fresh_snapshot: bool,
     pub sref: SessionRef,
-    pub parser: vt100::Parser,
+    pub engine: PaneEngine,
     pub exited: bool,
-    /// Size the parser (and daemon PTY) currently uses.
+    /// Size the engine (and daemon PTY) currently uses.
     pub cols: u16,
     pub rows: u16,
     /// Scrollback offset; 0 = live tail.
@@ -2575,18 +2576,8 @@ pub struct AttachedTerm {
     /// has already been fed to the parser. Re-attaching with this as
     /// `from_seq` asks the daemon for a DELTA instead of the whole ring.
     pub end_seq: u64,
-    /// The Ghostty VT engine for this pane, when the `ghostty` feature is
-    /// built and enabled at runtime. Fed the same bytes as `parser`; only
-    /// the drawing switches (see `crate::ghostty_pane`).
-    #[cfg(feature = "ghostty")]
-    pub gh: Option<crate::ghostty_pane::GhosttyPane>,
     pub links: crate::links::ScreenLinks,
 }
-
-/// From this size on two threads were measured to beat one; at 128 KiB they
-/// did not.
-#[cfg(feature = "ghostty")]
-const PARALLEL_FEED: usize = 512 * 1024;
 
 impl AttachedTerm {
     pub fn new(sref: SessionRef, cols: u16, rows: u16) -> Self {
@@ -2599,11 +2590,7 @@ impl AttachedTerm {
             has_content: false,
             starting_label: "session".into(),
             fresh_snapshot: false,
-            parser: vt100::Parser::new(rows, cols, 10_000),
-            #[cfg(feature = "ghostty")]
-            gh: crate::ghostty_pane::enabled_by_env()
-                .then(|| crate::ghostty_pane::GhosttyPane::new(cols, rows))
-                .flatten(),
+            engine: PaneEngine::new(cols, rows),
             exited: false,
             cols,
             rows,
@@ -2614,56 +2601,31 @@ impl AttachedTerm {
         }
     }
 
-    /// Reset the parser (fresh replay is about to arrive).
+    /// Start over with an empty screen (fresh replay is about to arrive).
     pub fn reset(&mut self) {
         self.attach_preview = None;
         self.preview_request = None;
         self.has_content = false;
-        self.parser = vt100::Parser::new(self.rows, self.cols, 10_000);
-        #[cfg(feature = "ghostty")]
-        if self.gh.is_some() {
-            self.gh = crate::ghostty_pane::GhosttyPane::new(self.cols, self.rows);
-        }
+        self.engine = PaneEngine::new(self.cols, self.rows);
+        self.links = Default::default();
         self.exited = false;
         self.scroll = 0;
     }
 
     pub fn set_scroll(&mut self, scroll: usize) {
         self.scroll = scroll;
-        self.parser.screen_mut().set_scrollback(scroll);
-        #[cfg(feature = "ghostty")]
-        if let Some(gh) = &mut self.gh {
-            gh.set_scroll(scroll);
-        }
+        self.engine.set_scroll(scroll);
     }
 
-    /// Feed PTY bytes to the parser.
+    /// Feed PTY bytes to the engine.
     pub fn feed(&mut self, data: &[u8]) {
-        #[cfg(feature = "ghostty")]
-        match &mut self.gh {
-            // An attach replay: neither engine reads the other's state.
-            Some(gh) if data.len() >= PARALLEL_FEED => {
-                let parser = &mut self.parser;
-                let started = std::thread::scope(|s| {
-                    let thread = std::thread::Builder::new();
-                    let thread = thread.spawn_scoped(s, || parser.process(data));
-                    gh.feed(data);
-                    thread.is_ok()
-                });
-                if !started {
-                    self.parser.process(data);
-                }
-            }
-            gh => {
-                self.parser.process(data);
-                if let Some(gh) = gh {
-                    gh.feed(data);
-                }
-            }
-        }
-        #[cfg(not(feature = "ghostty"))]
-        self.parser.process(data);
-        if !self.has_content && !self.parser.screen().contents().trim().is_empty() {
+        self.engine.feed(data);
+        self.note_content();
+    }
+
+    /// Startup is over once the screen shows any text.
+    pub fn note_content(&mut self) {
+        if !self.has_content && self.engine.has_text() {
             self.has_content = true;
             self.attach_preview = None;
         }
@@ -2671,7 +2633,7 @@ impl AttachedTerm {
 
     /// The visible URL and file links.
     pub fn links(&mut self) -> (Vec<crate::links::TermLink>, Vec<crate::links::FileLink>) {
-        self.links.update(self.parser.screen_mut());
+        self.engine.update_links(&mut self.links);
         (self.links.urls.clone(), self.links.files.clone())
     }
 }
@@ -5189,30 +5151,6 @@ mod tests {
         }
     }
 
-    /// A thread the system refuses is no reason to lose the replay. The child
-    /// asks for more stack than there is, which is how one gets refused.
-    #[cfg(feature = "ghostty")]
-    #[test]
-    fn a_big_replay_is_fed_when_no_thread_starts() {
-        const NAME: &str = "app::tests::a_big_replay_is_fed_when_no_thread_starts";
-        if std::env::var_os("RUST_MIN_STACK").is_none() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--test-threads=1"])
-                .env("RUST_MIN_STACK", (1u64 << 60).to_string())
-                .output()
-                .unwrap();
-            let out = String::from_utf8_lossy(&child.stdout);
-            assert!(child.status.success() && out.contains("1 passed"), "{out}");
-            return;
-        }
-        assert!(std::thread::Builder::new().spawn(|| ()).is_err());
-        let mut term = AttachedTerm::new(SessionRef::Agent(AgentId("a1".into())), 20, 3);
-        let mut replay = vec![b' '; PARALLEL_FEED];
-        replay.extend_from_slice(b"\x1b[2J\x1b[Hreplayed");
-        term.feed(&replay);
-        assert_eq!(term.parser.screen().contents(), "replayed");
-    }
-
     #[test]
     fn scrollback_shows_every_row_as_it_left_the_screen() {
         let lines = [
@@ -6052,55 +5990,60 @@ mod tests {
 
     /// Codex (ratatui inline viewport) inserts chat history by scrolling a
     /// TOP-ANCHORED DECSTBM region, which stock vt100 discards instead of
-    /// saving — leaving nothing to scroll back to. This exercises the
-    /// vendored vt100 patch through the real dependency, so it also fails if
+    /// saving — leaving nothing to scroll back to. For vt100 this exercises
+    /// the vendored patch through the real dependency, so it also fails if
     /// the `[patch.crates-io]` wiring is ever dropped.
     #[test]
     fn top_anchored_region_scroll_lands_in_scrollback() {
-        let sref = SessionRef::Agent(AgentId::from("test-agent".to_string()));
-        let mut term = AttachedTerm::new(sref, 80, 24);
+        for (name, engine) in PaneEngine::each(80, 24) {
+            let sref = SessionRef::Agent(AgentId::from("test-agent".to_string()));
+            let mut term = AttachedTerm::new(sref, 80, 24);
+            term.engine = engine;
 
-        // Codex-style history insert: region rows 1..=10 (viewport below),
-        // cursor at region bottom, newlines scroll history off the top.
-        term.parser.process(b"\x1b[1;10r\x1b[10;1H");
-        for i in 0..20 {
-            term.parser
-                .process(format!("history line {i}\r\n").as_bytes());
+            // Codex-style history insert: region rows 1..=10 (viewport below),
+            // cursor at region bottom, newlines scroll history off the top.
+            term.feed(b"\x1b[1;10r\x1b[10;1H");
+            for i in 0..20 {
+                term.feed(format!("history line {i}\r\n").as_bytes());
+            }
+            term.feed(b"\x1b[r");
+
+            term.set_scroll(5);
+            assert_eq!(
+                term.engine.scrolled_back(),
+                5,
+                "{name}: rows scrolled out of a top-anchored region must be recallable"
+            );
+            let top_row = term.engine.contents();
+            let top_row = top_row.lines().next().unwrap_or("");
+            assert!(
+                top_row.starts_with("history line"),
+                "{name}: scrolled-back view should show an evicted history line, got {top_row:?}"
+            );
         }
-        term.parser.process(b"\x1b[r");
-
-        term.set_scroll(5);
-        assert_eq!(
-            term.parser.screen().scrollback(),
-            5,
-            "rows scrolled out of a top-anchored region must be recallable"
-        );
-        let top_row = term.parser.screen().contents();
-        let top_row = top_row.lines().next().unwrap_or("");
-        assert!(
-            top_row.starts_with("history line"),
-            "scrolled-back view should show an evicted history line, got {top_row:?}"
-        );
     }
 
     /// The alternate screen (vim, htop) has no scrollback buffer, so region
     /// scrolls there must stay discarded even with the vendored patch.
     #[test]
     fn alternate_screen_region_scroll_stays_unscrollable() {
-        let sref = SessionRef::Agent(AgentId::from("test-agent".to_string()));
-        let mut term = AttachedTerm::new(sref, 80, 24);
+        for (name, engine) in PaneEngine::each(80, 24) {
+            let sref = SessionRef::Agent(AgentId::from("test-agent".to_string()));
+            let mut term = AttachedTerm::new(sref, 80, 24);
+            term.engine = engine;
 
-        term.parser.process(b"\x1b[?1049h\x1b[1;10r\x1b[10;1H");
-        for i in 0..20 {
-            term.parser.process(format!("alt line {i}\r\n").as_bytes());
+            term.feed(b"\x1b[?1049h\x1b[1;10r\x1b[10;1H");
+            for i in 0..20 {
+                term.feed(format!("alt line {i}\r\n").as_bytes());
+            }
+
+            term.set_scroll(5);
+            assert_eq!(
+                term.engine.scrolled_back(),
+                0,
+                "{name}: alternate screen must not accumulate scrollback"
+            );
         }
-
-        term.set_scroll(5);
-        assert_eq!(
-            term.parser.screen().scrollback(),
-            0,
-            "alternate screen must not accumulate scrollback"
-        );
     }
 
     /// The link scan is memoized per screen generation; new PTY bytes must

@@ -23,9 +23,9 @@ http-body-util = "0.1"
 libc = "0.2"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-# The Ghostty VT engine (feature `ghostty`, on by default) renders the
-# attached pane; vt100 + tui-term stay as the fallback and still back links,
-# selection and mouse modes. Needs zig 0.15.2 to build — see the Makefile.
+# The Ghostty VT engine (feature `ghostty`, on by default) is the engine of a
+# session's pane; vt100 + tui-term are its fallback and the editor modal's.
+# Needs zig 0.15.2 to build — see the Makefile.
 libghostty-vt = { version = "0.2.1", optional = true }
 
 [features]

@@ -10,7 +10,7 @@
   content. A known relay outage still shows recovery controls.
 - Cold remote attachments (main or split pane) first request a compact, plain-text
   `ReadSession` preview. The preview is dim, labeled `Resuming <kind>…`, and never
-  fed into either VT parser. Full Attach follows the response, an error, or a
+  fed into the VT engine. Full Attach follows the response, an error, or a
   150 ms deadline, whichever wins. Sending both requests together is ineffective:
   the asynchronous text read otherwise queues behind the large ring replay.
 - Full Scrollback replaces the preview, including when the authoritative screen
@@ -18,7 +18,7 @@
   is pending. Late preview responses cannot overwrite a different attachment or
   a resized pane. Preview errors are best effort, including after fallback.
 - Local attaches keep their existing direct path; compact preview overhead is
-  not added to already-fast local replays. Both Ghostty and vt100 continue receiving
+  not added to already-fast local replays. The pane's one VT engine receives
   the complete authoritative byte stream. No ring truncation or sequence tricks.
 
 ## Why
