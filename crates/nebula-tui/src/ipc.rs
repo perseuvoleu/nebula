@@ -5,11 +5,22 @@ use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::{paths, AgentId, ClientRequest, SendText, ServerEvent, PROTOCOL_VERSION};
 use std::{path::Path, time::Duration};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+use tokio::net::{unix::OwnedWriteHalf, UnixStream};
 
 pub struct Connection {
-    pub stream: UnixStream,
+    /// Buffered reads: a frame's header and payload come from one syscall.
+    pub stream: BufReader<UnixStream>,
     pub daemon_pid: u32,
+}
+
+impl Connection {
+    /// The socket's two halves; the reader starts with what is already buffered.
+    pub fn into_split(self) -> (impl AsyncRead + Send + Unpin, OwnedWriteHalf) {
+        let buffered = std::io::Cursor::new(self.stream.buffer().to_vec());
+        let (read_half, write_half) = self.stream.into_inner().into_split();
+        (BufReader::new(buffered.chain(read_half)), write_half)
+    }
 }
 
 /// Connect, auto-spawning `current_exe() daemon` when nothing is listening.
@@ -134,7 +145,8 @@ impl std::fmt::Display for IncompatibleProtocol {
 
 impl std::error::Error for IncompatibleProtocol {}
 
-pub(crate) async fn handshake(mut stream: UnixStream) -> Result<Connection> {
+pub(crate) async fn handshake(stream: UnixStream) -> Result<Connection> {
+    let mut stream = BufReader::new(stream);
     write_frame(
         &mut stream,
         &ClientRequest::Hello {
@@ -160,12 +172,11 @@ pub struct IpcChannels {
 }
 
 pub fn split_connection(conn: Connection) -> IpcChannels {
-    let (read_half, mut write_half) = conn.stream.into_split();
+    let (mut reader, mut write_half) = conn.into_split();
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<ServerEvent>(1024);
     let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<ClientRequest>(256);
 
     tokio::spawn(async move {
-        let mut reader = tokio::io::BufReader::new(read_half);
         while let Ok(Some(ev)) = read_frame::<ServerEvent, _>(&mut reader).await {
             if event_tx.send(ev).await.is_err() {
                 break;
@@ -3109,7 +3120,7 @@ mod tests {
         let (_stdin_open, stdin_closed) = tokio::sync::oneshot::channel();
         let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
         let conn = Connection {
-            stream: client,
+            stream: BufReader::new(client),
             daemon_pid: 0,
         };
         tokio::spawn(stream_deltas(
@@ -3171,3 +3182,30 @@ mod tests {
         );
     }
 }
+    #[tokio::test]
+    async fn an_event_sent_with_the_handshake_reply_survives_the_split() {
+        use tokio::io::AsyncWriteExt;
+        let (client, mut daemon) = tokio::net::UnixStream::pair().unwrap();
+        let event = ServerEvent::StatusChanged {
+            agent: AgentId("a1".into()),
+            status: nebula_core::AgentStatus::Finished,
+            changed_at: 7,
+        };
+        let hello = ServerEvent::HelloOk {
+            protocol_version: PROTOCOL_VERSION,
+            daemon_pid: 42,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &hello).await.unwrap();
+        write_frame(&mut bytes, &event).await.unwrap();
+        daemon.write_all(&bytes).await.unwrap();
+        let conn = handshake(client).await.unwrap();
+        assert_eq!(conn.daemon_pid, 42);
+        let mut channels = split_connection(conn);
+        let got = tokio::time::timeout(Duration::from_secs(5), channels.rx.recv()).await;
+        assert!(
+            matches!(&got, Ok(Some(ServerEvent::StatusChanged { agent, .. })) if agent.as_str() == "a1"),
+            "{got:?}"
+        );
+    }
+

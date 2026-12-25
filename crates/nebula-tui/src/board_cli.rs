@@ -1120,7 +1120,7 @@ mod tests {
         let (cli, end) = UnixStream::pair().unwrap();
         let _daemon = daemon(end);
         let mut conn = Connection {
-            stream: cli,
+            stream: tokio::io::BufReader::new(cli),
             daemon_pid: 0,
         };
         let req = ClientRequest::ApproveSession {

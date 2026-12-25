@@ -289,7 +289,7 @@ async fn collect_ignores_stale_relay_turns_and_waits_for_correlated_source_ack()
     for success in [false, true] {
         let (client, mut server) = tokio::net::UnixStream::pair().unwrap();
         let mut daemon = DaemonSessions::new(Connection {
-            stream: client,
+            stream: tokio::io::BufReader::new(client),
             daemon_pid: 0,
         });
         let peer_owner = owner.clone();

@@ -13,8 +13,7 @@ const DETACH_BYTE: u8 = 0x1c; // Ctrl+\
 
 pub async fn run(name: &str) -> Result<()> {
     let conn = ipc::connect_or_spawn().await?;
-    let (read_half, mut write_half) = conn.stream.into_split();
-    let mut reader = tokio::io::BufReader::new(read_half);
+    let (mut reader, mut write_half) = conn.into_split();
 
     let sref = SessionRef::Terminal(TerminalId(format!("scratch-{name}")));
     let (cols, rows) = crossterm::terminal::size()?;

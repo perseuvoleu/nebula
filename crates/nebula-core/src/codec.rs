@@ -11,17 +11,20 @@ where
     T: Serialize,
     W: AsyncWrite + Unpin,
 {
-    let payload =
-        rmp_serde::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let len = payload.len() as u32;
+    // Header and payload share a buffer, so a frame is one write.
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
+    rmp_serde::encode::write(&mut frame, msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let len = (frame.len() - 4) as u32;
     if len > MAX_FRAME_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame too large",
         ));
     }
-    w.write_all(&len.to_le_bytes()).await?;
-    w.write_all(&payload).await?;
+    frame[..4].copy_from_slice(&len.to_le_bytes());
+    w.write_all(&frame).await?;
     w.flush().await
 }
 
