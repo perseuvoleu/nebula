@@ -1801,44 +1801,46 @@ mod tests {
         assert_eq!(store.load_pr_seen().unwrap()[0].marker, "");
     }
 
-    /// Real upgrade path: a v12 database (pre-workspaces) gains the
-    /// 'default' workspace, marked open, with every existing project in it.
+    /// A store opened on a database of schema version `version` holding `rows`.
+    fn upgraded_from(version: usize, rows: &str) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE migration_env (host TEXT, user TEXT);
+             INSERT INTO migration_env VALUES ('local', 'user');",
+        )
+        .unwrap();
+        for (i, migration) in MIGRATIONS.iter().take(version).enumerate() {
+            conn.execute_batch(&format!(
+                "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
+                i + 1
+            ))
+            .unwrap();
+        }
+        conn.execute_batch(rows).unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        (dir, store)
+    }
+
     /// Real upgrade path: sessions from before branch tracking are pinned
     /// to the branch their checkout held at upgrade time, so the first
     /// switch afterwards already leaves them where they were.
     #[test]
     fn migration_25_pins_existing_sessions_to_their_checkout_branch() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig25-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(24).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
-                 INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
-                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'agent', 0);
-                 INSERT INTO terminals (id, worktree_id, name, created_at) VALUES ('t1', 'w1', 'shell', 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            24,
+            "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
+             INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
+             INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'agent', 0);
+             INSERT INTO terminals (id, worktree_id, name, created_at) VALUES ('t1', 'w1', 'shell', 0);",
+        );
         let (_, _, agents, terminals) = store.load_tree().unwrap();
         assert_eq!(agents[0].branch.as_deref(), Some("main"));
         assert_eq!(agents[0].spawned_by, None);
         assert_eq!(terminals[0].branch.as_deref(), Some("main"));
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     /// Real upgrade path: sessions from before `agent new --no-code-mode`
@@ -1846,28 +1848,12 @@ mod tests {
     /// reads back flagged.
     #[test]
     fn migration_28_leaves_existing_sessions_in_code_mode_and_keeps_the_flag() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig28-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(27).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
-                 INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
-                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'legacy', 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            27,
+            "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
+             INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
+             INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'legacy', 0);",
+        );
         let mut flagged = store.get_agent(&AgentId("a1".into())).unwrap().unwrap();
         assert!(!flagged.code_mode_off);
         flagged.id = AgentId("a2".into());
@@ -1891,41 +1877,16 @@ mod tests {
                 .unwrap()
                 .code_mode_off
         );
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     /// Real upgrade path: a v32 database with an anchor on findl takes the
     /// same path on another host, while host + path stays unique.
     #[test]
     fn migration_33_scopes_repo_uniqueness_to_host() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig33-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            conn.execute_batch(
-                "CREATE TEMP TABLE migration_env (host TEXT, user TEXT);
-                 INSERT INTO migration_env VALUES ('local', 'user');",
-            )
-            .unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(32).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at, host) VALUES ('p1', 'default', 'p', '/srv/p', 0, 0, 'findl');",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            32,
+            "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at, host) VALUES ('p1', 'default', 'p', '/srv/p', 0, 0, 'findl');",
+        );
         let mut p = store.get_project(&ProjectId("p1".into())).unwrap().unwrap();
         for (id, host) in [("p2", Some("leaseweb")), ("p3", None)] {
             p.id = ProjectId(id.into());
@@ -1938,35 +1899,16 @@ mod tests {
         p.host = None;
         assert!(store.insert_project(&p).is_err());
         assert_eq!(store.load_tree().unwrap().0.len(), 3);
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     #[test]
     fn migrate_v31_preserves_agents_without_a_client_request_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store.db");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TEMP TABLE migration_env (host TEXT, user TEXT);
-                 INSERT INTO migration_env VALUES ('local', 'user');",
-            )
-            .unwrap();
-            for migration in MIGRATIONS.iter().take(31) {
-                conn.execute_batch(migration).unwrap();
-            }
-            conn.execute_batch(
-                "PRAGMA user_version = 31;
-                 INSERT INTO projects (id, workspace_id, name, repo_path, created_at) VALUES ('p', 'default', 'project', '/repo', 0);
-                 INSERT INTO worktrees (id, project_id, path, branch, created_at) VALUES ('w', 'p', '/repo', 'main', 0);
-                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a', 'w', 'legacy', 0);",
-            )
-            .unwrap();
-        }
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            31,
+            "INSERT INTO projects (id, workspace_id, name, repo_path, created_at) VALUES ('p', 'default', 'project', '/repo', 0);
+             INSERT INTO worktrees (id, project_id, path, branch, created_at) VALUES ('w', 'p', '/repo', 'main', 0);
+             INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a', 'w', 'legacy', 0);",
+        );
         let conn = store.conn.lock().unwrap();
         let row: (String, Option<String>) = conn
             .query_row(
@@ -1992,33 +1934,17 @@ mod tests {
     /// table bumps board_meta.version.
     #[test]
     fn migrate_v28_opens_as_v29() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig29-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(28).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
-                 INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
-                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'legacy', 0);
-                 INSERT INTO notes (id, project_id, text, created_at) VALUES ('n1', 'p1', 'Lift utilities done', 0);
-                 INSERT INTO todos (id, project_id, text, created_at) VALUES ('t1', 'p1', 'ship it', 0);
-                 INSERT INTO todos (id, worktree_id, text, created_at) VALUES ('t2', 'w1', 'review it', 0);
-                 INSERT INTO notes (id, todo_id, text, created_at) VALUES ('n2', 't1', 'child', 0);
-                 INSERT INTO links (id, worktree_id, url, created_at) VALUES ('l1', 'w1', 'https://vela.possu.dev', 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            28,
+            "INSERT INTO projects (id, workspace_id, name, repo_path, sort_order, created_at) VALUES ('p1', 'default', 'p', '/tmp/p', 0, 0);
+             INSERT INTO worktrees (id, project_id, path, branch, is_main, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0);
+             INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'legacy', 0);
+             INSERT INTO notes (id, project_id, text, created_at) VALUES ('n1', 'p1', 'Lift utilities done', 0);
+             INSERT INTO todos (id, project_id, text, created_at) VALUES ('t1', 'p1', 'ship it', 0);
+             INSERT INTO todos (id, worktree_id, text, created_at) VALUES ('t2', 'w1', 'review it', 0);
+             INSERT INTO notes (id, todo_id, text, created_at) VALUES ('n2', 't1', 'child', 0);
+             INSERT INTO links (id, worktree_id, url, created_at) VALUES ('l1', 'w1', 'https://vela.possu.dev', 0);",
+        );
         assert!(store.get_agent(&AgentId("a1".into())).unwrap().is_some());
 
         let conn = store.conn.lock().unwrap();
@@ -2214,35 +2140,16 @@ mod tests {
         ] {
             assert!(conn.execute(refused, []).is_err(), "{refused}");
         }
-        drop(conn);
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
+    /// Real upgrade path: a v12 database (pre-workspaces) gains the
+    /// 'default' workspace, marked open, with every existing project in it.
     #[test]
     fn migration_13_moves_existing_projects_into_default_workspace() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig13-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(12).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, name, repo_path, sort_order, created_at) VALUES ('p1', 'p', '/tmp/p', 0, 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            12,
+            "INSERT INTO projects (id, name, repo_path, sort_order, created_at) VALUES ('p1', 'p', '/tmp/p', 0, 0);",
+        );
         let workspaces = store.load_workspaces().unwrap();
         assert_eq!(workspaces.len(), 1);
         assert_eq!(workspaces[0].id.as_str(), DEFAULT_WORKSPACE_ID);
@@ -2253,10 +2160,6 @@ mod tests {
         );
         let (projects, _, _, _) = store.load_tree().unwrap();
         assert_eq!(projects[0].workspace_id.as_str(), DEFAULT_WORKSPACE_ID);
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     /// Real upgrade path: a v13 database (global UNIQUE on repo_path) is
@@ -2264,28 +2167,12 @@ mod tests {
     /// drops the old projects table — child rows must survive it.
     #[test]
     fn migration_14_scopes_repo_uniqueness_to_workspace() {
-        let path =
-            std::env::temp_dir().join(format!("nebula-mig14-test-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            for (i, migration) in MIGRATIONS.iter().take(13).enumerate() {
-                conn.execute_batch(&format!(
-                    "BEGIN; {migration}; PRAGMA user_version = {}; COMMIT;",
-                    i + 1
-                ))
-                .unwrap();
-            }
-            conn.execute_batch(
-                "INSERT INTO projects (id, name, repo_path, sort_order, created_at, workspace_id) VALUES ('p1', 'p', '/tmp/p', 0, 0, 'default');
-                 INSERT INTO worktrees (id, project_id, path, branch, is_main, sort_order, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0, 0);
-                 INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'agent', 0);",
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
+        let (_dir, store) = upgraded_from(
+            13,
+            "INSERT INTO projects (id, name, repo_path, sort_order, created_at, workspace_id) VALUES ('p1', 'p', '/tmp/p', 0, 0, 'default');
+             INSERT INTO worktrees (id, project_id, path, branch, is_main, sort_order, created_at) VALUES ('w1', 'p1', '/tmp/p', 'main', 1, 0, 0);
+             INSERT INTO agents (id, worktree_id, name, created_at) VALUES ('a1', 'w1', 'agent', 0);",
+        );
         let (projects, worktrees, agents, _) = store.load_tree().unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(worktrees.len(), 1, "worktrees must survive the rebuild");
@@ -2327,10 +2214,6 @@ mod tests {
                 .unwrap(),
             None
         );
-        drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
-        }
     }
 
     #[test]
