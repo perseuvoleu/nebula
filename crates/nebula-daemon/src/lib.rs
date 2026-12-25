@@ -225,7 +225,7 @@ async fn serve() -> Result<()> {
                 // shell reports no event of its own.
                 daemon.sync_terminal_cwds();
                 daemon.sweep_resume_owners();
-                let Ok((projects, _, _, _)) = daemon.store.load_tree() else {
+                let Ok(projects) = daemon.store.projects() else {
                     continue;
                 };
                 seen.retain(|id, _| projects.iter().any(|p| &p.id == id));

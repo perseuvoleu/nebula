@@ -560,7 +560,7 @@ impl Daemon {
     /// refreshed when anchors change, torn down (ssh and all) when a host's
     /// last anchor goes. Called at boot and after any anchor add/remove.
     pub fn ensure_relays(self: &Arc<Self>) {
-        let Ok((projects, ..)) = self.store.load_tree() else {
+        let Ok(projects) = self.store.projects() else {
             return;
         };
         let hosts: std::collections::HashSet<String> =
@@ -610,7 +610,7 @@ impl Daemon {
         })?;
         drop(relays);
         Some((|| {
-            let (projects, ..) = self.store.load_tree()?;
+            let projects = self.store.projects()?;
             for anchor in projects
                 .iter()
                 .filter(|p| p.host.as_deref() == Some(&host) && p.repo_path.starts_with(&root))
@@ -2421,7 +2421,7 @@ impl Daemon {
             // A local checkout of the same project lends the new anchor
             // its `.env`s — the host's clone has none — in the background,
             // and never over ones the host already has.
-            let (projects, ..) = self.store.load_tree()?;
+            let projects = self.store.projects()?;
             if let Some(twin) = projects.iter().find(|p| {
                 p.host.is_none() && p.name == project.name && p.workspace_id == project.workspace_id
             }) {
@@ -2599,7 +2599,7 @@ impl Daemon {
     /// index for every project, which also normalizes legacy all-zero
     /// orders on first use.
     pub fn move_project(self: &Arc<Self>, id: &ProjectId, delta: i64) -> Result<()> {
-        let (all_projects, _, _, _) = self.store.load_tree()?;
+        let all_projects = self.store.projects()?;
         // Reorders happen within the project's workspace — the list clients
         // actually see. Other workspaces' rows keep their sort orders; the
         // rewrite below only renumbers this workspace's slice, which stays
@@ -2724,7 +2724,7 @@ impl Daemon {
     ) -> Result<()> {
         let mut project = self.store.get_project(id)?.context("project not found")?;
         if before && present {
-            let (projects, _, _, _) = self.store.load_tree()?;
+            let projects = self.store.projects()?;
             // "First" within the project's workspace — the list clients see.
             let first = projects
                 .iter()
@@ -2769,7 +2769,7 @@ impl Daemon {
         if delta == 0 {
             return Ok(());
         }
-        let (all_projects, _, _, _) = self.store.load_tree()?;
+        let all_projects = self.store.projects()?;
         // Neighbors live in the project's workspace — the list clients see.
         let workspace = all_projects
             .iter()
@@ -2848,7 +2848,7 @@ impl Daemon {
         }
         self.checkout_primary_locked(project_id, branch, None, false)
             .await?;
-        let (_, worktrees, _, _) = self.store.load_tree()?;
+        let worktrees = self.store.worktrees()?;
         let primary = worktrees
             .into_iter()
             .find(|w| w.project_id == *project_id && w.is_main)
@@ -3143,7 +3143,7 @@ impl Daemon {
             bail!("prune runs on the host that owns the checkouts; use the remote project's own nebula");
         }
         let entries = git::list_worktrees(&project.repo_path).await?;
-        let (_, worktrees, _, _) = self.store.load_tree()?;
+        let worktrees = self.store.worktrees()?;
         let mut report = RemovalReport::default();
         for w in worktrees
             .iter()
@@ -3408,10 +3408,9 @@ impl Daemon {
         }
         let primary_id = self
             .store
-            .load_tree()?
-            .1
+            .project_worktrees(project_id)?
             .into_iter()
-            .find(|w| w.project_id == *project_id && w.is_main)
+            .find(|w| w.is_main)
             .map(|w| w.id)
             .context("primary checkout not found")?;
         let _execution = self
@@ -3426,7 +3425,7 @@ impl Daemon {
             bail!("host checkout is unavailable; reconnect the host and retry");
         }
         self.reconcile_project_worktrees(&project).await?;
-        let (_, checkouts, _, _) = self.store.load_tree()?;
+        let checkouts = self.store.worktrees()?;
         let primary = checkouts
             .iter()
             .find(|w| w.project_id == *project_id && w.is_main)
@@ -3459,7 +3458,7 @@ impl Daemon {
                 bail!("no branch \"{branch}\" here or on origin — push it first, then retry");
             }
         }
-        let (_, worktrees, _, _) = self.store.load_tree()?;
+        let worktrees = self.store.worktrees()?;
         let parked: Vec<&Worktree> = worktrees
             .iter()
             .filter(|w| w.project_id == *project_id && !w.is_main && w.branch == branch)
@@ -3926,7 +3925,7 @@ impl Daemon {
             }
         }
         if let Some(dispatch) = &link.dispatch {
-            let (_, _, agents, _) = self.store.load_tree()?;
+            let agents = self.store.agents()?;
             if let Some(known) = agents
                 .into_iter()
                 .find(|a| a.dispatch_id.as_ref() == Some(dispatch))
@@ -4073,7 +4072,7 @@ impl Daemon {
         worktree_id: &WorktreeId,
         except: Option<&AgentId>,
     ) -> Result<Option<String>> {
-        let (_, _, agents, _) = self.store.load_tree()?;
+        let agents = self.store.agents()?;
         Ok(agents
             .into_iter()
             .find(|a| {

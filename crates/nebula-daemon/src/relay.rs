@@ -653,8 +653,8 @@ fn covers(project_root: &std::path::Path, wanted: &[PathBuf]) -> bool {
 fn wanted_paths(daemon: &Daemon, host: &str) -> Vec<PathBuf> {
     daemon
         .store
-        .load_tree()
-        .map(|(projects, ..)| {
+        .projects()
+        .map(|projects| {
             projects
                 .into_iter()
                 .filter(|p| p.host.as_deref() == Some(host))
@@ -793,7 +793,7 @@ fn missing_adds(relay: &Relay, daemon: &Daemon) -> Vec<ClientRequest> {
 /// the repo root (`host:~/repo/sub`, or `/tmp` vs `/private/tmp`), so the
 /// next boot matches it by path alone.
 fn normalize_anchor(daemon: &Daemon, host: &str, p: &Project) {
-    let Ok((projects, ..)) = daemon.store.load_tree() else {
+    let Ok(projects) = daemon.store.projects() else {
         return;
     };
     for anchor in projects.iter().filter(|a| a.host.as_deref() == Some(host)) {

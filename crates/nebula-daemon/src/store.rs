@@ -9,7 +9,7 @@ use nebula_core::{
     Agent, AgentId, AgentKind, AgentStatus, PrSeen, Project, ProjectId, TerminalId, TerminalTab,
     TodoId, Workspace, WorkspaceId, Worktree, WorktreeId, DEFAULT_WORKSPACE_ID,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -561,6 +561,118 @@ fn hold_wake_in(conn: &rusqlite::Connection, parent: &AgentId, edge: &WakeEdge) 
     )?)
 }
 
+const PROJECTS: &str = "SELECT id, name, repo_path, sort_order, divider_after, divider_label, divider_before, divider_before_label, COALESCE(workspace_id, 'default'), host FROM projects";
+const WORKTREES: &str = "SELECT id, project_id, path, branch, is_main, pinned, sort_order, created_from, for_branch FROM worktrees";
+const AGENTS: &str = "SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id FROM agents";
+const TERMINALS: &str =
+    "SELECT id, worktree_id, name, sort_order, status, status_changed_at, branch FROM terminals";
+
+fn list<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    from_row: fn(&Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params, from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn projects(conn: &Connection) -> Result<Vec<Project>> {
+    let sql = format!("{PROJECTS} ORDER BY sort_order, created_at");
+    list(conn, &sql, [], project_from_row)
+}
+
+fn worktrees(conn: &Connection) -> Result<Vec<Worktree>> {
+    let sql = format!("{WORKTREES} ORDER BY is_main DESC, sort_order, created_at");
+    list(conn, &sql, [], worktree_from_row)
+}
+
+fn agents(conn: &Connection) -> Result<Vec<Agent>> {
+    let sql = format!("{AGENTS} ORDER BY sort_order, created_at");
+    list(conn, &sql, [], agent_from_row)
+}
+
+fn terminals(conn: &Connection) -> Result<Vec<TerminalTab>> {
+    let sql = format!("{TERMINALS} ORDER BY sort_order, created_at");
+    list(conn, &sql, [], terminal_from_row)
+}
+
+fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: ProjectId(r.get(0)?),
+        name: r.get(1)?,
+        repo_path: PathBuf::from(r.get::<_, String>(2)?),
+        sort_order: r.get(3)?,
+        divider_after: r.get::<_, i64>(4)? != 0,
+        divider_label: r.get(5)?,
+        divider_before: r.get::<_, i64>(6)? != 0,
+        divider_before_label: r.get(7)?,
+        workspace_id: WorkspaceId(r.get(8)?),
+        host: r.get(9)?,
+    })
+}
+
+fn worktree_from_row(r: &Row) -> rusqlite::Result<Worktree> {
+    Ok(Worktree {
+        id: WorktreeId(r.get(0)?),
+        project_id: ProjectId(r.get(1)?),
+        path: PathBuf::from(r.get::<_, String>(2)?),
+        branch: r.get(3)?,
+        is_main: r.get::<_, i64>(4)? != 0,
+        created_from: r.get(7)?,
+        pinned: r.get::<_, i64>(5)? != 0,
+        for_branch: r.get::<_, i64>(8)? != 0,
+        sort_order: r.get(6)?,
+    })
+}
+
+fn agent_from_row(r: &Row) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        id: AgentId(r.get(0)?),
+        worktree_id: WorktreeId(r.get(1)?),
+        name: r.get(2)?,
+        status: AgentStatus::parse(&r.get::<_, String>(3)?).unwrap_or(AgentStatus::Fresh),
+        archived: r.get::<_, i64>(4)? != 0,
+        pinned: r.get::<_, i64>(5)? != 0,
+        kind: AgentKind::parse(&r.get::<_, String>(6)?).unwrap_or_default(),
+        session_id: r.get(7)?,
+        sort_order: r.get(8)?,
+        status_changed_at: r.get(9)?,
+        model: r.get(10)?,
+        effort: r.get(11)?,
+        archived_at: r.get(12)?,
+        alive: false,
+        branch: r.get(13)?,
+        writer: r.get::<_, i64>(14)? != 0,
+        spawned_by: r.get::<_, Option<String>>(15)?.map(AgentId),
+        card_id: r.get::<_, Option<String>>(17)?.map(TodoId),
+        role: r
+            .get::<_, Option<String>>(18)?
+            .and_then(|r| Role::parse(&r)),
+        dispatch_id: r.get::<_, Option<String>>(19)?.map(DispatchId),
+        program_msg: None,
+        code_mode_off: r.get::<_, i64>(16)? != 0,
+    })
+}
+
+fn terminal_from_row(r: &Row) -> rusqlite::Result<TerminalTab> {
+    Ok(TerminalTab {
+        id: TerminalId(r.get(0)?),
+        worktree_id: WorktreeId(r.get(1)?),
+        name: r.get(2)?,
+        sort_order: r.get(3)?,
+        alive: false,
+        busy: false,
+        status: r
+            .get::<_, Option<String>>(4)?
+            .and_then(|s| AgentStatus::parse(&s)),
+        status_changed_at: r.get(5)?,
+        branch: r.get(6)?,
+        program_msg: None,
+    })
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -674,7 +786,7 @@ impl Store {
         &self,
     ) -> Result<std::collections::HashMap<AgentId, (i64, Option<String>)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, created_at, spawned_by_host FROM agents")?;
+        let mut stmt = conn.prepare_cached("SELECT id, created_at, spawned_by_host FROM agents")?;
         let rows = stmt
             .query_map([], |r| Ok((AgentId(r.get(0)?), (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<_>>()?;
@@ -712,7 +824,7 @@ impl Store {
     pub fn load_workspaces(&self) -> Result<Vec<Workspace>> {
         let conn = self.conn.lock().unwrap();
         let workspaces = conn
-            .prepare("SELECT id, name FROM workspaces ORDER BY created_at, id")?
+            .prepare_cached("SELECT id, name FROM workspaces ORDER BY created_at, id")?
             .query_map([], |r| {
                 Ok(Workspace {
                     id: WorkspaceId(r.get(0)?),
@@ -725,7 +837,7 @@ impl Store {
 
     pub fn get_workspace(&self, id: &WorkspaceId) -> Result<Option<Workspace>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name FROM workspaces WHERE id = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT id, name FROM workspaces WHERE id = ?1")?;
         let mut rows = stmt.query(params![id.as_str()])?;
         Ok(rows.next()?.map(|r| Workspace {
             id: WorkspaceId(r.get::<_, String>(0).unwrap()),
@@ -735,7 +847,7 @@ impl Store {
 
     pub fn workspace_by_name(&self, name: &str) -> Result<Option<WorkspaceId>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id FROM workspaces WHERE name = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT id FROM workspaces WHERE name = ?1")?;
         let mut rows = stmt.query(params![name])?;
         Ok(rows
             .next()?
@@ -747,7 +859,7 @@ impl Store {
     /// one flag set).
     pub fn active_workspace_id(&self) -> Result<WorkspaceId> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id FROM workspaces WHERE active = 1 LIMIT 1")?;
+        let mut stmt = conn.prepare_cached("SELECT id FROM workspaces WHERE active = 1 LIMIT 1")?;
         let mut rows = stmt.query([])?;
         Ok(rows
             .next()?
@@ -853,7 +965,7 @@ impl Store {
         host: Option<&str>,
     ) -> Result<Option<ProjectId>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id FROM projects WHERE repo_path = ?1 AND COALESCE(workspace_id, ?3) = ?2 AND host IS ?4",
         )?;
         let mut rows = stmt.query(params![
@@ -1085,7 +1197,7 @@ impl Store {
     pub fn stale_idle_agent_ids(&self, cutoff_ms: i64) -> Result<Vec<AgentId>> {
         let conn = self.conn.lock().unwrap();
         let ids = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id FROM agents WHERE archived = 0 AND pinned = 0
                  AND status IN ('finished', 'fresh', 'disconnected')
                  AND status_changed_at > 0 AND status_changed_at < ?1",
@@ -1164,7 +1276,7 @@ impl Store {
     /// Wakes not yet done for unarchived leads, oldest first, with their state.
     pub(crate) fn held_wakes(&self) -> Result<Vec<(AgentId, WakeEdge, WakeState)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT h.parent_id, h.child_id, h.name, h.status, h.project, h.host, h.changed_at,
                     h.generation, h.state
              FROM held_wakes h JOIN agents p ON p.id = h.parent_id AND p.archived = 0
@@ -1219,7 +1331,7 @@ impl Store {
     /// Agents whose PTYs died with the previous daemon, with the status each had.
     pub(crate) fn orphaned_agents(&self) -> Result<Vec<(AgentId, AgentStatus)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, status FROM agents WHERE status IN ('running', 'needs_feedback')",
         )?;
         let ids = stmt
@@ -1294,12 +1406,6 @@ impl Store {
         Ok(())
     }
 
-    /// Unarchived sibling sessions on the agent's worktree that have run
-    /// (any status but `fresh` — a fresh session has produced no changes
-    /// yet). Drives the hook-side shared-checkout pointer: foreign
-    /// modifications in the diff are likely a sibling's, and the agent
-    /// should check `nebula agent list` before acting on them. Unknown
-    /// agents count as zero.
     pub fn agent_created_at(&self, id: &AgentId) -> Result<Option<i64>> {
         Ok(rusqlite::OptionalExtension::optional(
             self.conn.lock().unwrap().query_row(
@@ -1310,6 +1416,12 @@ impl Store {
         )?)
     }
 
+    /// Unarchived sibling sessions on the agent's worktree that have run
+    /// (any status but `fresh` — a fresh session has produced no changes
+    /// yet). Drives the hook-side shared-checkout pointer: foreign
+    /// modifications in the diff are likely a sibling's, and the agent
+    /// should check `nebula agent list` before acting on them. Unknown
+    /// agents count as zero.
     pub fn active_sibling_count_for_agent(&self, id: &AgentId) -> Result<usize> {
         let count: i64 = self.conn.lock().unwrap().query_row(
             "SELECT COUNT(*) FROM agents b, agents a
@@ -1329,7 +1441,7 @@ impl Store {
     /// the laptop) and projects without a twin.
     pub fn twin_for_agent(&self, id: &AgentId) -> Result<Option<TwinPointer>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT t.host, t.name, w.branch,
                     (SELECT COUNT(*) FROM agents b WHERE b.worktree_id = w.id AND b.archived = 0)
              FROM agents a
@@ -1385,7 +1497,7 @@ impl Store {
     pub fn load_pr_seen(&self) -> Result<Vec<PrSeen>> {
         let conn = self.conn.lock().unwrap();
         let seen = conn
-            .prepare("SELECT url, marker FROM pr_seen")?
+            .prepare_cached("SELECT url, marker FROM pr_seen")?
             .query_map([], |r| {
                 Ok(PrSeen {
                     url: r.get(0)?,
@@ -1399,71 +1511,35 @@ impl Store {
     // ---- point lookups ----
 
     pub fn get_project(&self, id: &ProjectId) -> Result<Option<Project>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT id, name, repo_path, sort_order, divider_after, divider_label, divider_before, divider_before_label, COALESCE(workspace_id, 'default'), host FROM projects WHERE id = ?1")?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| Project {
-            id: ProjectId(r.get::<_, String>(0).unwrap()),
-            name: r.get(1).unwrap(),
-            repo_path: PathBuf::from(r.get::<_, String>(2).unwrap()),
-            sort_order: r.get(3).unwrap(),
-            divider_after: r.get::<_, i64>(4).unwrap() != 0,
-            divider_label: r.get(5).unwrap(),
-            divider_before: r.get::<_, i64>(6).unwrap() != 0,
-            divider_before_label: r.get(7).unwrap(),
-            workspace_id: WorkspaceId(r.get::<_, String>(8).unwrap()),
-            host: r.get(9).unwrap(),
-        }))
+        let sql = format!("{PROJECTS} WHERE id = ?1");
+        self.get(&sql, id.as_str(), project_from_row)
     }
 
     pub fn get_worktree(&self, id: &WorktreeId) -> Result<Option<Worktree>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, project_id, path, branch, is_main, pinned, sort_order, created_from, for_branch FROM worktrees WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| Worktree {
-            id: WorktreeId(r.get::<_, String>(0).unwrap()),
-            project_id: ProjectId(r.get::<_, String>(1).unwrap()),
-            path: PathBuf::from(r.get::<_, String>(2).unwrap()),
-            branch: r.get(3).unwrap(),
-            is_main: r.get::<_, i64>(4).unwrap() != 0,
-            created_from: r.get(7).unwrap(),
-            pinned: r.get::<_, i64>(5).unwrap() != 0,
-            for_branch: r.get::<_, i64>(8).unwrap() != 0,
-            sort_order: r.get(6).unwrap(),
-        }))
+        let sql = format!("{WORKTREES} WHERE id = ?1");
+        self.get(&sql, id.as_str(), worktree_from_row)
     }
 
     /// One project's checkouts. Hooks ask on every tool call, so this reads
     /// neither other projects nor the ever-growing agents table.
     pub fn project_worktrees(&self, project_id: &ProjectId) -> Result<Vec<Worktree>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, project_id, path, branch, is_main, pinned, sort_order, created_from, for_branch FROM worktrees WHERE project_id = ?1 ORDER BY is_main DESC, sort_order, created_at",
-        )?;
-        let rows = stmt.query_map([project_id.as_str()], |r| {
-            Ok(Worktree {
-                id: WorktreeId(r.get(0)?),
-                project_id: ProjectId(r.get(1)?),
-                path: PathBuf::from(r.get::<_, String>(2)?),
-                branch: r.get(3)?,
-                is_main: r.get::<_, i64>(4)? != 0,
-                created_from: r.get(7)?,
-                pinned: r.get::<_, i64>(5)? != 0,
-                for_branch: r.get::<_, i64>(8)? != 0,
-                sort_order: r.get(6)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let sql = format!(
+            "{WORKTREES} WHERE project_id = ?1 ORDER BY is_main DESC, sort_order, created_at"
+        );
+        list(
+            &self.conn.lock().unwrap(),
+            &sql,
+            [project_id.as_str()],
+            worktree_from_row,
+        )
     }
 
     /// Return the original checkout path for a project, if it is registered.
     pub fn get_primary_worktree_path(&self, project_id: &ProjectId) -> Result<Option<PathBuf>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT path FROM worktrees WHERE project_id = ?1 AND is_main = 1 LIMIT 1")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT path FROM worktrees WHERE project_id = ?1 AND is_main = 1 LIMIT 1",
+        )?;
         let mut rows = stmt.query(params![project_id.as_str()])?;
         Ok(rows
             .next()?
@@ -1473,7 +1549,7 @@ impl Store {
     /// Revisions and eligibility of the lead's current children.
     pub(crate) fn child_revisions(&self, parent: &AgentId) -> Result<ChildRevisions> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, status_changed_at, status, archived FROM agents WHERE spawned_by = ?1",
         )?;
         let rows = stmt.query_map([parent.as_str()], |row| {
@@ -1485,62 +1561,24 @@ impl Store {
     }
 
     pub fn get_agent(&self, id: &AgentId) -> Result<Option<Agent>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id FROM agents WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| Agent {
-            id: AgentId(r.get::<_, String>(0).unwrap()),
-            worktree_id: WorktreeId(r.get::<_, String>(1).unwrap()),
-            name: r.get(2).unwrap(),
-            status: AgentStatus::parse(&r.get::<_, String>(3).unwrap())
-                .unwrap_or(AgentStatus::Fresh),
-            archived: r.get::<_, i64>(4).unwrap() != 0,
-            pinned: r.get::<_, i64>(5).unwrap() != 0,
-            kind: AgentKind::parse(&r.get::<_, String>(6).unwrap()).unwrap_or_default(),
-            session_id: r.get(7).unwrap(),
-            sort_order: r.get(8).unwrap(),
-            status_changed_at: r.get(9).unwrap(),
-            model: r.get(10).unwrap(),
-            effort: r.get(11).unwrap(),
-            archived_at: r.get(12).unwrap(),
-            alive: false,
-            branch: r.get(13).unwrap(),
-            writer: r.get::<_, i64>(14).unwrap() != 0,
-            spawned_by: r.get::<_, Option<String>>(15).unwrap().map(AgentId),
-            card_id: r.get::<_, Option<String>>(17).unwrap().map(TodoId),
-            role: r
-                .get::<_, Option<String>>(18)
-                .unwrap()
-                .and_then(|r| Role::parse(&r)),
-            dispatch_id: r.get::<_, Option<String>>(19).unwrap().map(DispatchId),
-            program_msg: None,
-            code_mode_off: r.get::<_, i64>(16).unwrap() != 0,
-        }))
+        let sql = format!("{AGENTS} WHERE id = ?1");
+        self.get(&sql, id.as_str(), agent_from_row)
     }
 
     pub fn get_terminal(&self, id: &TerminalId) -> Result<Option<TerminalTab>> {
+        let sql = format!("{TERMINALS} WHERE id = ?1");
+        self.get(&sql, id.as_str(), terminal_from_row)
+    }
+
+    fn get<T>(
+        &self,
+        sql: &str,
+        id: &str,
+        from_row: fn(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, worktree_id, name, sort_order, status, status_changed_at, branch FROM terminals WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query(params![id.as_str()])?;
-        Ok(rows.next()?.map(|r| TerminalTab {
-            id: TerminalId(r.get::<_, String>(0).unwrap()),
-            worktree_id: WorktreeId(r.get::<_, String>(1).unwrap()),
-            name: r.get(2).unwrap(),
-            sort_order: r.get(3).unwrap(),
-            alive: false,
-            busy: false,
-            status: r
-                .get::<_, Option<String>>(4)
-                .unwrap()
-                .and_then(|s| AgentStatus::parse(&s)),
-            status_changed_at: r.get(5).unwrap(),
-            branch: r.get(6).unwrap(),
-            program_msg: None,
-        }))
+        let mut stmt = conn.prepare_cached(sql)?;
+        Ok(stmt.query_row([id], from_row).optional()?)
     }
 
     /// Set (or clear, with None) the hook-driven status of a shell tab.
@@ -1577,91 +1615,24 @@ impl Store {
 
     pub fn load_tree(&self) -> Result<TreeRows> {
         let conn = self.conn.lock().unwrap();
+        Ok((
+            projects(&conn)?,
+            worktrees(&conn)?,
+            agents(&conn)?,
+            terminals(&conn)?,
+        ))
+    }
 
-        let projects = conn
-            .prepare("SELECT id, name, repo_path, sort_order, divider_after, divider_label, divider_before, divider_before_label, COALESCE(workspace_id, 'default'), host FROM projects ORDER BY sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(Project {
-                    id: ProjectId(r.get(0)?),
-                    name: r.get(1)?,
-                    repo_path: PathBuf::from(r.get::<_, String>(2)?),
-                    sort_order: r.get(3)?,
-                    divider_after: r.get::<_, i64>(4)? != 0,
-                    divider_label: r.get(5)?,
-                    divider_before: r.get::<_, i64>(6)? != 0,
-                    divider_before_label: r.get(7)?,
-                    workspace_id: WorkspaceId(r.get(8)?),
-                    host: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        projects(&self.conn.lock().unwrap())
+    }
 
-        let worktrees = conn
-            .prepare("SELECT id, project_id, path, branch, is_main, pinned, sort_order, created_from, for_branch FROM worktrees ORDER BY is_main DESC, sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(Worktree {
-                    id: WorktreeId(r.get(0)?),
-                    project_id: ProjectId(r.get(1)?),
-                    path: PathBuf::from(r.get::<_, String>(2)?),
-                    branch: r.get(3)?,
-                    is_main: r.get::<_, i64>(4)? != 0,
-                    created_from: r.get(7)?,
-                    pinned: r.get::<_, i64>(5)? != 0,
-                    for_branch: r.get::<_, i64>(8)? != 0,
-                    sort_order: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        worktrees(&self.conn.lock().unwrap())
+    }
 
-        let agents = conn
-            .prepare("SELECT id, worktree_id, name, status, archived, pinned, kind, claude_session_id, sort_order, status_changed_at, model, effort, archived_at, branch, writer, spawned_by, code_mode_off, card_id, role, dispatch_id FROM agents ORDER BY sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(Agent {
-                    id: AgentId(r.get(0)?),
-                    worktree_id: WorktreeId(r.get(1)?),
-                    name: r.get(2)?,
-                    status: AgentStatus::parse(&r.get::<_, String>(3)?).unwrap_or(AgentStatus::Fresh),
-                    archived: r.get::<_, i64>(4)? != 0,
-                    pinned: r.get::<_, i64>(5)? != 0,
-                    kind: AgentKind::parse(&r.get::<_, String>(6)?).unwrap_or_default(),
-                    session_id: r.get(7)?,
-                    sort_order: r.get(8)?,
-                    status_changed_at: r.get(9)?,
-                    model: r.get(10)?,
-                    effort: r.get(11)?,
-                    archived_at: r.get(12)?,
-                    alive: false,
-                    branch: r.get(13)?,
-                    writer: r.get::<_, i64>(14)? != 0,
-                    spawned_by: r.get::<_, Option<String>>(15)?.map(AgentId),
-                    card_id: r.get::<_, Option<String>>(17)?.map(TodoId),
-                    role: r.get::<_, Option<String>>(18)?.and_then(|r| Role::parse(&r)),
-                    dispatch_id: r.get::<_, Option<String>>(19)?.map(DispatchId),
-                    program_msg: None,
-                    code_mode_off: r.get::<_, i64>(16)? != 0,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let terminals = conn
-            .prepare("SELECT id, worktree_id, name, sort_order, status, status_changed_at, branch FROM terminals ORDER BY sort_order, created_at")?
-            .query_map([], |r| {
-                Ok(TerminalTab {
-                    id: TerminalId(r.get(0)?),
-                    worktree_id: WorktreeId(r.get(1)?),
-                    name: r.get(2)?,
-                    sort_order: r.get(3)?,
-                    alive: false,
-                    busy: false,
-                    status: r.get::<_, Option<String>>(4)?.and_then(|s| AgentStatus::parse(&s)),
-                    status_changed_at: r.get(5)?,
-                    branch: r.get(6)?,
-                    program_msg: None,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok((projects, worktrees, agents, terminals))
+    pub fn agents(&self) -> Result<Vec<Agent>> {
+        agents(&self.conn.lock().unwrap())
     }
 
     // ---- ui state ----
@@ -1677,7 +1648,7 @@ impl Store {
 
     pub fn load_ui_state(&self) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT json FROM ui_state WHERE id = 1")?;
+        let mut stmt = conn.prepare_cached("SELECT json FROM ui_state WHERE id = 1")?;
         let mut rows = stmt.query([])?;
         Ok(rows.next()?.map(|r| r.get::<_, String>(0).unwrap()))
     }

@@ -294,7 +294,7 @@ pub(crate) fn settled_children(
     daemon: &Daemon,
     id: &AgentId,
 ) -> anyhow::Result<Option<SettledChildren>> {
-    let (_, _, agents, _) = daemon.store.load_tree()?;
+    let agents = daemon.store.agents()?;
     let mut revisions = crate::store::ChildRevisions::new();
     let mut screens = Vec::new();
     for child in agents.iter().filter(|a| a.spawned_by.as_ref() == Some(id)) {
