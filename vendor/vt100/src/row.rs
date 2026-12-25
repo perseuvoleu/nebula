@@ -5,7 +5,7 @@ pub struct Row {
     cells: Vec<crate::Cell>,
     wrapped: bool,
     // NEBULA PATCH: names the current contents, 0 since the last change. Every
-    // method that hands out or takes a mutable cell resets it.
+    // method that changes a cell resets it, or calls one that does.
     stamp: u64,
     // NEBULA PATCH: blank cells at the end that `pack` took out of `cells`.
     packed: u16,
@@ -97,14 +97,12 @@ impl Row {
     }
 
     pub fn remove(&mut self, i: u16) {
-        self.stamp = 0;
         self.clear_wide(i);
         self.cells.remove(usize::from(i));
         self.wrapped = false;
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
-        self.stamp = 0;
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
@@ -526,5 +524,72 @@ impl Row {
         }
 
         (prev_pos, prev_attrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Row;
+    use crate::attrs::Attrs;
+
+    /// Every change gives a row that has a name a new one.
+    #[track_caller]
+    fn renames(change: impl FnOnce(&mut Row)) {
+        let mut row = Row::new(6);
+        row.cells[0].set('x', Attrs::default());
+        row.cells[1].set('漢', Attrs::default());
+        row.cells[2].set_wide_continuation(true);
+        let mut next = 0;
+        let before = row.stamp(&mut next);
+        assert_eq!(row.stamp(&mut next), before);
+        change(&mut row);
+        assert_ne!(row.stamp(&mut next), before);
+    }
+
+    #[test]
+    fn a_cleared_row_is_renamed() {
+        renames(|row| row.clear(Attrs::default()));
+    }
+
+    #[test]
+    fn a_row_that_lent_a_cell_is_renamed() {
+        renames(|row| row.get_mut(0).unwrap().set('y', Attrs::default()));
+    }
+
+    #[test]
+    fn a_row_with_an_inserted_cell_is_renamed() {
+        renames(|row| row.insert(0, crate::Cell::new()));
+    }
+
+    #[test]
+    fn a_row_without_a_removed_cell_is_renamed() {
+        renames(|row| row.remove(0));
+    }
+
+    #[test]
+    fn a_row_with_an_erased_cell_is_renamed() {
+        renames(|row| row.erase(0, Attrs::default()));
+    }
+
+    #[test]
+    fn a_truncated_row_is_renamed() {
+        renames(|row| row.truncate(1));
+    }
+
+    #[test]
+    fn a_resized_row_is_renamed() {
+        renames(|row| row.resize(1, crate::Cell::new()));
+        renames(|row| row.resize(9, crate::Cell::new()));
+    }
+
+    #[test]
+    fn a_row_that_wraps_is_renamed() {
+        renames(|row| row.wrap(true));
+    }
+
+    #[test]
+    fn a_row_with_half_a_wide_character_cleared_is_renamed() {
+        renames(|row| row.clear_wide(1));
+        renames(|row| row.clear_wide(2));
     }
 }
