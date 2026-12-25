@@ -412,19 +412,15 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     lines,
                 } => {
                     // A pure look: no ensure_session (a dead session stays
-                    // dead), no resize. Rendering ~1MB of ring through vt100
-                    // takes a few ms — keep it off the request loop.
+                    // dead), no resize. A first read renders up to 1MB of ring
+                    // through vt100 — keep it off the request loop.
                     match daemon.session(&session) {
                         Some(s) => {
-                            let (_, data) = s.snapshot(None);
-                            let (cols, rows) = s.size();
                             let out_tx = out_tx.clone();
                             tokio::spawn(async move {
-                                let text = tokio::task::spawn_blocking(move || {
-                                    crate::pty::render::ring_to_text(&data, cols, rows, lines)
-                                })
-                                .await;
-                                if let Ok(text) = text {
+                                let read =
+                                    tokio::task::spawn_blocking(move || s.read_text(lines)).await;
+                                if let Ok((cols, rows, text)) = read {
                                     let _ = out_tx
                                         .send(ServerEvent::SessionText {
                                             req_id,

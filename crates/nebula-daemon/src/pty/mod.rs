@@ -97,6 +97,8 @@ pub struct PtySession {
     /// and the metrics modal's process-tree sums.
     pub child_pid: Option<u32>,
     pub ring: Mutex<ScrollbackRing>,
+    /// `None` until the first [`Self::read_text`] that asks for a tail.
+    kept_screen: parking_lot::Mutex<Option<KeptScreen>>,
     pub events: broadcast::Sender<PtyEvent>,
     /// Last applied size, for the attach-time SIGWINCH jiggle.
     last_size: Mutex<(u16, u16)>,
@@ -107,6 +109,19 @@ pub struct PtySession {
     /// The reader's vault patterns, for text decoded after redaction (7501 msg).
     vault: Option<redact::Redactor>,
     killed: std::sync::atomic::AtomicBool,
+}
+
+/// Scrollback rows a kept screen holds: with the screen itself, about 0.6 MB
+/// for an 80x24 session and 1.7 MB for a 200x60 one.
+const KEPT_ROWS: usize = 200;
+
+/// The screen left by the last read, so the next one parses only new output.
+struct KeptScreen {
+    /// Output below this seq is on the screen.
+    seq: u64,
+    /// The scrollback never filled up, so every line there is can be read here.
+    whole: bool,
+    parser: vt100::Parser,
 }
 
 pub(crate) struct ScreenUpdates<'a> {
@@ -217,6 +232,7 @@ impl PtySession {
             killer: Mutex::new(killer),
             child_pid,
             ring: Mutex::new(ScrollbackRing::new(RING_CAPACITY)),
+            kept_screen: parking_lot::Mutex::new(None),
             events,
             last_size: Mutex::new((spec.cols, spec.rows)),
             kitty: Mutex::new(kitty::KittyScanner::new()),
@@ -366,6 +382,44 @@ impl PtySession {
     /// Ring snapshot for attach replay: (base_seq, bytes).
     pub fn snapshot(&self, from_seq: Option<u64>) -> (u64, Vec<u8>) {
         self.ring.lock().unwrap().snapshot_from(from_seq)
+    }
+
+    /// The session's grid size and its last `lines` lines, or all it kept.
+    pub fn read_text(&self, lines: Option<usize>) -> (u16, u16, String) {
+        let (cols, rows) = self.size();
+        let text = lines
+            .and_then(|lines| self.read_kept_screen(cols, rows, lines))
+            .unwrap_or_else(|| {
+                let (_, data) = self.snapshot(None);
+                render::ring_to_text(&data, cols, rows, lines)
+            });
+        (cols, rows, text)
+    }
+
+    /// `None` when the kept screen holds fewer lines than asked for.
+    fn read_kept_screen(&self, cols: u16, rows: u16, lines: usize) -> Option<String> {
+        let mut slot = self.kept_screen.lock();
+        let usable = |kept: &KeptScreen| kept.parser.screen().size() == (rows, cols);
+        // Checked before parsing, so a long read never pays for two renders.
+        if lines > KEPT_ROWS && !slot.as_ref().is_some_and(|kept| kept.whole && usable(kept)) {
+            return None;
+        }
+        let kept = slot.take().filter(usable);
+        let (base, output) = self.snapshot(kept.as_ref().map(|kept| kept.seq));
+        let mut kept = kept
+            .filter(|kept| kept.seq == base)
+            .unwrap_or_else(|| KeptScreen {
+                seq: base,
+                whole: true,
+                parser: vt100::Parser::new(rows, cols, KEPT_ROWS),
+            });
+        kept.parser.process(&output);
+        kept.seq += output.len() as u64;
+        let (text, scrollback) = render::last_lines(kept.parser.screen_mut(), Some(lines));
+        kept.whole = scrollback < KEPT_ROWS;
+        let enough = kept.whole || text.len() >= lines;
+        *slot = Some(kept);
+        enough.then(|| text.join("\n"))
     }
 
     pub(crate) fn end_seq(&self) -> u64 {
@@ -1029,5 +1083,108 @@ mod tests {
             rig.child_writes(&[b'x'; 2 * 1024]);
             assert_eq!(rig.next().await.0.len(), 4 * 1024);
         }
+    }
+
+    /// A session whose output the test writes straight into the ring.
+    fn silent_session() -> Arc<PtySession> {
+        PtySession::spawn(
+            SessionRef::Terminal(nebula_core::TerminalId("read".into())),
+            SpawnSpec {
+                program: "/bin/sleep".into(),
+                args: vec!["600".into()],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                scrub_env: Vec::new(),
+                redactor: None,
+                cols: 40,
+                rows: 10,
+            },
+        )
+        .unwrap()
+    }
+
+    fn prints(session: &PtySession, data: &str) {
+        session.ring.lock().unwrap().append(data.as_bytes());
+    }
+
+    fn numbered(lines: std::ops::Range<usize>) -> String {
+        lines
+            .map(|n| format!("\x1b[3{}mline {n}\x1b[m\r\n", n % 8))
+            .collect()
+    }
+
+    /// Every way to ask, against a render of the whole ring.
+    fn assert_reads_match_the_ring(session: &PtySession, when: &str) {
+        let (_, ring) = session.snapshot(None);
+        let (cols, rows) = session.size();
+        for lines in [Some(1), Some(9), Some(200), Some(205), Some(1000), None] {
+            assert_eq!(
+                session.read_text(lines),
+                (cols, rows, render::ring_to_text(&ring, cols, rows, lines)),
+                "{when}, lines {lines:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_between_output_match_a_render_of_the_whole_ring() {
+        let session = silent_session();
+        assert_reads_match_the_ring(&session, "before any output");
+        prints(&session, &numbered(0..50));
+        assert_reads_match_the_ring(&session, "short history");
+        prints(&session, "cut \x1b[3");
+        assert_reads_match_the_ring(&session, "inside an escape sequence");
+        prints(&session, "1mred\x1b[m \u{1F680}\r\n");
+        assert_reads_match_the_ring(&session, "after the sequence ended");
+        prints(&session, &numbered(50..2000));
+        assert_reads_match_the_ring(&session, "long history");
+        prints(&session, &"\r\n".repeat(150));
+        assert_reads_match_the_ring(&session, "blank tail");
+        prints(&session, "\x1b[?1049h\x1b[Hfull screen");
+        assert_reads_match_the_ring(&session, "alternate screen");
+        prints(&session, "\x1b[?1049l");
+        assert_reads_match_the_ring(&session, "back on the primary screen");
+        session.kill();
+    }
+
+    #[tokio::test]
+    async fn a_read_after_a_resize_shows_the_history_at_the_new_size() {
+        let session = silent_session();
+        prints(&session, &numbered(0..500));
+        prints(&session, &"wide ".repeat(30));
+        assert_reads_match_the_ring(&session, "before the resize");
+        session.resize(100, 30).unwrap();
+        assert_reads_match_the_ring(&session, "wider");
+        session.resize(20, 5).unwrap();
+        assert_reads_match_the_ring(&session, "narrower");
+        session.kill();
+    }
+
+    #[tokio::test]
+    async fn a_read_catches_up_after_more_output_than_the_ring_holds() {
+        let session = silent_session();
+        prints(&session, &numbered(0..100));
+        assert_reads_match_the_ring(&session, "before the overflow");
+        let flood = numbered(100..100_000);
+        assert!(flood.len() > RING_CAPACITY);
+        prints(&session, &flood);
+        assert_reads_match_the_ring(&session, "after the overflow");
+        session.kill();
+    }
+
+    #[tokio::test]
+    async fn a_read_keeps_the_screen_mode_whose_start_left_the_ring() {
+        let session = silent_session();
+        prints(&session, "\x1b[?1049h");
+        for frame in 0..40_000 {
+            prints(&session, &format!("\x1b[10;1Hframe {frame} of the view\n"));
+            if frame % 1000 == 0 {
+                session.read_text(Some(9));
+            }
+        }
+        assert!(session.snapshot(None).0 > 0, "the ring never overflowed");
+        let (_, _, text) = session.read_text(Some(50));
+        assert_eq!(text.lines().count(), 9, "{text}");
+        session.kill();
     }
 }
