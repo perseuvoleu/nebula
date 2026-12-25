@@ -16241,7 +16241,7 @@ mod tests {
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
-        app.term_links = crate::links::visible_links(app.term.as_ref().unwrap().parser.screen());
+        app.term_links = app.term.as_mut().unwrap().links().0;
         assert_eq!(app.term_links.len(), 1);
 
         let alt = |kind, column, row| MouseEvent {
@@ -16293,8 +16293,7 @@ mod tests {
         app.term = Some(term);
         app.term_area = ratatui::layout::Rect::new(0, 0, 80, 24);
         app.hits.push((app.term_area, HitTarget::TerminalPane));
-        app.term_file_links =
-            crate::links::visible_file_links(app.term.as_ref().unwrap().parser.screen());
+        app.term_file_links = app.term.as_mut().unwrap().links().1;
         assert_eq!(app.term_file_links.len(), 1);
 
         let alt = |column| MouseEvent {

@@ -44,22 +44,17 @@ impl FileLink {
     }
 }
 
-/// Scan the visible screen for http(s) URLs. Consecutive rows are joined
-/// while `row_wrapped` says the line continues, so a URL split at the pane
-/// edge still matches as one link.
-pub fn visible_links(screen: &vt100::Screen) -> Vec<TermLink> {
-    let mut links = Vec::new();
-    for_each_logical_line(screen, |line| scan_line(line, &mut links));
-    links
-}
-
-/// Scan the visible screen for file-path references (`src/app.rs:12`,
-/// `Cargo.toml`, `/abs/path.py`, `a/diff/path.ts`), joining wrapped rows
-/// the way `visible_links` does.
-pub fn visible_file_links(screen: &vt100::Screen) -> Vec<FileLink> {
-    let mut links = Vec::new();
-    for_each_logical_line(screen, |line| scan_file_line(line, &mut links));
-    links
+/// Scan the visible screen once for http(s) URLs and for file-path references
+/// (`src/app.rs:12`, `Cargo.toml`, `/abs/path.py`, `a/diff/path.ts`).
+/// Consecutive rows are joined while `row_wrapped` says the line continues,
+/// so a link split at the pane edge still matches as one.
+pub fn visible_links(screen: &vt100::Screen) -> (Vec<TermLink>, Vec<FileLink>) {
+    let (mut urls, mut files) = (Vec::new(), Vec::new());
+    for_each_logical_line(screen, |line| {
+        scan_line(line, &mut urls);
+        scan_file_line(line, &mut files);
+    });
+    (urls, files)
 }
 
 /// Walk the screen one logical line at a time: each entry is a char plus
@@ -332,7 +327,7 @@ mod tests {
     fn screen_links(cols: u16, data: &[u8]) -> Vec<TermLink> {
         let mut parser = vt100::Parser::new(24, cols, 0);
         parser.process(data);
-        visible_links(parser.screen())
+        visible_links(parser.screen()).0
     }
 
     #[test]
@@ -382,7 +377,7 @@ mod tests {
     fn screen_files(cols: u16, data: &[u8]) -> Vec<FileLink> {
         let mut parser = vt100::Parser::new(24, cols, 0);
         parser.process(data);
-        visible_file_links(parser.screen())
+        visible_links(parser.screen()).1
     }
 
     #[test]
