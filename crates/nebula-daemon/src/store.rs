@@ -2,6 +2,7 @@
 //! changes), so a mutex-guarded connection is sufficient — no ORM, no
 //! connection pool.
 
+use crate::board::now_ms;
 use anyhow::{Context, Result};
 use nebula_core::board::Role;
 use nebula_core::DispatchId;
@@ -671,13 +672,6 @@ fn terminal_from_row(r: &Row) -> rusqlite::Result<TerminalTab> {
         branch: r.get(6)?,
         program_msg: None,
     })
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 impl Store {

@@ -6,6 +6,7 @@ mod send;
 
 pub(crate) use send::QUEUE_WAIT as SEND_QUEUE_WAIT;
 
+use crate::board::now_ms as epoch_ms;
 use crate::checkout_lock::CheckoutLocks;
 use crate::git;
 use crate::hooks::{self, HookEnv};
@@ -404,14 +405,6 @@ struct PrewarmEntry {
 /// through the globally-installed hooks and the daemon can route those
 /// events onto the terminal's own status instead of an agent row.
 pub const TERMINAL_HOOK_PREFIX: &str = "term:";
-
-/// Wall-clock epoch ms, matching the store's `status_changed_at` stamps.
-fn epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
 
 /// The board link a `CreateAgent` stores on the session's row.
 #[derive(Debug, Clone, Default)]
@@ -2047,13 +2040,13 @@ impl Daemon {
 
     // ---- attach tracking & idle reaping ----
 
-    /// A client attached to `sref` (the server dedupes re-attaches per
-    /// connection). While any attachment exists, the session counts as
-    /// "in view".
     pub(crate) fn attached(&self, sref: &SessionRef) -> bool {
         self.attach_counts.lock().unwrap().contains_key(sref)
     }
 
+    /// A client attached to `sref` (the server dedupes re-attaches per
+    /// connection). While any attachment exists, the session counts as
+    /// "in view".
     pub fn note_attached(&self, sref: &SessionRef) {
         *self
             .attach_counts
@@ -5154,7 +5147,7 @@ impl Daemon {
     }
 
     /// The hook env every nebula-spawned PTY gets: who it is and where to
-    /// report. A remote spawn ships the same three across ssh.
+    /// report.
     fn hook_env_pairs(&self, agent_id: &str) -> Vec<(String, String)> {
         vec![
             ("NEBULA_AGENT_ID".into(), agent_id.to_string()),
@@ -5429,9 +5422,6 @@ fn sanitize_title(raw: &str) -> String {
     title
 }
 
-/// Canonicalize for path containment tests, falling back to the raw path
-/// when it doesn't resolve (deleted checkout, not-yet-created dir). macOS
-/// symlinks (`/tmp` → `/private/tmp`) otherwise break `starts_with`.
 /// Working directory of a live process, read from the kernel: the shell
 /// tab re-homing signal. `None` when the process is gone or unreadable.
 pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
@@ -5469,6 +5459,9 @@ pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Canonicalize for path containment tests, falling back to the raw path
+/// when it doesn't resolve (deleted checkout, not-yet-created dir). macOS
+/// symlinks (`/tmp` → `/private/tmp`) otherwise break `starts_with`.
 pub(crate) fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

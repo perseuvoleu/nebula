@@ -2,6 +2,7 @@
 //! stops`), and the archive sweep that runs them and then ends whatever
 //! still holds the session's own checkout.
 
+use crate::board::now_ms as epoch_ms;
 use anyhow::{bail, Context, Result};
 use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::Pid;
@@ -200,13 +201,6 @@ fn new_entry(
         check_cmd,
         created_at_ms: epoch_ms() as u64,
     }
-}
-
-fn epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// One shell command line from argv: a single argument is taken as a

@@ -259,10 +259,7 @@ impl ResumeBook {
     }
 
     pub fn sweep(&self) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        self.sweep_at(now_ms);
+        self.sweep_at(crate::board::now_ms());
     }
 
     /// An owner that is gone, or whose pid now names another process, is
