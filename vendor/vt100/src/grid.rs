@@ -68,6 +68,9 @@ impl Grid {
             for row in &mut self.rows {
                 row.wrap(false);
             }
+            for row in &mut self.scrollback {
+                row.blank_cut_wide(size.cols);
+            }
         }
 
         if self.scroll_bottom == self.size.rows - 1 {

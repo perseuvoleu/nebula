@@ -115,16 +115,29 @@ impl Row {
         self.stamp = 0;
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
-        let last_cell = &mut self.cells[usize::from(len) - 1];
-        if last_cell.is_wide() {
-            last_cell.clear(*last_cell.attrs());
+        if let Some(last_cell) = self.cells.last_mut() {
+            if last_cell.is_wide() {
+                last_cell.clear(*last_cell.attrs());
+            }
         }
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
-        self.stamp = 0;
         self.cells.resize(usize::from(len), cell);
-        self.wrapped = false;
+        // NEBULA PATCH: upstream leaves half of a wide character it cuts, and
+        // panics when that cell is written or erased.
+        self.truncate(len);
+    }
+
+    // NEBULA PATCH: a resize leaves the rows of the scrollback as wide as
+    // they were, so what a narrower screen shows of one can end in the middle
+    // of a wide character.
+    /// Blank a wide character of which `cols` columns show only half.
+    pub fn blank_cut_wide(&mut self, cols: u16) {
+        let last = cols.saturating_sub(1);
+        if let Some(cell) = self.get(last).filter(|cell| cell.is_wide()) {
+            self.erase(last, *cell.attrs());
+        }
     }
 
     pub fn wrap(&mut self, wrap: bool) {
@@ -591,5 +604,45 @@ mod tests {
     fn a_row_with_half_a_wide_character_cleared_is_renamed() {
         renames(|row| row.clear_wide(1));
         renames(|row| row.clear_wide(2));
+    }
+
+    #[test]
+    fn a_resize_blanks_a_wide_character_it_cuts() {
+        for tail in ["\x1b[1;4Hx", "\x1b[1;4H\x1b[K", "\x1b[1;4H\x1b[P"] {
+            for alternate in ["", "\x1b[?1049h\x1b[H"] {
+                let mut parser = crate::Parser::new(2, 5, 0);
+                parser.process(format!("{alternate}abc漢").as_bytes());
+                parser.screen_mut().set_size(2, 4);
+                let cut = parser.screen().cell(0, 3).unwrap();
+                assert!(!cut.is_wide() && !cut.has_contents());
+                assert_eq!(parser.screen().contents(), "abc");
+                parser.process(tail.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_blanks_a_wide_character_it_cuts_in_the_other_grid() {
+        let mut parser = crate::Parser::new(2, 5, 0);
+        parser.process("abc漢\x1b[?1049h".as_bytes());
+        parser.screen_mut().set_size(2, 4);
+        parser.process(b"\x1b[?1049l\x1b[1;4Hx");
+        assert_eq!(parser.screen().contents(), "abcx");
+    }
+
+    #[test]
+    fn a_resize_blanks_a_wide_character_it_cuts_in_the_scrollback() {
+        // Narrower at once, and by way of a width that cuts nothing.
+        for widths in [&[4][..], &[3, 4]] {
+            let mut parser = crate::Parser::new(2, 7, 9);
+            parser.process("abc漢z\r\n1\r\n2\r\n3".as_bytes());
+            for width in widths {
+                parser.screen_mut().set_size(2, *width);
+            }
+            parser.screen_mut().set_scrollback(9);
+            let cut = parser.screen().cell(0, 3).unwrap();
+            assert!(!cut.is_wide() && !cut.has_contents());
+            assert_eq!(parser.screen().contents(), "abc\n1");
+        }
     }
 }

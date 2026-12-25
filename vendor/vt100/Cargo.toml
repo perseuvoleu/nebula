@@ -1,5 +1,6 @@
 # Vendored from crates.io vt100 0.16.2 (MIT, https://github.com/doy/vt100-rust)
-# with three Nebula patches. `Screen::stamped_rows` names each row's contents, so
+# with four Nebula patches. A resize blanks a wide character it cuts in half
+# (upstream panics on the next write there). `Screen::stamped_rows` names each row's contents, so
 # the TUI looks for links only in rows that changed. `Row::pack` keeps a row of
 # the scrollback without the blank cells at its end. src/grid.rs `scroll_up`: lines scrolled out of a
 # TOP-ANCHORED DECSTBM region on the primary screen are pushed into scrollback
