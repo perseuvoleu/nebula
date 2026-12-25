@@ -1851,19 +1851,14 @@ fn toggle_terminal_fullscreen(app: &mut App) {
 /// worktree row starts hovered so Enter keeps the old default; either
 /// row chains into its existing name prompt and base-branch picker.
 fn open_new_worktree_or_branch_picker(app: &mut App, project: nebula_core::ProjectId) {
-    let row = |label: &str, action: MenuAction| MenuItem {
-        label: label.into(),
-        action,
-        destructive: false,
-    };
     app.overlay = Some(Overlay::Menu(ContextMenu {
         title: Some("New worktree or branch".into()),
         items: vec![
-            row(
+            MenuItem::new(
                 "Worktree (own directory)",
                 MenuAction::NewWorktree(project.clone()),
             ),
-            row(
+            MenuItem::new(
                 "Branch (checkout when needed)",
                 MenuAction::NewBranch(project),
             ),
@@ -2655,11 +2650,7 @@ fn open_hidden_projects_menu(app: &mut App, at: (u16, u16)) {
         .tree
         .hidden_listed_projects()
         .into_iter()
-        .map(|p| MenuItem {
-            label: p.name.clone(),
-            action: MenuAction::UnhideProject(p.id.clone()),
-            destructive: false,
-        })
+        .map(|p| MenuItem::new(p.name.clone(), MenuAction::UnhideProject(p.id.clone())))
         .collect();
     if items.is_empty() {
         return;
@@ -2920,25 +2911,25 @@ fn branch_session_menu(app: &mut App, split: bool) -> bool {
         AgentKind::Antigravity,
     ]
     .into_iter()
-    .map(|kind| MenuItem {
-        label: kind.as_str().to_owned(),
-        action: target.clone().then(if split {
-            AfterCheckout::SplitAgent(kind)
-        } else {
-            AfterCheckout::QuickAgent(kind)
-        }),
-        destructive: false,
+    .map(|kind| {
+        MenuItem::new(
+            kind.as_str().to_owned(),
+            target.clone().then(if split {
+                AfterCheckout::SplitAgent(kind)
+            } else {
+                AfterCheckout::QuickAgent(kind)
+            }),
+        )
     })
     .collect();
-    items.push(MenuItem {
-        label: "Terminal (shell)".into(),
-        action: target.then(if split {
+    items.push(MenuItem::new(
+        "Terminal (shell)",
+        target.then(if split {
             AfterCheckout::SplitShell
         } else {
             AfterCheckout::Terminal
         }),
-        destructive: false,
-    });
+    ));
     let hover = if split { 0 } else { items.len() - 1 };
     app.overlay = Some(Overlay::Menu(ContextMenu {
         title: Some(if split { "Split pane" } else { "New session" }.into()),
@@ -3121,38 +3112,37 @@ fn quick_terminal_shortcut(app: &mut App, out: &mut Vec<ClientRequest>) {
     };
     app.collapsed = false;
     remember_session_branch(app, &worktree);
-    let kind_row = |label: &str, kind: AgentKind| MenuItem {
-        label: label.into(),
-        action: MenuAction::QuickAgentOfKind {
-            worktree: worktree.clone(),
-            kind,
-        },
-        destructive: false,
+    let kind_row = |label: &str, kind: AgentKind| {
+        MenuItem::new(
+            label,
+            MenuAction::QuickAgentOfKind {
+                worktree: worktree.clone(),
+                kind,
+            },
+        )
     };
     let mut items = vec![
         kind_row("Claude", AgentKind::Claude),
         kind_row("Codex", AgentKind::Codex),
         kind_row("Pi", AgentKind::Pi),
         kind_row("Antigravity", AgentKind::Antigravity),
-        MenuItem {
-            label: "Terminal (shell)".into(),
-            action: MenuAction::NewTerminal(worktree.clone()),
-            destructive: false,
-        },
+        MenuItem::new(
+            "Terminal (shell)",
+            MenuAction::NewTerminal(worktree.clone()),
+        ),
     ];
     // Pi's registry lives on this machine, so a remote checkout gets none.
     if app.worktree_host(&worktree).is_none() {
-        let pi_rows = crate::config::pi_named_models()
-            .into_iter()
-            .map(|m| MenuItem {
-                label: format!("Pi · {}", m.label),
-                action: MenuAction::QuickAgentWithModel {
+        let pi_rows = crate::config::pi_named_models().into_iter().map(|m| {
+            MenuItem::new(
+                format!("Pi · {}", m.label),
+                MenuAction::QuickAgentWithModel {
                     worktree: worktree.clone(),
                     kind: AgentKind::Pi,
                     model: m.model,
                 },
-                destructive: false,
-            });
+            )
+        });
         let after_pi = items
             .iter()
             .position(|i| {
@@ -3176,17 +3166,15 @@ fn quick_terminal_shortcut(app: &mut App, out: &mut Vec<ClientRequest>) {
             ("Codex", AgentKind::Codex),
             ("Pi", AgentKind::Pi),
         ] {
-            items.push(MenuItem {
-                label: format!("{label} {}", on(&place)),
-                action: twin.clone().then(AfterCheckout::QuickAgent(kind)),
-                destructive: false,
-            });
+            items.push(MenuItem::new(
+                format!("{label} {}", on(&place)),
+                twin.clone().then(AfterCheckout::QuickAgent(kind)),
+            ));
         }
-        items.push(MenuItem {
-            label: format!("Terminal {}", on(&place)),
-            action: twin.then(AfterCheckout::Terminal),
-            destructive: false,
-        });
+        items.push(MenuItem::new(
+            format!("Terminal {}", on(&place)),
+            twin.then(AfterCheckout::Terminal),
+        ));
     }
     app.overlay = Some(Overlay::Menu(ContextMenu {
         title: Some("New tab".into()),
@@ -3264,13 +3252,14 @@ fn toggle_split_terminal(app: &mut App, out: &mut Vec<ClientRequest>) {
         return;
     };
     remember_session_branch(app, &worktree);
-    let kind_row = |label: &str, kind: AgentKind| MenuItem {
-        label: label.into(),
-        action: MenuAction::SplitAgentOfKind {
-            worktree: worktree.clone(),
-            kind,
-        },
-        destructive: false,
+    let kind_row = |label: &str, kind: AgentKind| {
+        MenuItem::new(
+            label,
+            MenuAction::SplitAgentOfKind {
+                worktree: worktree.clone(),
+                kind,
+            },
+        )
     };
     let mut items = vec![
         kind_row("Claude", AgentKind::Claude),
@@ -3278,11 +3267,7 @@ fn toggle_split_terminal(app: &mut App, out: &mut Vec<ClientRequest>) {
         kind_row("Cursor", AgentKind::Cursor),
         kind_row("Pi", AgentKind::Pi),
         kind_row("Antigravity", AgentKind::Antigravity),
-        MenuItem {
-            label: "Terminal (shell)".into(),
-            action: MenuAction::SplitShell(worktree.clone()),
-            destructive: false,
-        },
+        MenuItem::new("Terminal (shell)", MenuAction::SplitShell(worktree.clone())),
     ];
     let shell_row = items.len() - 1;
     // Twins on other machines: the same rows, flat, so a local pane and a
@@ -3294,17 +3279,15 @@ fn toggle_split_terminal(app: &mut App, out: &mut Vec<ClientRequest>) {
             ("Cursor", AgentKind::Cursor),
             ("Pi", AgentKind::Pi),
         ] {
-            items.push(MenuItem {
-                label: format!("{label} {}", on(&place)),
-                action: twin.clone().then(AfterCheckout::SplitAgent(kind)),
-                destructive: false,
-            });
+            items.push(MenuItem::new(
+                format!("{label} {}", on(&place)),
+                twin.clone().then(AfterCheckout::SplitAgent(kind)),
+            ));
         }
-        items.push(MenuItem {
-            label: format!("Terminal {}", on(&place)),
-            action: twin.then(AfterCheckout::SplitShell),
-            destructive: false,
-        });
+        items.push(MenuItem::new(
+            format!("Terminal {}", on(&place)),
+            twin.then(AfterCheckout::SplitShell),
+        ));
     }
     // Start on "another one of these": the attached agent's kind row, or
     // the shell row when a terminal (or nothing) is attached.
@@ -3677,21 +3660,16 @@ fn open_delete_all_confirm(app: &mut App) {
 }
 
 fn menu_items_for_link(pr: &crate::pull_request::PullRequest) -> Vec<MenuItem> {
-    vec![MenuItem {
-        label: "Open in browser".into(),
-        action: MenuAction::OpenLink(pr.url.clone()),
-        destructive: false,
-    }]
+    vec![MenuItem::new(
+        "Open in browser",
+        MenuAction::OpenLink(pr.url.clone()),
+    )]
 }
 
 fn menu_items_for_session(a: &nebula_core::Agent) -> Vec<MenuItem> {
     if a.archived {
         vec![
-            MenuItem {
-                label: "Unarchive".into(),
-                action: MenuAction::UnarchiveAgent(a.id.clone()),
-                destructive: false,
-            },
+            MenuItem::new("Unarchive", MenuAction::UnarchiveAgent(a.id.clone())),
             MenuItem {
                 label: "Delete".into(),
                 action: MenuAction::DeleteAgent(a.id.clone()),
@@ -3700,36 +3678,18 @@ fn menu_items_for_session(a: &nebula_core::Agent) -> Vec<MenuItem> {
         ]
     } else {
         vec![
-            MenuItem {
-                label: "Attach".into(),
-                action: MenuAction::Attach(SessionRef::Agent(a.id.clone())),
-                destructive: false,
-            },
-            MenuItem {
-                label: "Restart".into(),
-                action: MenuAction::RestartAgent(a.id.clone()),
-                destructive: false,
-            },
-            MenuItem {
-                label: if a.pinned { "Unpin" } else { "Pin" }.into(),
-                action: MenuAction::SetAgentPinned(a.id.clone(), !a.pinned),
-                destructive: false,
-            },
-            MenuItem {
-                label: "Rename".into(),
-                action: MenuAction::RenameAgent(a.id.clone()),
-                destructive: false,
-            },
-            MenuItem {
-                label: "Move to worktree".into(),
-                action: MenuAction::MoveAgent(a.id.clone()),
-                destructive: false,
-            },
-            MenuItem {
-                label: "Archive".into(),
-                action: MenuAction::ArchiveAgent(a.id.clone()),
-                destructive: false,
-            },
+            MenuItem::new(
+                "Attach",
+                MenuAction::Attach(SessionRef::Agent(a.id.clone())),
+            ),
+            MenuItem::new("Restart", MenuAction::RestartAgent(a.id.clone())),
+            MenuItem::new(
+                if a.pinned { "Unpin" } else { "Pin" },
+                MenuAction::SetAgentPinned(a.id.clone(), !a.pinned),
+            ),
+            MenuItem::new("Rename", MenuAction::RenameAgent(a.id.clone())),
+            MenuItem::new("Move to worktree", MenuAction::MoveAgent(a.id.clone())),
+            MenuItem::new("Archive", MenuAction::ArchiveAgent(a.id.clone())),
             MenuItem {
                 label: "Delete".into(),
                 action: MenuAction::DeleteAgent(a.id.clone()),
@@ -3741,16 +3701,11 @@ fn menu_items_for_session(a: &nebula_core::Agent) -> Vec<MenuItem> {
 
 fn menu_items_for_terminal(t: &nebula_core::TerminalTab) -> Vec<MenuItem> {
     vec![
-        MenuItem {
-            label: "Attach".into(),
-            action: MenuAction::Attach(SessionRef::Terminal(t.id.clone())),
-            destructive: false,
-        },
-        MenuItem {
-            label: "Rename".into(),
-            action: MenuAction::RenameTerminal(t.id.clone()),
-            destructive: false,
-        },
+        MenuItem::new(
+            "Attach",
+            MenuAction::Attach(SessionRef::Terminal(t.id.clone())),
+        ),
+        MenuItem::new("Rename", MenuAction::RenameTerminal(t.id.clone())),
         MenuItem {
             label: "Close".into(),
             action: MenuAction::CloseTerminal(t.id.clone()),
@@ -3760,39 +3715,32 @@ fn menu_items_for_terminal(t: &nebula_core::TerminalTab) -> Vec<MenuItem> {
 }
 
 fn divider_menu_item(p: &nebula_core::Project) -> MenuItem {
-    MenuItem {
-        label: if p.divider_after {
+    MenuItem::new(
+        if p.divider_after {
             "Remove divider below"
         } else {
             "Add divider below"
-        }
-        .into(),
-        action: MenuAction::SetProjectDivider {
+        },
+        MenuAction::SetProjectDivider {
             id: p.id.clone(),
             before: false,
             present: !p.divider_after,
         },
-        destructive: false,
-    }
+    )
 }
 
 /// Menu for a selected divider row.
 fn divider_row_menu(id: nebula_core::ProjectId, before: bool) -> Vec<MenuItem> {
     vec![
-        MenuItem {
-            label: "Edit label".into(),
-            action: MenuAction::LabelDivider(id.clone(), before),
-            destructive: false,
-        },
-        MenuItem {
-            label: "Remove divider".into(),
-            action: MenuAction::SetProjectDivider {
+        MenuItem::new("Edit label", MenuAction::LabelDivider(id.clone(), before)),
+        MenuItem::new(
+            "Remove divider",
+            MenuAction::SetProjectDivider {
                 id,
                 before,
                 present: false,
             },
-            destructive: false,
-        },
+        ),
     ]
 }
 
@@ -3857,11 +3805,7 @@ fn new_agent_shortcut(app: &mut App) {
 /// project at all only the always-available rows appear.
 fn open_command_palette(app: &mut App) {
     use crate::app::PaletteCommand;
-    let row = |label: &str, action: MenuAction| MenuItem {
-        label: label.into(),
-        action,
-        destructive: false,
-    };
+    let row = |label: &str, action| MenuItem::new(label, action);
     let project = app.selected_project().map(|p| p.id.clone()).or_else(|| {
         app.project_rows()
             .first()
@@ -3985,14 +3929,15 @@ fn open_worktree_picker_for_agent(app: &mut App, project: nebula_core::ProjectId
         .worktrees
         .iter()
         .filter(|w| w.project_id == project)
-        .map(|w| MenuItem {
-            label: if w.is_main {
-                format!("{} ⌂ primary", w.branch)
-            } else {
-                w.branch.clone()
-            },
-            action: MenuAction::NewAgent(w.id.clone()),
-            destructive: false,
+        .map(|w| {
+            MenuItem::new(
+                if w.is_main {
+                    format!("{} ⌂ primary", w.branch)
+                } else {
+                    w.branch.clone()
+                },
+                MenuAction::NewAgent(w.id.clone()),
+            )
         })
         .collect();
     if items.is_empty() {
@@ -4019,15 +3964,16 @@ fn open_new_agent_picker(app: &mut App, worktree: WorktreeId) {
 
 fn open_agent_picker(app: &mut App, worktree: WorktreeId) {
     remember_session_branch(app, &worktree);
-    let kind_row = |label: &str, kind: AgentKind| MenuItem {
-        label: label.into(),
-        action: MenuAction::NewAgentOfKind {
-            worktree: worktree.clone(),
-            kind,
-            model: None,
-            effort: None,
-        },
-        destructive: false,
+    let kind_row = |label: &str, kind: AgentKind| {
+        MenuItem::new(
+            label,
+            MenuAction::NewAgentOfKind {
+                worktree: worktree.clone(),
+                kind,
+                model: None,
+                effort: None,
+            },
+        )
     };
     let mut items = vec![
         kind_row("Claude", AgentKind::Claude),
@@ -4036,22 +3982,20 @@ fn open_agent_picker(app: &mut App, worktree: WorktreeId) {
         kind_row("Pi", AgentKind::Pi),
         kind_row("Antigravity", AgentKind::Antigravity),
     ];
-    items.push(MenuItem {
-        label: "Terminal (shell)".into(),
-        action: MenuAction::NewTerminal(worktree.clone()),
-        destructive: false,
-    });
+    items.push(MenuItem::new(
+        "Terminal (shell)",
+        MenuAction::NewTerminal(worktree.clone()),
+    ));
     // Where else this project lives: its twins on other machines (same
     // name, a different host) get a row that re-opens this picker on
     // their primary checkout — local ⇄ remote is one keypress inside the
     // same flow, no separate TUI to hop into.
     let host = app.worktree_host(&worktree).map(str::to_owned);
     for (place, twin) in project_twins(app, &worktree) {
-        items.push(MenuItem {
-            label: format!("Run {} ▸", on(&place)),
-            action: twin.then(AfterCheckout::PickAgent),
-            destructive: false,
-        });
+        items.push(MenuItem::new(
+            format!("Run {} ▸", on(&place)),
+            twin.then(AfterCheckout::PickAgent),
+        ));
     }
     let title = match host {
         Some(h) => format!("New session on {h}"),
@@ -4241,13 +4185,14 @@ fn open_agent_branch_picker(app: &mut App, project: nebula_core::ProjectId) {
     };
     let items: Vec<MenuItem> = branches
         .into_iter()
-        .map(|branch| MenuItem {
-            label: branch_pick_label(app, &project, &branch, root_branch.as_ref()),
-            action: MenuAction::AgentOnBranch {
-                project: project.clone(),
-                branch,
-            },
-            destructive: false,
+        .map(|branch| {
+            MenuItem::new(
+                branch_pick_label(app, &project, &branch, root_branch.as_ref()),
+                MenuAction::AgentOnBranch {
+                    project: project.clone(),
+                    branch,
+                },
+            )
         })
         .collect();
     app.overlay = Some(Overlay::Menu(
@@ -4355,14 +4300,15 @@ fn open_new_branch_base_picker(app: &mut App, project: nebula_core::ProjectId, n
         .unwrap_or(0);
     let items: Vec<MenuItem> = branches
         .into_iter()
-        .map(|base| MenuItem {
-            label: branch_pick_label(app, &project, &base, root_branch.as_ref()),
-            action: MenuAction::CreateBranchFrom {
-                project: project.clone(),
-                name: name.clone(),
-                base,
-            },
-            destructive: false,
+        .map(|base| {
+            MenuItem::new(
+                branch_pick_label(app, &project, &base, root_branch.as_ref()),
+                MenuAction::CreateBranchFrom {
+                    project: project.clone(),
+                    name: name.clone(),
+                    base,
+                },
+            )
         })
         .collect();
     app.overlay = Some(Overlay::Menu(
@@ -4385,31 +4331,28 @@ fn branch_row_menu(
     branch: String,
 ) -> Vec<MenuItem> {
     vec![
-        MenuItem {
-            label: "Switch primary to this branch".into(),
-            action: MenuAction::CheckoutPrimary {
+        MenuItem::new(
+            "Switch primary to this branch",
+            MenuAction::CheckoutPrimary {
                 project: owner,
                 branch: branch.clone(),
             },
-            destructive: false,
-        },
-        MenuItem {
-            label: "New agent here (checks out on primary)".into(),
-            action: MenuAction::AgentOnBranch {
+        ),
+        MenuItem::new(
+            "New agent here (checks out on primary)",
+            MenuAction::AgentOnBranch {
                 project: project.clone(),
                 branch: branch.clone(),
             },
-            destructive: false,
-        },
-        MenuItem {
-            label: "New worktree from this branch".into(),
-            action: MenuAction::CreateWorktreeFrom {
+        ),
+        MenuItem::new(
+            "New worktree from this branch",
+            MenuAction::CreateWorktreeFrom {
                 project: project.clone(),
                 branch: branch.clone(),
                 base: None,
             },
-            destructive: false,
-        },
+        ),
         MenuItem {
             label: "Delete branch".into(),
             action: MenuAction::DeleteBranch { project, branch },
@@ -4475,14 +4418,15 @@ fn open_base_branch_picker(
         .and_then(|b| branches.iter().position(|x| x == b));
     let mut items: Vec<MenuItem> = branches
         .into_iter()
-        .map(|b| MenuItem {
-            label: branch_pick_label(app, &project, &b, root_branch.as_ref()),
-            action: MenuAction::CreateWorktreeFrom {
-                project: project.clone(),
-                branch: branch.clone(),
-                base: Some(b),
-            },
-            destructive: false,
+        .map(|b| {
+            MenuItem::new(
+                branch_pick_label(app, &project, &b, root_branch.as_ref()),
+                MenuAction::CreateWorktreeFrom {
+                    project: project.clone(),
+                    branch: branch.clone(),
+                    base: Some(b),
+                },
+            )
         })
         .collect();
     let hover = match hover {
@@ -4493,15 +4437,14 @@ fn open_base_branch_picker(
             if let Some(base) = &default_base {
                 items.insert(
                     0,
-                    MenuItem {
-                        label: format!("{base} (selected)"),
-                        action: MenuAction::CreateWorktreeFrom {
+                    MenuItem::new(
+                        format!("{base} (selected)"),
+                        MenuAction::CreateWorktreeFrom {
                             project: project.clone(),
                             branch: branch.clone(),
                             base: default_base.clone(),
                         },
-                        destructive: false,
-                    },
+                    ),
                 );
             }
             0
@@ -4552,25 +4495,26 @@ fn build_submenu(item: &MenuItem) -> Option<ContextMenu> {
     let configured = configured.unwrap_or_else(|| "default".into());
     let items: Vec<MenuItem> = choices
         .iter()
-        .map(|choice| MenuItem {
-            label: if *choice == configured {
-                format!("{choice} ✓")
-            } else {
-                (*choice).to_string()
-            },
-            action: MenuAction::NewAgentOfKind {
-                worktree: worktree.clone(),
-                kind: *kind,
-                model: match sub {
-                    SubmenuKind::Models => Some((*choice).to_string()),
-                    SubmenuKind::Efforts => model.clone(),
+        .map(|choice| {
+            MenuItem::new(
+                if *choice == configured {
+                    format!("{choice} ✓")
+                } else {
+                    (*choice).to_string()
                 },
-                effort: match sub {
-                    SubmenuKind::Models => None,
-                    SubmenuKind::Efforts => Some((*choice).to_string()),
+                MenuAction::NewAgentOfKind {
+                    worktree: worktree.clone(),
+                    kind: *kind,
+                    model: match sub {
+                        SubmenuKind::Models => Some((*choice).to_string()),
+                        SubmenuKind::Efforts => model.clone(),
+                    },
+                    effort: match sub {
+                        SubmenuKind::Models => None,
+                        SubmenuKind::Efforts => Some((*choice).to_string()),
+                    },
                 },
-            },
-            destructive: false,
+            )
         })
         .collect();
     let hover = choices.iter().position(|c| *c == configured).unwrap_or(0);
@@ -4608,14 +4552,15 @@ fn open_move_agent_picker(app: &mut App, agent: AgentId) {
         .visible_worktrees()
         .iter()
         .filter(|w| Some(&w.id) != current.as_ref())
-        .map(|w| MenuItem {
-            label: if w.is_main {
-                format!("{} ⌂ primary", w.branch)
-            } else {
-                w.branch.clone()
-            },
-            action: MenuAction::MoveAgentToWorktree(agent.clone(), w.id.clone()),
-            destructive: false,
+        .map(|w| {
+            MenuItem::new(
+                if w.is_main {
+                    format!("{} ⌂ primary", w.branch)
+                } else {
+                    w.branch.clone()
+                },
+                MenuAction::MoveAgentToWorktree(agent.clone(), w.id.clone()),
+            )
         })
         .collect();
     if items.is_empty() {
@@ -4652,15 +4597,14 @@ fn open_workspace_picker(app: &mut App) {
                 .iter()
                 .filter(|p| p.workspace_id == w.id)
                 .count();
-            MenuItem {
-                label: format!(
+            MenuItem::new(
+                format!(
                     "{}{}  ({projects})",
                     w.name,
                     if &w.id == active { " ✓" } else { "" }
                 ),
-                action: MenuAction::OpenWorkspace(w.id.clone()),
-                destructive: false,
-            }
+                MenuAction::OpenWorkspace(w.id.clone()),
+            )
         })
         .collect();
     if items.is_empty() {
@@ -4717,34 +4661,18 @@ fn open_context_menu_for_selection(app: &mut App) {
                 open_menu(app, divider_row_menu(id, before), at);
                 return;
             }
-            let mut items = vec![MenuItem {
-                label: "Add project".into(),
-                action: MenuAction::AddProject,
-                destructive: false,
-            }];
+            let mut items = vec![MenuItem::new("Add project", MenuAction::AddProject)];
             if let Some(p) = app.selected_project() {
                 items.insert(
                     0,
-                    MenuItem {
-                        label: "New worktree".into(),
-                        action: MenuAction::NewWorktree(p.id.clone()),
-                        destructive: false,
-                    },
+                    MenuItem::new("New worktree", MenuAction::NewWorktree(p.id.clone())),
                 );
                 items.insert(
                     1,
-                    MenuItem {
-                        label: "New branch".into(),
-                        action: MenuAction::NewBranch(p.id.clone()),
-                        destructive: false,
-                    },
+                    MenuItem::new("New branch", MenuAction::NewBranch(p.id.clone())),
                 );
                 items.push(divider_menu_item(p));
-                items.push(MenuItem {
-                    label: "Hide".into(),
-                    action: MenuAction::HideProject(p.id.clone()),
-                    destructive: false,
-                });
+                items.push(MenuItem::new("Hide", MenuAction::HideProject(p.id.clone())));
                 items.push(MenuItem {
                     label: "Remove from list".into(),
                     action: MenuAction::RemoveProject(p.id.clone()),
@@ -4765,39 +4693,25 @@ fn open_context_menu_for_selection(app: &mut App) {
             if let Some(w) = app.selected_worktree() {
                 let project = w.project_id.clone();
                 let mut items = vec![
-                    MenuItem {
-                        label: "New agent".into(),
-                        action: MenuAction::NewAgent(w.id.clone()),
-                        destructive: false,
-                    },
-                    MenuItem {
-                        label: "New terminal".into(),
-                        action: MenuAction::NewTerminal(w.id.clone()),
-                        destructive: false,
-                    },
-                    MenuItem {
-                        label: "New branch".into(),
-                        action: MenuAction::NewBranch(project),
-                        destructive: false,
-                    },
-                    MenuItem {
-                        label: if w.pinned { "Unpin" } else { "Pin" }.into(),
-                        action: MenuAction::SetWorktreePinned(w.id.clone(), !w.pinned),
-                        destructive: false,
-                    },
+                    MenuItem::new("New agent", MenuAction::NewAgent(w.id.clone())),
+                    MenuItem::new("New terminal", MenuAction::NewTerminal(w.id.clone())),
+                    MenuItem::new("New branch", MenuAction::NewBranch(project)),
+                    MenuItem::new(
+                        if w.pinned { "Unpin" } else { "Pin" },
+                        MenuAction::SetWorktreePinned(w.id.clone(), !w.pinned),
+                    ),
                 ];
                 if !w.is_main {
                     // A branch parked in its own checkout can move onto the
                     // primary; a detached checkout has no branch to move.
                     if !w.branch.starts_with("detached") && !w.branch.starts_with('(') {
-                        items.push(MenuItem {
-                            label: "Check out on primary".into(),
-                            action: MenuAction::CheckoutPrimary {
+                        items.push(MenuItem::new(
+                            "Check out on primary",
+                            MenuAction::CheckoutPrimary {
                                 project: w.project_id.clone(),
                                 branch: w.branch.clone(),
                             },
-                            destructive: false,
-                        });
+                        ));
                     }
                     items.push(MenuItem {
                         // A row presenting as a branch deletes as one.
@@ -7213,11 +7127,7 @@ fn toggle_local_model(app: &mut App, at: (u16, u16)) {
         Pick::Several(targets) => {
             let items = targets
                 .into_iter()
-                .map(|t| MenuItem {
-                    label: t.label,
-                    action: MenuAction::PickLocalModel(t.model),
-                    destructive: false,
-                })
+                .map(|t| MenuItem::new(t.label, MenuAction::PickLocalModel(t.model)))
                 .collect();
             app.overlay = Some(Overlay::Menu(ContextMenu {
                 title: Some("Model switch".into()),
@@ -9026,27 +8936,11 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                         open_menu(app, divider_row_menu(id, before), at);
                     } else if let Some(p) = app.selected_project() {
                         let items = vec![
-                            MenuItem {
-                                label: "New worktree".into(),
-                                action: MenuAction::NewWorktree(p.id.clone()),
-                                destructive: false,
-                            },
-                            MenuItem {
-                                label: "New branch".into(),
-                                action: MenuAction::NewBranch(p.id.clone()),
-                                destructive: false,
-                            },
-                            MenuItem {
-                                label: "Add project".into(),
-                                action: MenuAction::AddProject,
-                                destructive: false,
-                            },
+                            MenuItem::new("New worktree", MenuAction::NewWorktree(p.id.clone())),
+                            MenuItem::new("New branch", MenuAction::NewBranch(p.id.clone())),
+                            MenuItem::new("Add project", MenuAction::AddProject),
                             divider_menu_item(p),
-                            MenuItem {
-                                label: "Hide".into(),
-                                action: MenuAction::HideProject(p.id.clone()),
-                                destructive: false,
-                            },
+                            MenuItem::new("Hide", MenuAction::HideProject(p.id.clone())),
                             MenuItem {
                                 label: "Remove from list".into(),
                                 action: MenuAction::RemoveProject(p.id.clone()),
@@ -9062,21 +8956,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     app.focus = Focus::Worktrees;
                     if let Some(w) = app.selected_worktree() {
                         let mut items = vec![
-                            MenuItem {
-                                label: "New agent".into(),
-                                action: MenuAction::NewAgent(w.id.clone()),
-                                destructive: false,
-                            },
-                            MenuItem {
-                                label: "New terminal".into(),
-                                action: MenuAction::NewTerminal(w.id.clone()),
-                                destructive: false,
-                            },
-                            MenuItem {
-                                label: "New branch".into(),
-                                action: MenuAction::NewBranch(w.project_id.clone()),
-                                destructive: false,
-                            },
+                            MenuItem::new("New agent", MenuAction::NewAgent(w.id.clone())),
+                            MenuItem::new("New terminal", MenuAction::NewTerminal(w.id.clone())),
+                            MenuItem::new(
+                                "New branch",
+                                MenuAction::NewBranch(w.project_id.clone()),
+                            ),
                         ];
                         if !w.is_main {
                             items.push(MenuItem {
@@ -9122,25 +9007,21 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                 Some(HitTarget::PanelBg(focus)) => {
                     app.focus = focus;
                     let items = match focus {
-                        Focus::Projects => vec![MenuItem {
-                            label: "Add project".into(),
-                            action: MenuAction::AddProject,
-                            destructive: false,
-                        }],
+                        Focus::Projects => {
+                            vec![MenuItem::new("Add project", MenuAction::AddProject)]
+                        }
                         Focus::Worktrees => app
                             .selected_project()
                             .map(|p| {
                                 vec![
-                                    MenuItem {
-                                        label: "New worktree".into(),
-                                        action: MenuAction::NewWorktree(p.id.clone()),
-                                        destructive: false,
-                                    },
-                                    MenuItem {
-                                        label: "New branch".into(),
-                                        action: MenuAction::NewBranch(p.id.clone()),
-                                        destructive: false,
-                                    },
+                                    MenuItem::new(
+                                        "New worktree",
+                                        MenuAction::NewWorktree(p.id.clone()),
+                                    ),
+                                    MenuItem::new(
+                                        "New branch",
+                                        MenuAction::NewBranch(p.id.clone()),
+                                    ),
                                 ]
                             })
                             .unwrap_or_default(),
@@ -9148,16 +9029,8 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                             .selected_worktree()
                             .map(|w| {
                                 vec![
-                                    MenuItem {
-                                        label: "New agent".into(),
-                                        action: MenuAction::NewAgent(w.id.clone()),
-                                        destructive: false,
-                                    },
-                                    MenuItem {
-                                        label: "Show/hide archived".into(),
-                                        action: MenuAction::ToggleArchived,
-                                        destructive: false,
-                                    },
+                                    MenuItem::new("New agent", MenuAction::NewAgent(w.id.clone())),
+                                    MenuItem::new("Show/hide archived", MenuAction::ToggleArchived),
                                 ]
                             })
                             .unwrap_or_default(),
@@ -11583,14 +11456,15 @@ mod tests {
         let mut app = App::new();
         seed_tree(&mut app);
         let items: Vec<crate::app::MenuItem> = (0..60)
-            .map(|i| crate::app::MenuItem {
-                label: format!("branch-{i:02}"),
-                action: MenuAction::CreateWorktreeFrom {
-                    project: nebula_core::ProjectId("p1".into()),
-                    branch: format!("branch-{i:02}"),
-                    base: None,
-                },
-                destructive: false,
+            .map(|i| {
+                crate::app::MenuItem::new(
+                    format!("branch-{i:02}"),
+                    MenuAction::CreateWorktreeFrom {
+                        project: nebula_core::ProjectId("p1".into()),
+                        branch: format!("branch-{i:02}"),
+                        base: None,
+                    },
+                )
             })
             .collect();
         app.overlay = Some(Overlay::Menu(crate::app::ContextMenu {

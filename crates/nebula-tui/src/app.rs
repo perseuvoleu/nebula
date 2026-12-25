@@ -348,6 +348,16 @@ pub struct MenuItem {
     pub destructive: bool,
 }
 
+impl MenuItem {
+    pub fn new(label: impl Into<String>, action: MenuAction) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            destructive: false,
+        }
+    }
+}
+
 /// Type-to-filter state for a picker-style menu (the branch pickers).
 /// `Some` on `ContextMenu.filter` opts the menu in: typed chars build the
 /// query and `items` is rebuilt from `all` via `crate::fuzzy::rank`, best
