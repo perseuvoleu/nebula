@@ -1047,14 +1047,14 @@ mod tests {
     }
 
     /// The reader's batching on a clock the test moves, so a hold is exact.
-    struct PumpRig {
+    struct BatchRig {
         batch: Batch,
         typed: u64,
         now: Instant,
         written: std::collections::VecDeque<Vec<u8>>,
     }
 
-    impl PumpRig {
+    impl BatchRig {
         fn new() -> Self {
             Self {
                 batch: Batch::new(0),
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn the_echo_of_a_key_is_sent_without_the_hold() {
-        let mut rig = PumpRig::new();
+        let mut rig = BatchRig::new();
         for key in [b"a", b"b"] {
             rig.type_key();
             rig.child_writes(key);
@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn output_no_key_caused_is_still_batched() {
-        let mut rig = PumpRig::new();
+        let mut rig = BatchRig::new();
         rig.child_writes(b"one ");
         rig.sleep(Duration::from_millis(2));
         rig.child_writes(b"two");
@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn one_key_sends_only_one_message_early() {
-        let mut rig = PumpRig::new();
+        let mut rig = BatchRig::new();
         rig.type_key();
         rig.child_writes(b"echo");
         assert_eq!(rig.next().0, b"echo");
@@ -1134,9 +1134,72 @@ mod tests {
         assert_eq!(rig.next().0, b"more output");
     }
 
+    /// The next message for clients.
+    fn next_output(events: &mut broadcast::Receiver<PtyEvent>) -> Vec<u8> {
+        loop {
+            if let PtyEvent::Output { data, .. } = events.blocking_recv().unwrap() {
+                return data;
+            }
+        }
+    }
+
+    #[test]
+    fn the_reader_thread_holds_output_through_a_pause() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let session = silent_session();
+        let tty = session.master.lock().unwrap().tty_name().unwrap();
+        let mut child_side = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NOCTTY)
+            .open(tty)
+            .unwrap();
+        let mut events = session.events.subscribe();
+        const ROUNDS: usize = 50;
+        let mut messages = 0;
+        for _ in 0..ROUNDS {
+            let written = Instant::now();
+            child_side.write_all(b"one ").unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            child_side.write_all(b"two").unwrap();
+            let mut data = next_output(&mut events);
+            // A busy machine only ever makes this longer.
+            let held = written.elapsed();
+            assert!(held >= COALESCE_HOLD, "sent after {held:?}");
+            messages += 1;
+            while data != b"one two" {
+                data.extend(next_output(&mut events));
+                messages += 1;
+            }
+        }
+        // Two writes further apart than the hold are rightly two messages.
+        assert!(messages < 2 * ROUNDS, "no two writes went out as one");
+        session.kill();
+    }
+
+    #[test]
+    fn the_reader_thread_sends_the_echo_of_a_key_without_the_hold() {
+        let session = silent_session();
+        let mut events = session.events.subscribe();
+        const KEYS: usize = 50;
+        let early = (0..KEYS)
+            .filter(|_| {
+                session
+                    .client_input_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let typed = Instant::now();
+                session.type_input(b"k").unwrap();
+                assert_eq!(next_output(&mut events), b"k");
+                typed.elapsed() < COALESCE_HOLD
+            })
+            .count();
+        // With the hold not one is this early; a busy machine delays some.
+        assert!(early >= KEYS / 5, "{early} of {KEYS} came before the hold");
+        session.kill();
+    }
+
     #[test]
     fn a_key_during_a_flood_does_not_split_its_batches() {
-        let mut rig = PumpRig::new();
+        let mut rig = BatchRig::new();
         for _ in 0..4 {
             rig.type_key();
             // Small writes already queued behind the first one.
