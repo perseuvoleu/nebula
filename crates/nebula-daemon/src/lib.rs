@@ -245,9 +245,17 @@ async fn serve() -> Result<()> {
                         Ok(()) => {
                             seen.insert(project.id.clone(), stamp);
                         }
-                        Err(e) => tracing::warn!(
-                            project = %project.name, error = %e, "worktree sync failed"
-                        ),
+                        Err(e) => {
+                            tracing::warn!(
+                                project = %project.name, error = %e, "worktree sync failed"
+                            );
+                            // A deleted checkout stays gone, so a retry every
+                            // tick only forks git and grows the log. Its
+                            // return changes the stamp, which syncs again.
+                            if !project.repo_path.exists() {
+                                seen.insert(project.id.clone(), stamp);
+                            }
+                        }
                     }
                 }
             }

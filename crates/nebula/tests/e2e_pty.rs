@@ -3092,6 +3092,74 @@ async fn codex_hooks_install_and_drive_status() {
 }
 
 #[tokio::test]
+async fn a_deleted_project_checkout_is_synced_once_and_again_when_it_returns() {
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let mut daemon = env.spawn_daemon();
+
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    write_frame(&mut c, &ClientRequest::Subscribe)
+        .await
+        .unwrap();
+    write_frame(
+        &mut c,
+        &ClientRequest::AddProject {
+            req_id: 1,
+            path: repo.clone(),
+            name: None,
+            create_missing: false,
+            host: None,
+        },
+    )
+    .await
+    .unwrap();
+    read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        find_ack(evs, 1).is_some()
+    })
+    .await;
+
+    let away = env.tmp.path().join("repo-away");
+    std::fs::rename(&repo, &away).unwrap();
+    let failures = || {
+        std::fs::read_to_string(env.daemon_log())
+            .unwrap_or_default()
+            .matches("worktree sync failed")
+            .count()
+    };
+    let failed = poll_until(Duration::from_secs(10), async || {
+        (failures() > 0).then_some(())
+    })
+    .await;
+    assert!(failed.is_some(), "the missing checkout was never reported");
+    // Ten sync periods: a retry every tick would log about ten more.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(failures(), 1, "a missing checkout is retried every tick");
+
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&away)
+        .args(["checkout", "-q", "-b", "came-back"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::rename(&away, &repo).unwrap();
+    read_events_until(&mut c, Duration::from_secs(5), |evs| {
+        evs.iter().any(|e| {
+            matches!(
+                e,
+                ServerEvent::EntityUpserted { entity: Entity::Worktree(w) }
+                    if w.is_main && w.branch == "came-back"
+            )
+        })
+    })
+    .await;
+
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+}
+
+#[tokio::test]
 async fn external_worktrees_are_adopted_and_dropped() {
     let env = TestEnv::new();
     let repo = env.make_repo();
