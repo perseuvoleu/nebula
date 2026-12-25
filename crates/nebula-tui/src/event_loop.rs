@@ -1113,7 +1113,6 @@ fn resize_term(term: &mut AttachedTerm, area: ratatui::layout::Rect, out: &mut V
     if let Some(gh) = &mut term.gh {
         gh.set_size(area.width, area.height);
     }
-    term.touch();
     out.push(ClientRequest::Resize {
         session: term.sref.clone(),
         cols: area.width,

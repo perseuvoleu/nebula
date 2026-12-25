@@ -143,6 +143,23 @@ impl Grid {
             )
     }
 
+    // NEBULA PATCH: `visible_rows`, mutable, for `Screen::stamped_rows`.
+    pub fn visible_rows_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut crate::row::Row> {
+        let scrollback_len = self.scrollback.len();
+        let rows_len = self.rows.len();
+        self.scrollback
+            .iter_mut()
+            .skip(scrollback_len - self.scrollback_offset)
+            .take(rows_len)
+            .chain(
+                self.rows
+                    .iter_mut()
+                    .take(rows_len.saturating_sub(self.scrollback_offset)),
+            )
+    }
+
     pub fn drawing_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
         self.rows.iter()
     }

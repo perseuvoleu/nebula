@@ -535,6 +535,20 @@ impl Screen {
         self.grid().visible_cell(crate::grid::Pos { row, col })
     }
 
+    /// NEBULA PATCH: the visible rows top to bottom, each as its stamp, its
+    /// cells and whether it wraps into the next. A row keeps its stamp while
+    /// it does not change, wherever it scrolls to; a changed row takes a new
+    /// one from `next`. Pass the same counter on every call.
+    pub fn stamped_rows<'a>(
+        &'a mut self,
+        next: &'a mut u64,
+    ) -> impl Iterator<Item = (u64, &'a [crate::Cell], bool)> {
+        self.grid_mut().visible_rows_mut().map(move |row| {
+            let stamp = row.stamp(next);
+            (stamp, row.as_slice(), row.wrapped())
+        })
+    }
+
     /// Returns whether the text in row `row` should wrap to the next line.
     #[must_use]
     pub fn row_wrapped(&self, row: u16) -> bool {

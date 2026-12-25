@@ -4,6 +4,9 @@ use crate::term::BufWrite as _;
 pub struct Row {
     cells: Vec<crate::Cell>,
     wrapped: bool,
+    // NEBULA PATCH: names the current contents, 0 since the last change. Every
+    // method that hands out or takes a mutable cell resets it.
+    stamp: u64,
 }
 
 impl Row {
@@ -11,7 +14,22 @@ impl Row {
         Self {
             cells: vec![crate::Cell::new(); usize::from(cols)],
             wrapped: false,
+            stamp: 0,
         }
+    }
+
+    /// The name of the current contents: `next` moves on and gives a new one
+    /// when the row changed since the last call.
+    pub fn stamp(&mut self, next: &mut u64) -> u64 {
+        if self.stamp == 0 {
+            *next += 1;
+            self.stamp = *next;
+        }
+        self.stamp
+    }
+
+    pub fn as_slice(&self) -> &[crate::Cell] {
+        &self.cells
     }
 
     fn cols(&self) -> u16 {
@@ -23,6 +41,7 @@ impl Row {
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
+        self.stamp = 0;
         for cell in &mut self.cells {
             cell.clear(attrs);
         }
@@ -38,21 +57,25 @@ impl Row {
     }
 
     pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
+        self.stamp = 0;
         self.cells.get_mut(usize::from(col))
     }
 
     pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        self.stamp = 0;
         self.cells.insert(usize::from(i), cell);
         self.wrapped = false;
     }
 
     pub fn remove(&mut self, i: u16) {
+        self.stamp = 0;
         self.clear_wide(i);
         self.cells.remove(usize::from(i));
         self.wrapped = false;
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
+        self.stamp = 0;
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
@@ -62,6 +85,7 @@ impl Row {
     }
 
     pub fn truncate(&mut self, len: u16) {
+        self.stamp = 0;
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
         let last_cell = &mut self.cells[usize::from(len) - 1];
@@ -71,11 +95,13 @@ impl Row {
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
+        self.stamp = 0;
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
     }
 
     pub fn wrap(&mut self, wrap: bool) {
+        self.stamp = 0;
         self.wrapped = wrap;
     }
 
@@ -84,6 +110,7 @@ impl Row {
     }
 
     pub fn clear_wide(&mut self, col: u16) {
+        self.stamp = 0;
         let cell = &self.cells[usize::from(col)];
         let other = if cell.is_wide() {
             &mut self.cells[usize::from(col + 1)]

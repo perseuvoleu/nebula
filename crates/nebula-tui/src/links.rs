@@ -44,49 +44,130 @@ impl FileLink {
     }
 }
 
-/// Scan the visible screen once for http(s) URLs and for file-path references
-/// (`src/app.rs:12`, `Cargo.toml`, `/abs/path.py`, `a/diff/path.ts`).
-/// Consecutive rows are joined while `row_wrapped` says the line continues,
-/// so a link split at the pane edge still matches as one.
-pub fn visible_links(screen: &vt100::Screen) -> (Vec<TermLink>, Vec<FileLink>) {
-    let (mut urls, mut files) = (Vec::new(), Vec::new());
-    for_each_logical_line(screen, |line| {
-        scan_line(line, &mut urls);
-        scan_file_line(line, &mut files);
-    });
-    (urls, files)
+/// One char of a logical line plus the `(col, row)` it came from, so match
+/// offsets map straight back to the screen.
+type LineCell = (char, (u16, u16));
+
+/// The http(s) URLs and file-path references (`src/app.rs:12`, `Cargo.toml`,
+/// `/abs/path.py`, `a/diff/path.ts`) on a pane's visible screen. Consecutive
+/// rows are joined while they wrap, so a link split at the pane edge still
+/// matches as one.
+#[derive(Default)]
+pub struct ScreenLinks {
+    pub urls: Vec<TermLink>,
+    pub files: Vec<FileLink>,
+    lines: Vec<ScannedLine>,
+    /// The stamps of the visible rows at the last scan, top to bottom.
+    rows: Vec<u64>,
+    cols: u16,
+    next_stamp: u64,
 }
 
-/// Walk the screen one logical line at a time: each entry is a char plus
-/// the cell it came from, so match offsets map straight back to screen
-/// coordinates. `wrapped` rows flow into the next with no line break.
-fn for_each_logical_line(screen: &vt100::Screen, mut f: impl FnMut(&[(char, (u16, u16))])) {
-    let (rows, cols) = screen.size();
-    let mut line: Vec<(char, (u16, u16))> = Vec::new();
-    for row in 0..rows {
-        for col in 0..cols {
-            let Some(cell) = screen.cell(row, col) else {
-                continue;
+/// What one logical line held, with rows counted from its first.
+struct ScannedLine {
+    rows: std::ops::Range<usize>,
+    urls: Vec<TermLink>,
+    files: Vec<FileLink>,
+}
+
+impl ScreenLinks {
+    /// Bring the links up to date with `screen`, reading only the logical
+    /// lines that hold a changed row. False when no row changed or moved.
+    pub fn update(&mut self, screen: &mut vt100::Screen) -> bool {
+        let (_, cols) = screen.size();
+        let resized = self.cols != cols;
+        self.cols = cols;
+
+        let mut rows: Vec<u64> = Vec::with_capacity(self.rows.len());
+        let mut cells: Vec<(&[vt100::Cell], bool)> = Vec::with_capacity(self.rows.len());
+        for (stamp, row, wrapped) in screen.stamped_rows(&mut self.next_stamp) {
+            rows.push(stamp);
+            cells.push((&row[..row.len().min(usize::from(cols))], wrapped));
+        }
+        if !resized && rows == self.rows {
+            return false;
+        }
+
+        let mut known = std::mem::take(&mut self.lines);
+        // A stamp does not say how wide the pane was when the line was read.
+        if resized {
+            known.clear();
+        }
+        self.urls.clear();
+        self.files.clear();
+        let mut text: Vec<LineCell> = Vec::new();
+        let (mut first, mut searched) = (0, 0);
+        while first < rows.len() {
+            let wrapped = cells[first..].iter().take_while(|(_, wraps)| *wraps);
+            let end = (first + wrapped.count() + 1).min(rows.len());
+            // Lines keep their order when the screen scrolls, so the search
+            // resumes behind the last hit.
+            let hit = known[searched..]
+                .iter()
+                .position(|line| self.rows[line.rows.clone()] == rows[first..end]);
+            let mut line = match hit {
+                Some(at) => {
+                    searched += at + 1;
+                    let line = &mut known[searched - 1];
+                    ScannedLine {
+                        rows: 0..0,
+                        urls: std::mem::take(&mut line.urls),
+                        files: std::mem::take(&mut line.files),
+                    }
+                }
+                None => {
+                    text.clear();
+                    for (row, (cells, _)) in (0..).zip(&cells[first..end]) {
+                        read_row(cells, row, &mut text);
+                    }
+                    let (mut urls, mut files) = (Vec::new(), Vec::new());
+                    scan_line(&text, &mut urls);
+                    scan_file_line(&text, &mut files);
+                    ScannedLine {
+                        rows: 0..0,
+                        urls,
+                        files,
+                    }
+                }
             };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let contents = cell.contents();
-            // An empty cell is a gap — it terminates any URL/path run.
-            let ch = contents.chars().next().unwrap_or(' ');
-            line.push((ch, (col, row)));
+            line.rows = first..end;
+            let top = first as u16;
+            self.urls.extend(line.urls.iter().map(|link| TermLink {
+                url: link.url.clone(),
+                segments: below(&link.segments, top),
+            }));
+            self.files.extend(line.files.iter().map(|link| FileLink {
+                path: link.path.clone(),
+                line: link.line,
+                segments: below(&link.segments, top),
+            }));
+            self.lines.push(line);
+            first = end;
         }
-        if !screen.row_wrapped(row) {
-            f(&line);
-            line.clear();
-        }
-    }
-    if !line.is_empty() {
-        f(&line);
+        self.rows = rows;
+        true
     }
 }
 
-fn scan_line(line: &[(char, (u16, u16))], links: &mut Vec<TermLink>) {
+fn below(segments: &[(u16, u16, u16)], top: u16) -> Vec<(u16, u16, u16)> {
+    let moved = segments
+        .iter()
+        .map(|&(row, from, to)| (row + top, from, to));
+    moved.collect()
+}
+
+fn read_row(cells: &[vt100::Cell], row: u16, line: &mut Vec<LineCell>) {
+    for (col, cell) in (0..).zip(cells) {
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        // An empty cell is a gap — it terminates any URL/path run.
+        let ch = cell.contents().chars().next().unwrap_or(' ');
+        line.push((ch, (col, row)));
+    }
+}
+
+fn scan_line(line: &[LineCell], links: &mut Vec<TermLink>) {
     let n = line.len();
     let mut i = 0;
     while i < n {
@@ -127,7 +208,7 @@ fn scan_line(line: &[(char, (u16, u16))], links: &mut Vec<TermLink>) {
 }
 
 /// Scan one logical line for file-path references.
-fn scan_file_line(line: &[(char, (u16, u16))], links: &mut Vec<FileLink>) {
+fn scan_file_line(line: &[LineCell], links: &mut Vec<FileLink>) {
     let n = line.len();
     let mut i = 0;
     while i < n {
@@ -182,7 +263,7 @@ fn scan_file_line(line: &[(char, (u16, u16))], links: &mut Vec<FileLink>) {
 
 /// Parse a `:12`, `:12:5` (line:col), `#L12`, or `†L12` suffix at the head
 /// of `rest`. Returns the line number and how many cells the suffix spans.
-fn line_suffix(rest: &[(char, (u16, u16))]) -> (Option<u64>, usize) {
+fn line_suffix(rest: &[LineCell]) -> (Option<u64>, usize) {
     let digits = |from: usize| -> usize {
         rest[from..]
             .iter()
@@ -275,7 +356,7 @@ fn is_path_char(c: char) -> bool {
 }
 
 /// Length of the URL scheme starting at `at`, if any (case-insensitive).
-fn scheme_at(line: &[(char, (u16, u16))], at: usize) -> Option<usize> {
+fn scheme_at(line: &[LineCell], at: usize) -> Option<usize> {
     for scheme in ["https://", "http://"] {
         let len = scheme.len();
         if line.len() >= at + len
@@ -327,7 +408,9 @@ mod tests {
     fn screen_links(cols: u16, data: &[u8]) -> Vec<TermLink> {
         let mut parser = vt100::Parser::new(24, cols, 0);
         parser.process(data);
-        visible_links(parser.screen()).0
+        let mut links = ScreenLinks::default();
+        links.update(parser.screen_mut());
+        links.urls
     }
 
     #[test]
@@ -377,7 +460,9 @@ mod tests {
     fn screen_files(cols: u16, data: &[u8]) -> Vec<FileLink> {
         let mut parser = vt100::Parser::new(24, cols, 0);
         parser.process(data);
-        visible_links(parser.screen()).1
+        let mut links = ScreenLinks::default();
+        links.update(parser.screen_mut());
+        links.files
     }
 
     #[test]
@@ -461,5 +546,52 @@ mod tests {
         assert_eq!(files[0].path, "crates/nebula-tui/src/app.rs");
         assert_eq!(files[0].line, Some(5));
         assert_eq!(files[0].segments.len(), 2);
+    }
+
+    /// A pane that keeps its links across changes must show what a pane that
+    /// reads the same screen for the first time shows.
+    #[test]
+    fn links_kept_across_changes_match_a_first_scan() {
+        let steps: &[&[u8]] = &[
+            b"see https://a.dev/x and src/app.rs:12\r\n",
+            b"plain\r\nhttps://example.com/a/long/enough/path/to/wrap/twice ok\r\n",
+            b"src/lib.rs",
+            b":7",
+            b"\x1b[1;5Hhttp://b.dev \x1b[8;1H",
+            b"\x1b[3;1H\x1b[K",
+            b"\x1b[2;3H\x1b[2P",
+            b"\x1b[2;3H\x1b[4@",
+            b"\x1b[2;1H\x1b[L",
+            b"\x1b[4;1H\x1b[M",
+            b"\x1b[1;1H\x1bM",
+            b"\x1b[2;5r\x1b[5;1H\n\n\x1b[r",
+            b"\x1b[8;1H\r\nCargo.toml\r\nmore\r\nhttps://c.dev\r\nend",
+            "\x1b[2;1H会話 docs/a.md 🚀".as_bytes(),
+            b"\x1b[?1049h\x1b[Hhttps://alt.dev in vim",
+            b"\x1b[?1049l",
+            b"\x1b[2J\x1b[Hsrc/after.rs",
+        ];
+        let mut parser = vt100::Parser::new(8, 30, 100);
+        let mut kept = ScreenLinks::default();
+        let mut check = |parser: &mut vt100::Parser, when: &str| {
+            kept.update(parser.screen_mut());
+            let mut first = ScreenLinks::default();
+            first.update(parser.screen_mut());
+            assert_eq!(kept.urls, first.urls, "{when}");
+            assert_eq!(kept.files, first.files, "{when}");
+        };
+        for (n, output) in steps.iter().cycle().take(steps.len() * 2).enumerate() {
+            parser.process(output);
+            check(&mut parser, &format!("step {n}"));
+        }
+        for scroll in [1, 4, 9, 0, 6] {
+            parser.screen_mut().set_scrollback(scroll);
+            check(&mut parser, &format!("scrolled back {scroll}"));
+        }
+        // Rows in the scrollback keep the width they were written at.
+        for (rows, cols) in [(8, 12), (8, 30), (5, 30), (9, 40)] {
+            parser.screen_mut().set_size(rows, cols);
+            check(&mut parser, &format!("resized to {cols}x{rows}"));
+        }
     }
 }

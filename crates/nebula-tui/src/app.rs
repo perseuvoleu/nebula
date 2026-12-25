@@ -2583,21 +2583,12 @@ pub struct AttachedTerm {
     /// has already been fed to the parser. Re-attaching with this as
     /// `from_seq` asks the daemon for a DELTA instead of the whole ring.
     pub end_seq: u64,
-    /// Bumped whenever the visible screen may have changed (output, replay,
-    /// resize, scrollback), so screen-derived work can be memoized per
-    /// change instead of per frame.
-    pub screen_gen: u64,
     /// The Ghostty VT engine for this pane, when the `ghostty` feature is
     /// built and enabled at runtime. Fed the same bytes as `parser`; only
     /// the drawing switches (see `crate::ghostty_pane`).
     #[cfg(feature = "ghostty")]
     pub gh: Option<crate::ghostty_pane::GhosttyPane>,
-    /// Link-scan memo: the generation it was computed at, plus the scan.
-    links_cache: Option<(
-        u64,
-        Vec<crate::links::TermLink>,
-        Vec<crate::links::FileLink>,
-    )>,
+    pub links: crate::links::ScreenLinks,
 }
 
 impl AttachedTerm {
@@ -2622,8 +2613,7 @@ impl AttachedTerm {
             scroll: 0,
             kitty_flags: 0,
             end_seq: 0,
-            screen_gen: 0,
-            links_cache: None,
+            links: Default::default(),
         }
     }
 
@@ -2639,7 +2629,6 @@ impl AttachedTerm {
         }
         self.exited = false;
         self.scroll = 0;
-        self.touch();
     }
 
     pub fn set_scroll(&mut self, scroll: usize) {
@@ -2649,10 +2638,9 @@ impl AttachedTerm {
         if let Some(gh) = &mut self.gh {
             gh.set_scroll(scroll);
         }
-        self.touch();
     }
 
-    /// Feed PTY bytes to the parser, invalidating screen-derived memos.
+    /// Feed PTY bytes to the parser.
     pub fn feed(&mut self, data: &[u8]) {
         self.parser.process(data);
         if !self.has_content && !self.parser.screen().contents().trim().is_empty() {
@@ -2663,25 +2651,12 @@ impl AttachedTerm {
         if let Some(gh) = &mut self.gh {
             gh.feed(data);
         }
-        self.touch();
     }
 
-    /// Mark the screen changed: the next [`Self::links`] call rescans.
-    pub fn touch(&mut self) {
-        self.screen_gen = self.screen_gen.wrapping_add(1);
-    }
-
-    /// The visible URL and file links, rescanned only when the screen
-    /// changed since the last call — the scan walks every visible cell,
-    /// far too much to repeat on every 60fps frame of a streaming agent.
+    /// The visible URL and file links.
     pub fn links(&mut self) -> (Vec<crate::links::TermLink>, Vec<crate::links::FileLink>) {
-        let fresh = matches!(&self.links_cache, Some((g, ..)) if *g == self.screen_gen);
-        if !fresh {
-            let (urls, files) = crate::links::visible_links(self.parser.screen());
-            self.links_cache = Some((self.screen_gen, urls, files));
-        }
-        let (_, links, files) = self.links_cache.as_ref().unwrap();
-        (links.clone(), files.clone())
+        self.links.update(self.parser.screen_mut());
+        (self.links.urls.clone(), self.links.files.clone())
     }
 }
 

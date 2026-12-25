@@ -1,5 +1,6 @@
 # Vendored from crates.io vt100 0.16.2 (MIT, https://github.com/doy/vt100-rust)
-# with one Nebula patch — see src/grid.rs `scroll_up`: lines scrolled out of a
+# with two Nebula patches. `Screen::stamped_rows` names each row's contents, so
+# the TUI looks for links only in rows that changed. src/grid.rs `scroll_up`: lines scrolled out of a
 # TOP-ANCHORED DECSTBM region on the primary screen are pushed into scrollback
 # (upstream discards them). Ratatui inline-viewport apps (codex) insert chat
 # history that way, and real terminals keep those lines; without the patch the
