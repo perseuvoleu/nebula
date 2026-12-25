@@ -14,6 +14,16 @@ use std::path::{Path, PathBuf};
 pub struct PidfileLock {
     /// Closing it releases the lock.
     _file: std::fs::File,
+    stamping: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PidfileLock {
+    /// The next daemon starts once the lock is free, so our stamp lands first.
+    fn drop(&mut self) {
+        if let Some(stamping) = self.stamping.take() {
+            let _ = stamping.join();
+        }
+    }
 }
 
 impl PidfileLock {
@@ -36,7 +46,31 @@ impl PidfileLock {
         }
         // Informational only; liveness is the lock.
         let _ = fs::write(&path, format!("{}\n", std::process::id()));
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self {
+            _file: file,
+            stamping: None,
+        }))
+    }
+
+    /// Record this process's binary fingerprint so installers can tell whether
+    /// the running daemon is already on the build they just installed, and its
+    /// git build id for `nebula _daemon-build`. Called by
+    /// the daemon at startup; best-effort (staleness checks treat a missing
+    /// stamp as "unknown build", which reads as stale). Hashing the binary takes
+    /// longer than the rest of the start, so the fingerprint follows in the
+    /// background; the previous daemon's goes first, so nobody reads it as ours.
+    pub fn write_buildstamp(&mut self) {
+        self.stamp_in_background(paths::buildstamp_path());
+        let _ = fs::write(paths::daemon_build_id_path(), nebula_core::build_id::get());
+    }
+
+    fn stamp_in_background(&mut self, path: PathBuf) {
+        let _ = fs::remove_file(&path);
+        self.stamping = Some(std::thread::spawn(move || {
+            if let Some(stamp) = exe_buildstamp() {
+                write_stamp(&path, &stamp);
+            }
+        }));
     }
 
     pub fn is_daemon_alive() -> bool {
@@ -61,25 +95,12 @@ fn libc_flock(fd: i32) -> i32 {
 /// How long a daemon may take to hash its binary, a debug build's included.
 const STAMP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Record this process's binary fingerprint so installers can tell whether
-/// the running daemon is already on the build they just installed, and its
-/// git build id for `nebula _daemon-build`. Called by
-/// the daemon at startup; best-effort (staleness checks treat a missing
-/// stamp as "unknown build", which reads as stale). Hashing the binary takes
-/// longer than the rest of the start, so the fingerprint follows in the
-/// background; the previous daemon's goes first, so nobody reads it as ours.
-pub fn write_buildstamp() {
-    stamp_in_background(paths::buildstamp_path());
-    let _ = fs::write(paths::daemon_build_id_path(), nebula_core::build_id::get());
-}
-
-fn stamp_in_background(path: PathBuf) {
-    let _ = fs::remove_file(&path);
-    std::thread::spawn(move || {
-        if let Some(stamp) = exe_buildstamp() {
-            let _ = fs::write(path, stamp);
-        }
-    });
+/// Whole or not at all: a client may read at any time.
+fn write_stamp(path: &Path, stamp: &str) {
+    let new = path.with_extension("build.new");
+    if fs::write(&new, stamp).is_ok() {
+        let _ = fs::rename(&new, path);
+    }
 }
 
 /// The live daemon's git build id; None when no daemon runs or it started
@@ -100,16 +121,27 @@ pub fn daemon_is_stale() -> bool {
     }
     match (
         exe_buildstamp(),
-        recorded_buildstamp(&paths::buildstamp_path()),
+        recorded_buildstamp(&paths::buildstamp_path(), daemon_uptime()),
     ) {
         (Some(current), Some(recorded)) => recorded.trim() != current,
         _ => true,
     }
 }
 
-/// The live daemon's fingerprint, waiting out one that has just started.
-fn recorded_buildstamp(path: &Path) -> Option<String> {
-    let deadline = std::time::Instant::now() + STAMP_WAIT;
+/// Time since the live daemon wrote its pidfile, which it does once, on
+/// taking the lock.
+fn daemon_uptime() -> std::time::Duration {
+    fs::metadata(paths::pidfile_path())
+        .and_then(|pidfile| pidfile.modified())
+        .ok()
+        .and_then(|started| started.elapsed().ok())
+        .unwrap_or_default()
+}
+
+/// The fingerprint of a daemon that has run for `uptime`, waiting out one
+/// that has just started. One from before stamps never writes it.
+fn recorded_buildstamp(path: &Path, uptime: std::time::Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + STAMP_WAIT.saturating_sub(uptime);
     loop {
         let stamp = fs::read_to_string(path).unwrap_or_default();
         if !stamp.is_empty() {
@@ -180,6 +212,13 @@ pub fn unlink_stale_socket(path: &Path) {
 mod tests {
     use super::*;
 
+    fn unlocked() -> PidfileLock {
+        PidfileLock {
+            _file: tempfile::tempfile().unwrap(),
+            stamping: None,
+        }
+    }
+
     #[test]
     fn raising_the_fd_limit_lifts_the_soft_limit_off_the_macos_default() {
         use nix::sys::resource::{getrlimit, setrlimit, Resource};
@@ -206,8 +245,52 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("stamp");
         fs::write(&path, "the previous build").unwrap();
-        stamp_in_background(path.clone());
-        assert_eq!(recorded_buildstamp(&path), exe_buildstamp());
+        let mut lock = unlocked();
+        lock.stamp_in_background(path.clone());
+        assert_eq!(
+            recorded_buildstamp(&path, Default::default()),
+            exe_buildstamp()
+        );
+    }
+
+    #[test]
+    fn a_stopping_daemon_never_overwrites_the_stamp_of_the_next_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stamp");
+        let mut lock = unlocked();
+        lock.stamp_in_background(path.clone());
+        drop(lock);
+        assert_eq!(fs::read_to_string(&path).ok(), exe_buildstamp());
+    }
+
+    #[test]
+    fn a_reader_never_sees_a_half_written_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stamp");
+        write_stamp(&path, "0123456789");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..5000 {
+                    write_stamp(&path, "0123456789");
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "0123456789");
+            }
+        });
+    }
+
+    #[test]
+    fn a_daemon_that_never_stamps_is_not_waited_for_once_it_has_run_a_while() {
+        let tmp = tempfile::tempdir().unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(
+            recorded_buildstamp(&tmp.path().join("stamp"), STAMP_WAIT),
+            None
+        );
+        assert!(began.elapsed() < STAMP_WAIT / 2);
     }
 
     #[test]
