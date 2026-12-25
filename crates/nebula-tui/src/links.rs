@@ -5,6 +5,8 @@
 //! which also catches the plain `path:line` references agent CLIs print
 //! (claude, cursor, codex) that never were hyperlinks to begin with.
 
+use std::collections::hash_map::{Entry, HashMap};
+
 /// A detected http(s) URL and the screen cells it occupies, as inclusive
 /// `(row, col_start, col_end)` segments — one per screen row, so a link
 /// wrapped at the pane edge carries a segment per visual row.
@@ -56,7 +58,9 @@ type LineCell = (char, (u16, u16));
 pub struct ScreenLinks {
     pub urls: Vec<TermLink>,
     pub files: Vec<FileLink>,
-    lines: Vec<ScannedLine>,
+    /// The logical lines on the screen at the last scan, by the stamps of
+    /// their rows. Lines with equal stamps hold the same.
+    lines: HashMap<Vec<u64>, ScannedLine>,
     /// The stamps of the visible rows at the last scan, top to bottom.
     rows: Vec<u64>,
     cols: u16,
@@ -73,7 +77,6 @@ pub struct RowStamp {
 
 /// What one logical line held, with rows counted from its first.
 struct ScannedLine {
-    rows: std::ops::Range<usize>,
     urls: Vec<TermLink>,
     files: Vec<FileLink>,
 }
@@ -103,43 +106,28 @@ impl ScreenLinks {
         self.urls.clear();
         self.files.clear();
         let mut text: Vec<LineCell> = Vec::new();
-        let (mut first, mut searched) = (0, 0);
+        let mut first = 0;
         while first < rows.len() {
             let wrapped = visible[first..].iter().take_while(|row| row.wraps);
             let end = (first + wrapped.count() + 1).min(rows.len());
-            // Lines keep their order when the screen scrolls, so the search
-            // resumes behind the last hit.
-            let hit = known[searched..]
-                .iter()
-                .position(|line| self.rows[line.rows.clone()] == rows[first..end]);
-            let mut line = match hit {
-                Some(at) => {
-                    searched += at + 1;
-                    let line = &mut known[searched - 1];
-                    ScannedLine {
-                        rows: 0..0,
-                        urls: std::mem::take(&mut line.urls),
-                        files: std::mem::take(&mut line.files),
-                    }
-                }
-                None => {
-                    text.clear();
-                    for (row, at) in (0..).zip(first..end) {
-                        // A blank cell is a gap — it terminates any URL/path run.
-                        let cells = read(at).map(|(col, ch)| (ch.unwrap_or(' '), (col, row)));
-                        text.extend(cells);
-                    }
-                    let (mut urls, mut files) = (Vec::new(), Vec::new());
-                    scan_line(&text, &mut urls);
-                    scan_file_line(&text, &mut files);
-                    ScannedLine {
-                        rows: 0..0,
-                        urls,
-                        files,
-                    }
+            let line = match self.lines.entry(rows[first..end].to_vec()) {
+                Entry::Occupied(line) => line.into_mut(),
+                Entry::Vacant(place) => {
+                    let line = known.remove(place.key()).unwrap_or_else(|| {
+                        text.clear();
+                        for (row, at) in (0..).zip(first..end) {
+                            // A blank cell is a gap — it terminates any URL/path run.
+                            let cells = read(at).map(|(col, ch)| (ch.unwrap_or(' '), (col, row)));
+                            text.extend(cells);
+                        }
+                        let (mut urls, mut files) = (Vec::new(), Vec::new());
+                        scan_line(&text, &mut urls);
+                        scan_file_line(&text, &mut files);
+                        ScannedLine { urls, files }
+                    });
+                    place.insert(line)
                 }
             };
-            line.rows = first..end;
             let top = first as u16;
             self.urls.extend(line.urls.iter().map(|link| TermLink {
                 url: link.url.clone(),
@@ -150,7 +138,6 @@ impl ScreenLinks {
                 line: link.line,
                 segments: below(&link.segments, top),
             }));
-            self.lines.push(line);
             first = end;
         }
         self.rows = rows;
@@ -605,30 +592,48 @@ mod tests {
         }
     }
 
-    /// A row that did not change is not read again, on its place or moved.
+    /// A row that did not change is not read again, on its place or moved,
+    /// also when others hold the same text.
     #[test]
     fn only_changed_lines_are_read() {
-        for (name, mut engine) in PaneEngine::each(30, 6) {
-            engine.feed(b"a.rs\r\nb.rs\r\nc.rs\r\nd.rs");
+        for (name, mut engine) in PaneEngine::each(30, 8) {
+            engine.feed(b"a.rs\r\nb.rs\r\n---\r\nb.rs\r\n\r\nc.rs\r\n---\r\nd.rs");
             let mut links = ScreenLinks::default();
             engine.update_links(&mut links);
             assert!(!engine.update_links(&mut links), "{name}: nothing new");
             // What a line that is kept holds, as nothing on the screen would.
-            for line in &mut links.lines {
+            for line in links.lines.values_mut() {
                 for file in &mut line.files {
                     file.path.insert_str(0, "kept ");
                 }
             }
-            let mut found = |engine: &mut PaneEngine| -> Vec<String> {
-                assert!(engine.update_links(&mut links), "{name}");
-                links.files.iter().map(|file| file.path.clone()).collect()
-            };
-            engine.feed(b"\x1b[2;1Hx");
-            let one_row = ["kept a.rs", "x.rs", "kept c.rs", "kept d.rs"];
-            assert_eq!(found(&mut engine), one_row, "{name}");
-            engine.feed(b"\x1b[6;1H\r\ne.rs");
-            let scrolled = ["x.rs", "kept c.rs", "kept d.rs", "e.rs"];
-            assert_eq!(found(&mut engine), scrolled, "{name}");
+            for (when, output, found) in [
+                (
+                    "one row changed",
+                    "\x1b[2;1Hx",
+                    "kept a.rs, x.rs, kept b.rs, kept c.rs, kept d.rs",
+                ),
+                (
+                    "the top row blanked",
+                    "\x1b[1;1H\x1b[K",
+                    "x.rs, kept b.rs, kept c.rs, kept d.rs",
+                ),
+                (
+                    "a divider repeated",
+                    "\x1b[1;1H---",
+                    "x.rs, kept b.rs, kept c.rs, kept d.rs",
+                ),
+                (
+                    "scrolled",
+                    "\x1b[8;1H\r\n---\r\ne.rs",
+                    "kept b.rs, kept c.rs, kept d.rs, e.rs",
+                ),
+            ] {
+                engine.feed(output.as_bytes());
+                assert!(engine.update_links(&mut links), "{name}: {when}");
+                let paths: Vec<&str> = links.files.iter().map(|f| f.path.as_str()).collect();
+                assert_eq!(paths.join(", "), found, "{name}: {when}");
+            }
         }
     }
 }
