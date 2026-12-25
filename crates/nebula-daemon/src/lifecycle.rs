@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 /// Guard holding the exclusive pidfile flock for the daemon's lifetime.
 /// Lock possession — not file existence — is the liveness test.
 pub struct PidfileLock {
-    file: std::fs::File,
+    /// Closing it releases the lock.
+    _file: std::fs::File,
 }
 
 impl PidfileLock {
@@ -35,7 +36,7 @@ impl PidfileLock {
         }
         // Informational only; liveness is the lock.
         let _ = fs::write(&path, format!("{}\n", std::process::id()));
-        Ok(Some(Self { file }))
+        Ok(Some(Self { _file: file }))
     }
 
     pub fn is_daemon_alive() -> bool {
@@ -45,13 +46,6 @@ impl PidfileLock {
             Ok(None) => true,
             Err(_) => false,
         }
-    }
-}
-
-impl Drop for PidfileLock {
-    fn drop(&mut self) {
-        // flock released automatically on close; keep for explicitness.
-        let _ = self.file.as_raw_fd();
     }
 }
 
