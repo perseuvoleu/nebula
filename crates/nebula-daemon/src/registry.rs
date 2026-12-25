@@ -4519,10 +4519,10 @@ impl Daemon {
     /// layouts (checkouts under the repo root) must not resolve to the
     /// root row just because the root path is also a prefix.
     fn worktree_owning(&self, project_id: &ProjectId, cwd: &Path) -> Result<Option<Worktree>> {
-        let (_, worktrees, _, _) = self.store.load_tree()?;
-        Ok(worktrees
+        Ok(self
+            .store
+            .project_worktrees(project_id)?
             .into_iter()
-            .filter(|w| w.project_id == *project_id)
             .map(|w| {
                 let canonical = canonical_or_raw(&w.path);
                 (w, canonical)

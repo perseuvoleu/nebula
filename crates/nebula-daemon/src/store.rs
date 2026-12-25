@@ -1436,6 +1436,29 @@ impl Store {
         }))
     }
 
+    /// One project's checkouts. Hooks ask on every tool call, so this reads
+    /// neither other projects nor the ever-growing agents table.
+    pub fn project_worktrees(&self, project_id: &ProjectId) -> Result<Vec<Worktree>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, project_id, path, branch, is_main, pinned, sort_order, created_from, for_branch FROM worktrees WHERE project_id = ?1 ORDER BY is_main DESC, sort_order, created_at",
+        )?;
+        let rows = stmt.query_map([project_id.as_str()], |r| {
+            Ok(Worktree {
+                id: WorktreeId(r.get(0)?),
+                project_id: ProjectId(r.get(1)?),
+                path: PathBuf::from(r.get::<_, String>(2)?),
+                branch: r.get(3)?,
+                is_main: r.get::<_, i64>(4)? != 0,
+                created_from: r.get(7)?,
+                pinned: r.get::<_, i64>(5)? != 0,
+                for_branch: r.get::<_, i64>(8)? != 0,
+                sort_order: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Return the original checkout path for a project, if it is registered.
     pub fn get_primary_worktree_path(&self, project_id: &ProjectId) -> Result<Option<PathBuf>> {
         let conn = self.conn.lock().unwrap();
