@@ -36,7 +36,7 @@ The Sessions panel's LINKS group holds one row nothing stores: the pull request 
 ```
 ┌──────────── TUI (ratatui) ────────────┐
 │  panels: projects / worktrees / sessions │
-│  attached terminal: vt100 parser + PTY   │
+│  attached terminal: VT engine + PTY      │
 └───────────────┬───────────────────────┘
                 │ unix socket
 ┌───────────────▼───────────────────────┐

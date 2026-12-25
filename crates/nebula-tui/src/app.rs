@@ -2559,7 +2559,7 @@ pub struct AttachedTerm {
     /// Startup ends at the first visible text, not an empty replay/control sequence.
     pub has_content: bool,
     pub starting_label: String,
-    /// Host outage requires replacing the parser even if sequence numbers match.
+    /// Host outage requires replacing the engine even if sequence numbers match.
     pub fresh_snapshot: bool,
     pub sref: SessionRef,
     pub engine: PaneEngine,
@@ -2571,7 +2571,7 @@ pub struct AttachedTerm {
     /// encoding dialect. 0 = legacy.
     pub kitty_flags: u8,
     /// Seq the next PTY byte is expected to carry — i.e. everything below it
-    /// has already been fed to the parser. Re-attaching with this as
+    /// has already been fed to the engine. Re-attaching with this as
     /// `from_seq` asks the daemon for a DELTA instead of the whole ring.
     pub end_seq: u64,
     pub links: crate::links::ScreenLinks,
@@ -3670,9 +3670,9 @@ impl App {
         rows
     }
 
-    /// Park a parser for a session we are leaving, so the next visit can
+    /// Park the engine of a session we are leaving, so the next visit can
     /// resume it from `end_seq`. Exited sessions and not-yet-attached preview
-    /// requests are never parked: neither has resumable live parser state.
+    /// requests are never parked: neither has a live engine to resume.
     pub fn park_term(&mut self, term: AttachedTerm) {
         if term.exited || term.preview_request.is_some() {
             self.drop_cached_term(&term.sref);
@@ -3685,9 +3685,9 @@ impl App {
         }
     }
 
-    /// Take back a parked parser, but only when it was parked at the size
+    /// Take back a parked engine, but only when it was parked at the size
     /// the pane has now: feeding a delta produced at another grid size into
-    /// a resized parser garbles the screen, so a size change falls back to a
+    /// a resized engine garbles the screen, so a size change falls back to a
     /// full replay.
     pub fn take_cached_term(
         &mut self,
@@ -3702,13 +3702,13 @@ impl App {
         Some(self.term_cache.remove(i))
     }
 
-    /// Forget a session's parked parser — it exited, was closed, or its
+    /// Forget a session's parked engine — it exited, was closed, or its
     /// worktree went away.
     pub fn drop_cached_term(&mut self, sref: &SessionRef) {
         self.term_cache.retain(|t| &t.sref != sref);
     }
 
-    /// Drop parked parsers whose session no longer exists in the tree —
+    /// Drop parked engines whose session no longer exists in the tree —
     /// covers every removal cascade (agent, terminal, worktree, project) in
     /// one place.
     pub fn prune_term_cache(&mut self) {

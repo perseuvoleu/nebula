@@ -7438,7 +7438,7 @@ fn retry_remote_term(term: &mut AttachedTerm, out: &mut Vec<ClientRequest>) {
     });
 }
 
-/// Mount the same-size parked parser (delta from `end_seq`), or a fresh one.
+/// Mount the same-size parked engine (delta from `end_seq`), or a fresh one.
 fn resume_or_fresh(
     app: &mut App,
     sref: &SessionRef,
