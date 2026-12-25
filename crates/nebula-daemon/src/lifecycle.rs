@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use nebula_core::paths;
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -105,22 +106,11 @@ fn exe_buildstamp() -> Option<String> {
     fingerprint_file(&std::env::current_exe().ok()?)
 }
 
-/// FNV-style multiply-xor over 8-byte words, then the length — an identity
-/// check, not security, and word-wide because the daemon hashes its own
-/// ~30MB debug binary at startup under the e2e tests.
+/// An identity check, not security. `sha2` because the dev profile optimizes
+/// that crate: a debug daemon hashes its own ~300 MB binary at every start, and
+/// a loop compiled here took 3 s of each e2e test.
 fn fingerprint_file(path: &Path) -> Option<String> {
-    const PRIME: u64 = 0x100_0000_01b3;
-    let bytes = fs::read(path).ok()?;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut words = bytes.chunks_exact(8);
-    for word in &mut words {
-        hash = (hash ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(PRIME);
-    }
-    let mut tail = [0u8; 8];
-    tail[..words.remainder().len()].copy_from_slice(words.remainder());
-    hash = (hash ^ u64::from_le_bytes(tail)).wrapping_mul(PRIME);
-    hash = (hash ^ bytes.len() as u64).wrapping_mul(PRIME);
-    Some(format!("{hash:016x}"))
+    Some(format!("{:x}", Sha256::digest(fs::read(path).ok()?)))
 }
 
 /// Create the runtime dir with 0700 perms — this is the auth boundary.
@@ -194,9 +184,7 @@ mod tests {
     fn different_content_gets_a_different_fingerprint() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("f");
-        // Lengths off and on the 8-byte word boundary, plus zero-padding
-        // ambiguity: "x" vs "x\0" must differ even though the padded tail
-        // word is identical.
+        // Lengths off and on the 8-byte word boundary, and a trailing zero.
         let mut seen = std::collections::HashSet::new();
         for content in [&b""[..], b"x", b"x\0", b"12345678", b"123456789"] {
             fs::write(&file, content).unwrap();

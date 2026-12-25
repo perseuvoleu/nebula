@@ -33,6 +33,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = { version = "3", features = ["serde"] }
 directories = "6"
 
+# The daemon hashes its own binary at start (lifecycle::fingerprint_file).
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 # Keep the symbol table (drop only debug info) so the crash-log panic
