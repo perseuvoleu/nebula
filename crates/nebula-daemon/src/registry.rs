@@ -1010,11 +1010,7 @@ impl Daemon {
                     }
                     // Terminals have no StatusChanged lane — the upsert
                     // carries the new status like any other terminal edit.
-                    if let Ok(term) = self.terminal_entity(id) {
-                        self.broadcast(ServerEvent::EntityUpserted {
-                            entity: Entity::Terminal(term),
-                        });
-                    }
+                    let _ = self.broadcast_terminal(id);
                 }
                 // A hand-run CLI's resume id belongs to nobody: there is no
                 // agent row to resume it from.
@@ -2152,13 +2148,7 @@ impl Daemon {
             }
             tracing::info!(session = ?sref, idle_secs = age.as_secs(), "reaping idle session");
             self.kill_session(&sref);
-            let upsert = match &sref {
-                SessionRef::Agent(id) => self.agent_entity(id).map(Entity::Agent),
-                SessionRef::Terminal(id) => self.terminal_entity(id).map(Entity::Terminal),
-            };
-            if let Ok(entity) = upsert {
-                self.broadcast(ServerEvent::EntityUpserted { entity });
-            }
+            let _ = self.broadcast_session(&sref);
         }
     }
 
@@ -2262,6 +2252,25 @@ impl Daemon {
         term.alive = sessions.contains_key(&sref);
         program::decorate_terminal(&mut term, sessions.get(&sref).map(|s| &**s));
         Ok(term)
+    }
+
+    fn broadcast_agent(&self, id: &AgentId) -> Result<()> {
+        let entity = Entity::Agent(self.agent_entity(id)?);
+        self.broadcast(ServerEvent::EntityUpserted { entity });
+        Ok(())
+    }
+
+    fn broadcast_terminal(&self, id: &TerminalId) -> Result<()> {
+        let entity = Entity::Terminal(self.terminal_entity(id)?);
+        self.broadcast(ServerEvent::EntityUpserted { entity });
+        Ok(())
+    }
+
+    fn broadcast_session(&self, sref: &SessionRef) -> Result<()> {
+        match sref {
+            SessionRef::Agent(id) => self.broadcast_agent(id),
+            SessionRef::Terminal(id) => self.broadcast_terminal(id),
+        }
     }
 
     // ---- workspaces ----
@@ -3653,13 +3662,7 @@ impl Daemon {
             }
             (SessionRef::Terminal(id), _) => self.clear_terminal_status(id),
         }
-        let upsert = match sref {
-            SessionRef::Agent(id) => self.agent_entity(id).map(Entity::Agent),
-            SessionRef::Terminal(id) => self.terminal_entity(id).map(Entity::Terminal),
-        };
-        if let Ok(entity) = upsert {
-            self.broadcast(ServerEvent::EntityUpserted { entity });
-        }
+        let _ = self.broadcast_session(sref);
     }
 
     /// Refuse to invalidate any live PTY, including finished agents and warm sessions.
@@ -4337,11 +4340,7 @@ impl Daemon {
             bail!("name is empty");
         }
         self.store.rename_agent(id, name.trim())?;
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
-        Ok(())
+        self.broadcast_agent(id)
     }
 
     /// Agent-initiated one-shot title (`nebula rename` inside the session's
@@ -4361,11 +4360,7 @@ impl Daemon {
                 agent.name
             );
         }
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
-        Ok(())
+        self.broadcast_agent(id)
     }
 
     /// Re-home an agent row under another worktree of the same project. A
@@ -4414,11 +4409,7 @@ impl Daemon {
                 tracing::warn!(agent = %id, error = %e, "respawn after move failed");
             }
         }
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
-        Ok(())
+        self.broadcast_agent(id)
     }
 
     /// Row-only re-home: store update plus broadcast, never the PTY. The
@@ -4435,11 +4426,7 @@ impl Daemon {
         if let Some(target) = self.store.get_worktree(worktree_id)? {
             self.store.set_agent_branch(id, Some(&target.branch))?;
         }
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
-        Ok(())
+        self.broadcast_agent(id)
     }
 
     /// Re-home every live shell tab under the worktree its shell process
@@ -4500,11 +4487,7 @@ impl Daemon {
         );
         self.store.set_terminal_worktree(id, &target.id)?;
         self.store.set_terminal_branch(id, Some(&target.branch))?;
-        let entity = self.terminal_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Terminal(entity),
-        });
-        Ok(())
+        self.broadcast_terminal(id)
     }
 
     /// Deepest worktree of `project` whose path contains `cwd` — nested
@@ -4646,10 +4629,7 @@ impl Daemon {
         let before = self.store.get_agent(id)?;
         self.kill_session(&SessionRef::Agent(id.clone()));
         self.store.set_agent_archived(id, true)?;
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
+        self.broadcast_agent(id)?;
         if let Some(before) = before {
             self.sweep_leftovers(before);
         }
@@ -4721,20 +4701,12 @@ impl Daemon {
 
     pub fn unarchive_agent(self: &Arc<Self>, id: &AgentId) -> Result<()> {
         self.store.set_agent_archived(id, false)?;
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
-        Ok(())
+        self.broadcast_agent(id)
     }
 
     pub fn set_agent_pinned(self: &Arc<Self>, id: &AgentId, pinned: bool) -> Result<()> {
         self.store.set_agent_pinned(id, pinned)?;
-        let agent = self.agent_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(agent),
-        });
-        Ok(())
+        self.broadcast_agent(id)
     }
 
     /// Require a non-archived agent belonging to the explicitly selected project.
@@ -4824,9 +4796,7 @@ impl Daemon {
         self.validate_execution_branch(&worktree, agent.branch.as_deref())?;
         self.kill_session(&SessionRef::Agent(id.clone()));
         let session = self.spawn_agent_session(&agent, &worktree, 80, 24)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Agent(self.agent_entity(id)?),
-        });
+        self.broadcast_agent(id)?;
         Ok(Some(session))
     }
 
@@ -4878,11 +4848,7 @@ impl Daemon {
             bail!("name is empty");
         }
         self.store.rename_terminal(id, name.trim())?;
-        let term = self.terminal_entity(id)?;
-        self.broadcast(ServerEvent::EntityUpserted {
-            entity: Entity::Terminal(term),
-        });
-        Ok(())
+        self.broadcast_terminal(id)
     }
 
     pub fn close_terminal(self: &Arc<Self>, id: &TerminalId) -> Result<()> {
@@ -4926,9 +4892,7 @@ impl Daemon {
                     .get_worktree(&agent.worktree_id)?
                     .context("worktree not found")?;
                 let session = self.spawn_agent_session(&agent, &worktree, cols, rows)?;
-                self.broadcast(ServerEvent::EntityUpserted {
-                    entity: Entity::Agent(self.agent_entity(id)?),
-                });
+                self.broadcast_agent(id)?;
                 Ok(session)
             }
             SessionRef::Terminal(id) => {
@@ -5091,11 +5055,7 @@ impl Daemon {
                 .spawn_agent_session(&fresh, &worktree, cols, rows)
                 .is_ok()
             {
-                if let Ok(agent) = daemon.agent_entity(&fresh.id) {
-                    daemon.broadcast(ServerEvent::EntityUpserted {
-                        entity: Entity::Agent(agent),
-                    });
-                }
+                let _ = daemon.broadcast_agent(&fresh.id);
             }
         });
     }
@@ -5230,11 +5190,7 @@ impl Daemon {
                         // its busy/idle bit as a terminal upsert so the tab
                         // lights up like an agent's status dot.
                         SessionRef::Terminal(id) => {
-                            if let Ok(term) = daemon.terminal_entity(id) {
-                                daemon.broadcast(ServerEvent::EntityUpserted {
-                                    entity: Entity::Terminal(term),
-                                });
-                            }
+                            let _ = daemon.broadcast_terminal(id);
                         }
                     },
                     Ok(PtySignal::Protocol(change)) => daemon.on_protocol_change(&session, change),
@@ -5246,11 +5202,7 @@ impl Daemon {
                         match (&sref, session.progress_busy()) {
                             (SessionRef::Agent(id), Some(busy)) => progress(id, busy),
                             (SessionRef::Terminal(id), Some(_)) => {
-                                if let Ok(term) = daemon.terminal_entity(id) {
-                                    daemon.broadcast(ServerEvent::EntityUpserted {
-                                        entity: Entity::Terminal(term),
-                                    });
-                                }
+                                let _ = daemon.broadcast_terminal(id);
                             }
                             _ => {}
                         }

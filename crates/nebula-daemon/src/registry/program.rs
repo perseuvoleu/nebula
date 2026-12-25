@@ -7,9 +7,7 @@ use crate::pty::protocols::{status::ProgramState, ProtocolChange};
 use crate::pty::PtySession;
 use crate::resume::launch::{launcher, Launch};
 use crate::resume::ResumeBook;
-use nebula_core::{
-    Agent, AgentStatus, Entity, ServerEvent, SessionRef, TerminalId, TerminalTab, Worktree,
-};
+use nebula_core::{Agent, AgentStatus, SessionRef, TerminalId, TerminalTab, Worktree};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
@@ -101,13 +99,7 @@ impl Daemon {
             }
             let _delivery = matches!(session.sref, SessionRef::Agent(_))
                 .then(|| daemon.status_delivery.lock().unwrap());
-            let entity = match &session.sref {
-                SessionRef::Terminal(id) => daemon.terminal_entity(id).map(Entity::Terminal),
-                SessionRef::Agent(id) => daemon.agent_entity(id).map(Entity::Agent),
-            };
-            if let Ok(entity) = entity {
-                daemon.broadcast(ServerEvent::EntityUpserted { entity });
-            }
+            let _ = daemon.broadcast_session(&session.sref);
         });
     }
 
