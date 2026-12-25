@@ -56,9 +56,10 @@ pub use heartbeat_status::run_heartbeat_status;
 
 use anyhow::Result;
 
+/// For the one-shot commands: each waits on one daemon round trip at a time,
+/// so worker threads would only add start-up time.
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
 }
@@ -68,7 +69,11 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 /// a recent ssh host — the terminal is restored and the caller should exec
 /// `nebula ssh` at it.
 pub fn run_tui(open_at: Option<app::OpenAt>) -> Result<event_loop::Handoff> {
-    runtime()?.block_on(event_loop::run_app(open_at))
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(event_loop::run_app(open_at))
 }
 
 /// `nebula open --session`: resolve the session, land it in a running TUI
