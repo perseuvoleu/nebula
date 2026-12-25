@@ -146,18 +146,7 @@ impl WorkersAi {
 
 impl Embedder for WorkersAi {
     fn embed(&self, texts: &[String]) -> Result<Embedded> {
-        let mut all = Embedded {
-            vectors: Vec::with_capacity(texts.len()),
-            neurons: 0.0,
-            tokens: 0,
-        };
-        for batch in texts.chunks(BATCH) {
-            let e = self.request(batch)?;
-            all.vectors.extend(e.vectors);
-            all.neurons += e.neurons;
-            all.tokens += e.tokens;
-        }
-        Ok(all)
+        self.request(texts)
     }
 }
 

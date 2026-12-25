@@ -23,12 +23,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if os.environ.get("HEALTH_REDIRECT"):
-            self.send_response(302)
-            self.send_header("Location", "http://127.0.0.1:8080/")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
         if self.headers.get("Upgrade", "").lower() == "websocket":
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             self.send_response(101)
@@ -51,8 +45,7 @@ class Handler(BaseHTTPRequestHandler):
             "authorization": self.headers.get("Authorization"), "host": self.headers.get("Host"),
             "proto": self.headers.get("X-Forwarded-Proto"), "forwarded": self.headers.get("Forwarded"),
             "env_present": Path("/app/.env").exists(), "recipe_present": Path("/app/.nebula-preview.json").exists(),
-            "build_artifact": Path("/app/built-marker").read_text() if Path("/app/built-marker").exists() else None,
-            "leak": Path("/app/raced.txt").read_text() if Path("/app/raced.txt").is_file() else None}).encode()
+            "build_artifact": Path("/app/built-marker").read_text() if Path("/app/built-marker").exists() else None}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
