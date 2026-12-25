@@ -170,13 +170,9 @@ fn managed_group(endpoint: &str, event: &str, matcher: Option<&str>) -> Value {
     Value::Object(group)
 }
 
-/// Merge nebula's managed hooks for Claude Code into
-/// `<cwd>/.claude/settings.local.json`, plus the permission rule that lets
-/// the auto-title `nebula rename` run unprompted.
 /// Everything a kind needs before its CLI starts in `cwd`: the managed
 /// status hooks (and, for cursor, the auto-title project rule). One entry
-/// point for both the daemon's spawn and `nebula hooks install`, which a
-/// remote spawn runs on the far host.
+/// point for both the daemon's spawn and `nebula hooks install`.
 pub fn install_for_kind(kind: AgentKind, cwd: &Path) -> Result<()> {
     match kind {
         AgentKind::Claude => install_claude_hooks(cwd),
@@ -211,16 +207,14 @@ pub fn trust_for_kind(kind: AgentKind, cwd: &Path) -> Result<()> {
     }
 }
 
+/// Merge nebula's managed hooks for Claude Code into
+/// `<cwd>/.claude/settings.local.json`, plus the permission rule that lets
+/// the auto-title `nebula rename` run unprompted.
 pub fn install_claude_hooks(cwd: &Path) -> Result<()> {
     let dir = cwd.join(".claude");
     let path = dir.join("settings.local.json");
     let mut root = load_hooks_root(&path)?;
-    let Some(root_obj) = root.as_object_mut() else {
-        bail!(
-            "{} is not a JSON object — refusing to modify it",
-            path.display()
-        );
-    };
+    let root_obj = root_object(&mut root, &path)?;
     merge_managed_hooks(root_obj, "claude", CLAUDE_EVENTS, &path)?;
     ensure_permission_allow(root_obj, CLAUDE_ALLOW_RENAME, &path)?;
     ensure_permission_allow(root_obj, CLAUDE_ALLOW_WORKTREE, &path)?;
@@ -277,12 +271,7 @@ pub fn trust_claude_project(config: &Path, cwd: &Path) -> Result<()> {
     if root["projects"][key.as_ref()]["hasTrustDialogAccepted"] == json!(true) {
         return Ok(());
     }
-    let Some(root_obj) = root.as_object_mut() else {
-        bail!(
-            "{} is not a JSON object — refusing to modify it",
-            config.display()
-        );
-    };
+    let root_obj = root_object(&mut root, config)?;
     let projects = root_obj.entry("projects").or_insert_with(|| json!({}));
     let Some(project) = projects
         .as_object_mut()
@@ -350,12 +339,7 @@ pub fn antigravity_settings_file() -> PathBuf {
 pub fn trust_antigravity_workspace(settings: &Path, cwd: &Path) -> Result<()> {
     let mut root = load_hooks_root(settings)?;
     let key = cwd.to_string_lossy();
-    let Some(root_obj) = root.as_object_mut() else {
-        bail!(
-            "{} is not a JSON object — refusing to modify it",
-            settings.display()
-        );
-    };
+    let root_obj = root_object(&mut root, settings)?;
     let Some(trusted) = root_obj
         .entry("trustedWorkspaces")
         .or_insert_with(|| json!([]))
@@ -440,12 +424,7 @@ pub fn install_cursor_hooks(cwd: &Path) -> Result<()> {
     let path = dir.join("hooks.json");
     let mut root = load_hooks_root(&path)?;
 
-    let Some(root_obj) = root.as_object_mut() else {
-        bail!(
-            "{} is not a JSON object — refusing to modify it",
-            path.display()
-        );
-    };
+    let root_obj = root_object(&mut root, &path)?;
     // Cursor requires a top-level version; never overwrite an existing one.
     root_obj.entry("version").or_insert(json!(1));
     let hooks = root_obj.entry("hooks").or_insert_with(|| json!({}));
@@ -502,6 +481,15 @@ fn load_hooks_root(path: &Path) -> Result<Value> {
     }
 }
 
+fn root_object<'a>(root: &'a mut Value, path: &Path) -> Result<&'a mut Map<String, Value>> {
+    root.as_object_mut().with_context(|| {
+        format!(
+            "{} is not a JSON object — refusing to modify it",
+            path.display()
+        )
+    })
+}
+
 fn write_hooks_root(dir: &Path, file_name: &str, root: &Value) -> Result<()> {
     write_text_atomic(dir, file_name, &serde_json::to_string_pretty(root)?)
 }
@@ -525,12 +513,7 @@ fn install_managed_hooks(
     let path = dir.join(file_name);
     let mut root = load_hooks_root(&path)?;
 
-    let Some(root_obj) = root.as_object_mut() else {
-        bail!(
-            "{} is not a JSON object — refusing to modify it",
-            path.display()
-        );
-    };
+    let root_obj = root_object(&mut root, &path)?;
     merge_managed_hooks(root_obj, endpoint, events, &path)?;
     write_hooks_root(dir, file_name, &root)
 }
@@ -657,12 +640,7 @@ fn antigravity_hook_command(event: &str) -> String {
 pub fn install_antigravity_hooks(config_dir: &Path) -> Result<()> {
     let path = config_dir.join("hooks.json");
     let mut root = load_hooks_root(&path)?;
-    let Some(root_obj) = root.as_object_mut() else {
-        bail!(
-            "{} is not a JSON object — refusing to modify it",
-            path.display()
-        );
-    };
+    let root_obj = root_object(&mut root, &path)?;
     let spec: Map<String, Value> = ANTIGRAVITY_EVENTS
         .iter()
         .map(|(agy_event, event)| {

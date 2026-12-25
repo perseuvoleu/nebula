@@ -4,7 +4,7 @@
 //! shape; cursor speaks its own dialect, but its installer translates event
 //! names into the `hookEvent` query param and the payload fields are aliased
 //! here (`conversation_id`, `subagent_id`, `workspace_roots`), so one
-//! handler serves all three. Fail-soft on both sides — a malformed payload
+//! handler serves them all. Fail-soft on both sides — a malformed payload
 //! still gets a 200 so a broken hook never faults the user's agent turn.
 
 pub mod installer;
