@@ -120,7 +120,12 @@ impl<B: Backend> Screen<B> {
     /// Draw a frame in which only the output of the attached session is new.
     /// False when that takes a whole frame.
     pub fn draw_pane(&mut self, app: &mut App) -> Result<bool, B::Error> {
-        if self.lost {
+        if self.lost || app.bare_pane.is_none() {
+            return Ok(false);
+        }
+        // Output can come after the terminal was resized and before its event.
+        let size = self.terminal.size()?;
+        if size != self.terminal.current_buffer_mut().area.as_size() {
             return Ok(false);
         }
         // Taken out so its cells can go to the backend, the terminal's too.

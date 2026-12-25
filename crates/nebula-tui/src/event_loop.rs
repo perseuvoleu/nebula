@@ -21119,6 +21119,39 @@ mod tests {
         }
     }
 
+    /// Output can arrive after the terminal shrank and before its `Resize`.
+    /// The frame on screen is then not the one to repaint a pane of.
+    #[test]
+    fn output_before_the_resize_event_draws_a_frame_of_the_new_size() {
+        for (width, height) in [(60, 30), (100, 12), (60, 12), (120, 40)] {
+            let mut app = App::new();
+            seed_tree(&mut app);
+            app.animations = false;
+            let session = SessionRef::Agent(AgentId("a1".into()));
+            app.term = Some(AttachedTerm::new(session, 80, 24));
+            let mut screen = ui::Screen::new(Terminal::new(Sent::new(100, 30)).unwrap());
+            for text in ["before", "\r\nmore"] {
+                app.term.as_mut().unwrap().feed(text.as_bytes());
+                screen.draw(|f| ui::draw(f, &mut app)).unwrap();
+                sync_pty_size(&mut app, &mut Vec::new());
+            }
+
+            screen.backend_mut().screen.resize(width, height);
+            let output = b"\x1b[H\x1b[41mafter\x1b[999;999Hend";
+            app.term.as_mut().unwrap().feed(output);
+            if !screen.draw_pane(&mut app).unwrap() {
+                screen.draw(|f| ui::draw(f, &mut app)).unwrap();
+            }
+            let mut plain = Terminal::new(TestBackend::new(width, height)).unwrap();
+            plain.draw(|f| ui::draw(f, &mut app)).unwrap();
+            assert_eq!(
+                screen.backend_mut().screen.buffer(),
+                plain.backend().buffer(),
+                "{width}x{height}"
+            );
+        }
+    }
+
     /// The pane of every size, down to none, repainted alone and as part of a
     /// whole frame: the same cells go to the terminal.
     #[test]
