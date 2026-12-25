@@ -20990,9 +20990,6 @@ mod tests {
         );
     }
 
-    /// A key that only travels to the PTY changes nothing on screen — the
-    /// echo repaints when it arrives as `Output` — so it must not cost a
-    /// frame. Anything the key visibly changes still does.
     /// Two apps live through the same events. One repaints the pane alone when
     /// it may, the other draws every frame from nothing; the screens, the
     /// click targets and the links must never differ.
@@ -21213,6 +21210,9 @@ mod tests {
         }
     }
 
+    /// A key that only travels to the PTY changes nothing on screen — the
+    /// echo repaints when it arrives as `Output` — so it must not cost a
+    /// frame. Anything the key visibly changes still does.
     #[test]
     fn a_key_only_forwarded_to_the_pty_does_not_request_a_redraw() {
         fn locked_app() -> App {
