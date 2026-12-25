@@ -7,10 +7,52 @@ use anyhow::Result;
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::{ClientRequest, ServerEvent, SessionRef, PROTOCOL_VERSION};
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::sync::Arc;
-use tokio::io::BufWriter;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
+
+/// [`write_frame`]'s bytes in one write, with terminal output sent from where
+/// it is instead of through a copy: an attach replays up to 1 MiB.
+async fn write_event(
+    w: &mut (impl AsyncWrite + Unpin),
+    mut event: ServerEvent,
+) -> std::io::Result<()> {
+    let data = match &mut event {
+        ServerEvent::Scrollback { data, .. } | ServerEvent::Output { data, .. } => {
+            std::mem::take(data)
+        }
+        _ => Vec::new(),
+    };
+    let mut head = Vec::new();
+    write_frame(&mut head, &event).await?;
+    if !data.is_empty() {
+        // The output is the last field; it was encoded as empty, `bin 8` of 0.
+        head.truncate(head.len() - 2);
+        match data.len() {
+            len @ ..=0xff => head.extend([0xc4, len as u8]),
+            len @ ..=0xffff => {
+                head.push(0xc5);
+                head.extend((len as u16).to_be_bytes());
+            }
+            len => {
+                head.push(0xc6);
+                head.extend((len as u32).to_be_bytes());
+            }
+        }
+        let len = (head.len() - 4 + data.len()) as u32;
+        head[..4].copy_from_slice(&len.to_le_bytes());
+    }
+    let mut parts = &mut [IoSlice::new(&head), IoSlice::new(&data)][..];
+    while !parts.is_empty() {
+        match w.write_vectored(parts).await? {
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            sent => IoSlice::advance_slices(&mut parts, sent),
+        }
+    }
+    Ok(())
+}
 
 pub async fn accept_loop(daemon: Arc<Daemon>, listener: UnixListener) {
     loop {
@@ -64,7 +106,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
     let writer_finished = finished.clone();
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {
-        let mut w = BufWriter::new(write_half);
+        let mut w = write_half;
         // Graceful completion may drain final replies, but a slow peer must
         // not retain the writer for one timeout per queued frame.
         tokio::select! {
@@ -84,7 +126,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
             };
             let result = tokio::select! {
                 _ = writer_closed.cancelled() => break,
-                result = tokio::time::timeout(std::time::Duration::from_secs(10), write_frame(&mut w, &ev)) => result,
+                result = tokio::time::timeout(std::time::Duration::from_secs(10), write_event(&mut w, ev)) => result,
             };
             if !matches!(result, Ok(Ok(()))) {
                 break;
@@ -989,5 +1031,45 @@ pub(crate) fn note_submitted(session: &SessionRef, data: &[u8]) {
         });
     if let Err(e) = appended {
         tracing::warn!(error = %e, path = %path.display(), "inbox mark failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_event_goes_out_as_the_bytes_write_frame_would_send() {
+        let session = SessionRef::Agent(nebula_core::AgentId("01MANN4CA29HWNTNSY88Q0BMDB".into()));
+        let mut events = vec![ServerEvent::SessionExited {
+            session: session.clone(),
+            exit_code: Some(3),
+        }];
+        for len in [0, 1, 0xff, 0x100, 0xffff, 0x10000, 1024 * 1024] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            events.push(ServerEvent::Output {
+                session: session.clone(),
+                seq: 7,
+                data: data.clone(),
+            });
+            events.push(ServerEvent::Scrollback {
+                session: session.clone(),
+                base_seq: 1 << 40,
+                data,
+            });
+        }
+        for event in events {
+            let mut framed = Vec::new();
+            write_frame(&mut framed, &event).await.unwrap();
+            // Smaller than most frames, so that writes come back short.
+            let (mut near, mut far) = tokio::io::duplex(1000);
+            let sent = tokio::spawn(async move { write_event(&mut near, event).await });
+            let mut received = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut far, &mut received)
+                .await
+                .unwrap();
+            sent.await.unwrap().unwrap();
+            assert!(received == framed, "{} bytes differ", framed.len());
+        }
     }
 }
