@@ -44,7 +44,7 @@ pub const STOP_DEADLINE: std::time::Duration = KILL_GRACE.saturating_add(SIGKILL
 /// the smallest such limit among the supported platforms.
 const LINE_MODE_INPUT_MAX: usize = 1024;
 
-/// Broadcast to attached clients (and, later, the status machine).
+/// Broadcast to attached clients.
 #[derive(Clone, Debug)]
 pub enum PtyEvent {
     Output {
@@ -57,6 +57,15 @@ pub enum PtyEvent {
     /// The child pushed/popped kitty keyboard flags; clients re-encode keys.
     KittyFlags {
         flags: u8,
+    },
+}
+
+/// What the daemon itself follows. Its own channel, so output wakes only the
+/// clients that show it.
+#[derive(Clone, Debug)]
+pub enum PtySignal {
+    Exited {
+        exit_code: Option<i32>,
     },
     /// The child's OSC 9;4 progress state flipped. For agent CLIs this is a
     /// busy/idle edge the status machine trusts — notably it is the *only*
@@ -95,6 +104,7 @@ pub struct PtySession {
     /// `None` until the first [`Self::read_text`] that asks for a tail.
     kept_screen: parking_lot::Mutex<Option<KeptScreen>>,
     pub events: broadcast::Sender<PtyEvent>,
+    pub signals: broadcast::Sender<PtySignal>,
     /// Last applied size, for the attach-time SIGWINCH jiggle.
     last_size: Mutex<(u16, u16)>,
     /// Kitty keyboard negotiation state, fed by the reader from live output.
@@ -168,11 +178,11 @@ impl PtySession {
         Self::spawn_watched(sref, spec).map(|(session, _)| session)
     }
 
-    /// Returns a receiver subscribed before the reader publishes its first event.
+    /// Returns a receiver subscribed before the reader publishes its first signal.
     pub(crate) fn spawn_watched(
         sref: SessionRef,
         spec: SpawnSpec,
-    ) -> Result<(Arc<Self>, broadcast::Receiver<PtyEvent>)> {
+    ) -> Result<(Arc<Self>, broadcast::Receiver<PtySignal>)> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -217,7 +227,7 @@ impl PtySession {
         let child_pid = child.process_id();
         let writer = pair.master.take_writer().context("take pty writer")?;
 
-        let (events, receiver) = broadcast::channel(256);
+        let (signals, receiver) = broadcast::channel(256);
         let session = Arc::new(Self {
             sref,
             submission: tokio::sync::Mutex::new(()),
@@ -228,7 +238,8 @@ impl PtySession {
             child_pid,
             ring: Mutex::new(ScrollbackRing::new(RING_CAPACITY)),
             kept_screen: parking_lot::Mutex::new(None),
-            events,
+            events: broadcast::Sender::new(256),
+            signals,
             last_size: Mutex::new((spec.cols, spec.rows)),
             kitty: Mutex::new(kitty::KittyScanner::new()),
             protocols: Mutex::new(protocols::Protocols::new(resume_token)),
@@ -333,7 +344,7 @@ impl PtySession {
             return None;
         }
         // Subscribe before signalling so an immediate exit can't be missed.
-        let mut rx = self.events.subscribe();
+        let mut rx = self.signals.subscribe();
         let _ = self.killer.lock().unwrap().kill();
         let pid = self.child_pid?;
         let sref = self.sref.clone();
@@ -349,7 +360,7 @@ impl PtySession {
                 while std::time::Instant::now() < deadline {
                     use tokio::sync::broadcast::error::TryRecvError;
                     match rx.try_recv() {
-                        Ok(PtyEvent::Exited { .. }) | Err(TryRecvError::Closed) => return,
+                        Ok(PtySignal::Exited { .. }) | Err(TryRecvError::Closed) => return,
                         Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
                         Err(TryRecvError::Empty) => {}
                     }
@@ -478,20 +489,23 @@ impl PtySession {
         replies.send(&effects.reply);
         replies.send(&actions.reply);
         let seq = self.ring.lock().unwrap().append(pending);
-        let _ = self.events.send(PtyEvent::Output {
-            seq,
-            data: std::mem::take(pending),
-        });
+        if self.events.receiver_count() == 0 {
+            // Whoever subscribes from here on reads these bytes off the ring.
+            pending.clear();
+        } else {
+            let data = std::mem::take(pending);
+            let _ = self.events.send(PtyEvent::Output { seq, data });
+        }
         if let Some(flags) = actions.flags_changed {
             tracing::debug!(session = ?self.sref, flags, "child kitty flags changed");
             let _ = self.events.send(PtyEvent::KittyFlags { flags });
         }
         if let Some(busy) = effects.busy_edge {
             tracing::debug!(session = ?self.sref, busy, "child progress state changed");
-            let _ = self.events.send(PtyEvent::Progress { busy });
+            let _ = self.signals.send(PtySignal::Progress { busy });
         }
         if effects.change.any() {
-            let _ = self.events.send(PtyEvent::Protocol(effects.change));
+            let _ = self.signals.send(PtySignal::Protocol(effects.change));
         }
     }
 }
@@ -708,6 +722,7 @@ fn spawn_reader_thread(
             drop(replies);
             let exit_code = child.wait().ok().map(|st| st.exit_code() as i32);
             let _ = session.events.send(PtyEvent::Exited { exit_code });
+            let _ = session.signals.send(PtySignal::Exited { exit_code });
             tracing::info!(session = ?session.sref, "pty reader ended");
         })
         .expect("spawn pty reader thread");
@@ -755,7 +770,7 @@ mod tests {
             )
             .unwrap()
         };
-        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        while !matches!(events.recv().await, Ok(PtySignal::Exited { .. })) {}
         std::fs::read_to_string(&out_file).unwrap()
     }
 
@@ -778,7 +793,7 @@ mod tests {
             },
         )
         .unwrap();
-        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        while !matches!(events.recv().await, Ok(PtySignal::Exited { .. })) {}
         let (_, bytes) = session.snapshot(None);
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("v=[REDACTED:API_KEY] end"), "{text:?}");
@@ -872,13 +887,14 @@ mod tests {
             .unwrap()
         };
 
+        let mut output = session.events.subscribe();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let (_, bytes) = session.snapshot(None);
                 if String::from_utf8_lossy(&bytes).contains("READY") {
                     return;
                 }
-                let _ = events.recv().await;
+                let _ = output.recv().await;
             }
         })
         .await
@@ -891,7 +907,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Ok(PtyEvent::Protocol(change)) = events.recv().await {
+                if let Ok(PtySignal::Protocol(change)) = events.recv().await {
                     if change.resume {
                         return;
                     }
@@ -899,7 +915,7 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for PtyEvent::Protocol");
+        .expect("timed out waiting for PtySignal::Protocol");
 
         let reports = session.take_resume_reports();
         assert_eq!(reports.len(), 1);
@@ -916,7 +932,7 @@ mod tests {
         session
             .write_input(format!("pid=42:time={stale_secs}:argv=cGk=\nQUIT\n").as_bytes())
             .unwrap();
-        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        while !matches!(events.recv().await, Ok(PtySignal::Exited { .. })) {}
         assert!(session.take_resume_reports().is_empty());
     }
 
@@ -965,7 +981,7 @@ mod tests {
             .unwrap()
         };
 
-        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        while !matches!(events.recv().await, Ok(PtySignal::Exited { .. })) {}
 
         let token = std::fs::read_to_string(&token_file).unwrap();
         let reports = session.take_resume_reports();
@@ -1004,7 +1020,7 @@ mod tests {
         )
         .unwrap();
 
-        while !matches!(events.recv().await, Ok(PtyEvent::Exited { .. })) {}
+        while !matches!(events.recv().await, Ok(PtySignal::Exited { .. })) {}
 
         let (_, snapshot) = session.snapshot(None);
         let text = String::from_utf8_lossy(&snapshot);

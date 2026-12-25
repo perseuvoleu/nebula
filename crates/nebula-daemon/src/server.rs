@@ -874,10 +874,6 @@ async fn forward_pty(
                     break;
                 }
             }
-            // Daemon-side only: the progress edge drives the status machine
-            // and reaches clients as a StatusChanged, not as session output.
-            Ok(PtyEvent::Progress { .. }) => {}
-            Ok(PtyEvent::Protocol(_)) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 // Catch up from the ring. If the missed bytes are still
                 // retained, send them as a plain Output continuation so the

@@ -176,7 +176,7 @@ mod tests {
     use super::super::*;
     use super::{ProtocolChange, UPSERT_DEBOUNCE};
     use crate::pty::redact::Redactor;
-    use crate::pty::PtyEvent;
+    use crate::pty::PtySignal;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -644,11 +644,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
         let (tx, lagged) = broadcast::channel(1);
         for _ in 0..2 {
-            tx.send(PtyEvent::Output {
-                seq: 0,
-                data: Vec::new(),
-            })
-            .unwrap();
+            tx.send(PtySignal::Progress { busy: false }).unwrap();
         }
         daemon.watch_for_exit(session.clone(), lagged);
         let tab = terminal_upsert(&mut rx, &id, |_| true).await;

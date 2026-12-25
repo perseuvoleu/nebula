@@ -9,7 +9,7 @@ pub(crate) use send::QUEUE_WAIT as SEND_QUEUE_WAIT;
 use crate::checkout_lock::CheckoutLocks;
 use crate::git;
 use crate::hooks::{self, HookEnv};
-use crate::pty::{PtyEvent, PtySession, SpawnSpec};
+use crate::pty::{PtySession, PtySignal, SpawnSpec};
 use crate::status::{AgentStatusMachine, Effect, HookEvent};
 use crate::store::{Store, WakeEdge, WakeState};
 use anyhow::{bail, Context, Result};
@@ -5053,12 +5053,12 @@ impl Daemon {
         rows: u16,
     ) {
         let daemon = self.clone();
-        let mut rx = session.events.subscribe();
+        let mut rx = session.signals.subscribe();
         tokio::spawn(async move {
             let early_exit = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
                     match rx.recv().await {
-                        Ok(PtyEvent::Exited { exit_code }) => return exit_code.unwrap_or(1) != 0,
+                        Ok(PtySignal::Exited { exit_code }) => return exit_code.unwrap_or(1) != 0,
                         Ok(_) => continue,
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => return false,
@@ -5203,7 +5203,7 @@ impl Daemon {
     fn watch_for_exit(
         self: &Arc<Self>,
         session: Arc<PtySession>,
-        mut rx: broadcast::Receiver<PtyEvent>,
+        mut rx: broadcast::Receiver<PtySignal>,
     ) {
         let daemon = self.clone();
         let sref = session.sref.clone();
@@ -5215,7 +5215,7 @@ impl Daemon {
             };
             loop {
                 match rx.recv().await {
-                    Ok(PtyEvent::Exited { exit_code }) => {
+                    Ok(PtySignal::Exited { exit_code }) => {
                         if session.was_killed() {
                             daemon.wait_for_checkout_change(&sref).await;
                         }
@@ -5232,7 +5232,7 @@ impl Daemon {
                     // Code fires no Stop for an interrupted turn, and
                     // suppresses the idle notification because the user just
                     // pressed a key. See `pty::progress`.
-                    Ok(PtyEvent::Progress { busy }) => match &sref {
+                    Ok(PtySignal::Progress { busy }) => match &sref {
                         SessionRef::Agent(id) => progress(id, busy),
                         // A shell tab running an agent CLI by hand: surface
                         // its busy/idle bit as a terminal upsert so the tab
@@ -5245,11 +5245,10 @@ impl Daemon {
                             }
                         }
                     },
-                    Ok(PtyEvent::Protocol(change)) => daemon.on_protocol_change(&session, change),
-                    Ok(_) => {}
+                    Ok(PtySignal::Protocol(change)) => daemon.on_protocol_change(&session, change),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // A fire-hosing child can push progress edges off the
-                        // broadcast queue. The scanner itself never lags, so
+                        // A child flipping its progress fast can push edges off
+                        // the broadcast queue. The scanner itself never lags, so
                         // reconcile from its current reading rather than
                         // leaving the status stuck on a dropped edge.
                         match (&sref, session.progress_busy()) {
