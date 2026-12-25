@@ -21119,9 +21119,64 @@ mod tests {
         }
     }
 
+    /// The pane of every size, down to none, repainted alone and as part of a
+    /// whole frame: the same cells go to the terminal.
+    #[test]
+    fn a_pane_of_any_size_is_repainted_as_in_a_whole_frame() {
+        const OUTPUT: &[&str] = &[
+            "\x1b[41mab\r\ncd\r\nef",
+            "\x1b[2;999H\u{26a0}\u{fe0f}\x1b[5;1H",
+            // The row under a wide end, and then that end itself.
+            "\x1b[3;1Hx\x1b[5;1H",
+            // One cell for Ghostty, seven for ratatui: into the pane's next row.
+            "\x1b[2;999Hx\u{115f}\u{115f}\u{115f}\x1b[5;1H",
+            "\x1b[3;1Hy\x1b[5;1H",
+            "\x1b[2;999Hz",
+            "\x1b[999;999H\u{2764}\u{fe0f}",
+            "\x1b[999;999Hz",
+            "\x1b[1;999H\u{1f1f7}\u{1f1f4}\x1b[2;999H会",
+            "\x1b[999;1H\n",
+            "\x1b[2J",
+        ];
+        let sizes = (0..=50).map(|width| (width, 30));
+        let sizes = sizes.chain((0..=12).map(|height| (100, height)));
+        let mut alone = 0;
+        for ((width, height), collapsed) in sizes.flat_map(|size| [(size, false), (size, true)]) {
+            let new_app = || {
+                let mut app = App::new();
+                seed_tree(&mut app);
+                app.animations = false;
+                app.collapsed = collapsed;
+                let session = SessionRef::Agent(AgentId("a1".into()));
+                app.term = Some(AttachedTerm::new(session, 80, 24));
+                app
+            };
+            let (mut app, mut reference) = (new_app(), new_app());
+            let mut screen = ui::Screen::new(Terminal::new(Sent::new(width, height)).unwrap());
+            let mut plain = Terminal::new(Sent::new(width, height)).unwrap();
+            for text in OUTPUT {
+                for app in [&mut app, &mut reference] {
+                    app.term.as_mut().unwrap().feed(text.as_bytes());
+                }
+                if screen.draw_pane(&mut app).unwrap() {
+                    alone += 1;
+                } else {
+                    screen.draw(|f| ui::draw(f, &mut app)).unwrap();
+                }
+                plain.draw(|f| ui::draw(f, &mut reference)).unwrap();
+                let when = format!("{width}x{height}, collapsed {collapsed}, {text:?}");
+                assert_eq!(screen.backend_mut().cells, plain.backend().cells, "{when}");
+                for app in [&mut app, &mut reference] {
+                    sync_pty_size(app, &mut Vec::new());
+                }
+            }
+        }
+        assert!(alone > 100 || !cfg!(feature = "ghostty"), "{alone} alone");
+    }
+
     /// Two apps live through the same events. One repaints the pane alone when
-    /// it may, the other draws every frame from nothing; the screens, the
-    /// click targets and the links must never differ.
+    /// it may, the other draws every frame from nothing; what goes to the
+    /// terminal, the click targets and the links must never differ.
     #[test]
     fn a_frame_of_pane_output_alone_equals_a_whole_frame() {
         const OUTPUT: &[&str] = &[
@@ -21144,6 +21199,42 @@ mod tests {
             "\x1b[2J\x1b[H",
             "\x1b]11;#102030\x07",
             "\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9",
+            // What ends a row may be wider for ratatui than for Ghostty.
+            "\x1b[2;999H会",
+            "\x1b[2;998H会",
+            "\x1b[2;999H\u{26a0}\u{fe0f}",
+            "\x1b[3;999H\x1b[41m\u{2764}\u{fe0f}\x1b[m",
+            "\x1b[2;999H\u{1f469}\u{200d}\u{1f4bb}",
+            "\x1b[3;999H\u{1f1f7}\u{1f1f4}",
+            "\x1b[999;999H\u{26a0}\u{fe0f}",
+            "\x1b[2;999Hz",
+            "\x1b[3;999H\x1b[K",
+            "\x1b[1;1H\u{26a0}\u{fe0f}\u{26a0}\u{fe0f}\u{26a0}\u{fe0f}",
+            "\x1b[?2027h",
+            "\x1b[?2027l",
+        ];
+        // The sidebars leave a pane of 0 to 3 columns at 41 to 45.
+        const SMALL: &[(u16, u16)] = &[
+            (41, 30),
+            (42, 30),
+            (43, 30),
+            (44, 30),
+            (45, 30),
+            (46, 30),
+            (0, 30),
+            (1, 30),
+            (2, 30),
+            (3, 30),
+            (100, 0),
+            (100, 1),
+            (100, 2),
+            (100, 3),
+            (100, 4),
+            (100, 5),
+            (100, 6),
+            (100, 7),
+            (100, 8),
+            (100, 9),
         ];
         fn new_app() -> App {
             let mut app = App::new();
@@ -21199,15 +21290,22 @@ mod tests {
                 73..=74 => terminal(app, key(KeyCode::Esc, KeyModifiers::NONE)),
                 75..=76 => {
                     let wheel = [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown];
-                    terminal(app, mouse(wheel[pick as usize % 2], size.0 - 8, 9));
+                    terminal(
+                        app,
+                        mouse(wheel[pick as usize % 2], size.0.saturating_sub(8), 9),
+                    );
                 }
                 77 => {
                     let button = MouseButton::Left;
-                    terminal(app, mouse(MouseEventKind::Down(button), size.0 - 9, 7));
-                    terminal(app, mouse(MouseEventKind::Drag(button), size.0 - 5, 9));
+                    let (from, to) = (size.0.saturating_sub(9), size.0.saturating_sub(5));
+                    terminal(app, mouse(MouseEventKind::Down(button), from, 7));
+                    terminal(app, mouse(MouseEventKind::Drag(button), to, 9));
                     app.last_term_click = None;
                 }
-                78 => terminal(app, mouse(MouseEventKind::Moved, pick as u16 % size.0, 8)),
+                78 => terminal(
+                    app,
+                    mouse(MouseEventKind::Moved, pick as u16 % size.0.max(1), 8),
+                ),
                 79..=80 => {
                     let statuses = [AgentStatus::Running, AgentStatus::Finished];
                     server(
@@ -21271,7 +21369,10 @@ mod tests {
                 93..=94 => change(app, |app| app.view_tab = ViewTab::Code),
                 95 => change(app, |app| app.overlay = None),
                 96 => {
-                    *size = [(100, 30), (120, 24), (90, 34)][pick as usize % 3];
+                    *size = match pick as usize {
+                        pick if pick % 3 == 0 => SMALL[pick % SMALL.len()],
+                        pick => [(100, 30), (120, 24), (90, 34)][pick % 3],
+                    };
                     terminal(app, Event::Resize(size.0, size.1));
                 }
                 97 => change(app, |app| app.quick_term = false),
@@ -21296,16 +21397,18 @@ mod tests {
             };
             let mut size = (100, 30);
             let (mut app, mut reference) = (new_app(), new_app());
-            let mut screen = ui::Screen::new(Terminal::new(TestBackend::new(100, 30)).unwrap());
-            let mut plain = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            let mut screen = ui::Screen::new(Terminal::new(Sent::new(100, 30)).unwrap());
+            let mut plain = Terminal::new(Sent::new(100, 30)).unwrap();
             for turn in 0..250 {
                 for _ in 0..=random(2) {
                     let (step, pick) = (random(100), random(1000));
                     let mut same = size;
                     live(&mut app, step, pick, &mut size);
                     live(&mut reference, step, pick, &mut same);
-                    screen.backend_mut().resize(size.0, size.1);
-                    plain.backend_mut().resize(size.0, size.1);
+                    for terminal in [screen.backend_mut(), plain.backend_mut()] {
+                        terminal.screen.resize(size.0, size.1);
+                        terminal.cells.clear();
+                    }
                 }
                 if !app.dirty {
                     continue;
@@ -21319,11 +21422,7 @@ mod tests {
                 let frame = plain.draw(|f| ui::draw(f, &mut reference)).unwrap();
                 let when = format!("seed {seed}, turn {turn}");
                 assert_eq!(screen.shown(), frame.buffer, "{when}");
-                assert_eq!(
-                    screen.backend_mut().buffer(),
-                    plain.backend().buffer(),
-                    "{when}"
-                );
+                assert_eq!(screen.backend_mut().cells, plain.backend().cells, "{when}");
                 assert_eq!(app.hits, reference.hits, "{when}");
                 assert_eq!(app.term_links, reference.term_links, "{when}");
                 assert_eq!(app.term_file_links, reference.term_file_links, "{when}");

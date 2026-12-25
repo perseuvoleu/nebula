@@ -12,7 +12,7 @@ use crate::text_input::TextInput;
 use crate::theme::Theme;
 use nebula_core::{AgentStatus, SessionRef};
 use ratatui::backend::{Backend, ClearType};
-use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::buffer::{Buffer, Cell, CellWidth};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -170,28 +170,68 @@ fn draw_pane_output(buf: &mut Buffer, app: &mut App) -> Option<Vec<(u16, u16)>> 
         app.term_file_links.clone_from(&term.links.files);
     }
     let mut changed = Vec::new();
-    for row in gh.stale_rows() {
-        let line = Rect::new(area.x, area.y + row, area.width, 1);
-        let start = buf.index_of(line.x, line.y);
-        let shown = &mut buf.content[start..start + usize::from(line.width)];
-        let was = Buffer {
-            area: line,
-            content: shown.iter_mut().map(std::mem::take).collect(),
+    let mut stale = gh.stale_rows().into_iter().peekable();
+    while let Some(&row) = stale.peek() {
+        // The diff steps over the cells a wide character covers, and sends
+        // them again when it goes, also those past the end of its row. So
+        // that it does here what it does in a whole frame, it gets the full
+        // rows of the screen, up to one that keeps to itself on either side.
+        let mut top = area.y + row;
+        while top > buf.area.y && overhang(screen_row(buf, top - 1)) > 0 {
+            top -= 1;
+        }
+        let mut was = Buffer {
+            area: Rect { y: top, ..buf.area },
+            content: Vec::new(),
         };
-        let cells = gh.row(row);
-        let cells = &cells[..cells.len().min(shown.len())];
-        let rest = &was.content[cells.len()..];
+        for y in top..area.y + row {
+            was.content.extend_from_slice(screen_row(buf, y));
+        }
+        let mut bottom = area.y + row;
+        let mut over = 0usize;
+        loop {
+            was.content.extend_from_slice(screen_row(buf, bottom));
+            over = over.saturating_sub(usize::from(buf.area.width));
+            over = over.max(overhang(screen_row(buf, bottom)));
+            let row = bottom - area.y;
+            if stale.next_if_eq(&row).is_some() {
+                gh.paint_row(row, area, buf);
+                let segments = link_segments(&app.term_links, &app.term_file_links);
+                underline_links(buf, segments.filter(|s| s.0 == row), area);
+            }
+            bottom += 1;
+            let more = over > 0 || stale.peek() == Some(&(row + 1));
+            if !more || bottom == buf.area.bottom() {
+                break;
+            }
+        }
+        let start = buf.index_of(buf.area.x, top);
+        let shown = start..start + was.content.len();
         let mut next = Buffer {
-            area: line,
-            content: cells.iter().chain(rest).cloned().collect(),
+            area: was.area,
+            content: buf.content[shown.clone()]
+                .iter_mut()
+                .map(std::mem::take)
+                .collect(),
         };
-        gh.paint_cursor(row, area, &mut next);
-        let segments = link_segments(&app.term_links, &app.term_file_links);
-        underline_links(&mut next, segments.filter(|s| s.0 == row), area);
         changed.extend(was.diff_iter(&next).map(|(x, y, _)| (x, y)));
-        shown.swap_with_slice(&mut next.content);
+        buf.content[shown].swap_with_slice(&mut next.content);
     }
     Some(changed)
+}
+
+#[cfg(feature = "ghostty")]
+fn screen_row(buf: &Buffer, y: u16) -> &[Cell] {
+    let start = buf.index_of(buf.area.x, y);
+    &buf.content[start..start + usize::from(buf.area.width)]
+}
+
+/// How many cells past the end of `row` its characters reach.
+#[cfg(feature = "ghostty")]
+fn overhang(row: &[Cell]) -> usize {
+    let reach = |(left, cell): (usize, &Cell)| usize::from(cell.cell_width()).checked_sub(left);
+    let ends = (1..).zip(row.iter().rev());
+    ends.filter_map(reach).max().unwrap_or(0)
 }
 
 #[cfg(not(feature = "ghostty"))]
@@ -340,6 +380,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_terminal(f, app, term_a);
     draw_view_tabs(f, app, tabs);
     draw_splitter_grips(f.buffer_mut(), app, body);
+    if app.splitter_x(1) > term_a.x {
+        // On a screen too narrow for the panels a grip sits on the pane.
+        app.bare_pane = None;
+    }
     // Focus cue (opt-in, `focus_tint` setting): the focused panel's whole
     // background picks up a faint accent tint. The sidebar columns stop
     // one cell short of their right rule so the tint stays inside the
@@ -4991,7 +5035,7 @@ fn draw_terminal(f: &mut Frame, app: &mut App, area: Rect) {
         || app.term_selection.is_some_and(|s| s.active)
         || app.overlay.is_some()
         || app.vim.is_some();
-    if app.term.is_some() && !starting && !covered {
+    if app.term.is_some() && !starting && !covered && !inner.is_empty() {
         app.bare_pane = Some(inner);
     }
     for (term, rect) in [
