@@ -7,7 +7,7 @@ use nebula_core::{
     Agent, AgentId, AgentKind, AgentStatus, Project, ProjectId, SessionRef, TerminalId,
     TerminalTab, Workspace, WorkspaceId, Worktree, WorktreeId,
 };
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
@@ -4544,9 +4544,7 @@ impl App {
     pub fn hit_at(&self, x: u16, y: u16) -> Option<HitTarget> {
         self.hits
             .iter()
-            .find(|(rect, _)| {
-                x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
-            })
+            .find(|(rect, _)| rect.contains(Position::new(x, y)))
             .map(|(_, t)| t.clone())
     }
 }

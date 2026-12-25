@@ -22,6 +22,7 @@ use nebula_core::{
     WorktreeId, WriterClaim,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Position;
 use ratatui::Terminal;
 use std::io::{BufWriter, Stdout};
 use std::time::Duration;
@@ -7928,9 +7929,7 @@ fn pointer_wants_hand(app: &App, column: u16, row: u16) -> bool {
     if app.vim.is_some() {
         return false;
     }
-    let inside = |a: ratatui::layout::Rect| {
-        a.width > 0 && column >= a.x && column < a.x + a.width && row >= a.y && row < a.y + a.height
-    };
+    let inside = |a: ratatui::layout::Rect| a.contains(Position::new(column, row));
     // Nth row of a windowed list, when the mouse sits on a real row.
     let list_row = |a: ratatui::layout::Rect, start: usize, len: usize| {
         inside(a) && (start + (row - a.y) as usize) < len
@@ -8059,6 +8058,7 @@ fn update_pointer(app: &mut App, mouse: &MouseEvent) {
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) {
     update_pointer(app, &mouse);
+    let at = Position::new(mouse.column, mouse.row);
     // The editor modal swallows the mouse entirely — its selection/scroll
     // story is vim's, not ours.
     if app.vim.is_some() {
@@ -8071,10 +8071,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
     // selection that leaves the window still finishes.
     if app.quick_term && app.overlay.is_none() {
         let a = app.term_area;
-        let inside = mouse.column >= a.x
-            && mouse.column < a.x + a.width
-            && mouse.row >= a.y
-            && mouse.row < a.y + a.height;
+        let inside = a.contains(at);
         if !inside {
             match mouse.kind {
                 MouseEventKind::Down(_) => {
@@ -8151,12 +8148,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let area = prompt.list_area;
-                if area.width > 0
-                    && mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height
-                {
+                if area.contains(at) {
                     let i =
                         prompt.window_start(area.height as usize) + (mouse.row - area.y) as usize;
                     if i < prompt.dirs.len() {
@@ -8179,16 +8171,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
     if let Some(Overlay::Diff(view)) = &mut app.overlay {
         if let Some(picker) = &mut view.queue_picker {
             let last = view.queue_snapshot.entries.len().saturating_sub(1);
-            let inside = |r: ratatui::layout::Rect| {
-                mouse.column >= r.x
-                    && mouse.column < r.x + r.width
-                    && mouse.row >= r.y
-                    && mouse.row < r.y + r.height
-            };
             match mouse.kind {
                 MouseEventKind::ScrollUp => picker.hover = picker.hover.saturating_sub(1),
                 MouseEventKind::ScrollDown => picker.hover = (picker.hover + 1).min(last),
-                MouseEventKind::Down(MouseButton::Left) if inside(picker.list_area) => {
+                MouseEventKind::Down(MouseButton::Left) if picker.list_area.contains(at) => {
                     let list = picker.list_area;
                     let row =
                         picker.scroll_offset(list.height as usize) + (mouse.row - list.y) as usize;
@@ -8202,7 +8188,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                         open_diff_then_select_checkout(app, &id, out);
                     }
                 }
-                MouseEventKind::Down(MouseButton::Left) if !inside(picker.area) => {
+                MouseEventKind::Down(MouseButton::Left) if !picker.area.contains(at) => {
                     view.queue_picker = None
                 }
                 _ => return,
@@ -8220,21 +8206,14 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                 MouseEventKind::ScrollDown => view.picker_hover(hover + 1),
                 MouseEventKind::Down(MouseButton::Left) => {
                     let list = picker.list_area;
-                    let inside = |r: ratatui::layout::Rect| {
-                        r.width > 0
-                            && mouse.column >= r.x
-                            && mouse.column < r.x + r.width
-                            && mouse.row >= r.y
-                            && mouse.row < r.y + r.height
-                    };
-                    if inside(list) {
+                    if list.contains(at) {
                         let row = picker.scroll_offset(list.height as usize)
                             + (mouse.row - list.y) as usize;
                         if let Some(base) = view.picker_base(row) {
                             view.picker = None;
                             set_diff_base(app, base);
                         }
-                    } else if !inside(picker.area) {
+                    } else if !picker.area.contains(at) {
                         view.picker = None;
                     }
                 }
@@ -8254,11 +8233,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
         // The commit strip under the ▾ base row: the wheel scrolls it, a
         // click on a row compares with that commit.
         let strip = view.commits_area;
-        let over_commits = strip.width > 0
-            && mouse.column >= strip.x
-            && mouse.column < strip.x + strip.width
-            && mouse.row >= strip.y
-            && mouse.row < strip.y + strip.height;
+        let over_commits = strip.contains(at);
         let cur = view.current_area;
         let over_current = cur.height > 0
             && mouse.row == cur.y
@@ -8321,12 +8296,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     return;
                 }
                 let area = view.list_area;
-                if area.width > 0
-                    && mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height
-                {
+                if area.contains(at) {
                     let start = view.window_start(area.height as usize);
                     let index = start + (mouse.row - area.y) as usize;
                     if index < view.matches.len() && view.select(index as i64) {
@@ -8365,16 +8335,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = palette.list_area;
-                let inside_list = list.width > 0
-                    && mouse.column >= list.x
-                    && mouse.column < list.x + list.width
-                    && mouse.row >= list.y
-                    && mouse.row < list.y + list.height;
+                let inside_list = list.contains(at);
                 let area = palette.area;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_modal = area.contains(at);
                 if inside_list {
                     let start = follow_window(palette.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
@@ -8410,16 +8373,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = finder.list_area;
-                let inside_list = list.width > 0
-                    && mouse.column >= list.x
-                    && mouse.column < list.x + list.width
-                    && mouse.row >= list.y
-                    && mouse.row < list.y + list.height;
+                let inside_list = list.contains(at);
                 let area = finder.area;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_modal = area.contains(at);
                 if inside_list {
                     let start = follow_window(finder.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
@@ -8451,16 +8407,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = view.list_area;
-                let inside_list = list.width > 0
-                    && mouse.column >= list.x
-                    && mouse.column < list.x + list.width
-                    && mouse.row >= list.y
-                    && mouse.row < list.y + list.height;
+                let inside_list = list.contains(at);
                 let area = view.area;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_modal = area.contains(at);
                 if inside_list {
                     let start = follow_window(view.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
@@ -8493,16 +8442,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let c = view.content_area;
-                let inside_content = c.width > 0
-                    && mouse.column >= c.x
-                    && mouse.column < c.x + c.width
-                    && mouse.row >= c.y
-                    && mouse.row < c.y + c.height;
+                let inside_content = c.contains(at);
                 let area = view.area;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_modal = area.contains(at);
                 if inside_content {
                     // A click on a candidate row completes to it.
                     if let Some(i) = view.candidate_at_row((mouse.row - c.y) as usize) {
@@ -8537,16 +8479,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                     return;
                 }
                 let list = view.list_area;
-                let inside_list = list.width > 0
-                    && mouse.column >= list.x
-                    && mouse.column < list.x + list.width
-                    && mouse.row >= list.y
-                    && mouse.row < list.y + list.height;
+                let inside_list = list.contains(at);
                 let area = view.area;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_modal = area.contains(at);
                 if inside_list {
                     let start = follow_window(view.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
@@ -8591,15 +8526,8 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = view.list_area;
                 let area = view.area;
-                let inside_list = list.width > 0
-                    && mouse.column >= list.x
-                    && mouse.column < list.x + list.width
-                    && mouse.row >= list.y
-                    && mouse.row < list.y + list.height;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_list = list.contains(at);
+                let inside_modal = area.contains(at);
                 if inside_list {
                     let start = follow_window(view.selected, list.height as usize);
                     let index = start + (mouse.row - list.y) as usize;
@@ -8638,11 +8566,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
                 view.first_row,
             );
             let tab_hits = view.tab_hits.clone();
-            let inside = area.width > 0
-                && mouse.column >= area.x
-                && mouse.column < area.x + area.width
-                && mouse.row >= area.y
-                && mouse.row < area.y + area.height;
+            let inside = area.contains(at);
             if !inside {
                 app.overlay = None;
                 app.dirty = true;
@@ -8718,16 +8642,9 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, out: &mut Vec<ClientRequest>) 
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let list = view.list_area;
-                let inside_list = list.width > 0
-                    && mouse.column >= list.x
-                    && mouse.column < list.x + list.width
-                    && mouse.row >= list.y
-                    && mouse.row < list.y + list.height;
+                let inside_list = list.contains(at);
                 let area = view.area;
-                let inside_modal = mouse.column >= area.x
-                    && mouse.column < area.x + area.width
-                    && mouse.row >= area.y
-                    && mouse.row < area.y + area.height;
+                let inside_modal = area.contains(at);
                 if inside_list {
                     let index = view.scroll + (mouse.row - list.y) as usize;
                     if index < view.rows.len() {
