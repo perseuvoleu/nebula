@@ -15,6 +15,9 @@ pub struct RotatingLog {
     max_bytes: u64,
     kept: u32,
     file: File,
+    /// The log from before the limit could not move at startup. It is tried
+    /// again, and never numbered, since a numbered log is dropped in time.
+    aside_due: bool,
 }
 
 impl RotatingLog {
@@ -23,13 +26,14 @@ impl RotatingLog {
     /// `<path>.old`, `<path>.old.1`…, which no rotation touches.
     pub fn open(path: PathBuf, max_bytes: u64, kept: u32) -> io::Result<Self> {
         fs::create_dir_all(parent(&path))?;
-        let _ = set_aside(&path, max_bytes);
+        let aside_due = set_aside(&path, max_bytes).is_err();
         let file = append_to(&path)?;
         Ok(Self {
             path,
             max_bytes,
             kept,
             file,
+            aside_due,
         })
     }
 
@@ -48,7 +52,13 @@ impl Write for RotatingLog {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let incoming = buf.len() as u64;
         if !self.has_room(incoming).unwrap_or(false) {
-            if let Ok(file) = open_with_room(&self.path, self.max_bytes, self.kept, incoming) {
+            let file = if self.aside_due {
+                self.aside_due = set_aside(&self.path, self.max_bytes).is_err();
+                append_to(&self.path)
+            } else {
+                open_with_room(&self.path, self.max_bytes, self.kept, incoming)
+            };
+            if let Ok(file) = file {
                 self.file = file;
             }
         }
@@ -271,6 +281,23 @@ mod tests {
                 ("daemon.log.1", "stuck....\nstuck....\nstuck....\n"),
             ])
         );
+    }
+
+    #[test]
+    fn a_log_from_before_the_limit_that_could_not_move_at_startup_is_never_numbered() {
+        let dir = Dir::new("rotate-late-aside");
+        fs::create_dir_all(&dir.0).unwrap();
+        let before = "written before the limit\n";
+        fs::write(dir.log(), before).unwrap();
+        chmod(&dir.0, 0o555);
+        let mut log = RotatingLog::open(dir.log(), 10, 2).unwrap();
+        log.write_all(b"stuck\n").unwrap();
+        chmod(&dir.0, 0o755);
+        for _ in 0..5 {
+            log.write_all(b"free....\n").unwrap();
+        }
+        let kept = fs::read_to_string(suffixed(&dir.log(), "old")).unwrap();
+        assert_eq!(kept, format!("{before}stuck\n"));
     }
 
     #[test]
