@@ -368,6 +368,7 @@ echo "edited on the host" >"$host_stack/README.md"
 expect_refusal "tracked changes in the host's checkout" --first-sync testhost
 echo new >"$host_stack/README.md"
 echo broken >"$host_stack/.git/HEAD"
+git -C "$stack" branch unreadable
 expect_refusal "a host checkout git cannot read" --first-sync testhost
 
 setup_stack

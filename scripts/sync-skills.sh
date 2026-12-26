@@ -154,6 +154,7 @@ if [ -e .git ] || [ -L .git ]; then
 fi'
 
 is_ancestor() { # is_ancestor <commit id>
+  case "$1" in *[!0123456789abcdef]*) return 1 ;; esac # a word could name a branch
   [ "$(git -C "$stack" cat-file -t "$1" 2>/dev/null)" = commit ] \
     && git -C "$stack" merge-base --is-ancestor "$1" "$source_sha"
 }
