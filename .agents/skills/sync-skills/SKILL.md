@@ -14,15 +14,23 @@ rsync mirror, `scripts/sync-skills.sh`, also on PATH as `nebula-sync-skills` (al
 scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias, e.g. findl, leaseweb
 ```
 
-A sync records the source's perseu-stack commit in the host's `~/.agents/.perseu-stack-sha`, as its
-last step. Before it writes anything, the next sync refuses when:
+The host's `~/.agents/.perseu-stack-sha` holds the newest perseu-stack commit that host may hold. A sync
+records its own commit there after its checks and before the first mirror, so an interrupted sync can be
+retried from the same source and refuses an older one. It refuses, with nothing written, when:
 
 - `~/Projects/perseu-stack` here has uncommitted or untracked files, or is not a git checkout →
-  commit them, or sync from the machine that has the checkout.
+  commit them, or sync from the machine that has the checkout. With no such directory here, it refuses
+  only a host that has a recorded commit.
 - the host's recorded commit is not an ancestor of `HEAD` here, or is unknown here → fetch and merge
-  that commit first; `--first-sync` does not skip this check.
+  that commit first.
+- the host's `~/Projects/perseu-stack` is itself a git checkout whose `HEAD` is not an ancestor, whose
+  tracked files have changes, or that git there cannot read → bring that checkout to a clean commit
+  this source contains. A sync updates its files, not its `HEAD`, so it needs this again after each one.
 - the host has no recorded commit → compare the host's copy with this one, and when it holds nothing
-  this one lacks, run `scripts/sync-skills.sh --first-sync <host>` once.
+  this one lacks, run `scripts/sync-skills.sh --first-sync <host>` once. The option skips no other check.
+- another sync recorded its commit between this one's check and its first write → run it again.
+
+There is no lock: two syncs running at once on one host are not protected from each other.
 
 `scripts/sync-skills.sh --check <host>` changes nothing: it prints `differ: N`, the mirrored
 files whose content (cksum) or link target differs, or that exist on one side only — what

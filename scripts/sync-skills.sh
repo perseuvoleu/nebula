@@ -1,8 +1,8 @@
 #!/bin/sh
 # nebula-sync-skills [--check [--deep] | --first-sync] <host>  — push the agent skills/config to a remote box.
-# A sync refuses, before it writes anything, when perseu-stack has uncommitted changes or
-# the commit last synced to the host is not an ancestor of its HEAD. --first-sync accepts
-# a host with no recorded commit.
+# The host records the newest perseu-stack commit it may hold. A sync refuses, before it
+# writes anything, when perseu-stack has uncommitted changes or that commit is not an
+# ancestor of its HEAD. --first-sync accepts a host with no recorded commit.
 # --check changes nothing: it compares a local digest against the remote stamp
 # (`differ: 0` or `differ: stale`, falling back to full cksum when no stamp exists).
 # --check --deep always runs the full content cksum manifest (`differ: N`).
@@ -138,26 +138,71 @@ refuse() {
   exit 1
 }
 
-# Sets source_sha, or exits when the mirror could remove commits from the host.
+probe_host='if [ -e "$f" ]; then
+  s=$(cat "$f") || exit 1
+  case "$s" in *[!0123456789abcdef]*) s=invalid ;; esac
+  [ "${#s}" -eq 40 ] || s=invalid
+else s=none; fi
+echo "sha:$s"
+cd "$HOME/Projects/perseu-stack" 2>/dev/null || exit 0
+if [ -e .git ] || [ -L .git ]; then
+  g="git --no-optional-locks --git-dir=.git --work-tree=."
+  if h=$($g rev-parse --verify "HEAD^{commit}") && c=$($g status --porcelain --untracked-files=no); then
+    echo "head:$h"
+    [ -z "$c" ] || echo "dirty:"
+  else echo "head:unreadable"; fi
+fi'
+
+is_ancestor() { # is_ancestor <commit id>
+  [ "$(git -C "$stack" cat-file -t "$1" 2>/dev/null)" = commit ] \
+    && git -C "$stack" merge-base --is-ancestor "$1" "$source_sha"
+}
+
+# Sets source_sha and host_sha, or exits when the mirror could remove commits from the host.
 require_ancestor() {
-  [ -e "$stack/.git" ] || refuse "$stack is not a git checkout"
-  source_sha=$(git -C "$stack" rev-parse --verify HEAD) || refuse "$stack has no commit"
-  dirty=$(git -C "$stack" status --porcelain --untracked-files=normal) || refuse "git status failed in $stack"
-  [ -z "$dirty" ] || refuse "$stack has uncommitted changes:
+  if [ -d "$stack" ]; then
+    [ -e "$stack/.git" ] || refuse "$stack is not a git checkout"
+    source_sha=$(git -C "$stack" rev-parse --verify HEAD) || refuse "$stack has no commit"
+    dirty=$(git -C "$stack" status --porcelain --untracked-files=normal) || refuse "git status failed in $stack"
+    [ -z "$dirty" ] || refuse "$stack has uncommitted changes:
 $dirty"
-  probe=$(printf '%s\n' \
-    "f=\"\$HOME/$sha_path\"; s=; if [ -e \"\$f\" ]; then s=\$(cat \"\$f\") || exit 1; fi; printf 'sha:%s\n' \"\$s\"" \
-    | ssh "$host" sh -s) || refuse "could not read ~/$sha_path there"
-  host_sha=$(printf '%s\n' "$probe" | sed -n 's/^sha://p' | head -n 1)
+  fi
+  probe=$(printf '%s\n' "f=\"\$HOME/$sha_path\"; $probe_host" | ssh "$host" sh -s) \
+    || refuse "could not read ~/$sha_path there"
+  host_sha=$(printf '%s\n' "$probe" | sed -n 's/^sha://p')
+  if [ -z "$source_sha" ]; then
+    [ "$host_sha" = none ] || refuse "~/$sha_path there records a commit, and there is no $stack here to compare it with"
+    return
+  fi
+  host_head=$(printf '%s\n' "$probe" | sed -n 's/^head://p')
+  if [ -n "$host_head" ]; then
+    is_ancestor "$host_head" \
+      || refuse "HEAD of its perseu-stack checkout ($host_head) is not an ancestor of $source_sha here; fetch and merge it first"
+    case "$probe" in *dirty:*) refuse "its perseu-stack checkout has uncommitted changes" ;; esac
+  fi
   case "$host_sha" in
-    '')
-      [ -n "$first_sync" ] || refuse "it has no recorded perseu-stack commit (~/$sha_path). \
-If its copy holds nothing this one lacks, run: nebula-sync-skills --first-sync $host"
-      return ;;
-    *[!0-9a-f]*) refuse "~/$sha_path there does not hold a commit: $host_sha" ;;
+    none) [ -n "$first_sync" ] || refuse "it has no recorded perseu-stack commit (~/$sha_path). \
+If its copy holds nothing this one lacks, run: nebula-sync-skills --first-sync $host" ;;
+    invalid | '') refuse "~/$sha_path there does not hold one full commit id" ;;
+    *) is_ancestor "$host_sha" \
+      || refuse "its perseu-stack commit $host_sha is not an ancestor of $source_sha here; fetch and merge it first" ;;
   esac
-  git -C "$stack" merge-base --is-ancestor "$host_sha" "$source_sha" 2>/dev/null \
-    || refuse "its perseu-stack commit $host_sha is not an ancestor of $source_sha here; fetch and merge it first"
+}
+
+# Records source_sha on the host before the first mirror, so an interrupted sync still
+# stops an older source; drops the stamp, which no longer describes the host.
+claim_host() {
+  rc=0
+  printf '%s\n' "f=\"\$HOME/$sha_path\"; s=none; if [ -e \"\$f\" ]; then s=\$(cat \"\$f\") || exit 1; fi
+[ \"\$s\" = '$host_sha' ] || exit 3
+mkdir -p \"\$HOME/.agents\" && printf '%s\\n' '$source_sha' >\"\$f.tmp.\$\$\" \\
+  && rm -f \"\$HOME/$stamp_path\" && mv \"\$f.tmp.\$\$\" \"\$f\" || exit 1" \
+    | ssh "$host" sh -s || rc=$?
+  case $rc in
+    0) ;;
+    3) refuse "another sync changed its perseu-stack commit just now; run this again" ;;
+    *) echo "could not record the perseu-stack commit on $host (exit $rc); nothing was mirrored" >&2; exit 1 ;;
+  esac
 }
 
 compute_stamp() {
@@ -192,8 +237,9 @@ done
 
 source_sha=
 if [ -z "$check" ]; then
-  if [ -d "$stack" ]; then require_ancestor; fi
+  require_ancestor
   local_stamp=$(compute_stamp)
+  if [ -n "$source_sha" ]; then claim_host; fi
   for pair in $mirror_pairs; do
     sync "${pair%%:*}" "${pair#*:}"
   done
@@ -251,11 +297,6 @@ if ! hooks=$(printf '%s\n' '~/Projects/perseu-stack/bin/install-hooks' | ssh "$h
   exit 1
 fi
 echo "hooks on $host: $(printf '%s\n' "$hooks" | cut -d' ' -f1 | LC_ALL=C sort | uniq -c | awk '{printf "%s%s %s", s, $1, $2; s = ", "}')"
-
-if [ -n "$source_sha" ]; then
-  printf '%s\n' "mkdir -p \"\$HOME/.agents\" && printf '%s\\n' '$source_sha' >\"\$HOME/$sha_path.tmp.\$\$\" && mv \"\$HOME/$sha_path.tmp.\$\$\" \"\$HOME/$sha_path\"" \
-    | ssh "$host" sh -s
-fi
 
 printf '%s\n' "mkdir -p \"\$HOME/.agents\" && printf '%s\\n' '$local_stamp' >\"\$HOME/$stamp_path.tmp.\$\$\" && mv \"\$HOME/$stamp_path.tmp.\$\$\" \"\$HOME/$stamp_path\"" \
   | ssh "$host" sh -s

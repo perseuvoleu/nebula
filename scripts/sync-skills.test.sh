@@ -17,8 +17,18 @@ cat >"$tmp/stubs/ssh" <<'EOF'
 echo "ssh $*" >>"$CALLS"
 shift
 cd "$REMOTE_HOME" || exit 255
-[ "$*" = "sh -s" ] && HOME="$REMOTE_HOME" exec sh -s
-HOME="$REMOTE_HOME" exec sh -c "$*"
+if [ "$*" = "sh -s" ]; then
+  sent=$(cat)
+  printf '%s\n' "$sent" | sed 's/^/script: /' >>"$CALLS"
+else
+  sent="$*"
+fi
+rc=0
+HOME="$REMOTE_HOME" sh -c "$sent" || rc=$?
+if [ -n "${AFTER_FIRST_SSH:-}" ] && mkdir "$CALLS.first" 2>/dev/null; then
+  HOME="$AFTER_FIRST_SSH" AFTER_FIRST_SSH= sh "$SCRIPT" testhost >/dev/null 2>&1
+fi
+exit "$rc"
 EOF
 cat >"$tmp/stubs/rsync" <<'EOF'
 #!/bin/sh
@@ -43,8 +53,9 @@ EOF
   chmod +x "$tmp/remote/Projects/perseu-stack/bin/install-hooks"
 }
 
-run() {
-  CALLS="$CALLS" REMOTE_HOME="$tmp/remote" HOME="$tmp/local" PATH="$tmp/stubs:$PATH" \
+from= overtaken_by=
+run() { # $from: sync from this home; $overtaken_by: a sync from this home runs after the first ssh call
+  CALLS="$CALLS" SCRIPT="$script" REMOTE_HOME="$tmp/remote" HOME="${from:-$tmp/local}" AFTER_FIRST_SSH="$overtaken_by" PATH="$tmp/stubs:$PATH" \
     HOOKS_OUT="$HOOKS_OUT" HOOKS_EXIT="$HOOKS_EXIT" sh "$script" "$@" >"$tmp/out" 2>&1
 }
 
@@ -236,6 +247,9 @@ setup_stack() {
   echo old >"$stack/README.md"
   commit_stack README.md
   old_sha=$(git -C "$stack" rev-parse HEAD)
+  older="$tmp/older"
+  rm -rf "$older"
+  cp -Rp "$tmp/local" "$older"
   echo new >"$stack/README.md"
   commit_stack README.md
   new_sha=$(git -C "$stack" rev-parse HEAD)
@@ -246,6 +260,8 @@ commit_on() { # commit_on <parent>: a commit outside the source's HEAD
 }
 
 host_sha="$tmp/remote/.agents/.perseu-stack-sha"
+host_stamp="$tmp/remote/.agents/.sync-stamp"
+host_stack="$tmp/remote/Projects/perseu-stack"
 
 expect_refusal() { # expect_refusal <case> <sync-skills args>
   why=$1
@@ -253,7 +269,8 @@ expect_refusal() { # expect_refusal <case> <sync-skills args>
   : >"$CALLS"
   before=$(remote_tree)
   ! run "$@" || fail "a sync with $why exited 0 instead of refusing"
-  ! grep -q '^rsync' "$CALLS" || fail "a sync with $why ran rsync"
+  writes=$(grep -E '^rsync|install-hooks|(mkdir|mv|rm|ln) ' "$CALLS" | head -n 1)
+  [ -z "$writes" ] || fail "a sync with $why tried to write: $writes"
   [ "$(remote_tree)" = "$before" ] || fail "a refused sync ($why) changed the remote home"
 }
 
@@ -267,6 +284,16 @@ echo 1111111111111111111111111111111111111111 >"$host_sha"
 expect_refusal "a host commit the source does not know" testhost
 echo HEAD >"$host_sha"
 expect_refusal "a ref name recorded on the host" testhost
+git -C "$stack" branch deadbeef "$old_sha"
+echo deadbeef >"$host_sha"
+expect_refusal "a hex branch name recorded on the host" testhost
+printf '%s\n%s\n' "$old_sha" "$new_sha" >"$host_sha"
+expect_refusal "two commits recorded on the host" testhost
+git -C "$stack" tag -a -m t annotated "$old_sha"
+git -C "$stack" rev-parse annotated >"$host_sha"
+expect_refusal "a tag object recorded on the host" testhost
+: >"$host_sha"
+expect_refusal "an empty record on the host" --first-sync testhost
 
 setup_stack
 expect_refusal "no commit recorded on the host" testhost
@@ -286,7 +313,80 @@ setup_stack
 echo "$old_sha" >"$host_sha"
 HOOKS_EXIT=2
 ! run testhost || fail "a sync with a failing install-hooks exited 0"
-[ "$(cat "$host_sha")" = "$old_sha" ] || fail "a failed sync recorded its commit"
+[ "$(cat "$host_sha")" = "$new_sha" ] || fail "an interrupted sync did not record the commit the host may hold"
+
+setup_stack
+from=$older
+run --first-sync testhost || fail "a sync from the older machine failed: $(cat "$tmp/out")"
+from=
+HOOKS_EXIT=2
+! run testhost || fail "a newer sync with a failing install-hooks exited 0"
+HOOKS_EXIT=0
+from=$older
+run --check testhost || fail "--check from the older machine failed: $(cat "$tmp/out")"
+from=
+! grep -qx 'differ: 0' "$tmp/out" || fail "--check from the older machine calls an interrupted newer sync in sync"
+from=$older
+expect_refusal "an interrupted newer sync on the host" testhost
+from=
+run testhost || fail "a retry of an interrupted sync failed: $(cat "$tmp/out")"
+
+setup_stack
+HOOKS_EXIT=2
+! run --first-sync testhost || fail "a first sync with a failing install-hooks exited 0"
+HOOKS_EXIT=0
+run testhost || fail "a retry of an interrupted first sync needs --first-sync: $(cat "$tmp/out")"
+
+setup_stack
+from=$older
+run --first-sync testhost || fail "a sync from the older machine failed: $(cat "$tmp/out")"
+from=
+: >"$CALLS"
+rm -rf "$CALLS.first"
+overtaken_by="$tmp/local"
+from=$older
+! run testhost \
+  || fail "an older sync went on after a newer one completed between its check and its claim"
+from=
+overtaken_by=
+[ -d "$CALLS.first" ] || fail "the interleaved sync did not run"
+! grep -q "^rsync .*$older/" "$CALLS" || fail "an overtaken sync ran rsync"
+[ "$(cat "$host_sha")" = "$new_sha" ] || fail "an overtaken sync replaced the newer commit"
+[ -s "$host_stamp" ] || fail "an overtaken sync removed the newer stamp"
+
+setup_stack
+cp -Rp "$stack/.git" "$stack/README.md" "$host_stack/"
+echo "$old_sha" >"$host_sha"
+from=$older
+expect_refusal "a newer git checkout on the host" testhost
+from=
+rm "$host_sha"
+from=$older
+expect_refusal "a newer git checkout on the host and --first-sync" --first-sync testhost
+from=
+echo "edited on the host" >"$host_stack/README.md"
+expect_refusal "tracked changes in the host's checkout" --first-sync testhost
+echo new >"$host_stack/README.md"
+echo broken >"$host_stack/.git/HEAD"
+expect_refusal "a host checkout git cannot read" --first-sync testhost
+
+setup_stack
+cp -Rp "$older/Projects/perseu-stack/.git" "$older/Projects/perseu-stack/README.md" "$host_stack/"
+run --first-sync testhost || fail "a sync over a clean older checkout failed: $(cat "$tmp/out")"
+
+setup_stack
+run --first-sync testhost || fail "a sync before the untracked directory failed: $(cat "$tmp/out")"
+mkdir "$stack/untracked"
+echo v1 >"$stack/untracked/SKILL.md"
+run --check testhost || fail "--check with an untracked directory failed: $(cat "$tmp/out")"
+grep -qx 'differ: stale' "$tmp/out" || fail "--check misses a new untracked directory: $(cat "$tmp/out")"
+expect_refusal "an untracked source directory" testhost
+
+setup
+HOOKS_OUT='' HOOKS_EXIT=0
+mkdir -p "$tmp/remote/.agents"
+echo 1111111111111111111111111111111111111111 >"$host_sha"
+expect_refusal "no perseu-stack at the source and a commit recorded on the host" testhost
 
 setup_stack
 echo "$old_sha" >"$host_sha"
