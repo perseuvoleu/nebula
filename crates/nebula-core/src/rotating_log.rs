@@ -4,7 +4,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -23,7 +23,8 @@ impl RotatingLog {
     /// `<path>.old`, `<path>.old.1`…, which no rotation touches.
     pub fn open(path: PathBuf, max_bytes: u64, kept: u32) -> io::Result<Self> {
         fs::create_dir_all(parent(&path))?;
-        let file = open_with_room(&path, max_bytes, kept, 0)?;
+        let _ = set_aside(&path, max_bytes);
+        let file = append_to(&path)?;
         Ok(Self {
             path,
             max_bytes,
@@ -64,27 +65,76 @@ fn is_full(len: u64, incoming: u64, max_bytes: u64) -> bool {
     len > 0 && len + incoming > max_bytes
 }
 
-/// The log at `path`, moved aside first when full. Locks the directory, so two
-/// processes never rotate the same log twice.
+/// The log at `path`, moved aside first when full. One that cannot be moved
+/// keeps taking lines.
 fn open_with_room(path: &Path, max_bytes: u64, kept: u32, incoming: u64) -> io::Result<File> {
+    let _ = make_room(path, max_bytes, kept, incoming);
+    append_to(path)
+}
+
+/// Locks the directory, so two processes never rotate the same log twice.
+fn make_room(path: &Path, max_bytes: u64, kept: u32, incoming: u64) -> io::Result<()> {
     let dir = File::open(parent(path))?;
     dir.lock()?;
-    let len = fs::metadata(path).map_or(0, |m| m.len());
-    if len > max_bytes * 2 {
+    let Ok(full) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if is_full(full.len(), incoming, max_bytes) {
+        shift(path, kept)?;
+        replace(path, &numbered(path, 1), || create_like(path, &full))?;
+    }
+    Ok(())
+}
+
+/// Moves a log from before the limit to the first free `.old` name.
+fn set_aside(path: &Path, max_bytes: u64) -> io::Result<()> {
+    let dir = File::open(parent(path))?;
+    dir.lock()?;
+    let Ok(old) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if old.len() > max_bytes * 2 {
         let aside = std::iter::once(suffixed(path, "old"))
             .chain((1..).map(|n| suffixed(path, &format!("old.{n}"))))
             .find(|aside| !aside.exists())
             .expect("an endless range");
-        fs::rename(path, aside)?;
-    } else if is_full(len, incoming, max_bytes) {
-        for n in (1..kept).rev() {
-            match fs::rename(numbered(path, n), numbered(path, n + 1)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        fs::rename(path, numbered(path, 1))?;
+        replace(path, &aside, || create_like(path, &old))?;
     }
+    Ok(())
+}
+
+/// Frees `.1`. Only the files before the first gap move, so a rotation that
+/// failed after this and is tried again drops no further file.
+fn shift(path: &Path, kept: u32) -> io::Result<()> {
+    let free = (1..kept)
+        .find(|n| !numbered(path, *n).exists())
+        .unwrap_or(kept);
+    for n in (1..free).rev() {
+        fs::rename(numbered(path, n), numbered(path, n + 1))?;
+    }
+    Ok(())
+}
+
+/// Moves the log to `aside`, and back when no new one can be created.
+fn replace(path: &Path, aside: &Path, create: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fs::rename(path, aside)?;
+    create().inspect_err(|_| {
+        let _ = fs::rename(aside, path);
+    })
+}
+
+fn create_like(path: &Path, old: &fs::Metadata) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(old.mode())
+        .open(path)?;
+    // The umask may have narrowed the mode above.
+    let _ = file.set_permissions(old.permissions());
+    Ok(())
+}
+
+fn append_to(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
@@ -106,6 +156,11 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
 
     struct Dir(PathBuf);
 
@@ -184,6 +239,74 @@ mod tests {
                 ("daemon.log.old", legacy),
             ])
         );
+    }
+
+    #[test]
+    fn a_full_log_that_cannot_be_moved_still_opens_and_takes_lines() {
+        let dir = Dir::new("rotate-stuck");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.log(), "full......\n").unwrap();
+        chmod(&dir.0, 0o555);
+        let opened = RotatingLog::open(dir.log(), 10, 2);
+        let written = opened.and_then(|mut log| log.write_all(b"next\n"));
+        chmod(&dir.0, 0o755);
+        written.unwrap();
+        assert_eq!(dir.files(), owned(&[("daemon.log", "full......\nnext\n")]));
+    }
+
+    #[test]
+    fn a_log_that_outgrew_the_limit_while_running_is_numbered_not_set_aside() {
+        let dir = Dir::new("rotate-late");
+        let mut log = RotatingLog::open(dir.log(), 10, 2).unwrap();
+        chmod(&dir.0, 0o555);
+        for _ in 0..3 {
+            log.write_all(b"stuck....\n").unwrap();
+        }
+        chmod(&dir.0, 0o755);
+        log.write_all(b"free\n").unwrap();
+        assert_eq!(
+            dir.files(),
+            owned(&[
+                ("daemon.log", "free\n"),
+                ("daemon.log.1", "stuck....\nstuck....\nstuck....\n"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_log_whose_successor_cannot_be_created_comes_back() {
+        let dir = Dir::new("rotate-nospace");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.log(), "current\n").unwrap();
+        fs::write(numbered(&dir.log(), 1), "newer\n").unwrap();
+        fs::write(numbered(&dir.log(), 2), "older\n").unwrap();
+        for _ in 0..3 {
+            shift(&dir.log(), 3).unwrap();
+            let full = || Err(io::ErrorKind::StorageFull.into());
+            replace(&dir.log(), &numbered(&dir.log(), 1), full).unwrap_err();
+        }
+        assert_eq!(
+            dir.files(),
+            owned(&[
+                ("daemon.log", "current\n"),
+                ("daemon.log.2", "newer\n"),
+                ("daemon.log.3", "older\n"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_new_log_keeps_the_permissions_of_the_one_it_replaces() {
+        for mode in [0o600, 0o666] {
+            let dir = Dir::new(&format!("rotate-mode-{mode:o}"));
+            let mut log = RotatingLog::open(dir.log(), 10, 2).unwrap();
+            chmod(&dir.log(), mode);
+            log.write_all(b"one......\n").unwrap();
+            log.write_all(b"two......\n").unwrap();
+            assert_eq!(dir.files().len(), 2);
+            let now = fs::metadata(dir.log()).unwrap().permissions().mode();
+            assert_eq!(now & 0o777, mode);
+        }
     }
 
     #[test]
