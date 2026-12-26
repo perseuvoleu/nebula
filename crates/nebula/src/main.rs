@@ -699,9 +699,10 @@ enum AgentCommand {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Send one terminal key by stable agent ID, without submitting a prompt.
+    /// Send one terminal key to a session, without submitting a prompt.
     Key {
-        id: String,
+        /// Session id or name; a name several sessions share is refused.
+        name: String,
         #[arg(value_parser = ["Up", "Down", "Left", "Right", "Enter", "Escape", "Tab"])]
         key: String,
         #[arg(long)]
@@ -1589,8 +1590,8 @@ fn main() -> Result<()> {
             AgentCommand::Unarchive { name, project } => {
                 nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Unarchive, name, project)
             }
-            AgentCommand::Key { id, key, project } => {
-                nebula_tui::run_agent_action_id(id, Some(key), project)
+            AgentCommand::Key { name, key, project } => {
+                nebula_tui::run_agent_action_id(name, Some(key), project)
             }
             AgentCommand::DeleteId { id, project } => {
                 nebula_tui::run_agent_action_id(id, None, project)
@@ -2106,14 +2107,11 @@ fn init_daemon_logging(foreground: bool) -> Result<()> {
     if foreground {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     } else {
-        std::fs::create_dir_all(nebula_core::paths::log_dir())?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(nebula_core::paths::daemon_log_path())?;
+        use nebula_core::rotating_log::{RotatingLog, KEPT, MAX_BYTES};
+        let log = RotatingLog::open(nebula_core::paths::daemon_log_path(), MAX_BYTES, KEPT)?;
         tracing_subscriber::fmt()
             .with_env_filter(filter)
-            .with_writer(file)
+            .with_writer(std::sync::Mutex::new(log))
             .with_ansi(false)
             .init();
     }

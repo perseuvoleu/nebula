@@ -19,7 +19,8 @@ pub fn install_panic_hook(path: PathBuf) {
     }));
 }
 
-/// Best-effort timestamped append; a crash logger must never itself panic.
+/// Best-effort timestamped append, in one write so that no other line lands
+/// inside it; a crash logger must never itself panic.
 pub fn append(path: &Path, msg: &str) {
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -29,7 +30,7 @@ pub fn append(path: &Path, msg: &str) {
             .create(true)
             .append(true)
             .open(path)?;
-        writeln!(f, "{} {msg}", timestamp())
+        f.write_all(format!("{} {msg}\n", timestamp()).as_bytes())
     };
     let _ = write();
 }
@@ -99,5 +100,23 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("PANIC test"), "got: {text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_appended_at_once_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("nebula-crashwhole-{}", std::process::id()));
+        let path = dir.join("crash.log");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..200).for_each(|_| append(&path, "PANIC whole")));
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text.lines().count(), 1600);
+        let torn = text
+            .lines()
+            .find(|line| line.len() != "2026-01-01T00:00:00Z PANIC whole".len());
+        assert_eq!(torn, None);
     }
 }

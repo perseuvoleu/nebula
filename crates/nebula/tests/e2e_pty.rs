@@ -2172,6 +2172,20 @@ struct RemoteChild {
     relay_pid: PathBuf,
 }
 
+impl RemoteChild {
+    /// Ends the relay's transport and fails each new one, which adds a line
+    /// to `relay_down`, until that file is removed.
+    fn drop_relay(&self) {
+        std::fs::write(&self.relay_down, "").unwrap();
+        let pid = std::fs::read_to_string(&self.relay_pid).unwrap();
+        let killed = std::process::Command::new("kill")
+            .arg(pid.trim())
+            .status()
+            .unwrap();
+        assert!(killed.success());
+    }
+}
+
 async fn local_lead_with_a_child_on_a_host() -> RemoteChild {
     let host_env = TestEnv::new();
     let host_repo = host_env.make_repo();
@@ -2184,7 +2198,7 @@ async fn local_lead_with_a_child_on_a_host() -> RemoteChild {
     let relay_down = env.tmp.path().join("relay-down");
     let relay_pid = env.tmp.path().join("relay-pid");
     let proxy = format!(
-        "[ -e '{}' ] && exit 1; echo $$ > '{}'; exec env NEBULA_RUNTIME_DIR='{}' NEBULA_DATA_DIR='{}' '{}' proxy",
+        "[ -e '{0}' ] && {{ echo >> '{0}'; exit 1; }}; echo $$ > '{1}'; exec env NEBULA_RUNTIME_DIR='{2}' NEBULA_DATA_DIR='{3}' '{4}' proxy",
         relay_down.display(),
         relay_pid.display(),
         host_env.runtime_dir.display(),
@@ -2297,13 +2311,7 @@ async fn a_child_settling_on_a_host_wakes_its_local_parent() {
 async fn a_relay_reconnect_does_not_replay_a_settled_child_as_a_wake() {
     use nebula_core::AgentStatus::{Finished, Running};
     let mut s = local_lead_with_a_child_on_a_host().await;
-    std::fs::write(&s.relay_down, "").unwrap();
-    let pid = std::fs::read_to_string(&s.relay_pid).unwrap();
-    let killed = std::process::Command::new("kill")
-        .arg(pid.trim())
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    s.drop_relay();
     emit_progress(&mut s.h, &s.child, "3", Running).await;
     emit_progress(&mut s.h, &s.child, "0", Finished).await;
     std::fs::remove_file(&s.relay_down).unwrap();
@@ -2330,6 +2338,43 @@ async fn a_relay_reconnect_does_not_replay_a_settled_child_as_a_wake() {
             "[nebula] worker \"child\" finished — nebula agent read {child} --project repo@testhost\n"
         )
     );
+}
+
+#[tokio::test]
+async fn a_relay_outage_logs_one_warning_and_a_request_ends_it_at_once() {
+    let s = local_lead_with_a_child_on_a_host().await;
+    let logged = |what: &str| -> Vec<String> {
+        let log = std::fs::read_to_string(s.env.daemon_log()).unwrap();
+        log.lines()
+            .filter(|line| line.contains("relay link") && line.contains(what))
+            .map(String::from)
+            .collect()
+    };
+    s.drop_relay();
+    // Tries follow the drop by 2 and 6 seconds; the third is 8 more away.
+    poll_until(Duration::from_secs(15), async || {
+        let tries = std::fs::read_to_string(&s.relay_down).unwrap();
+        (tries.lines().count() >= 2).then_some(())
+    })
+    .await
+    .expect("the relay never retried");
+    std::fs::remove_file(&s.relay_down).unwrap();
+    let read = agent_cli(
+        &s.env,
+        &["read", s.child.as_str(), "--project", "repo@testhost"],
+        None,
+    )
+    .output()
+    .unwrap();
+    assert!(!read.status.success(), "the host is still away: {read:?}");
+    let back = poll_until(Duration::from_secs(4), async || {
+        Some(logged("link up again")).filter(|lines| !lines.is_empty())
+    })
+    .await
+    .expect("the request did not bring the relay back");
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].contains("down_for"), "{back:?}");
+    assert_eq!(logged("WARN").len(), 1, "{:?}", logged("WARN"));
 }
 
 struct LeadAndWorker {
@@ -7832,6 +7877,107 @@ async fn mobile_keys_and_id_deletion_use_the_exact_pty() {
     ]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("no longer available"));
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+}
+
+#[tokio::test]
+async fn a_daemon_starting_on_a_log_from_before_the_limit_keeps_it_aside() {
+    let env = TestEnv::new();
+    let logs = env.tmp.path().join("data/state");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("daemon.log"), "the first old line\n").unwrap();
+    let old = std::fs::OpenOptions::new()
+        .write(true)
+        .open(logs.join("daemon.log"))
+        .unwrap();
+    old.set_len(210 * 1024 * 1024).unwrap();
+    let mut daemon = DaemonChild(
+        nebula_cmd()
+            .arg("daemon")
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .env("SHELL", "/bin/sh")
+            .env("NEBULA_AGENT_CMD", "/bin/sh")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+
+    let current = std::fs::read(logs.join("daemon.log")).unwrap();
+    assert!(
+        !current.is_empty() && current.len() < 1024 * 1024,
+        "the daemon logged {} bytes",
+        current.len()
+    );
+    let kept = std::fs::read(logs.join("daemon.log.old")).unwrap();
+    assert_eq!(kept.len(), 210 * 1024 * 1024);
+    assert!(kept.starts_with(b"the first old line\n"));
+}
+
+#[tokio::test]
+async fn agent_key_takes_an_id_or_an_unambiguous_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let captures = env.tmp.path().join("captures");
+    std::fs::create_dir(&captures).unwrap();
+    let script = env.tmp.path().join("recorder");
+    std::fs::write(&script, format!("#!/usr/bin/python3\nimport os, tty\ntty.setraw(0)\npath = os.path.join({captures:?}, os.environ['NEBULA_AGENT_ID'])\nwith open(path, 'ab', buffering=0) as f:\n while True: f.write(os.read(0, 1024))\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let main = add_project_get_main_worktree(&mut c, &repo).await;
+    let solo = create_agent_get_id(&mut c, &main.id, "solo", 90).await;
+    let twin_a = create_agent_get_id(&mut c, &main.id, "twin", 91).await;
+    let twin_b = create_agent_get_id(&mut c, &main.id, "twin", 92).await;
+    let ready = [&solo, &twin_a, &twin_b].map(|id| captures.join(id.as_str()));
+    poll_until(Duration::from_secs(10), async || {
+        ready.iter().all(|path| path.exists()).then_some(())
+    })
+    .await;
+    let cli = |args: &[&str]| {
+        nebula_cmd()
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap()
+    };
+    let key =
+        |target: &str, key: &str| cli(&["agent", "key", "--project", "repo", "--", target, key]);
+    let typed = |id: &nebula_core::AgentId| std::fs::read(captures.join(id.as_str())).unwrap();
+
+    let by_name = key("solo", "Tab");
+    assert!(by_name.status.success(), "{by_name:?}");
+    let ambiguous = key("twin", "Tab");
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    let said = String::from_utf8_lossy(&ambiguous.stderr).into_owned();
+    assert!(
+        said.contains(twin_a.as_str()) && said.contains(twin_b.as_str()),
+        "{said}"
+    );
+    let by_id = key(twin_b.as_str(), "Enter");
+    assert!(by_id.status.success(), "{by_id:?}");
+    assert!(!key("nobody", "Tab").status.success());
+    poll_until(Duration::from_secs(5), async || {
+        (!typed(&solo).is_empty() && !typed(&twin_b).is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(typed(&solo), b"\t");
+    assert_eq!(typed(&twin_a), b"");
+    assert_eq!(typed(&twin_b), b"\r");
+
+    let by_name = cli(&["agent", "delete-id", "--project", "repo", "--", "solo"]);
+    assert!(
+        !by_name.status.success(),
+        "delete-id takes an id only: {by_name:?}"
+    );
     write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
     wait_for_exit(&mut daemon);
 }

@@ -386,7 +386,8 @@ Settings: `~/.local/share/nebula/config.json` (or the platform equivalent),
 beside the database — hand-editable, and what the `s` overlay writes.
 
 Logs: `~/.local/state/nebula/daemon.log` and `tui.log` (`NEBULA_LOG=debug` for
-more). `NEBULA_EDITOR` overrides the configured editor. Overrides for
+more). The daemon's moves to `daemon.log.1` … `.3` at 10 MB; a `daemon.log.old`
+is one from before that limit, kept until you delete it. `NEBULA_EDITOR` overrides the configured editor. Overrides for
 tests/parallel instances: `NEBULA_RUNTIME_DIR`, `NEBULA_DATA_DIR`,
 `NEBULA_AGENT_CMD`, `NEBULA_INSTALL_URL`.
 

@@ -18,6 +18,7 @@ pub mod paths;
 pub mod protocol;
 pub mod relay_status;
 pub mod remote;
+pub mod rotating_log;
 
 #[cfg(test)]
 isolate_test_git_env!();

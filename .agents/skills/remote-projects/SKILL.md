@@ -181,7 +181,9 @@ The relay link is the usual suspect. In order:
 1. `nebula remote <host> status` — nebula there ≥ 0.5.0 (has `nebula proxy`)? `daemon: running`?
 2. The local daemon log (`daemon.log` in the state dir): `relay link up host=…` after boot or
    after `nebula add host:…`; a `relay link down` line carries ssh's own complaint (host key,
-   BatchMode refusing a password, protocol mismatch → upgrade one side).
+   BatchMode refusing a password, protocol mismatch → upgrade one side). An outage logs that line
+   once, then `link up again … down_for=…`; tries in between, up to 5 minutes apart, need
+   `NEBULA_LOG=debug`. A request for one of the host's sessions tries again at once.
 3. `ssh host 'nebula proxy' </dev/null` by hand: it should sit silently (Ctrl-C) rather than error.
 4. A protocol mismatch (`Incompatible`) means the two nebulas disagree on the wire format:
    `nebula remote <host> upgrade` then `restart`, or upgrade locally.

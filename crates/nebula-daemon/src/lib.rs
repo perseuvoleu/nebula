@@ -18,6 +18,7 @@ pub mod heartbeat;
 mod heartbeat_actions;
 pub mod hooks;
 pub mod lifecycle;
+mod link_retry;
 pub mod metrics;
 mod net_probe;
 pub mod pty;
