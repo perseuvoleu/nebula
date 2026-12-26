@@ -14,6 +14,16 @@ rsync mirror, `scripts/sync-skills.sh`, also on PATH as `nebula-sync-skills` (al
 scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias, e.g. findl, leaseweb
 ```
 
+A sync records the source's perseu-stack commit in the host's `~/.agents/.perseu-stack-sha`, as its
+last step. Before it writes anything, the next sync refuses when:
+
+- `~/Projects/perseu-stack` here has uncommitted or untracked files, or is not a git checkout →
+  commit them, or sync from the machine that has the checkout.
+- the host's recorded commit is not an ancestor of `HEAD` here, or is unknown here → fetch and merge
+  that commit first; `--first-sync` does not skip this check.
+- the host has no recorded commit → compare the host's copy with this one, and when it holds nothing
+  this one lacks, run `scripts/sync-skills.sh --first-sync <host>` once.
+
 `scripts/sync-skills.sh --check <host>` changes nothing: it prints `differ: N`, the mirrored
 files whose content (cksum) or link target differs, or that exist on one side only — what
 `nebula remote <host> status` reports as `skills: …`.

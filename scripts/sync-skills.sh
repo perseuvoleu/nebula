@@ -1,5 +1,8 @@
 #!/bin/sh
-# nebula-sync-skills [--check [--deep]] <host>  — push the agent skills/config to a remote box.
+# nebula-sync-skills [--check [--deep] | --first-sync] <host>  — push the agent skills/config to a remote box.
+# A sync refuses, before it writes anything, when perseu-stack has uncommitted changes or
+# the commit last synced to the host is not an ancestor of its HEAD. --first-sync accepts
+# a host with no recorded commit.
 # --check changes nothing: it compares a local digest against the remote stamp
 # (`differ: 0` or `differ: stale`, falling back to full cksum when no stamp exists).
 # --check --deep always runs the full content cksum manifest (`differ: N`).
@@ -20,10 +23,12 @@
 set -eu
 check=
 deep=
+first_sync=
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check=1; shift ;;
     --deep) deep=1; shift ;;
+    --first-sync) first_sync=1; shift ;;
     --) shift; break ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) break ;;
@@ -33,12 +38,19 @@ if [ -n "$deep" ] && [ -z "$check" ]; then
   echo "--deep needs --check" >&2
   exit 2
 fi
+if [ -n "$first_sync" ] && [ -n "$check" ]; then
+  echo "--first-sync does not go with --check" >&2
+  exit 2
+fi
 if [ $# -ne 1 ] || [ -z "$1" ]; then
-  echo "usage: nebula-sync-skills [--check [--deep]] <host>" >&2
+  echo "usage: nebula-sync-skills [--check [--deep] | --first-sync] <host>" >&2
   exit 2
 fi
 host="$1"
 stamp_path='.agents/.sync-stamp'
+# Outside every mirrored directory, so rsync --delete keeps it and --check never sees it.
+sha_path='.agents/.perseu-stack-sha'
+stack="$HOME/Projects/perseu-stack"
 # .system is Codex's own bundled skills: each machine's Codex rewrites it at startup.
 excl="--exclude node_modules --exclude .git --exclude .DS_Store --exclude .system"
 
@@ -120,6 +132,33 @@ sync() { # sync <local path> <remote path>
   fi
 }
 
+refuse() {
+  printf 'refusing to sync to %s, nothing was written: %s\n' "$host" "$1" >&2
+  exit 1
+}
+
+# Sets source_sha, or exits when the mirror could remove commits from the host.
+require_ancestor() {
+  [ -e "$stack/.git" ] || refuse "$stack is not a git checkout"
+  source_sha=$(git -C "$stack" rev-parse --verify HEAD) || refuse "$stack has no commit"
+  dirty=$(git -C "$stack" status --porcelain --untracked-files=normal) || refuse "git status failed in $stack"
+  [ -z "$dirty" ] || refuse "$stack has uncommitted changes:
+$dirty"
+  probe=$(printf '%s\n' \
+    "f=\"\$HOME/$sha_path\"; s=; if [ -e \"\$f\" ]; then s=\$(cat \"\$f\") || exit 1; fi; printf 'sha:%s\n' \"\$s\"" \
+    | ssh "$host" sh -s) || refuse "could not read ~/$sha_path there"
+  host_sha=$(printf '%s\n' "$probe" | sed -n 's/^sha://p' | head -n 1)
+  case "$host_sha" in
+    '')
+      [ -n "$first_sync" ] || refuse "it has no recorded perseu-stack commit (~/$sha_path). \
+If its copy holds nothing this one lacks, run: nebula-sync-skills --first-sync $host"
+      return ;;
+    *[!0-9a-f]*) refuse "~/$sha_path there does not hold a commit: $host_sha" ;;
+  esac
+  git -C "$stack" merge-base --is-ancestor "$host_sha" "$source_sha" 2>/dev/null \
+    || refuse "its perseu-stack commit $host_sha is not an ancestor of $source_sha here; fetch and merge it first"
+}
+
 compute_stamp() {
   eval "$stamp_calls" | LC_ALL=C sort | hash_stream
 }
@@ -146,7 +185,9 @@ for pair in $mirror_pairs; do
   record "${pair%%:*}" "${pair#*:}"
 done
 
+source_sha=
 if [ -z "$check" ]; then
+  if [ -d "$stack" ]; then require_ancestor; fi
   local_stamp=$(compute_stamp)
   for pair in $mirror_pairs; do
     sync "${pair%%:*}" "${pair#*:}"
@@ -205,6 +246,11 @@ if ! hooks=$(printf '%s\n' '~/Projects/perseu-stack/bin/install-hooks' | ssh "$h
   exit 1
 fi
 echo "hooks on $host: $(printf '%s\n' "$hooks" | cut -d' ' -f1 | LC_ALL=C sort | uniq -c | awk '{printf "%s%s %s", s, $1, $2; s = ", "}')"
+
+if [ -n "$source_sha" ]; then
+  printf '%s\n' "mkdir -p \"\$HOME/.agents\" && printf '%s\\n' '$source_sha' >\"\$HOME/$sha_path.tmp.\$\$\" && mv \"\$HOME/$sha_path.tmp.\$\$\" \"\$HOME/$sha_path\"" \
+    | ssh "$host" sh -s
+fi
 
 printf '%s\n' "mkdir -p \"\$HOME/.agents\" && printf '%s\\n' '$local_stamp' >\"\$HOME/$stamp_path.tmp.\$\$\" && mv \"\$HOME/$stamp_path.tmp.\$\$\" \"\$HOME/$stamp_path\"" \
   | ssh "$host" sh -s

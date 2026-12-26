@@ -48,11 +48,16 @@ run() {
     HOOKS_OUT="$HOOKS_OUT" HOOKS_EXIT="$HOOKS_EXIT" sh "$script" "$@" >"$tmp/out" 2>&1
 }
 
+commit_stack() { # commit_stack <path>...
+  git -C "$tmp/local/Projects/perseu-stack" add -- "$@"
+  git -C "$tmp/local/Projects/perseu-stack" commit -q -m "change $*"
+}
+
 remote_tree() {
   (cd "$tmp/remote" && find . -print -type f -exec cksum {} + | LC_ALL=C sort)
 }
 
-for args in "--deep testhost" "" "--check" "--check --deep"; do
+for args in "--deep testhost" "" "--check" "--check --deep" "--check --first-sync testhost"; do
   setup
   HOOKS_OUT='' HOOKS_EXIT=0
   if run $args; then
@@ -135,10 +140,9 @@ git -C "$tmp/local/Projects/perseu-stack" init -q
 git -C "$tmp/local/Projects/perseu-stack" config user.email "test@example.com"
 git -C "$tmp/local/Projects/perseu-stack" config user.name "Test"
 echo v1 >"$tmp/local/Projects/perseu-stack/README.md"
-git -C "$tmp/local/Projects/perseu-stack" add README.md
-git -C "$tmp/local/Projects/perseu-stack" commit -q -m "init"
+commit_stack README.md
 HOOKS_OUT='' HOOKS_EXIT=0
-if run testhost; then
+if run --first-sync testhost; then
   [ -s "$tmp/remote/.agents/.sync-stamp" ] \
     || fail "a successful sync did not write a non-empty stamp file"
 else
@@ -186,17 +190,19 @@ fi
 
 mkdir -p "$tmp/local/Projects/perseu-stack/newskill"
 echo "v1" >"$tmp/local/Projects/perseu-stack/newskill/SKILL.md"
-run testhost || fail "sync with untracked dir failed"
+commit_stack README.md newskill
+run testhost || fail "sync with a new skill failed"
 echo "v2" >"$tmp/local/Projects/perseu-stack/newskill/SKILL.md"
 : >"$CALLS"
 if run --check testhost; then
-  grep -qx 'differ: stale' "$tmp/out" || fail "--check after edit inside untracked dir did not report differ: stale: $(cat "$tmp/out")"
-  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check untracked dir mismatch ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
+  grep -qx 'differ: stale' "$tmp/out" || fail "--check after edit inside a new skill did not report differ: stale: $(cat "$tmp/out")"
+  [ "$(grep -c '^ssh ' "$CALLS")" -eq 1 ] || fail "--check new skill mismatch ran $(grep -c '^ssh ' "$CALLS") ssh calls, expected 1"
 else
-  fail "--check after edit inside untracked dir exited non-zero: $(cat "$tmp/out")"
+  fail "--check after edit inside a new skill exited non-zero: $(cat "$tmp/out")"
 fi
 
-printf 'ignored.txt\n' >"$tmp/local/Projects/perseu-stack/.gitignore"
+printf 'ignored.txt\nnode_modules/\n' >"$tmp/local/Projects/perseu-stack/.gitignore"
+commit_stack .gitignore newskill
 echo "v1" >"$tmp/local/Projects/perseu-stack/ignored.txt"
 run testhost || fail "sync with gitignored file failed"
 echo "v2" >"$tmp/local/Projects/perseu-stack/ignored.txt"
@@ -218,6 +224,82 @@ if run --check testhost; then
 else
   fail "--check after edit to rsync-excluded file exited non-zero: $(cat "$tmp/out")"
 fi
+
+setup_stack() {
+  setup
+  HOOKS_OUT='' HOOKS_EXIT=0
+  stack="$tmp/local/Projects/perseu-stack"
+  mkdir -p "$stack" "$tmp/remote/.agents"
+  git -C "$stack" init -q
+  git -C "$stack" config user.email "test@example.com"
+  git -C "$stack" config user.name "Test"
+  echo old >"$stack/README.md"
+  commit_stack README.md
+  old_sha=$(git -C "$stack" rev-parse HEAD)
+  echo new >"$stack/README.md"
+  commit_stack README.md
+  new_sha=$(git -C "$stack" rev-parse HEAD)
+}
+
+commit_on() { # commit_on <parent>: a commit outside the source's HEAD
+  git -C "$stack" commit-tree "$1^{tree}" -p "$1" -m elsewhere
+}
+
+host_sha="$tmp/remote/.agents/.perseu-stack-sha"
+
+expect_refusal() { # expect_refusal <case> <sync-skills args>
+  why=$1
+  shift
+  : >"$CALLS"
+  before=$(remote_tree)
+  ! run "$@" || fail "a sync with $why exited 0 instead of refusing"
+  ! grep -q '^rsync' "$CALLS" || fail "a sync with $why ran rsync"
+  [ "$(remote_tree)" = "$before" ] || fail "a refused sync ($why) changed the remote home"
+}
+
+setup_stack
+commit_on "$new_sha" >"$host_sha"
+expect_refusal "a newer commit on the host" testhost
+expect_refusal "a newer commit on the host and --first-sync" --first-sync testhost
+commit_on "$old_sha" >"$host_sha"
+expect_refusal "a diverged commit on the host" testhost
+echo 1111111111111111111111111111111111111111 >"$host_sha"
+expect_refusal "a host commit the source does not know" testhost
+echo HEAD >"$host_sha"
+expect_refusal "a ref name recorded on the host" testhost
+
+setup_stack
+expect_refusal "no commit recorded on the host" testhost
+grep -q -e '--first-sync' "$tmp/out" || fail "the refusal does not name --first-sync: $(cat "$tmp/out")"
+run --first-sync testhost || fail "--first-sync did not sync: $(cat "$tmp/out")"
+[ "$(cat "$host_sha" 2>/dev/null)" = "$new_sha" ] || fail "a first sync did not record the source commit"
+
+setup_stack
+echo "$old_sha" >"$host_sha"
+run testhost || fail "a sync over an older commit failed: $(cat "$tmp/out")"
+[ "$(cat "$host_sha")" = "$new_sha" ] || fail "a sync over an older commit did not record the new one"
+run testhost || fail "a sync over the same commit failed: $(cat "$tmp/out")"
+run --check testhost || fail "--check after a recorded sync failed"
+grep -qx 'differ: 0' "$tmp/out" || fail "the recorded commit reads as drift: $(cat "$tmp/out")"
+
+setup_stack
+echo "$old_sha" >"$host_sha"
+HOOKS_EXIT=2
+! run testhost || fail "a sync with a failing install-hooks exited 0"
+[ "$(cat "$host_sha")" = "$old_sha" ] || fail "a failed sync recorded its commit"
+
+setup_stack
+echo "$old_sha" >"$host_sha"
+echo dirty >"$stack/README.md"
+expect_refusal "uncommitted source edits" testhost
+echo new >"$stack/README.md"
+echo new >"$stack/untracked.md"
+expect_refusal "untracked source files" testhost
+
+setup_stack
+rm -rf "$stack/.git"
+echo "$old_sha" >"$host_sha"
+expect_refusal "a source that is not a git checkout" testhost
 
 [ "$failures" -eq 0 ] || exit 1
 echo "sync-skills.test.sh: ok"
