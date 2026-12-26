@@ -45,6 +45,7 @@ a higher number means the source dir for that symlink wasn't mirrored — add it
 |---|---|---|
 | `~/Projects/perseu-stack` | `~/Projects/perseu-stack` | the perseu-stack repo (skills, core rules, config); entries in `~/.agents/skills` are relative symlinks into its `skills/`, so it syncs first |
 | `~/.agents/skills` | `~/.agents/skills` | the shared skill source; claude/codex entries symlink into it |
+| `~/.agents/pstack-models.md`, only when it is a symlink | same | models per role, a relative link into `perseu-stack/config`; a regular file is this machine's override: it is not copied, the host's file stays, and `--check` ignores it |
 | `~/.claude/{skills,commands,agents,rules,shared,CLAUDE.md}` | same | Claude Code's global config; `CLAUDE.md` `@include`s `shared/` and `commands/shared/` |
 | `~/.codex/{skills,agents,AGENTS.md}` | same | Codex's global skills, subagent definitions, instructions |
 | `~/.pi/agent/skills` | same | Pi skills |

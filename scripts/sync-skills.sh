@@ -11,7 +11,8 @@
 # Mirrors (delete-on-remote, so removals propagate too):
 #   ~/Projects/perseu-stack   the perseu-stack repo; ~/.agents/skills links into its skills/ (relative)
 #   ~/.agents/skills          the shared skill source (claude/codex symlink into it)
-#   ~/.agents/pstack-models.md  models per role (a relative link into perseu-stack/config)
+#   ~/.agents/pstack-models.md  models per role (a relative link into perseu-stack/config);
+#                             a regular file there is a local override and stays on this machine
 #   ~/.claude/{skills,commands,agents,rules,shared,CLAUDE.md}
 #   ~/.codex/{skills,agents,AGENTS.md}
 #   ~/.pi/agent/skills
@@ -163,10 +164,14 @@ compute_stamp() {
   eval "$stamp_calls" | LC_ALL=C sort | hash_stream
 }
 
+models="$HOME/.agents/pstack-models.md"
+models_pair=
+if [ -L "$models" ]; then models_pair="$models:.agents/pstack-models.md"; fi
+
 mirror_pairs="
 $HOME/Projects/perseu-stack:Projects/perseu-stack
 $HOME/.agents/skills:.agents/skills
-$HOME/.agents/pstack-models.md:.agents/pstack-models.md
+$models_pair
 $HOME/.claude/skills:.claude/skills
 $HOME/.claude/commands:.claude/commands
 $HOME/.claude/agents:.claude/agents

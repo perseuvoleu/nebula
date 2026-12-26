@@ -301,5 +301,30 @@ rm -rf "$stack/.git"
 echo "$old_sha" >"$host_sha"
 expect_refusal "a source that is not a git checkout" testhost
 
+setup
+HOOKS_OUT='' HOOKS_EXIT=0
+mkdir -p "$tmp/local/.agents" "$tmp/remote/.agents"
+echo "laptop models" >"$tmp/local/.agents/pstack-models.md"
+echo "host models" >"$tmp/remote/.agents/pstack-models.md"
+run --check --deep testhost || fail "--check --deep with a models override failed: $(cat "$tmp/out")"
+grep -qx 'differ: 2' "$tmp/out" || fail "a local models override reads as drift: $(cat "$tmp/out")"
+run testhost || fail "a sync with a models override failed: $(cat "$tmp/out")"
+! grep -q '^rsync .*pstack-models' "$CALLS" || fail "a local models override was copied to the host"
+[ "$(cat "$tmp/remote/.agents/pstack-models.md")" = "host models" ] || fail "a sync with a models override changed the host's models"
+echo "other models" >"$tmp/local/.agents/pstack-models.md"
+run --check testhost || fail "--check with a models override failed: $(cat "$tmp/out")"
+grep -qx 'differ: 0' "$tmp/out" || fail "an edited models override makes the host stale: $(cat "$tmp/out")"
+
+rm "$tmp/local/.agents/pstack-models.md"
+mkdir -p "$tmp/local/Projects/models/config"
+echo "shared models" >"$tmp/local/Projects/models/config/pstack-models.md"
+ln -s ../Projects/models/config/pstack-models.md "$tmp/local/.agents/pstack-models.md"
+run --check --deep testhost || fail "--check --deep with a models link failed: $(cat "$tmp/out")"
+grep -qx 'differ: 3' "$tmp/out" || fail "a host without the models link is not drift: $(cat "$tmp/out")"
+: >"$CALLS"
+run testhost || fail "a sync with a models link failed: $(cat "$tmp/out")"
+grep -q "^rsync .*$tmp/local/.agents/pstack-models.md testhost:.agents/pstack-models.md$" "$CALLS" \
+  || fail "the models link was not copied: $(grep '^rsync' "$CALLS")"
+
 [ "$failures" -eq 0 ] || exit 1
 echo "sync-skills.test.sh: ok"
