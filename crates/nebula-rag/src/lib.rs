@@ -10,6 +10,7 @@
 #[cfg(test)]
 nebula_core::isolate_test_git_env!();
 
+pub mod alert;
 pub mod apps;
 pub mod chunk;
 pub mod cli;

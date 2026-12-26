@@ -25,6 +25,11 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 const EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
 /// Always skipped, on top of the repo's .gitignore and .ragignore.
 const DEFAULT_IGNORE: &str = "node_modules/\n/vendor/\nthird_party/\n";
+/// What a run prints about an app or before a failed exit; `alert` finds the
+/// problems of a run by these.
+pub const APP_FAILED: &str = ": sync failed: ";
+pub const APP_PAUSED: &str = ": paused — ";
+pub const RUN_FAILED: &str = "app(s) failed to sync";
 const IGNORE_FILES: &[&str] = &[".gitignore", ".ragignore"];
 
 #[derive(Debug, Default, PartialEq)]
@@ -81,13 +86,16 @@ pub fn run(rag: &mut Rag, app: Option<&str>, full: bool) -> Result<()> {
             ),
             Err(e) if is_cap(&e) => {
                 println!(
-                    "{}: paused — {e}. The next sync resumes where this one stopped.",
+                    "{}{APP_PAUSED}{e}. The next sync resumes where this one stopped.",
                     a.name
                 );
                 break;
             }
             Err(e) => {
-                eprintln!("{}: sync failed: {e:#}", a.name);
+                // One line per failure, whatever git printed.
+                let error = format!("{e:#}");
+                let error: Vec<&str> = error.split_whitespace().collect();
+                eprintln!("{}{APP_FAILED}{}", a.name, error.join(" "));
                 failed += 1;
             }
         }
@@ -98,7 +106,7 @@ pub fn run(rag: &mut Rag, app: Option<&str>, full: bool) -> Result<()> {
         rag.neuron_cap
     );
     if failed > 0 {
-        bail!("{failed} app(s) failed to sync");
+        bail!("{failed} {RUN_FAILED}");
     }
     Ok(())
 }

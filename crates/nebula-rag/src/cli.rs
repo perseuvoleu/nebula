@@ -103,6 +103,10 @@ pub enum RagCommand {
         #[arg(long)]
         full: bool,
     },
+    /// Report a failed sync through `nh notify`, once per problem. Run by
+    /// the sync unit's OnFailure=.
+    #[command(hide = true)]
+    SyncAlert,
     /// Write the RAG host's systemd user units (sync timer every 10 min,
     /// Litestream → R2) and download the pinned Litestream. Does not start
     /// them unless --enable.
@@ -309,6 +313,9 @@ pub fn run(args: RagArgs) -> Result<()> {
             exe,
         });
     }
+    if let RagCommand::SyncAlert = args.command {
+        return crate::alert::run();
+    }
     let readonly = match &args.command {
         RagCommand::Search { query, exact, .. } => *exact || is_quoted_query(&query.join(" ")),
         RagCommand::Ws {
@@ -355,7 +362,7 @@ pub fn run(args: RagArgs) -> Result<()> {
         RagCommand::Obs { command } => obs_cmd(&mut rag, &ctx, command),
         RagCommand::App { command } => app_cmd(&rag, command),
         RagCommand::Sync { app, full } => crate::sync::run(&mut rag, app.as_deref(), full),
-        RagCommand::Setup { .. } => unreachable!("handled above"),
+        RagCommand::Setup { .. } | RagCommand::SyncAlert => unreachable!("handled above"),
     }
 }
 

@@ -5,6 +5,8 @@
 //!
 //! - `nebula-rag-sync.timer` → `nebula-rag-sync.service`: `nebula rag sync`
 //!   every 10 minutes.
+//! - `nebula-rag-sync-alert.service`: started when a sync fails, sends one
+//!   `nh notify` per problem (see `alert`).
 //! - `nebula-rag-litestream.service`: Litestream 0.5.17 (pinned, checksum
 //!   verified) replicating rag.db to R2, credentials from rag.env.
 //!
@@ -19,6 +21,7 @@ use std::process::Command;
 
 pub const LITESTREAM_VERSION: &str = "0.5.17";
 pub const SYNC_SERVICE: &str = "nebula-rag-sync.service";
+pub const SYNC_ALERT_SERVICE: &str = "nebula-rag-sync-alert.service";
 pub const SYNC_TIMER: &str = "nebula-rag-sync.timer";
 pub const LITESTREAM_SERVICE: &str = "nebula-rag-litestream.service";
 /// R2 key prefix the production replica lives under.
@@ -98,7 +101,7 @@ fn default_exe(home: &Path) -> Result<PathBuf> {
     Ok(exe)
 }
 
-pub fn sync_service(l: &Layout) -> String {
+fn rag_env(l: &Layout) -> String {
     let mut env = String::from("Environment=NEBULA_RAG_LOCAL=1\n");
     if l.data_dir_override {
         env.push_str(&format!(
@@ -106,17 +109,44 @@ pub fn sync_service(l: &Layout) -> String {
             l.data_dir.display()
         ));
     }
+    env
+}
+
+pub fn sync_service(l: &Layout) -> String {
     format!(
         "[Unit]\n\
          Description=nebula rag sync: index apps' markdown from origin\n\
          After=network-online.target\n\
+         OnFailure={SYNC_ALERT_SERVICE}\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
-         {env}\
+         {}\
          ExecStart={} rag sync\n\
+         ExecStartPost=-/bin/rm -f {}\n\
          Nice=10\n\
          TimeoutStartSec=30min\n",
+        rag_env(l),
+        l.nebula.display(),
+        crate::alert::state_path(&l.data_dir).display()
+    )
+}
+
+/// `nh` is installed beside nebula, which a user unit's PATH leaves out.
+pub fn sync_alert_service(l: &Layout) -> String {
+    let bin = l.nebula.parent().unwrap_or(Path::new("/usr/local/bin"));
+    format!(
+        "[Unit]\n\
+         Description=Notify Nebula Home that nebula rag sync failed\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         {}\
+         Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n\
+         ExecStart={} rag sync-alert\n\
+         TimeoutStartSec=2min\n",
+        rag_env(l),
+        bin.display(),
         l.nebula.display()
     )
 }
@@ -179,6 +209,7 @@ pub fn litestream_config(db: &Path, prefix: &str) -> String {
 pub fn files(l: &Layout, prefix: &str) -> Vec<(PathBuf, String)> {
     vec![
         (l.units_dir.join(SYNC_SERVICE), sync_service(l)),
+        (l.units_dir.join(SYNC_ALERT_SERVICE), sync_alert_service(l)),
         (l.units_dir.join(SYNC_TIMER), sync_timer()),
         (l.units_dir.join(LITESTREAM_SERVICE), litestream_service(l)),
         (l.litestream_config(), litestream_config(&l.db(), prefix)),
@@ -381,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_writes_three_units_and_the_config() {
+    fn setup_writes_the_units_and_the_config() {
         let l = layout(false);
         let names: Vec<String> = files(&l, DEFAULT_PREFIX)
             .iter()
@@ -391,6 +422,7 @@ mod tests {
             names,
             vec![
                 SYNC_SERVICE,
+                SYNC_ALERT_SERVICE,
                 SYNC_TIMER,
                 LITESTREAM_SERVICE,
                 "litestream.yml"
