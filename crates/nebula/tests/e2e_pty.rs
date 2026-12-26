@@ -7832,6 +7832,45 @@ async fn mobile_keys_and_id_deletion_use_the_exact_pty() {
 }
 
 #[tokio::test]
+async fn a_daemon_starting_on_a_log_from_before_the_limit_keeps_it_aside() {
+    let env = TestEnv::new();
+    let logs = env.tmp.path().join("data/state");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("daemon.log"), "the first old line\n").unwrap();
+    let old = std::fs::OpenOptions::new()
+        .write(true)
+        .open(logs.join("daemon.log"))
+        .unwrap();
+    old.set_len(210 * 1024 * 1024).unwrap();
+    let mut daemon = DaemonChild(
+        nebula_cmd()
+            .arg("daemon")
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .env("SHELL", "/bin/sh")
+            .env("NEBULA_AGENT_CMD", "/bin/sh")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+
+    let current = std::fs::read(logs.join("daemon.log")).unwrap();
+    assert!(
+        !current.is_empty() && current.len() < 1024 * 1024,
+        "the daemon logged {} bytes",
+        current.len()
+    );
+    let kept = std::fs::read(logs.join("daemon.log.old")).unwrap();
+    assert_eq!(kept.len(), 210 * 1024 * 1024);
+    assert!(kept.starts_with(b"the first old line\n"));
+}
+
+#[tokio::test]
 async fn agent_key_takes_an_id_or_an_unambiguous_name() {
     use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();

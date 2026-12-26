@@ -2107,14 +2107,11 @@ fn init_daemon_logging(foreground: bool) -> Result<()> {
     if foreground {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     } else {
-        std::fs::create_dir_all(nebula_core::paths::log_dir())?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(nebula_core::paths::daemon_log_path())?;
+        use nebula_core::rotating_log::{RotatingLog, KEPT, MAX_BYTES};
+        let log = RotatingLog::open(nebula_core::paths::daemon_log_path(), MAX_BYTES, KEPT)?;
         tracing_subscriber::fmt()
             .with_env_filter(filter)
-            .with_writer(file)
+            .with_writer(std::sync::Mutex::new(log))
             .with_ansi(false)
             .init();
     }
