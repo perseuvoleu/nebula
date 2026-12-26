@@ -127,7 +127,9 @@ nebula rag sync [app]
   locally without ssh.
 - **Runtime on findl:** systemd **user** units (linger is on; same pattern as
   `nebula-web.service`), installed by `nebula rag setup`:
-  `nebula-rag-sync.timer` (every 10 min → `nebula rag sync`) and
+  `nebula-rag-sync.timer` (every 10 min → `nebula rag sync`),
+  `nebula-rag-sync-alert.service` (a failed sync → one `nh notify` per problem, again
+  only after that problem went away) and
   `nebula-rag-litestream.service` (`EnvironmentFile=rag.env`). Not inside the nebula
   daemon: backup must survive daemon crashes, and RAG updates must not need
   `nebula kill`.

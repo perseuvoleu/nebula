@@ -5,6 +5,8 @@
 //!
 //! - `nebula-rag-sync.timer` → `nebula-rag-sync.service`: `nebula rag sync`
 //!   every 10 minutes.
+//! - `nebula-rag-sync-alert.service`: started when a sync fails, sends one
+//!   `nh notify` per problem (see `alert`).
 //! - `nebula-rag-litestream.service`: Litestream 0.5.17 (pinned, checksum
 //!   verified) replicating rag.db to R2, credentials from rag.env.
 //!
@@ -19,6 +21,7 @@ use std::process::Command;
 
 pub const LITESTREAM_VERSION: &str = "0.5.17";
 pub const SYNC_SERVICE: &str = "nebula-rag-sync.service";
+pub const SYNC_ALERT_SERVICE: &str = "nebula-rag-sync-alert.service";
 pub const SYNC_TIMER: &str = "nebula-rag-sync.timer";
 pub const LITESTREAM_SERVICE: &str = "nebula-rag-litestream.service";
 /// R2 key prefix the production replica lives under.
@@ -44,6 +47,8 @@ pub struct Layout {
     pub data_dir: PathBuf,
     pub env_file: PathBuf,
     pub nebula: PathBuf,
+    /// Holds `nh`, which a user unit's PATH may leave out.
+    pub nh_dir: PathBuf,
     /// Set when the data dir is not the default (tests, parallel installs):
     /// the units must carry it.
     pub data_dir_override: bool,
@@ -66,8 +71,28 @@ impl Layout {
             data_dir: nebula_core::paths::data_dir(),
             env_file: env_path(),
             nebula,
+            nh_dir: nh_dir(&home),
             data_dir_override: std::env::var("NEBULA_DATA_DIR").is_ok_and(|v| !v.is_empty()),
         })
+    }
+
+    /// Units split at spaces and expand `%` and `$`, each directive its own
+    /// way (systemd.syntax(7), systemd.service(5)), so only paths that mean
+    /// the same everywhere are written into them.
+    fn check_paths(&self) -> Result<()> {
+        for path in [&self.data_dir, &self.env_file, &self.nebula, &self.nh_dir] {
+            let plain = path.to_str().is_some_and(|p| {
+                p.chars()
+                    .all(|c| c.is_alphanumeric() || "/._-+@,=~".contains(c))
+            });
+            if !path.is_absolute() || !plain {
+                bail!(
+                    "{}: systemd units need an absolute path of letters, digits and /._-+@,=~",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn bin_dir(&self) -> PathBuf {
@@ -98,7 +123,14 @@ fn default_exe(home: &Path) -> Result<PathBuf> {
     Ok(exe)
 }
 
-pub fn sync_service(l: &Layout) -> String {
+/// Where setup's own PATH finds `nh`, else where it is normally installed.
+fn nh_dir(home: &Path) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .find(|dir| dir.is_absolute() && dir.join("nh").is_file())
+        .unwrap_or_else(|| home.join(".local/bin"))
+}
+
+fn rag_env(l: &Layout) -> String {
     let mut env = String::from("Environment=NEBULA_RAG_LOCAL=1\n");
     if l.data_dir_override {
         env.push_str(&format!(
@@ -106,17 +138,42 @@ pub fn sync_service(l: &Layout) -> String {
             l.data_dir.display()
         ));
     }
+    env
+}
+
+pub fn sync_service(l: &Layout) -> String {
     format!(
         "[Unit]\n\
          Description=nebula rag sync: index apps' markdown from origin\n\
          After=network-online.target\n\
+         OnFailure={SYNC_ALERT_SERVICE}\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
-         {env}\
+         {}\
          ExecStart={} rag sync\n\
+         ExecStartPost=-/bin/rm -f {}\n\
          Nice=10\n\
          TimeoutStartSec=30min\n",
+        rag_env(l),
+        l.nebula.display(),
+        crate::alert::state_path(&l.data_dir).display()
+    )
+}
+
+pub fn sync_alert_service(l: &Layout) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Notify Nebula Home that nebula rag sync failed\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         {}\
+         Environment=PATH={}:/usr/local/bin:/usr/bin:/bin\n\
+         ExecStart={} rag sync-alert\n\
+         TimeoutStartSec=2min\n",
+        rag_env(l),
+        l.nh_dir.display(),
         l.nebula.display()
     )
 }
@@ -179,6 +236,7 @@ pub fn litestream_config(db: &Path, prefix: &str) -> String {
 pub fn files(l: &Layout, prefix: &str) -> Vec<(PathBuf, String)> {
     vec![
         (l.units_dir.join(SYNC_SERVICE), sync_service(l)),
+        (l.units_dir.join(SYNC_ALERT_SERVICE), sync_alert_service(l)),
         (l.units_dir.join(SYNC_TIMER), sync_timer()),
         (l.units_dir.join(LITESTREAM_SERVICE), litestream_service(l)),
         (l.litestream_config(), litestream_config(&l.db(), prefix)),
@@ -265,6 +323,7 @@ pub struct Opts {
 
 pub fn run(opts: Opts) -> Result<()> {
     let l = Layout::detect(opts.exe)?;
+    l.check_paths()?;
     let files = files(&l, &opts.prefix);
     if opts.dry_run {
         for (path, body) in &files {
@@ -293,6 +352,12 @@ pub fn run(opts: Opts) -> Result<()> {
         println!(
             "warning: {} does not exist yet — the units call it",
             l.nebula.display()
+        );
+    }
+    if !l.nh_dir.join("nh").exists() {
+        println!(
+            "warning: no nh in {} — a failed sync cannot alert",
+            l.nh_dir.display()
         );
     }
     for (path, body) in &files {
@@ -346,6 +411,7 @@ mod tests {
             data_dir: "/h/.local/share/nebula".into(),
             env_file: "/h/.local/share/nebula/rag.env".into(),
             nebula: "/h/.local/bin/nebula".into(),
+            nh_dir: "/h/.local/bin".into(),
             data_dir_override: override_dir,
         }
     }
@@ -381,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_writes_three_units_and_the_config() {
+    fn setup_writes_the_units_and_the_config() {
         let l = layout(false);
         let names: Vec<String> = files(&l, DEFAULT_PREFIX)
             .iter()
@@ -391,6 +457,7 @@ mod tests {
             names,
             vec![
                 SYNC_SERVICE,
+                SYNC_ALERT_SERVICE,
                 SYNC_TIMER,
                 LITESTREAM_SERVICE,
                 "litestream.yml"
