@@ -1,16 +1,21 @@
 //! Reports a menu that took over an agent CLI's screen (an update offer, a
 //! sign-in, a folder trust), which fires no hook: the session reads
-//! `needs_feedback` while it stays. Nothing here answers a menu.
+//! `needs_feedback` while it stays, and nothing the daemon types reaches it
+//! from the moment it is drawn. Nothing here answers a menu.
 
-use super::{send::blocking_menu, Daemon};
+use super::send::{blocking_menu, holds_only};
+use super::{input_contains, Daemon, Undelivered};
 use crate::pty::{PtySession, ScreenFollower};
 use crate::status::HookEvent;
-use nebula_core::SessionRef;
+use anyhow::{Context, Result};
+use nebula_core::{AgentId, AgentKind, SessionRef};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const MENU_POLL: Duration = Duration::from_secs(1);
-/// How long a menu stays before it counts: a CLI may draw one and move on.
+/// How long a menu stays, with no key from a client, before it counts: a CLI
+/// may draw one and move on, and a user at the keyboard needs no alarm.
 const MENU_HOLD: Duration = Duration::from_secs(5);
 /// How long it is gone before the status recovers: a resize redraws it.
 const MENU_GONE: Duration = Duration::from_secs(1);
@@ -21,6 +26,7 @@ pub(crate) struct MenuWatch {
     drawn: bool,
     reported: bool,
     differs_since: Option<Instant>,
+    client_inputs: u64,
 }
 
 impl MenuWatch {
@@ -30,30 +36,38 @@ impl MenuWatch {
             drawn: false,
             reported: false,
             differs_since: None,
+            client_inputs: 0,
         }
     }
 
-    fn poll(&mut self, pty: &PtySession, now: Instant) -> Option<bool> {
+    pub(crate) fn drawn_on(&mut self, pty: &PtySession) -> bool {
         if let Some(screen) = self.screen.changed(pty) {
             self.drawn = blocking_menu(screen).is_some();
         }
-        self.settle(now)
+        self.drawn
     }
 
-    /// The new state once `drawn` has differed from the reported one for its hold.
-    fn settle(&mut self, now: Instant) -> Option<bool> {
-        if self.drawn == self.reported {
+    /// The state to report, once the screen has differed from the reported
+    /// one for its hold; offered again until [`Self::report`]ed.
+    fn poll(&mut self, pty: &PtySession, now: Instant) -> Option<bool> {
+        let drawn = self.drawn_on(pty);
+        let client_inputs = pty.client_input_count.load(Relaxed);
+        let typed = std::mem::replace(&mut self.client_inputs, client_inputs) != client_inputs;
+        if drawn == self.reported {
             self.differs_since = None;
             return None;
         }
-        let since = *self.differs_since.get_or_insert(now);
-        let hold = if self.drawn { MENU_HOLD } else { MENU_GONE };
-        if now.duration_since(since) < hold {
-            return None;
+        if drawn && typed {
+            self.differs_since = None;
         }
-        self.reported = self.drawn;
+        let since = *self.differs_since.get_or_insert(now);
+        let hold = if drawn { MENU_HOLD } else { MENU_GONE };
+        (now.duration_since(since) >= hold).then_some(drawn)
+    }
+
+    fn report(&mut self, open: bool) {
+        self.reported = open;
         self.differs_since = None;
-        Some(self.reported)
     }
 }
 
@@ -65,51 +79,71 @@ impl Daemon {
                 continue;
             };
             let turned = pty.menu_watch.lock().unwrap().poll(&pty, now);
-            if let Some(open) = turned {
+            let Some(open) = turned else {
+                continue;
+            };
+            if self.apply_agent_hook_if(id, HookEvent::Menu { open }, None, || {
+                self.current_pty(&pty)
+            }) {
+                pty.menu_watch.lock().unwrap().report(open);
                 tracing::info!(agent = %id, open, "menu on the session's screen");
-                self.apply_agent_hook_if(id, HookEvent::Menu { open }, None, || {
-                    self.current_pty(&pty)
-                });
             }
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    /// The session reads `needs_feedback` for a menu, not for its hooks.
+    pub(super) fn only_a_menu_holds(&self, id: &AgentId) -> bool {
+        self.status_machines
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|m| m.only_a_menu_holds())
+    }
 
-    fn watch(drawn: bool, reported: bool) -> MenuWatch {
-        MenuWatch {
-            drawn,
-            reported,
-            ..MenuWatch::new(80, 24)
+    /// Waits until the menu has stayed off the screen and off the status,
+    /// and returns the client input count from then.
+    pub(super) async fn menu_gone(&self, id: &AgentId, pty: &Arc<PtySession>) -> Result<u64> {
+        let mut gone_since = None;
+        loop {
+            anyhow::ensure!(!self.shutdown.is_cancelled(), "daemon shutting down");
+            anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
+            let row = self.store.get_agent(id)?.context("missing session")?;
+            anyhow::ensure!(!row.archived, "session archived");
+            let input_count = pty.client_input_count.load(Relaxed);
+            if pty.menu_on_screen() || self.only_a_menu_holds(id) {
+                gone_since = None;
+            } else if gone_since.get_or_insert_with(Instant::now).elapsed() >= MENU_GONE {
+                return Ok(input_count);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
-    #[test]
-    fn a_menu_gone_within_moments_is_never_reported() {
-        let t0 = Instant::now();
-        let mut w = watch(true, false);
-        assert_eq!(w.settle(t0), None);
-        assert_eq!(w.settle(t0 + MENU_HOLD - Duration::from_millis(1)), None);
-        w.drawn = false;
-        assert_eq!(w.settle(t0 + MENU_HOLD), None);
-        w.drawn = true;
-        assert_eq!(w.settle(t0 + MENU_HOLD * 2), None, "the hold starts over");
-        assert_eq!(w.settle(t0 + MENU_HOLD * 3), Some(true));
-        assert_eq!(w.settle(t0 + MENU_HOLD * 4), None, "reported once");
-    }
-
-    #[test]
-    fn a_reported_menu_that_is_redrawn_stays_reported() {
-        let t0 = Instant::now();
-        let mut w = watch(false, true);
-        assert_eq!(w.settle(t0), None);
-        w.drawn = true;
-        assert_eq!(w.settle(t0 + MENU_GONE), None);
-        w.drawn = false;
-        assert_eq!(w.settle(t0 + MENU_GONE * 2), None);
-        assert_eq!(w.settle(t0 + MENU_GONE * 3), Some(false));
+    /// Whether a line typed before a menu opened is still the whole input.
+    /// `false` when the input lost it; an error when other text joined it.
+    pub(super) fn line_left_by_menu(
+        &self,
+        id: &AgentId,
+        pty: &PtySession,
+        line: &str,
+    ) -> Result<bool, Undelivered> {
+        let kind = self
+            .store
+            .get_agent(id)
+            .map_err(Undelivered::Enter)?
+            .map_or(AgentKind::Claude, |a| a.kind);
+        let mut screens = pty.screen_updates();
+        let Some(screen) = screens.changed() else {
+            return Ok(false);
+        };
+        if holds_only(screen, kind, line) {
+            return Ok(true);
+        }
+        match input_contains(screen, line) {
+            true => Err(Undelivered::Enter(anyhow::anyhow!(
+                "client input interrupted the submission"
+            ))),
+            false => Ok(false),
+        }
     }
 }

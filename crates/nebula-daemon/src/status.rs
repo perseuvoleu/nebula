@@ -254,6 +254,11 @@ impl AgentStatusMachine {
         }
     }
 
+    /// An open menu is the only reason the session needs feedback.
+    pub fn only_a_menu_holds(&self) -> bool {
+        self.status() != self.status
+    }
+
     /// Runs `step` and turns its status effects into the change of
     /// [`Self::status`], which an open menu may hide.
     fn reporting(&mut self, step: impl FnOnce(&mut Self) -> Vec<Effect>) -> Vec<Effect> {
@@ -511,7 +516,14 @@ impl AgentStatusMachine {
                     self.set_status(AgentStatus::Fresh, &mut effects);
                 }
             }
-            HookEvent::Menu { open } => self.menu_open = open,
+            HookEvent::Menu { open } => {
+                self.menu_open = open;
+                // A menu is drawn by a live process, so the exit that ended
+                // the last PTY is over.
+                if open && self.status == AgentStatus::Terminated {
+                    self.status = AgentStatus::Fresh;
+                }
+            }
             HookEvent::CommandProbe { running } => {
                 self.command_running = running;
                 if let Some(CommandHold::Waiting { gone_since, .. }) = &mut self.command_hold {
@@ -688,6 +700,21 @@ mod tests {
             assert_eq!(m.status(), AgentStatus::NeedsFeedback);
             let fx = m.handle(event, None, t0());
             assert_eq!(status_of(&fx), Some(after));
+        }
+    }
+
+    #[test]
+    fn a_menu_after_a_respawn_reads_needs_feedback_whatever_ended_the_last_pty() {
+        use AgentStatus::{NeedsFeedback, Terminated};
+        for kind in [AgentKind::Codex, AgentKind::Antigravity, AgentKind::Claude] {
+            let mut m = AgentStatusMachine::for_kind(AgentStatus::Fresh, None, kind).spawned(true);
+            m.handle(HookEvent::SessionEnded { exit_code: Some(1) }, None, t0());
+            assert_eq!(m.status(), Terminated);
+            m.handle(HookEvent::PtySpawned, None, t0());
+            let fx = m.handle(HookEvent::Menu { open: true }, None, t0());
+            assert_eq!(status_of(&fx), Some(NeedsFeedback), "{kind:?}");
+            let fx = m.handle(HookEvent::Menu { open: false }, None, t0());
+            assert_eq!(status_of(&fx), Some(AgentStatus::Fresh), "no second death");
         }
     }
 

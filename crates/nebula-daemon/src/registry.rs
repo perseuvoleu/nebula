@@ -663,13 +663,14 @@ impl Daemon {
         self.apply_agent_hook_if(agent_id, event, session_id, || true);
     }
 
+    /// Whether the event reached the session's row.
     fn apply_agent_hook_if(
         self: &Arc<Self>,
         agent_id: &AgentId,
         event: HookEvent,
         session_id: Option<String>,
         is_current: impl FnOnce() -> bool,
-    ) {
+    ) -> bool {
         let (probe, turn) = match self.status_machines.lock().unwrap().get(agent_id) {
             Some(m) => (m.wants_command_probe(&event), m.turn()),
             None => (
@@ -680,7 +681,7 @@ impl Daemon {
         let command_running = probe.then(|| self.agent_command_running(agent_id));
         let _delivery = self.status_delivery.lock().unwrap();
         if !is_current() {
-            return;
+            return false;
         }
         let submitted = matches!(event, HookEvent::UserPromptSubmit);
         enum Outcome {
@@ -733,11 +734,16 @@ impl Daemon {
                         .collect_events
                         .send(crate::collect::CollectEvent::Prompt(agent_id.clone()));
                 }
+                true
             }
+            // The menu watcher offers it again until the row exists; a
+            // buffered copy could outlive the menu.
+            Outcome::UnknownAgent(HookEvent::Menu { .. }, _) => false,
             // Ids with no row are prewarmed sessions (buffer for replay at
             // adoption) or stale env / deleted agents (dropped, as before).
             Outcome::UnknownAgent(event, session_id) => {
-                self.buffer_prewarm_hook(agent_id, event, session_id)
+                self.buffer_prewarm_hook(agent_id, event, session_id);
+                false
             }
         }
     }
@@ -1031,7 +1037,10 @@ impl Daemon {
                     {
                         Ok((stamp, held)) => {
                             if let Some(pty) = self.session(&SessionRef::Agent(agent_id.clone())) {
-                                if status == AgentStatus::NeedsFeedback {
+                                // A send watches the screen for menus itself.
+                                if status == AgentStatus::NeedsFeedback
+                                    && !self.only_a_menu_holds(agent_id)
+                                {
                                     pty.feedback_interrupted
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
@@ -1447,7 +1456,8 @@ impl Daemon {
             anyhow::ensure!(!row.archived, "session archived");
             anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
             let mid_codex_turn = mid_codex_turn(&row, codex_until);
-            if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn {
+            if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn && !pty.menu_on_screen()
+            {
                 return Ok(());
             }
             loop {
@@ -1605,7 +1615,10 @@ impl Daemon {
             self.ready_session(id, pty, codex_until).await?;
             let submission = pty.submission.lock().await;
             let row = self.store.get_agent(id)?.context("missing session")?;
-            if row.status != AgentStatus::NeedsFeedback && !mid_codex_turn(&row, codex_until) {
+            if row.status != AgentStatus::NeedsFeedback
+                && !mid_codex_turn(&row, codex_until)
+                && !pty.menu_on_screen()
+            {
                 return Ok(submission);
             }
         }
@@ -1635,8 +1648,8 @@ impl Daemon {
                 "line contains a control character"
             )));
         }
-        let mut input_count_at_text = 0;
-        let mut write = |enter: bool| {
+        let input_count_at_text = std::sync::atomic::AtomicU64::new(0);
+        let write = |enter: bool| {
             let failed = if enter {
                 Undelivered::Enter
             } else {
@@ -1661,6 +1674,7 @@ impl Daemon {
             }
             if row.status == AgentStatus::NeedsFeedback
                 || (!enter && mid_codex_turn(&row, codex_until))
+                || pty.menu_on_screen()
             {
                 return Ok(None);
             }
@@ -1689,14 +1703,14 @@ impl Daemon {
                 Gate::Open => {}
             }
             if enter {
-                if pty.client_input_count.load(Relaxed) != input_count_at_text {
+                if pty.client_input_count.load(Relaxed) != input_count_at_text.load(Relaxed) {
                     return Err(Undelivered::Enter(anyhow::anyhow!(
                         "client input interrupted the submission"
                     )));
                 }
             } else {
                 claim().map_err(Undelivered::Text)?;
-                input_count_at_text = pty.client_input_count.load(Relaxed);
+                input_count_at_text.store(pty.client_input_count.load(Relaxed), Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
             let data = if enter { b"\r" } else { line.as_bytes() };
@@ -1719,9 +1733,24 @@ impl Daemon {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
         let mut prompts = self.collect_events.subscribe();
-        let before = write(true)?
-            .context("feedback interrupted the submission")
-            .map_err(Undelivered::Enter)?;
+        let before = loop {
+            if let Some(row) = write(true)? {
+                break row;
+            }
+            let menu = pty.menu_on_screen() || self.only_a_menu_holds(id);
+            if !menu || feedback == FeedbackPolicy::Skip {
+                return Err(Undelivered::Enter(anyhow::anyhow!(
+                    "feedback interrupted the submission"
+                )));
+            }
+            let input_count = self.menu_gone(id, pty).await.map_err(Undelivered::Enter)?;
+            // The user's answer to the menu is client input too, so the
+            // line is this submission's only if the input shows it alone.
+            match self.line_left_by_menu(id, pty, line)? {
+                true => input_count_at_text.store(input_count, Relaxed),
+                false => return Err(Undelivered::NotReady),
+            }
+        };
         let confirmed = async {
             loop {
                 if !self.current_pty(pty) {
@@ -1853,9 +1882,13 @@ impl Daemon {
         if agents.iter().any(|a| &a.id != id && a.alive && !a.archived) || !terminals.is_empty() {
             bail!("multiple source writers; settle ownership before collecting");
         }
-        self.session(&SessionRef::Agent(id.clone()))
-            .context("source PTY disappeared")?
-            .write_input(data)?;
+        let pty = self
+            .session(&SessionRef::Agent(id.clone()))
+            .context("source PTY disappeared")?;
+        if pty.menu_on_screen() {
+            bail!("a menu holds the source session's screen; answer it and retry");
+        }
+        pty.write_input(data)?;
         Ok(())
     }
 
@@ -3983,6 +4016,12 @@ impl Daemon {
             bail!(Refusal::Conflict.message(format!(
                 "\"{}\" changed status at {}, after {expected_status_at}; read it again",
                 agent.name, agent.status_changed_at
+            )));
+        }
+        if self.only_a_menu_holds(id) {
+            bail!(Refusal::Conflict.message(format!(
+                "\"{}\" shows a menu, not a permission request; open the session and choose there",
+                agent.name
             )));
         }
         self.session(&SessionRef::Agent(id.clone()))
@@ -8706,6 +8745,331 @@ mod tests {
         daemon.kill_session(&pty.sref);
         assert!(result.expect("stalled parent held up another session"));
         filled.unwrap();
+    }
+
+    const MENU: &[u8] = include_bytes!("registry/fixtures/codex-0.177.1-update.bin");
+
+    /// A CLI that draws whichever of `menu` and `blank` was last named on
+    /// its stdin, over a session row in `status`.
+    async fn menu_cli(
+        id: &str,
+        status: Option<AgentStatus>,
+    ) -> (tempfile::TempDir, Arc<Daemon>, AgentId, Arc<PtySession>) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("menu"), MENU).unwrap();
+        std::fs::write(tmp.path().join("blank"), "\x1b[2J\x1b[H\x1b[?25hblank").unwrap();
+        let daemon = test_daemon();
+        seed_projects(&daemon, &["p"]);
+        seed_worktree(&daemon, "p", "w", tmp.path().to_str().unwrap(), true);
+        let id = AgentId(id.into());
+        if let Some(status) = status {
+            seed_agent(&daemon, id.as_str(), "w", None);
+            daemon.store.set_agent_status(&id, status).unwrap();
+        }
+        let sref = SessionRef::Agent(id.clone());
+        spawn_live(
+            &daemon,
+            sref.clone(),
+            tmp.path(),
+            "stty -echo; printf ready; while read -r f; do case $f in *menu) cat menu ;; *) cat blank ;; esac; done",
+        );
+        let pty = daemon.session(&sref).unwrap();
+        screen_until(&pty, |s| s.contains("ready")).await;
+        (tmp, daemon, id, pty)
+    }
+
+    async fn draw(pty: &PtySession, screen: &str) {
+        pty.write_input(format!("{screen}\n").as_bytes()).unwrap();
+        let shows = if screen == "menu" {
+            "enter continue"
+        } else {
+            "blank"
+        };
+        let other = if screen == "menu" {
+            "blank"
+        } else {
+            "enter continue"
+        };
+        screen_until(pty, |s| s.contains(shows) && !s.contains(other)).await;
+    }
+
+    fn status_at(daemon: &Arc<Daemon>, id: &AgentId, now: Instant) -> AgentStatus {
+        daemon.poll_menus(now);
+        daemon.store.get_agent(id).unwrap().unwrap().status
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_menu_counts_after_its_hold_and_recovers_after_two_samples_without_it() {
+        use AgentStatus::{Fresh, NeedsFeedback};
+        let (_tmp, daemon, id, pty) = menu_cli("a", Some(Fresh)).await;
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        draw(&pty, "menu").await;
+        assert_eq!(status_at(&daemon, &id, at(0)), Fresh);
+        assert_eq!(status_at(&daemon, &id, at(4)), Fresh);
+        draw(&pty, "blank").await;
+        assert_eq!(
+            status_at(&daemon, &id, at(5)),
+            Fresh,
+            "gone within its hold"
+        );
+        draw(&pty, "menu").await;
+        assert_eq!(
+            status_at(&daemon, &id, at(6)),
+            Fresh,
+            "the hold starts over"
+        );
+        assert_eq!(status_at(&daemon, &id, at(11)), NeedsFeedback);
+        draw(&pty, "blank").await;
+        assert_eq!(status_at(&daemon, &id, at(12)), NeedsFeedback);
+        draw(&pty, "menu").await;
+        assert_eq!(status_at(&daemon, &id, at(13)), NeedsFeedback, "redrawn");
+        draw(&pty, "blank").await;
+        assert_eq!(status_at(&daemon, &id, at(14)), NeedsFeedback);
+        assert_eq!(status_at(&daemon, &id, at(15)), Fresh);
+        daemon.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn client_input_starts_a_menus_hold_over() {
+        use AgentStatus::{Fresh, NeedsFeedback};
+        let (_tmp, daemon, id, pty) = menu_cli("a", Some(Fresh)).await;
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        draw(&pty, "menu").await;
+        for secs in [0, 4, 8, 12] {
+            daemon.client_input(&pty.sref, b"x").unwrap();
+            assert_eq!(status_at(&daemon, &id, at(secs)), Fresh, "{secs}s");
+        }
+        assert_eq!(status_at(&daemon, &id, at(16)), Fresh);
+        assert_eq!(status_at(&daemon, &id, at(17)), NeedsFeedback);
+        daemon.client_input(&pty.sref, b"x").unwrap();
+        assert_eq!(status_at(&daemon, &id, at(18)), NeedsFeedback);
+        daemon.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_menu_that_settled_before_its_row_existed_is_reported_once_it_does() {
+        use AgentStatus::{Fresh, NeedsFeedback};
+        let (_tmp, daemon, id, pty) = menu_cli("late", None).await;
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        draw(&pty, "menu").await;
+        daemon.poll_menus(at(0));
+        daemon.poll_menus(at(5));
+        seed_agent(&daemon, id.as_str(), "w", None);
+        daemon.store.set_agent_status(&id, Fresh).unwrap();
+        assert_eq!(status_at(&daemon, &id, at(6)), NeedsFeedback);
+        daemon.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_menu_that_left_during_adoption_does_not_hold_the_adopted_session() {
+        use AgentStatus::Fresh;
+        let (_tmp, daemon, id, pty) = menu_cli("warm", None).await;
+        let key = (WorktreeId("w".into()), AgentKind::Claude);
+        daemon.prewarmed.lock().unwrap().insert(
+            key.clone(),
+            PrewarmEntry {
+                agent_id: id.clone(),
+                spawned_at: Instant::now(),
+                model: None,
+                effort: None,
+                buffered_hooks: Vec::new(),
+            },
+        );
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        draw(&pty, "menu").await;
+        daemon.poll_menus(at(0));
+        daemon.poll_menus(at(5));
+        let adopted = daemon.prewarmed.lock().unwrap().remove(&key).unwrap();
+        draw(&pty, "blank").await;
+        daemon.poll_menus(at(6));
+        daemon.poll_menus(at(7));
+        seed_agent(&daemon, id.as_str(), "w", None);
+        daemon.store.set_agent_status(&id, Fresh).unwrap();
+        for (event, sid) in adopted.buffered_hooks {
+            daemon.apply_hook_event(&id, event, sid);
+        }
+        assert_eq!(status_at(&daemon, &id, at(8)), Fresh);
+        assert_eq!(status_at(&daemon, &id, at(9)), Fresh);
+        daemon.kill_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approve_answers_a_permission_prompt_and_no_other_menu() {
+        let (tmp, daemon, id, pty) = heartbeat_session("sleep 30");
+        daemon.kill_session(&pty.sref);
+        std::fs::write(tmp.path().join("menu"), MENU).unwrap();
+        daemon
+            .store
+            .set_agent_status(&id, AgentStatus::Fresh)
+            .unwrap();
+        let sref = SessionRef::Agent(id.clone());
+        spawn_live(
+            &daemon,
+            sref.clone(),
+            tmp.path(),
+            "stty raw -echo; cat menu; exec cat > received",
+        );
+        let pty = daemon.session(&sref).unwrap();
+        screen_until(&pty, |s| s.contains("enter continue")).await;
+        let t0 = Instant::now();
+        daemon.poll_menus(t0);
+        assert_eq!(
+            status_at(&daemon, &id, t0 + Duration::from_secs(5)),
+            AgentStatus::NeedsFeedback
+        );
+        let approve = || {
+            let row = daemon.store.get_agent(&id).unwrap().unwrap();
+            daemon.approve(&id, row.status_changed_at)
+        };
+        assert!(approve().is_err(), "approved a start-up menu");
+        daemon.apply_hook_event(&id, HookEvent::PermissionRequest, None);
+        approve().unwrap();
+        let received = received_until(&tmp.path().join("received"), |b| b.contains(&b'\r')).await;
+        daemon.kill_all();
+        assert_eq!(
+            received.iter().filter(|b| **b == b'\r').count(),
+            1,
+            "{received:?}"
+        );
+    }
+
+    /// The bytes a wake wrote, without the replies the daemon sent to the
+    /// fixture's terminal queries, which all start with an escape.
+    fn typed_bytes(received: &[u8]) -> String {
+        let text = String::from_utf8_lossy(received).into_owned();
+        match text.find("[nebula]") {
+            Some(at) => text[at..].split('\x1b').next().unwrap().to_owned(),
+            None => text.matches('\r').collect(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_the_daemon_types_reaches_a_menu_and_the_wake_follows_it() {
+        let (tmp, daemon, lead, pty) = heartbeat_session("sleep 30");
+        daemon.kill_session(&pty.sref);
+        std::fs::write(tmp.path().join("menu"), MENU).unwrap();
+        // A background job reads /dev/null in a non-interactive shell, so the drawing half runs there.
+        spawn_live(
+            &daemon,
+            pty.sref.clone(),
+            tmp.path(),
+            "stty raw -echo; cat menu; { while [ ! -e go ]; do sleep 0.05; done; printf '\\033[2J\\033[H\\033[?25h❯ '; } & exec cat > received",
+        );
+        let pty = daemon.session(&pty.sref).unwrap();
+        screen_until(&pty, |s| s.contains("enter continue")).await;
+        let idle = HookEvent::Notification {
+            notification_type: Some("idle_prompt".into()),
+        };
+        daemon.apply_hook_event(&lead, idle, None);
+        let revision = daemon
+            .store
+            .get_agent(&lead)
+            .unwrap()
+            .unwrap()
+            .status_changed_at;
+        let nudge = daemon
+            .submit_line(&lead, &pty, "nudge", FeedbackPolicy::Skip)
+            .await;
+        assert!(matches!(nudge, Err(Undelivered::Superseded)), "{nudge:?}");
+        let branch = daemon
+            .store
+            .get_worktree(&WorktreeId("w".into()))
+            .unwrap()
+            .unwrap()
+            .branch;
+        let collected = daemon
+            .collect_input(&lead, &WorktreeId("w".into()), &branch, revision, b"\r")
+            .unwrap_err();
+        assert!(collected.to_string().contains("menu"), "{collected:#}");
+        let child = seed_child(&daemon, &lead, "child");
+        daemon.apply_hook_event(&child, HookEvent::Stop, None);
+        tokio::time::sleep(PARENT_WAKE_WINDOW + Duration::from_millis(1500)).await;
+        let log = tmp.path().join("received");
+        let before = std::fs::read(&log).unwrap_or_default();
+        let held = daemon.held_wakes().len();
+        std::fs::write(tmp.path().join("go"), "").unwrap();
+        let after = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let text = typed_bytes(&std::fs::read(&log).unwrap_or_default());
+                if text.starts_with("[nebula]") && text.ends_with('\r') {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        daemon.kill_all();
+        assert_eq!(typed_bytes(&before), "", "typed into the menu");
+        assert_eq!(held, 1);
+        assert_eq!(
+            after.expect("the wake was lost"),
+            "[nebula] worker \"child\" finished — nebula agent read child\r"
+        );
+    }
+
+    /// A menu that opens between a wake's text and its Enter, answered by
+    /// the user: the CLI either kept the text in its input or lost it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_caught_by_a_menu_before_its_enter_is_finished_once_the_menu_is_gone() {
+        const LINE: &str = "[nebula] worker \"child\" finished — nebula agent read child";
+        for (kept, want) in [
+            ("cat text", format!("{LINE}\r")),
+            ("true", format!("{LINE}\r")),
+        ] {
+            let (tmp, daemon, lead, first) = heartbeat_session("sleep 30");
+            daemon.kill_session(&first.sref);
+            std::fs::write(tmp.path().join("menu"), MENU).unwrap();
+            spawn_live(
+                &daemon,
+                first.sref.clone(),
+                tmp.path(),
+                &format!("stty raw -echo; printf '❯ '; dd bs=4096 count=1 of=text 2>/dev/null; cat menu; : > answer; while ! grep -q y answer; do dd bs=4096 count=1 >> answer 2>/dev/null; done; printf '\\033[2J\\033[H\\033[?25h❯ '; {kept}; exec cat > received"),
+            );
+            let pty = daemon.session(&first.sref).unwrap();
+            screen_until(&pty, |s| s.contains('❯')).await;
+            daemon
+                .store
+                .set_agent_status(&lead, AgentStatus::Finished)
+                .unwrap();
+            let child = seed_child(&daemon, &lead, "child");
+            daemon.apply_hook_event(&child, HookEvent::Stop, None);
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while !std::fs::read_to_string(tmp.path().join("text"))
+                    .is_ok_and(|text| text == LINE)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the wake's text never arrived");
+            screen_until(&pty, |s| s.contains("enter continue")).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let answer = std::fs::read(tmp.path().join("answer")).unwrap_or_default();
+            daemon.client_input(&pty.sref, b"y").unwrap();
+            let log = tmp.path().join("received");
+            let received = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let text = std::fs::read_to_string(&log).unwrap_or_default();
+                    if text.ends_with('\r') {
+                        break text;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            daemon.kill_all();
+            assert!(!answer.contains(&b'\r'), "{kept}: Enter reached the menu");
+            let received = received.unwrap_or_else(|_| panic!("{kept}: the wake was lost"));
+            let whole = match kept {
+                "true" => received,
+                _ => format!("{LINE}{received}"),
+            };
+            assert_eq!(whole, want, "{kept}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

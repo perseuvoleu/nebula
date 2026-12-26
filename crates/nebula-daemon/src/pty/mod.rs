@@ -461,6 +461,11 @@ impl PtySession {
         }
     }
 
+    /// Whether a menu holds the screen as of the output read so far.
+    pub(crate) fn menu_on_screen(&self) -> bool {
+        self.menu_watch.lock().unwrap().drawn_on(self)
+    }
+
     /// Last applied PTY size (cols, rows) — the grid ReadSession renders at.
     pub fn size(&self) -> (u16, u16) {
         *self.last_size.lock().unwrap()

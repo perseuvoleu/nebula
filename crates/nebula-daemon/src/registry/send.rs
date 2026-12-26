@@ -260,6 +260,11 @@ fn shows(draft: &str, text: &SendText) -> bool {
     chip || (rest.is_empty() && !want.is_empty())
 }
 
+/// The input box holds `line` and nothing else.
+pub(super) fn holds_only(screen: &vt100::Screen, kind: AgentKind, line: &str) -> bool {
+    read_draft(screen, kind).is_some_and(|draft| shows(&draft, &SendText::Typed(line.to_owned())))
+}
+
 /// What a send owns the input at: the client input generation it started
 /// on, and the CLI it reads the input of.
 #[derive(Clone, Copy)]
@@ -546,6 +551,12 @@ impl Daemon {
             return Err(lost(match write {
                 Write::Text => "the session asked for feedback; nothing was typed",
                 Write::Enter => "the session asked for feedback; no Enter was pressed",
+            }));
+        }
+        if pty.menu_on_screen() {
+            return Err(lost(match write {
+                Write::Text => "a menu holds the session's screen; nothing was typed",
+                Write::Enter => "a menu holds the session's screen; no Enter was pressed",
             }));
         }
         pty.type_input(data).map_err(failed)?;
