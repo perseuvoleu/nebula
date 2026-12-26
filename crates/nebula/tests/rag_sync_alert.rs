@@ -311,6 +311,7 @@ fn credentials_reach_neither_the_notification_nor_the_state() {
         "api: sync failed: curl: https://SECRET4@example.invalid/x Bearer SECRET5abcdefghijk",
         "app: sync failed: denied {\"Authorization\":\"Basic SECRET6==\"}",
         "cli: sync failed: denied, authorization: token SECRET7",
+        "sso: sync failed: http://example.invalid/login?email=me@example.invalid&access_token=SECRET8",
     ]));
     let sent = host.sent().concat();
     let state = fs::read_to_string(host.state()).unwrap();

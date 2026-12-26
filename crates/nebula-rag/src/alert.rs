@@ -172,6 +172,10 @@ fn cut_authorization(text: &str) -> String {
 fn redact_url(word: &str) -> String {
     // Up to the last `@`: a password may hold an unescaped `/`.
     let word = match (word.find("://"), word.rfind('@')) {
+        // An `@` past a `?` may end a password or sit in the query: show neither.
+        (Some(scheme), Some(at)) if scheme < at && word[..at].contains(['?', '#']) => {
+            format!("{}://***", &word[..scheme])
+        }
         (Some(scheme), Some(at)) if scheme < at => {
             format!("{}://***{}", &word[..scheme], &word[at..])
         }
