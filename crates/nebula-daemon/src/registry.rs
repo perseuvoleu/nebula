@@ -331,6 +331,15 @@ pub(crate) enum FeedbackPolicy {
     Skip,
 }
 
+/// One write of a guarded line.
+#[derive(Clone, Copy, PartialEq)]
+enum Frame<'a> {
+    Text(&'a str),
+    /// Ctrl-U, over an input proven to hold only a stale line.
+    Clear,
+    Enter,
+}
+
 /// How far a guarded line got before it stopped.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Undelivered {
@@ -1479,6 +1488,15 @@ impl Daemon {
         }
     }
 
+    /// A wake's child, here or on a relayed host.
+    fn wake_child(&self, id: &AgentId) -> Result<Option<Agent>> {
+        Ok(self.store.get_agent(id)?.or_else(|| {
+            self.mirrored()
+                .into_iter()
+                .find_map(|mirror| mirror.agents.into_iter().find(|a| &a.id == id))
+        }))
+    }
+
     async fn submit_wake(
         &self,
         parent: &AgentId,
@@ -1488,14 +1506,7 @@ impl Daemon {
     ) -> Result<()> {
         let (mut visible, mut omitted) = (Vec::new(), Vec::new());
         for edge in edges {
-            let child = match self.store.get_agent(&edge.id)? {
-                Some(child) => Some(child),
-                None => self
-                    .mirrored()
-                    .into_iter()
-                    .find_map(|mirror| mirror.agents.into_iter().find(|a| a.id == edge.id)),
-            };
-            match child {
+            match self.wake_child(&edge.id)? {
                 Some(child) if child.archived => {
                     tracing::info!(%parent, child = %edge.id, "omitting archived child from wake");
                     omitted.push(edge);
@@ -1525,6 +1536,22 @@ impl Daemon {
                 .advance_wakes(parent, &visible, state)
                 .context("could not record a wake")
         };
+        let current = || {
+            let mut still = Vec::new();
+            for edge in &visible {
+                let reported = match self.wake_child(&edge.id)? {
+                    // Parking a finished child changes nothing it reported.
+                    Some(child) if !child.archived => {
+                        child.status == edge.status || child.status == AgentStatus::Disconnected
+                    }
+                    _ => false,
+                };
+                if reported {
+                    still.push(edge.clone());
+                }
+            }
+            Ok((!still.is_empty()).then(|| wake_line(&still)))
+        };
         self.submit_locked(
             parent,
             pty,
@@ -1533,6 +1560,7 @@ impl Daemon {
             Gate::Open,
             codex_until,
             &record,
+            &current,
         )
         .await?;
         let children = visible.iter().map(|e| &e.id).collect::<HashSet<_>>().len();
@@ -1583,7 +1611,16 @@ impl Daemon {
             };
             let gate = gate().map_err(Undelivered::Text)?;
             match self
-                .submit_locked(id, pty, line, feedback, gate, codex_until, &|_| Ok(()))
+                .submit_locked(
+                    id,
+                    pty,
+                    line,
+                    feedback,
+                    gate,
+                    codex_until,
+                    &|_| Ok(()),
+                    &|| Ok(Some(line.to_owned())),
+                )
                 .await
             {
                 Err(Undelivered::NotReady) => continue,
@@ -1642,6 +1679,7 @@ impl Daemon {
         gate: Gate,
         codex_until: tokio::time::Instant,
         record: &(dyn Fn(WakeState) -> Result<()> + Sync),
+        current: &(dyn Fn() -> Result<Option<String>> + Sync),
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
         if !line.chars().all(|c| line_character(&c)) {
@@ -1651,7 +1689,8 @@ impl Daemon {
         }
         let input_count_at_text = std::sync::atomic::AtomicU64::new(0);
         // `proven_at`: the client input count a menu's leftovers were read at.
-        let write = |enter: bool, proven_at: Option<u64>| {
+        let write = |frame: Frame, proven_at: Option<u64>| {
+            let enter = frame == Frame::Enter;
             let failed = if enter {
                 Undelivered::Enter
             } else {
@@ -1719,7 +1758,11 @@ impl Daemon {
                 input_count_at_text.store(pty.client_input_count.load(Relaxed), Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
-            let data = if enter { b"\r" } else { line.as_bytes() };
+            let data = match frame {
+                Frame::Text(text) => text.as_bytes(),
+                Frame::Clear => b"\x15",
+                Frame::Enter => b"\r",
+            };
             pty.type_input(data).map_err(|e| {
                 match e.downcast_ref::<crate::pty::InputStopped>() {
                     Some(stopped) if stopped.sent > 0 => Undelivered::Partial(e),
@@ -1729,7 +1772,7 @@ impl Daemon {
             crate::server::note_submitted(&pty.sref, data);
             Ok(Some(row))
         };
-        if write(false, None)?.is_none() {
+        if write(Frame::Text(line), None)?.is_none() {
             return Err(match feedback {
                 FeedbackPolicy::Skip => Undelivered::Superseded,
                 FeedbackPolicy::Wait => Undelivered::NotReady,
@@ -1739,10 +1782,14 @@ impl Daemon {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
         let mut prompts = self.collect_events.subscribe();
+        let mut line = line.to_owned();
         let mut proven_at = None;
+        let mut line_waits = true;
         let before = loop {
-            if let Some(row) = write(true, proven_at)? {
-                break row;
+            if line_waits {
+                if let Some(row) = write(Frame::Enter, proven_at)? {
+                    break row;
+                }
             }
             if feedback == FeedbackPolicy::Skip
                 || (proven_at.is_none() && !self.menu_opened(pty).await)
@@ -1753,24 +1800,37 @@ impl Daemon {
             }
             record(WakeState::Settled).map_err(Undelivered::Text)?;
             let (left, count) = self
-                .left_by_menu(id, pty, line, codex_until)
+                .left_by_menu(id, pty, &line, codex_until, &mut prompts)
                 .await
                 .map_err(Undelivered::Text)?;
+            let now = current().map_err(Undelivered::Text)?;
             proven_at = Some(count);
-            match left {
-                Left::Line => {
+            line_waits = false;
+            match (left, now) {
+                (Left::Submitted, _) | (Left::Nothing, None) => return Ok(()),
+                (Left::Line, Some(now)) if now == line => {
                     record(WakeState::Typing).map_err(Undelivered::Text)?;
                     input_count_at_text.store(count, Relaxed);
                 }
-                Left::Nothing => {
-                    if write(false, proven_at)?.is_none() {
+                // The line is stale. The next pass types what is still true,
+                // once the input reads empty.
+                (Left::Line, now) => {
+                    if write(Frame::Clear, proven_at)?.is_some() && now.is_none() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                (Left::Nothing, Some(now)) => {
+                    line = now;
+                    if write(Frame::Text(&line), proven_at)?.is_none() {
                         continue;
                     }
                     proven_at = None;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
-            seen |= screens.changed().is_some_and(|s| input_contains(s, line));
+            line_waits = true;
+            seen |= screens.changed().is_some_and(|s| input_contains(s, &line));
         };
         let confirmed = async {
             loop {
@@ -1798,7 +1858,7 @@ impl Daemon {
                     }
                 }
                 if let Some(screen) = screens.changed() {
-                    let pending = input_contains(screen, line);
+                    let pending = input_contains(screen, &line);
                     if seen && !pending {
                         return Ok(());
                     }
@@ -9047,11 +9107,17 @@ mod tests {
     impl CaughtWake {
         /// `hook`: the CLI reports the menu as a permission request.
         async fn open(mode: &str, hook: bool) -> Self {
+            Self::open_with(mode, hook, &["child"], WAKE).await
+        }
+
+        async fn open_with(mode: &str, hook: bool, children: &[&str], wake: &str) -> Self {
             let (_bin, tmp, daemon, lead, pty) = composer_session(0, true, mode, "");
             screen_until(&pty, |s| s.contains('›') || s.contains("input:")).await;
             daemon.apply_hook_event(&lead, HookEvent::Stop, None);
-            let child = seed_child(&daemon, &lead, "child");
-            daemon.apply_hook_event(&child, HookEvent::Stop, None);
+            for name in children {
+                let child = seed_child(&daemon, &lead, name);
+                daemon.apply_hook_event(&child, HookEvent::Stop, None);
+            }
             let caught = Self {
                 _bin,
                 tmp,
@@ -9059,18 +9125,43 @@ mod tests {
                 lead,
                 pty,
             };
-            caught.input_until(|input| input == WAKE).await;
+            caught.input_until(|input| input == wake).await;
             if hook {
                 caught.hook(HookEvent::PermissionRequest);
             }
             screen_until(&caught.pty, |s| s.contains("enter confirm")).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            assert_eq!(caught.input(), WAKE, "typed into the menu");
+            assert_eq!(caught.input(), wake, "typed into the menu");
             caught
         }
 
         fn hook(&self, event: HookEvent) {
             self.daemon.apply_hook_event(&self.lead, event, None);
+        }
+
+        fn child_starts_again(&self, name: &str) {
+            self.daemon
+                .apply_hook_event(&AgentId(name.into()), HookEvent::UserPromptSubmit, None);
+        }
+
+        /// The wake is over, and the CLI read `input` and was given `submitted`.
+        async fn ends_with(self, input: &str, submitted: &str) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            self.queue_empties().await;
+            self.daemon.kill_session(&self.pty.sref);
+            assert_eq!(self.input(), input);
+            assert_eq!(received(&self.tmp, "submitted"), submitted);
+        }
+
+        /// A wake leaves the queue once the CLI showed it took the line, or
+        /// 5 s after an Enter whose line never got on screen.
+        async fn queue_empties(&self) {
+            let emptied = tokio::time::timeout(Duration::from_secs(10), async {
+                while !self.daemon.held_wakes().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            assert!(emptied.await.is_ok(), "{:?}", self.daemon.held_wakes());
         }
 
         fn key(&self, data: &str) {
@@ -9110,11 +9201,11 @@ mod tests {
 
         async fn delivered_once(self, input: &str) {
             self.input_until(|now| now.len() >= input.len()).await;
+            self.queue_empties().await;
             tokio::time::sleep(Duration::from_secs(1)).await;
             self.daemon.kill_session(&self.pty.sref);
             assert_eq!(self.input(), input);
             assert_eq!(received(&self.tmp, "submitted"), format!("{WAKE}\n"));
-            assert!(self.daemon.held_wakes().is_empty());
         }
     }
 
@@ -9163,6 +9254,57 @@ mod tests {
         let caught = CaughtWake::open("menu-drop", false).await;
         caught.key("\r");
         caught.delivered_once(&format!("{WAKE}\r{WAKE}\r")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_the_user_submitted_after_an_approval_is_not_typed_again() {
+        let caught = CaughtWake::open("menu-keep", true).await;
+        caught.approve();
+        caught.hook(HookEvent::Stop);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        caught.key("\r");
+        caught.input_until(|input| input.ends_with("\r\r")).await;
+        caught.hook(HookEvent::UserPromptSubmit);
+        caught.hook(HookEvent::Stop);
+        caught
+            .ends_with(&format!("{WAKE}\r\r"), &format!("{WAKE}\n"))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_a_menu_lost_skips_a_child_that_started_again_behind_a_draft() {
+        let caught = CaughtWake::open("menu-drop", false).await;
+        caught.key("\r");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        caught.key(DRAFT);
+        let drafted = format!("{WAKE}\r{DRAFT}");
+        caught.stays_queued(&drafted).await;
+        caught.child_starts_again("child");
+        caught.key("\x15");
+        caught.ends_with(&format!("{drafted}\x15"), "").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_line_that_went_stale_under_a_menu_is_cleared() {
+        let caught = CaughtWake::open("menu-keep", false).await;
+        caught.child_starts_again("child");
+        caught.key("\r");
+        caught.ends_with(&format!("{WAKE}\r\x15"), "").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_left_by_a_menu_names_only_the_children_still_settled() {
+        let both =
+            "[nebula] 2 workers settled: \"a\" finished, \"b\" finished — nebula agent read a";
+        let one = "[nebula] worker \"b\" finished — nebula agent read b";
+        for (mode, clear) in [("menu-keep", "\x15"), ("menu-drop", "")] {
+            let caught = CaughtWake::open_with(mode, false, &["a", "b"], both).await;
+            caught.child_starts_again("a");
+            caught.key("\r");
+            caught
+                .ends_with(&format!("{both}\r{clear}{one}\r"), &format!("{one}\n"))
+                .await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -260,10 +260,9 @@ fn shows(draft: &str, text: &SendText) -> bool {
     chip || (rest.is_empty() && !want.is_empty())
 }
 
-/// Whether the input holds just `line` or nothing; `None` for any other
-/// text and for an input that is not recognized.
-pub(super) fn left_in_input(screen: &vt100::Screen, kind: AgentKind, line: &str) -> Option<Left> {
-    match read_draft(screen, kind)?.as_str() {
+/// Whether a draft is just `line` or nothing; `None` for any other text.
+pub(super) fn left_in_input(draft: &str, line: &str) -> Option<Left> {
+    match draft {
         "" => Some(Left::Nothing),
         draft => shows(draft, &SendText::Typed(line.to_owned())).then_some(Left::Line),
     }

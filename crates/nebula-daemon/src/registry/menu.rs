@@ -3,8 +3,9 @@
 //! `needs_feedback` while it stays, and nothing the daemon types reaches it
 //! from the moment it is drawn. Nothing here answers a menu.
 
-use super::send::{blocking_menu, left_in_input};
-use super::{mid_codex_turn, Daemon};
+use super::send::{blocking_menu, left_in_input, read_draft};
+use super::{input_contains, mid_codex_turn, Daemon};
+use crate::collect::CollectEvent;
 use crate::pty::{PtySession, ScreenFollower};
 use crate::status::HookEvent;
 use anyhow::{Context, Result};
@@ -12,6 +13,7 @@ use nebula_core::{AgentId, AgentStatus, SessionRef};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 pub(crate) const MENU_POLL: Duration = Duration::from_secs(1);
 /// How long a menu stays, with no key from a client, before it counts: a CLI
@@ -27,6 +29,8 @@ const MENU_DRAWN: Duration = Duration::from_secs(1);
 pub(super) enum Left {
     Line,
     Nothing,
+    /// A prompt went in and took the line with it.
+    Submitted,
 }
 
 /// Follows one PTY's screen and tells when a menu settled on it or left.
@@ -132,9 +136,12 @@ impl Daemon {
         pty: &Arc<PtySession>,
         line: &str,
         codex_until: tokio::time::Instant,
+        prompts: &mut broadcast::Receiver<CollectEvent>,
     ) -> Result<(Left, u64)> {
         let mut screens = pty.screen_updates();
         let mut input = None;
+        let mut gone = false;
+        let mut prompted = false;
         let mut proof: Option<((Left, u64), Instant)> = None;
         loop {
             anyhow::ensure!(!self.shutdown.is_cancelled(), "daemon shutting down");
@@ -144,7 +151,15 @@ impl Daemon {
             let row = self.store.get_agent(id)?.context("missing session")?;
             anyhow::ensure!(!row.archived, "session archived");
             if let Some(screen) = screens.changed() {
-                input = left_in_input(screen, row.kind, line);
+                let draft = read_draft(screen, row.kind);
+                gone = draft.is_some() && !input_contains(screen, line);
+                input = draft.and_then(|draft| left_in_input(&draft, line));
+            }
+            while let Ok(event) = prompts.try_recv() {
+                prompted |= matches!(event, CollectEvent::Prompt(agent) if &agent == id);
+            }
+            if prompted && gone {
+                return Ok((Left::Submitted, count));
             }
             let busy = interrupted
                 || row.status == AgentStatus::NeedsFeedback
