@@ -47,6 +47,8 @@ pub struct Layout {
     pub data_dir: PathBuf,
     pub env_file: PathBuf,
     pub nebula: PathBuf,
+    /// Holds `nh`, which a user unit's PATH may leave out.
+    pub nh_dir: PathBuf,
     /// Set when the data dir is not the default (tests, parallel installs):
     /// the units must carry it.
     pub data_dir_override: bool,
@@ -69,8 +71,28 @@ impl Layout {
             data_dir: nebula_core::paths::data_dir(),
             env_file: env_path(),
             nebula,
+            nh_dir: nh_dir(&home),
             data_dir_override: std::env::var("NEBULA_DATA_DIR").is_ok_and(|v| !v.is_empty()),
         })
+    }
+
+    /// Units split at spaces and expand `%` and `$`, each directive its own
+    /// way (systemd.syntax(7), systemd.service(5)), so only paths that mean
+    /// the same everywhere are written into them.
+    fn check_paths(&self) -> Result<()> {
+        for path in [&self.data_dir, &self.env_file, &self.nebula, &self.nh_dir] {
+            let plain = path.to_str().is_some_and(|p| {
+                p.chars()
+                    .all(|c| c.is_alphanumeric() || "/._-+@,=~".contains(c))
+            });
+            if !path.is_absolute() || !plain {
+                bail!(
+                    "{}: systemd units need an absolute path of letters, digits and /._-+@,=~",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn bin_dir(&self) -> PathBuf {
@@ -99,6 +121,13 @@ fn default_exe(home: &Path) -> Result<PathBuf> {
         return Ok(home.join(".local/bin/nebula"));
     }
     Ok(exe)
+}
+
+/// Where setup's own PATH finds `nh`, else where it is normally installed.
+fn nh_dir(home: &Path) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .find(|dir| dir.is_absolute() && dir.join("nh").is_file())
+        .unwrap_or_else(|| home.join(".local/bin"))
 }
 
 fn rag_env(l: &Layout) -> String {
@@ -132,9 +161,7 @@ pub fn sync_service(l: &Layout) -> String {
     )
 }
 
-/// `nh` is installed beside nebula, which a user unit's PATH leaves out.
 pub fn sync_alert_service(l: &Layout) -> String {
-    let bin = l.nebula.parent().unwrap_or(Path::new("/usr/local/bin"));
     format!(
         "[Unit]\n\
          Description=Notify Nebula Home that nebula rag sync failed\n\
@@ -146,7 +173,7 @@ pub fn sync_alert_service(l: &Layout) -> String {
          ExecStart={} rag sync-alert\n\
          TimeoutStartSec=2min\n",
         rag_env(l),
-        bin.display(),
+        l.nh_dir.display(),
         l.nebula.display()
     )
 }
@@ -296,6 +323,7 @@ pub struct Opts {
 
 pub fn run(opts: Opts) -> Result<()> {
     let l = Layout::detect(opts.exe)?;
+    l.check_paths()?;
     let files = files(&l, &opts.prefix);
     if opts.dry_run {
         for (path, body) in &files {
@@ -324,6 +352,12 @@ pub fn run(opts: Opts) -> Result<()> {
         println!(
             "warning: {} does not exist yet — the units call it",
             l.nebula.display()
+        );
+    }
+    if !l.nh_dir.join("nh").exists() {
+        println!(
+            "warning: no nh in {} — a failed sync cannot alert",
+            l.nh_dir.display()
         );
     }
     for (path, body) in &files {
@@ -377,6 +411,7 @@ mod tests {
             data_dir: "/h/.local/share/nebula".into(),
             env_file: "/h/.local/share/nebula/rag.env".into(),
             nebula: "/h/.local/bin/nebula".into(),
+            nh_dir: "/h/.local/bin".into(),
             data_dir_override: override_dir,
         }
     }

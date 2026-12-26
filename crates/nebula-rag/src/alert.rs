@@ -2,8 +2,9 @@
 //! the sync service fails. It reads the failed run's log, splits it into
 //! problems and sends `nh notify` for those not reported yet.
 //!
-//! The reported problems live in one file, a key per line. A problem leaves
-//! it when a later sync gets past it; a successful sync deletes the file
+//! The reported problems live in one file, a key per line. An app's problem
+//! leaves it when a later sync gets past that app, any other when the next
+//! failure is a different one; a successful sync deletes the file
 //! (`ExecStartPost=` in the sync unit), so the next failure alerts again.
 
 use crate::sync::{APP_FAILED, APP_PAUSED, RUN_FAILED};
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 
 /// Longest a problem gets in the notification.
 const MAX_TEXT: usize = 300;
+/// Longest all of them get together.
+const MAX_BODY: usize = 1500;
 /// How long journald may lag behind the exit of the process it logs.
 const JOURNAL_LAG: Duration = Duration::from_secs(5);
 /// A number after one of these words says which error it is.
@@ -25,20 +28,30 @@ pub fn state_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn run() -> Result<()> {
-    let result = monitor("MONITOR_SERVICE_RESULT")?;
-    let status = monitor("MONITOR_EXIT_STATUS")?;
-    let log = run_log(
-        &monitor("MONITOR_INVOCATION_ID")?,
-        result == "exit-code" && status == "1",
-    )?;
-    let run = FailedRun::parse(&log, &result, &status);
+    let result = std::env::var("MONITOR_SERVICE_RESULT")
+        .context("MONITOR_SERVICE_RESULT unset: systemd runs this as the sync unit's OnFailure=")?;
+    // Unset when the process never started.
+    let status = std::env::var("MONITOR_EXIT_STATUS").unwrap_or_default();
+    let log = std::env::var("MONITOR_INVOCATION_ID")
+        .context("MONITOR_INVOCATION_ID unset")
+        .and_then(|id| run_log(&id, result == "exit-code" && status == "1"));
+    let run = match log {
+        Ok(log) => FailedRun::parse(&log, &result, &status),
+        Err(e) => {
+            eprintln!("{e:#}");
+            FailedRun {
+                problems: vec!["nebula rag sync failed and its log could not be read".into()],
+                reached_every_app: false,
+            }
+        }
+    };
 
     let state = state_path(&nebula_core::paths::data_dir());
     let reported = read_state(&state)?;
     let current: BTreeSet<String> = run.problems.iter().map(|p| key(p)).collect();
     let mut keep: BTreeSet<String> = reported
         .iter()
-        .filter(|k| !run.reached_every_app || current.contains(*k))
+        .filter(|k| current.contains(*k) || (k.contains(APP_FAILED) && !run.reached_every_app))
         .cloned()
         .collect();
     let new: Vec<&str> = run
@@ -53,11 +66,6 @@ pub fn run() -> Result<()> {
     }
     write_state(&state, &keep)?;
     sent
-}
-
-fn monitor(name: &str) -> Result<String> {
-    std::env::var(name)
-        .with_context(|| format!("{name} unset: systemd runs this as the sync unit's OnFailure="))
 }
 
 /// What the run printed. `ends_with_error`: it exited through main's error,
@@ -88,7 +96,7 @@ fn run_log(invocation: &str, ends_with_error: bool) -> Result<String> {
 }
 
 struct FailedRun {
-    /// One line each, as shown to the user.
+    /// One line each, without credentials.
     problems: Vec<String>,
     /// Else an app missing from `problems` may still be broken.
     reached_every_app: bool,
@@ -99,14 +107,15 @@ impl FailedRun {
         let mut problems: Vec<String> = log
             .lines()
             .filter(|l| l.contains(APP_FAILED))
-            .map(str::to_string)
+            .map(redact)
             .collect();
         let error = log
             .lines()
             .skip_while(|l| !l.starts_with("Error: "))
             .collect::<Vec<_>>()
             .join(" ");
-        let finished = error.ends_with(RUN_FAILED);
+        let error = redact(&error);
+        let finished = error.ends_with(RUN_FAILED) && !problems.is_empty();
         if !finished {
             problems.push(if result != "exit-code" {
                 format!("nebula rag sync did not finish: {result}")
@@ -121,6 +130,64 @@ impl FailedRun {
             reached_every_app: finished && !log.lines().any(|l| l.contains(APP_PAUSED)),
         }
     }
+}
+
+/// `text` without URL userinfo, query values and authorization credentials,
+/// its whitespace collapsed.
+fn redact(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut after_scheme = false;
+    for word in cut_authorization(text).split_whitespace() {
+        let credential =
+            after_scheme && (word.len() >= 16 || word.contains(|c: char| c.is_ascii_digit()));
+        out.push(if credential {
+            "***".into()
+        } else {
+            redact_url(word)
+        });
+        let last = word
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .find(|w| !w.is_empty())
+            .unwrap_or_default();
+        after_scheme = ["bearer", "basic"].contains(&last.to_ascii_lowercase().as_str());
+    }
+    out.join(" ")
+}
+
+/// Everything after `Authorization:` goes: where the credential ends
+/// depends on its scheme.
+fn cut_authorization(text: &str) -> String {
+    const HEADER: &str = "authorization";
+    let lower = text.to_ascii_lowercase();
+    for (start, _) in lower.match_indices(HEADER) {
+        let end = start + HEADER.len();
+        let value = text[end..].trim_start_matches(['"', '\'', '\\', ' ']);
+        if value.starts_with([':', '=']) {
+            return format!("{}: ***", &text[..end]);
+        }
+    }
+    text.to_string()
+}
+
+fn redact_url(word: &str) -> String {
+    // Up to the last `@`: a password may hold an unescaped `/`.
+    let word = match (word.find("://"), word.rfind('@')) {
+        (Some(scheme), Some(at)) if scheme < at => {
+            format!("{}://***{}", &word[..scheme], &word[at..])
+        }
+        _ => word.to_string(),
+    };
+    let Some(query) = word.find(['?', '#']) else {
+        return word;
+    };
+    let values: Vec<String> = word[query..]
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) => format!("{name}=***"),
+            None => pair.to_string(),
+        })
+        .collect();
+    format!("{}{}", &word[..query], values.join("&"))
 }
 
 /// The identity of a problem: its text without what changes between two
@@ -171,14 +238,19 @@ fn mask(text: &str) -> String {
 }
 
 fn notify(problems: &[&str]) -> Result<()> {
-    let body = problems
-        .iter()
-        .map(|p| p.chars().take(MAX_TEXT).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut body = String::new();
+    for (i, problem) in problems.iter().enumerate() {
+        let text: String = problem.chars().take(MAX_TEXT).collect();
+        if body.chars().count() + text.chars().count() > MAX_BODY {
+            body.push_str(&format!("… and {} more", problems.len() - i));
+            break;
+        }
+        body.push_str(&text);
+        body.push('\n');
+    }
     let st = Command::new("nh")
         .args(["notify", "--title", "nebula rag sync failed", "--body"])
-        .arg(&body)
+        .arg(body.trim_end())
         .status()
         .context("run nh")?;
     if !st.success() {
@@ -188,8 +260,13 @@ fn notify(problems: &[&str]) -> Result<()> {
 }
 
 fn read_state(path: &Path) -> Result<BTreeSet<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text.lines().map(str::to_string).collect()),
+    match std::fs::read(path) {
+        // Not text: corrupt, and rewritten after this run.
+        Ok(bytes) => Ok(String::from_utf8(bytes)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
