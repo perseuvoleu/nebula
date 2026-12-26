@@ -5234,7 +5234,16 @@ fn agent_spawn_command(
     };
     match kind {
         AgentKind::Claude => args.push("--dangerously-skip-permissions".to_string()),
-        AgentKind::Codex => args.extend(["--yolo".to_string(), "--no-daemon".to_string()]),
+        // Codex's startup update menu would hold the session before its first prompt.
+        AgentKind::Codex => args.extend(
+            [
+                "--yolo",
+                "--no-daemon",
+                "-c",
+                "check_for_update_on_startup=false",
+            ]
+            .map(String::from),
+        ),
         AgentKind::Cursor => args.push("--force".to_string()),
         AgentKind::Pi => {}
         AgentKind::Antigravity => args.push("--dangerously-skip-permissions".to_string()),
@@ -5729,7 +5738,12 @@ mod tests {
             agent_spawn_command(AgentKind::Codex, None, None, None, None, None),
             (
                 "codex".into(),
-                vec!["--yolo".to_string(), "--no-daemon".to_string()],
+                vec![
+                    "--yolo".to_string(),
+                    "--no-daemon".to_string(),
+                    "-c".to_string(),
+                    "check_for_update_on_startup=false".to_string()
+                ],
                 false
             )
         );
@@ -5765,7 +5779,9 @@ mod tests {
                     "resume".to_string(),
                     "sid-2".to_string(),
                     "--yolo".to_string(),
-                    "--no-daemon".to_string()
+                    "--no-daemon".to_string(),
+                    "-c".to_string(),
+                    "check_for_update_on_startup=false".to_string()
                 ],
                 true
             )
@@ -5914,6 +5930,8 @@ mod tests {
                 vec![
                     "--yolo".to_string(),
                     "--no-daemon".to_string(),
+                    "-c".to_string(),
+                    "check_for_update_on_startup=false".to_string(),
                     "--model".to_string(),
                     "gpt-5.5".to_string(),
                     "-c".to_string(),
