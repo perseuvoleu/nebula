@@ -2225,7 +2225,11 @@ fn link_outage_logs_one_warning_and_a_request_ends_it_at_once() {
         (tries.lines().count() >= 3).then_some(())
     });
     std::fs::remove_file(&down).unwrap();
-    add(&here, &["--project", "nebula"], "Back at once");
+    let argv = ["todo", "add", "--project", "nebula", "Back at once"].map(String::from);
+    let mut adding = here.spawn_cli(&argv);
+    let added = poll_until(Duration::from_secs(4), || adding.try_wait().unwrap())
+        .expect("the request waited for the scheduled try");
+    assert!(added.success());
     let log = std::fs::read_to_string(here.daemon_log()).unwrap();
     let logged = |what: &str| -> Vec<&str> {
         log.lines()
@@ -2233,7 +2237,9 @@ fn link_outage_logs_one_warning_and_a_request_ends_it_at_once() {
             .collect()
     };
     assert_eq!(logged("WARN").len(), 1, "{:?}", logged("WARN"));
-    assert!(logged("link up again")[0].contains("down_for"), "{log}");
+    let back = logged("link up again");
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].contains("down_for"), "{back:?}");
 }
 
 #[test]

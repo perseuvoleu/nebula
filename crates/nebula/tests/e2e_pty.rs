@@ -2319,11 +2319,12 @@ async fn a_relay_outage_logs_one_warning_and_a_request_ends_it_at_once() {
     .unwrap();
     assert!(!read.status.success(), "the host is still away: {read:?}");
     let back = poll_until(Duration::from_secs(4), async || {
-        logged("link up again").into_iter().next()
+        Some(logged("link up again")).filter(|lines| !lines.is_empty())
     })
     .await
     .expect("the request did not bring the relay back");
-    assert!(back.contains("down_for"), "{back}");
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].contains("down_for"), "{back:?}");
     assert_eq!(logged("WARN").len(), 1, "{:?}", logged("WARN"));
 }
 
