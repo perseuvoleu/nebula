@@ -4,8 +4,9 @@
 //! queued across a failure: a request the link never wrote is refused as
 //! unreachable, one it wrote and lost the answer to as outcome unknown.
 
+use crate::link_retry::LinkRetry;
 use crate::relay::{relay_command, RelayClient};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use nebula_core::board::{card_label, BoardOp, BoardPoll, BoardResult, Card, CardRef, Refusal};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, BufWriter};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -34,8 +35,6 @@ fn deadline(ms: Option<&str>) -> Duration {
 }
 /// Unanswered requests the link holds, as the relay caps its own.
 const MAX_PENDING: usize = 256;
-const RECONNECT_MIN: Duration = Duration::from_secs(2);
-const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 /// Where the link stands. `connections` counts handshakes, so a watcher
 /// sees every (re)connect; `attempts` counts connections that ended,
@@ -61,7 +60,7 @@ pub struct BoardLink {
     next_req: AtomicU64,
     state: watch::Sender<LinkState>,
     refused: Mutex<Option<String>>,
-    kick: Notify,
+    retry: LinkRetry,
     stop: CancellationToken,
 }
 
@@ -105,7 +104,7 @@ impl BoardLink {
             next_req: AtomicU64::new(1),
             state: watch::Sender::new(LinkState::default()),
             refused: Mutex::new(None),
-            kick: Notify::new(),
+            retry: LinkRetry::new("board", host),
             stop,
         });
         tokio::spawn(run(link.clone(), out_rx));
@@ -182,7 +181,7 @@ impl BoardLink {
         if seen.up {
             return;
         }
-        self.kick.notify_one();
+        self.retry.now();
         let _ = tokio::time::timeout(
             HANDSHAKE_TIMEOUT + Duration::from_secs(5),
             state.wait_for(|now| now.up || now.attempts > seen.attempts),
@@ -274,26 +273,19 @@ impl BoardLink {
 }
 
 async fn run(link: Arc<BoardLink>, mut out_rx: mpsc::Receiver<(u64, BoardOp)>) {
-    let mut backoff = RECONNECT_MIN;
     loop {
-        let started = Instant::now();
-        let refused = match connect_and_pump(&link, &mut out_rx).await {
-            Ok(()) => None,
-            Err(e) => {
-                tracing::warn!(host = %link.host, error = %e, "board link down");
-                e.downcast_ref::<LinkRefused>().map(|r| r.0.clone())
-            }
-        };
+        let ended = connect_and_pump(&link, &mut out_rx).await;
+        let error = ended.err().unwrap_or_else(|| anyhow!("the link closed"));
+        let refused = error.downcast_ref::<LinkRefused>().map(|r| r.0.clone());
         link.teardown(&mut out_rx, refused);
-        if started.elapsed() >= RECONNECT_MAX {
-            backoff = RECONNECT_MIN;
+        if link.stop.is_cancelled() {
+            return;
         }
+        link.retry.down(&error);
         tokio::select! {
             _ = link.stop.cancelled() => return,
-            _ = tokio::time::sleep(backoff) => {}
-            _ = link.kick.notified() => {}
+            _ = link.retry.pause() => {}
         }
-        backoff = (backoff * 2).min(RECONNECT_MAX);
     }
 }
 
@@ -349,7 +341,7 @@ async fn connect_and_pump(
             s.connections += 1;
         });
     }
-    tracing::info!(host = %link.host, "board link up");
+    link.retry.up();
     crate::board_report::resend();
     let deadline = reply_deadline();
     let mut tick = tokio::time::interval(deadline.min(Duration::from_secs(5)));

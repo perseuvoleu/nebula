@@ -37,7 +37,7 @@ was applied to this protocol-28 base; the remote branch was not merged.
   old queue, and returns an explicit unknown-outcome error for pending RPCs.
   A new handshake admits new requests. Request IDs remain monotonic across
   reconnects, and each old pipe is dropped completely.
-- Reconnect with the existing bounded 2–30 second backoff. Subscribe again;
+- Reconnect with the bounded backoff, 2 seconds to 5 minutes; a request for the host retries at once. Subscribe again;
   reconcile the host snapshot and reattach surviving watchers with full replay.
 - Never await a local client's queue in the relay. If delivery cannot preserve
   ordered bytes, cancel that local connection. Its desktop client reconnects,

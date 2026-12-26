@@ -59,6 +59,10 @@ impl Env {
         self.tmp.path().join("data")
     }
 
+    fn daemon_log(&self) -> PathBuf {
+        self.tmp.path().join("daemon.log")
+    }
+
     fn write_config(&self, json: &str) {
         std::fs::create_dir_all(self.data_dir()).unwrap();
         std::fs::write(self.data_dir().join("config.json"), json).unwrap();
@@ -75,7 +79,13 @@ impl Env {
             .env("NEBULA_DATA_DIR", self.data_dir())
             .env("SHELL", "/bin/sh")
             .env("NEBULA_AGENT_CMD", "/bin/sh")
-            .stdout(Stdio::null())
+            .stdout(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.daemon_log())
+                    .unwrap(),
+            )
             .stderr(Stdio::null());
         cmd.env_remove("NEBULA_RAG_ENV")
             .env("NEBULA_RAG_LOCAL", "1")
@@ -2197,6 +2207,33 @@ fn link_host_lost_exit_3() {
 
     let board = board.start(&[]);
     assert_eq!(list(&board, &["--all"]), ["Before"]);
+}
+
+#[test]
+fn link_outage_logs_one_warning_and_a_request_ends_it_at_once() {
+    let board = board_env();
+    let down = board.tmp.path().join("link-down");
+    std::fs::write(&down, "").unwrap();
+    let here = viewer(&format!(
+        "[ -e '{0}' ] && {{ echo >> '{0}'; exit 1; }}; {1}",
+        down.display(),
+        proxy_to(&board)
+    ));
+    // Tries come at 0, 2 and 6 seconds; the fourth is 8 more away.
+    eventually("three failed tries", || {
+        let tries = std::fs::read_to_string(&down).unwrap();
+        (tries.lines().count() >= 3).then_some(())
+    });
+    std::fs::remove_file(&down).unwrap();
+    add(&here, &["--project", "nebula"], "Back at once");
+    let log = std::fs::read_to_string(here.daemon_log()).unwrap();
+    let logged = |what: &str| -> Vec<&str> {
+        log.lines()
+            .filter(|line| line.contains("board link") && line.contains(what))
+            .collect()
+    };
+    assert_eq!(logged("WARN").len(), 1, "{:?}", logged("WARN"));
+    assert!(logged("link up again")[0].contains("down_for"), "{log}");
 }
 
 #[test]

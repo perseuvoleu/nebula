@@ -29,8 +29,9 @@
 //! the mirror), and re-attaches every session a client still watches, so
 //! the pane repaints from the live ring instead of going dark.
 
+use crate::link_retry::LinkRetry;
 use crate::registry::Daemon;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::{
     Agent, ClientRequest, Entity, EntityId, Project, ServerEvent, SessionRef, TerminalTab,
@@ -117,12 +118,11 @@ pub struct Relay {
     /// Everything the host reports, in scope or not, kept current from its
     /// deltas; the mirror is a pure function of it (`compute_scope`).
     host_tree: Mutex<Mirror>,
+    retry: LinkRetry,
     /// The run loop, so a host with no anchors left can be dropped.
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-const RECONNECT_MIN: Duration = Duration::from_secs(2);
-const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// A queued request older than this is dropped unwritten, and a link that
 /// shows no progress this long is probed; a request still unanswered after
 /// three of them breaks the link as outcome unknown.
@@ -138,6 +138,7 @@ impl Relay {
     fn unstarted(host: String) -> (Arc<Relay>, mpsc::Receiver<QueuedRequest>) {
         let (out, out_rx) = mpsc::channel(256);
         let relay = Arc::new(Relay {
+            retry: LinkRetry::new("relay", &host),
             host,
             out,
             admission: Mutex::new(()),
@@ -169,6 +170,7 @@ impl Relay {
         rescope(self, daemon, false);
         let _admission = self.admission.lock().unwrap();
         if !self.connected.load(Ordering::Relaxed) {
+            self.retry.now();
             return;
         }
         for req in missing_adds(self, daemon) {
@@ -279,6 +281,9 @@ impl Relay {
             },
         };
         if !self.connected.load(Ordering::Relaxed) {
+            if !matches!(req, ClientRequest::Detach { .. }) {
+                self.retry.now();
+            }
             let waiting = request_req_id(&req)
                 .and_then(|remote| self.pending.lock().unwrap().remove(&remote));
             if matches!(req, ClientRequest::Attach { .. }) {
@@ -426,27 +431,21 @@ pub(crate) fn relay_command(host: &str, proxy: &str) -> tokio::process::Command 
 }
 
 async fn run(relay: Arc<Relay>, daemon: Arc<Daemon>, mut out_rx: mpsc::Receiver<QueuedRequest>) {
-    let mut backoff = RECONNECT_MIN;
     loop {
+        let ended = connect_and_pump(&relay, &daemon, &mut out_rx).await;
+        relay.unsync();
         if daemon.shutdown.is_cancelled() {
             return;
         }
-        let connected_at = tokio::time::Instant::now();
-        match connect_and_pump(&relay, &daemon, &mut out_rx).await {
-            Ok(()) => {}
-            Err(e) => {
-                tracing::warn!(host = %relay.host, error = %e, "relay link down");
-            }
-        }
-        relay.unsync();
-        if connected_at.elapsed() >= RECONNECT_MAX {
-            backoff = RECONNECT_MIN;
-        }
+        relay.retry.down(
+            &ended
+                .err()
+                .unwrap_or_else(|| anyhow!("the host closed the connection")),
+        );
         tokio::select! {
             _ = daemon.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(backoff) => {}
+            _ = relay.retry.pause() => {}
         }
-        backoff = (backoff * 2).min(RECONNECT_MAX);
     }
 }
 
@@ -547,7 +546,6 @@ async fn pump_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let _admission = relay.admission.lock().unwrap();
         relay.connected.store(true, Ordering::Relaxed);
     }
-    tracing::info!(host = %relay.host, "relay link up");
 
     let mut probe_due = tokio::time::Instant::now() + progress_timeout;
     let mut awaiting_probe = false;
@@ -614,9 +612,8 @@ async fn pump_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             continue;
         }
-        if matches!(ev, ServerEvent::Snapshot { .. }) {
-            snapshot_received = true;
-        }
+        let first_snapshot = !snapshot_received && matches!(ev, ServerEvent::Snapshot { .. });
+        snapshot_received |= first_snapshot;
         // Abandon the whole connection on timeout: never resume a partial write.
         tokio::time::timeout(progress_timeout, async {
             if let Some(reqs) = handle_event(relay, daemon, ev).await {
@@ -628,6 +625,9 @@ async fn pump_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         })
         .await
         .context("relay event delivery timed out")??;
+        if first_snapshot {
+            relay.retry.up();
+        }
     }
 }
 
