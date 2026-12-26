@@ -5,6 +5,7 @@ mod menu;
 mod program;
 mod send;
 
+use menu::Left;
 pub(crate) use menu::{MenuWatch, MENU_POLL};
 pub(crate) use send::QUEUE_WAIT as SEND_QUEUE_WAIT;
 
@@ -1519,10 +1520,10 @@ impl Daemon {
             return Ok(());
         }
         let line = wake_line(&visible);
-        let claim = || {
+        let record = |state| {
             self.store
-                .advance_wakes(parent, &visible, WakeState::Typing)
-                .context("could not record a wake as typing")
+                .advance_wakes(parent, &visible, state)
+                .context("could not record a wake")
         };
         self.submit_locked(
             parent,
@@ -1531,7 +1532,7 @@ impl Daemon {
             FeedbackPolicy::Wait,
             Gate::Open,
             codex_until,
-            &claim,
+            &record,
         )
         .await?;
         let children = visible.iter().map(|e| &e.id).collect::<HashSet<_>>().len();
@@ -1582,7 +1583,7 @@ impl Daemon {
             };
             let gate = gate().map_err(Undelivered::Text)?;
             match self
-                .submit_locked(id, pty, line, feedback, gate, codex_until, &|| Ok(()))
+                .submit_locked(id, pty, line, feedback, gate, codex_until, &|_| Ok(()))
                 .await
             {
                 Err(Undelivered::NotReady) => continue,
@@ -1640,7 +1641,7 @@ impl Daemon {
         feedback: FeedbackPolicy,
         gate: Gate,
         codex_until: tokio::time::Instant,
-        claim: &(dyn Fn() -> Result<()> + Sync),
+        record: &(dyn Fn(WakeState) -> Result<()> + Sync),
     ) -> std::result::Result<(), Undelivered> {
         use std::sync::atomic::Ordering::Relaxed;
         if !line.chars().all(|c| line_character(&c)) {
@@ -1649,7 +1650,8 @@ impl Daemon {
             )));
         }
         let input_count_at_text = std::sync::atomic::AtomicU64::new(0);
-        let write = |enter: bool| {
+        // `proven_at`: the client input count a menu's leftovers were read at.
+        let write = |enter: bool, proven_at: Option<u64>| {
             let failed = if enter {
                 Undelivered::Enter
             } else {
@@ -1675,6 +1677,10 @@ impl Daemon {
             if row.status == AgentStatus::NeedsFeedback
                 || (!enter && mid_codex_turn(&row, codex_until))
                 || pty.menu_on_screen()
+                || proven_at.is_some_and(|count| {
+                    pty.client_input_count.load(Relaxed) != count
+                        || pty.client_writes.load(Relaxed) > 0
+                })
             {
                 return Ok(None);
             }
@@ -1709,7 +1715,7 @@ impl Daemon {
                     )));
                 }
             } else {
-                claim().map_err(Undelivered::Text)?;
+                record(WakeState::Typing).map_err(Undelivered::Text)?;
                 input_count_at_text.store(pty.client_input_count.load(Relaxed), Relaxed);
                 pty.feedback_interrupted.store(false, Relaxed);
             }
@@ -1723,7 +1729,7 @@ impl Daemon {
             crate::server::note_submitted(&pty.sref, data);
             Ok(Some(row))
         };
-        if write(false)?.is_none() {
+        if write(false, None)?.is_none() {
             return Err(match feedback {
                 FeedbackPolicy::Skip => Undelivered::Superseded,
                 FeedbackPolicy::Wait => Undelivered::NotReady,
@@ -1733,23 +1739,38 @@ impl Daemon {
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut seen = screens.changed().is_some_and(|s| input_contains(s, line));
         let mut prompts = self.collect_events.subscribe();
+        let mut proven_at = None;
         let before = loop {
-            if let Some(row) = write(true)? {
+            if let Some(row) = write(true, proven_at)? {
                 break row;
             }
-            let menu = pty.menu_on_screen() || self.only_a_menu_holds(id);
-            if !menu || feedback == FeedbackPolicy::Skip {
+            if feedback == FeedbackPolicy::Skip
+                || (proven_at.is_none() && !self.menu_opened(pty).await)
+            {
                 return Err(Undelivered::Enter(anyhow::anyhow!(
                     "feedback interrupted the submission"
                 )));
             }
-            let input_count = self.menu_gone(id, pty).await.map_err(Undelivered::Enter)?;
-            // The user's answer to the menu is client input too, so the
-            // line is this submission's only if the input shows it alone.
-            match self.line_left_by_menu(id, pty, line)? {
-                true => input_count_at_text.store(input_count, Relaxed),
-                false => return Err(Undelivered::NotReady),
+            record(WakeState::Settled).map_err(Undelivered::Text)?;
+            let (left, count) = self
+                .left_by_menu(id, pty, line, codex_until)
+                .await
+                .map_err(Undelivered::Text)?;
+            proven_at = Some(count);
+            match left {
+                Left::Line => {
+                    record(WakeState::Typing).map_err(Undelivered::Text)?;
+                    input_count_at_text.store(count, Relaxed);
+                }
+                Left::Nothing => {
+                    if write(false, proven_at)?.is_none() {
+                        continue;
+                    }
+                    proven_at = None;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
             }
+            seen |= screens.changed().is_some_and(|s| input_contains(s, line));
         };
         let confirmed = async {
             loop {
@@ -9011,65 +9032,155 @@ mod tests {
         );
     }
 
-    /// A menu that opens between a wake's text and its Enter, answered by
-    /// the user: the CLI either kept the text in its input or lost it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_wake_caught_by_a_menu_before_its_enter_is_finished_once_the_menu_is_gone() {
-        const LINE: &str = "[nebula] worker \"child\" finished — nebula agent read child";
-        for (kept, want) in [
-            ("cat text", format!("{LINE}\r")),
-            ("true", format!("{LINE}\r")),
-        ] {
-            let (tmp, daemon, lead, first) = heartbeat_session("sleep 30");
-            daemon.kill_session(&first.sref);
-            std::fs::write(tmp.path().join("menu"), MENU).unwrap();
-            spawn_live(
-                &daemon,
-                first.sref.clone(),
-                tmp.path(),
-                &format!("stty raw -echo; printf '❯ '; dd bs=4096 count=1 of=text 2>/dev/null; cat menu; : > answer; while ! grep -q y answer; do dd bs=4096 count=1 >> answer 2>/dev/null; done; printf '\\033[2J\\033[H\\033[?25h❯ '; {kept}; exec cat > received"),
-            );
-            let pty = daemon.session(&first.sref).unwrap();
-            screen_until(&pty, |s| s.contains('❯')).await;
-            daemon
-                .store
-                .set_agent_status(&lead, AgentStatus::Finished)
-                .unwrap();
+    const WAKE: &str = "[nebula] worker \"child\" finished — nebula agent read child";
+    const DRAFT: &str = "please wait";
+
+    /// A lead whose CLI opened a menu over a wake's text before its Enter.
+    struct CaughtWake {
+        _bin: tempfile::TempDir,
+        tmp: tempfile::TempDir,
+        daemon: Arc<Daemon>,
+        lead: AgentId,
+        pty: Arc<PtySession>,
+    }
+
+    impl CaughtWake {
+        /// `hook`: the CLI reports the menu as a permission request.
+        async fn open(mode: &str, hook: bool) -> Self {
+            let (_bin, tmp, daemon, lead, pty) = composer_session(0, true, mode, "");
+            screen_until(&pty, |s| s.contains('›') || s.contains("input:")).await;
+            daemon.apply_hook_event(&lead, HookEvent::Stop, None);
             let child = seed_child(&daemon, &lead, "child");
             daemon.apply_hook_event(&child, HookEvent::Stop, None);
-            tokio::time::timeout(Duration::from_secs(6), async {
-                while !std::fs::read_to_string(tmp.path().join("text"))
-                    .is_ok_and(|text| text == LINE)
-                {
+            let caught = Self {
+                _bin,
+                tmp,
+                daemon,
+                lead,
+                pty,
+            };
+            caught.input_until(|input| input == WAKE).await;
+            if hook {
+                caught.hook(HookEvent::PermissionRequest);
+            }
+            screen_until(&caught.pty, |s| s.contains("enter confirm")).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(caught.input(), WAKE, "typed into the menu");
+            caught
+        }
+
+        fn hook(&self, event: HookEvent) {
+            self.daemon.apply_hook_event(&self.lead, event, None);
+        }
+
+        fn key(&self, data: &str) {
+            self.daemon
+                .client_input(&self.pty.sref, data.as_bytes())
+                .unwrap();
+        }
+
+        fn approve(&self) {
+            let row = self.daemon.store.get_agent(&self.lead).unwrap().unwrap();
+            self.daemon
+                .approve(&self.lead, row.status_changed_at)
+                .unwrap();
+        }
+
+        fn input(&self) -> String {
+            received(&self.tmp, "input")
+        }
+
+        async fn input_until(&self, matches: impl Fn(&str) -> bool) {
+            let reached = tokio::time::timeout(Duration::from_secs(6), async {
+                while !matches(&self.input()) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-            })
-            .await
-            .expect("the wake's text never arrived");
-            screen_until(&pty, |s| s.contains("enter continue")).await;
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            let answer = std::fs::read(tmp.path().join("answer")).unwrap_or_default();
-            daemon.client_input(&pty.sref, b"y").unwrap();
-            let log = tmp.path().join("received");
-            let received = tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let text = std::fs::read_to_string(&log).unwrap_or_default();
-                    if text.ends_with('\r') {
-                        break text;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await;
-            daemon.kill_all();
-            assert!(!answer.contains(&b'\r'), "{kept}: Enter reached the menu");
-            let received = received.unwrap_or_else(|_| panic!("{kept}: the wake was lost"));
-            let whole = match kept {
-                "true" => received,
-                _ => format!("{LINE}{received}"),
-            };
-            assert_eq!(whole, want, "{kept}");
+            });
+            assert!(reached.await.is_ok(), "input stayed {:?}", self.input());
         }
+
+        /// The wake waits on the queue while the input stays `input`.
+        async fn stays_queued(&self, input: &str) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(self.input(), input);
+            let held = self.daemon.store.held_wakes().unwrap();
+            let states: Vec<_> = held.into_iter().map(|(_, _, state)| state).collect();
+            assert_eq!(states, [WakeState::Settled]);
+        }
+
+        async fn delivered_once(self, input: &str) {
+            self.input_until(|now| now.len() >= input.len()).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.daemon.kill_session(&self.pty.sref);
+            assert_eq!(self.input(), input);
+            assert_eq!(received(&self.tmp, "submitted"), format!("{WAKE}\n"));
+            assert!(self.daemon.held_wakes().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_left_whole_by_an_approved_request_gets_its_one_enter() {
+        for mode in ["menu-keep", "menu-late"] {
+            let caught = CaughtWake::open(mode, true).await;
+            caught.approve();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            caught.hook(HookEvent::Stop);
+            caught.delivered_once(&format!("{WAKE}\r\r")).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_draft_that_replaced_a_wake_after_an_approval_is_left_alone() {
+        let caught = CaughtWake::open("menu-keep", true).await;
+        caught.approve();
+        caught.hook(HookEvent::Stop);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        caught.key(&format!("\x15{DRAFT}"));
+        let drafted = format!("{WAKE}\r\x15{DRAFT}");
+        caught.stays_queued(&drafted).await;
+        caught.key("\x15");
+        caught
+            .delivered_once(&format!("{drafted}\x15{WAKE}\r"))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_draft_begun_after_a_menu_lost_the_wake_is_left_alone() {
+        let caught = CaughtWake::open("menu-drop", false).await;
+        caught.key("\r");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        caught.key(DRAFT);
+        let drafted = format!("{WAKE}\r{DRAFT}");
+        caught.stays_queued(&drafted).await;
+        caught.key("\x15");
+        caught
+            .delivered_once(&format!("{drafted}\x15{WAKE}\r"))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_a_menu_lost_is_typed_again_into_the_empty_input() {
+        let caught = CaughtWake::open("menu-drop", false).await;
+        caught.key("\r");
+        caught.delivered_once(&format!("{WAKE}\r{WAKE}\r")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_input_that_cannot_be_read_after_a_menu_gets_nothing() {
+        let caught = CaughtWake::open("menu-bare", false).await;
+        caught.key("\r");
+        caught.stays_queued(&format!("{WAKE}\r")).await;
+        caught.daemon.kill_session(&caught.pty.sref);
+    }
+
+    #[tokio::test]
+    async fn a_send_withholds_its_enter_from_a_menu_its_text_met() {
+        let (_bin, tmp, daemon, id, pty) = composer_session(0, true, "menu-bare", "");
+        screen_until(&pty, |s| s.contains("input:")).await;
+        let kind = send_kind(&daemon, &id, &pty, "hello", false, false).await;
+        daemon.kill_session(&pty.sref);
+        assert_eq!(kind, "unconfirmed");
+        assert_eq!(received(&tmp, "input"), "hello");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9936,14 +10047,21 @@ mod tests {
     const COMPOSER: &str = r##"import os, sys, time, tty
 tty.setraw(0)
 swallow, echo, mode, line = int(sys.argv[1]), sys.argv[2] == '1', sys.argv[3], sys.argv[4].encode()
+opens, menu = mode.startswith('menu'), False
 def draw():
-    os.write(1, b'\r\x1b[K' + (b'input: ' if mode == 'bare' else b'\xe2\x80\xba ') + line)
+    os.write(1, b'\r\x1b[K' + (b'input: ' if mode.endswith('bare') else b'\xe2\x80\xba ') + line)
 draw()
 while True:
     data = os.read(0, 65536)
     open('input', 'ab').write(data)
     if mode == 'lag':
         time.sleep(0.1)
+    if menu:
+        if b'\r' in data:
+            menu, line = False, b'' if mode == 'menu-drop' else line
+            os.write(1, b'\x1b[2J\x1b[H\x1b[?25h')
+            draw()
+        continue
     if data.startswith(b'\x1b[200~'):
         line += b'[Pasted text #1 +2 lines]' if mode == 'chip' else data[6:-6]
         draw()
@@ -9971,6 +10089,10 @@ while True:
             line += bytes([b])
             if echo:
                 draw()
+    if opens:
+        opens, menu = False, True
+        time.sleep(0.4 if mode == 'menu-late' else 0)
+        os.write(1, b'\x1b[2J\x1b[H\x1b[?25l\xe2\x80\xba 1. Allow\r\n  2. Deny\r\n\r\n  enter confirm')
 "##;
 
     /// A raw-mode composer on a `›` row. It keeps the text through its first
@@ -9979,6 +10101,9 @@ while True:
     /// two seconds to repaint after a submit, `hide` only hides the cursor for
     /// those two seconds, `lag` echoes 100 ms late, `bare` draws no prompt
     /// marker, `exit` ends on Enter, `chip` shows a paste as a placeholder;
+    /// `menu-…` opens a menu over the first text it reads until an Enter, then
+    /// shows that text again (`menu-late` opens it 400 ms later, `menu-bare`
+    /// draws no prompt marker) or has lost it (`menu-drop`);
     /// Ctrl-U clears the input;
     /// `draft` is text already in the input.
     fn composer_session(

@@ -9,7 +9,7 @@
 //! input no longer this send's: no further write, no confirmation, nothing
 //! left to resubmit.
 
-use super::{epoch_ms, has_prompt, Daemon};
+use super::{epoch_ms, has_prompt, menu::Left, Daemon};
 use crate::pty::{PendingSend, PtySession};
 use anyhow::Context;
 use nebula_core::{Agent, AgentId, AgentKind, AgentStatus, SendText};
@@ -260,9 +260,13 @@ fn shows(draft: &str, text: &SendText) -> bool {
     chip || (rest.is_empty() && !want.is_empty())
 }
 
-/// The input box holds `line` and nothing else.
-pub(super) fn holds_only(screen: &vt100::Screen, kind: AgentKind, line: &str) -> bool {
-    read_draft(screen, kind).is_some_and(|draft| shows(&draft, &SendText::Typed(line.to_owned())))
+/// Whether the input holds just `line` or nothing; `None` for any other
+/// text and for an input that is not recognized.
+pub(super) fn left_in_input(screen: &vt100::Screen, kind: AgentKind, line: &str) -> Option<Left> {
+    match read_draft(screen, kind)?.as_str() {
+        "" => Some(Left::Nothing),
+        draft => shows(draft, &SendText::Typed(line.to_owned())).then_some(Left::Line),
+    }
 }
 
 /// What a send owns the input at: the client input generation it started

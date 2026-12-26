@@ -3,12 +3,12 @@
 //! `needs_feedback` while it stays, and nothing the daemon types reaches it
 //! from the moment it is drawn. Nothing here answers a menu.
 
-use super::send::{blocking_menu, holds_only};
-use super::{input_contains, Daemon, Undelivered};
+use super::send::{blocking_menu, left_in_input};
+use super::{mid_codex_turn, Daemon};
 use crate::pty::{PtySession, ScreenFollower};
 use crate::status::HookEvent;
 use anyhow::{Context, Result};
-use nebula_core::{AgentId, AgentKind, SessionRef};
+use nebula_core::{AgentId, AgentStatus, SessionRef};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,15 @@ pub(crate) const MENU_POLL: Duration = Duration::from_secs(1);
 const MENU_HOLD: Duration = Duration::from_secs(5);
 /// How long it is gone before the status recovers: a resize redraws it.
 const MENU_GONE: Duration = Duration::from_secs(1);
+/// How long after a CLI reports a permission request its menu may take to show.
+const MENU_DRAWN: Duration = Duration::from_secs(1);
+
+/// What a menu that opened over a typed line left in the input.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Left {
+    Line,
+    Nothing,
+}
 
 /// Follows one PTY's screen and tells when a menu settled on it or left.
 pub(crate) struct MenuWatch {
@@ -100,50 +109,61 @@ impl Daemon {
             .is_some_and(|m| m.only_a_menu_holds())
     }
 
-    /// Waits until the menu has stayed off the screen and off the status,
-    /// and returns the client input count from then.
-    pub(super) async fn menu_gone(&self, id: &AgentId, pty: &Arc<PtySession>) -> Result<u64> {
-        let mut gone_since = None;
+    /// Whether a menu shows now or within moments: a CLI reports a
+    /// permission request before it draws it.
+    pub(super) async fn menu_opened(&self, pty: &PtySession) -> bool {
+        let deadline = Instant::now() + MENU_DRAWN;
+        while !pty.menu_on_screen() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    /// Waits until the menu is answered and the input has proven, for
+    /// `MENU_GONE` without a client key, to hold just `line` or nothing.
+    /// Any other input, a user's draft or one that cannot be read, is waited
+    /// out. Returns the client input count the proof holds for.
+    pub(super) async fn left_by_menu(
+        &self,
+        id: &AgentId,
+        pty: &Arc<PtySession>,
+        line: &str,
+        codex_until: tokio::time::Instant,
+    ) -> Result<(Left, u64)> {
+        let mut screens = pty.screen_updates();
+        let mut input = None;
+        let mut proof: Option<((Left, u64), Instant)> = None;
         loop {
             anyhow::ensure!(!self.shutdown.is_cancelled(), "daemon shutting down");
             anyhow::ensure!(self.current_pty(pty), "session PTY stopped");
+            let count = pty.client_input_count.load(Relaxed);
+            let interrupted = pty.feedback_interrupted.swap(false, Relaxed);
             let row = self.store.get_agent(id)?.context("missing session")?;
             anyhow::ensure!(!row.archived, "session archived");
-            let input_count = pty.client_input_count.load(Relaxed);
-            if pty.menu_on_screen() || self.only_a_menu_holds(id) {
-                gone_since = None;
-            } else if gone_since.get_or_insert_with(Instant::now).elapsed() >= MENU_GONE {
-                return Ok(input_count);
+            if let Some(screen) = screens.changed() {
+                input = left_in_input(screen, row.kind, line);
             }
+            let busy = interrupted
+                || row.status == AgentStatus::NeedsFeedback
+                || mid_codex_turn(&row, codex_until)
+                || pty.menu_on_screen()
+                || pty.client_writes.load(Relaxed) > 0;
+            proof = match input.filter(|_| !busy).map(|left| (left, count)) {
+                Some(now) => match proof {
+                    Some((read, since)) if read == now => {
+                        if since.elapsed() >= MENU_GONE {
+                            return Ok(now);
+                        }
+                        proof
+                    }
+                    _ => Some((now, Instant::now())),
+                },
+                None => None,
+            };
             tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Whether a line typed before a menu opened is still the whole input.
-    /// `false` when the input lost it; an error when other text joined it.
-    pub(super) fn line_left_by_menu(
-        &self,
-        id: &AgentId,
-        pty: &PtySession,
-        line: &str,
-    ) -> Result<bool, Undelivered> {
-        let kind = self
-            .store
-            .get_agent(id)
-            .map_err(Undelivered::Enter)?
-            .map_or(AgentKind::Claude, |a| a.kind);
-        let mut screens = pty.screen_updates();
-        let Some(screen) = screens.changed() else {
-            return Ok(false);
-        };
-        if holds_only(screen, kind, line) {
-            return Ok(true);
-        }
-        match input_contains(screen, line) {
-            true => Err(Undelivered::Enter(anyhow::anyhow!(
-                "client input interrupted the submission"
-            ))),
-            false => Ok(false),
         }
     }
 }
