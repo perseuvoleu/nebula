@@ -1,5 +1,8 @@
 #!/bin/sh
-# nebula-sync-skills [--check [--deep]] <host>  — push the agent skills/config to a remote box.
+# nebula-sync-skills [--check [--deep] | --first-sync] <host>  — push the agent skills/config to a remote box.
+# The host records the newest perseu-stack commit it may hold. A sync refuses, before it
+# writes anything, when perseu-stack has uncommitted changes or that commit is not an
+# ancestor of its HEAD. --first-sync accepts a host with no recorded commit.
 # --check changes nothing: it compares a local digest against the remote stamp
 # (`differ: 0` or `differ: stale`, falling back to full cksum when no stamp exists).
 # --check --deep always runs the full content cksum manifest (`differ: N`).
@@ -8,7 +11,8 @@
 # Mirrors (delete-on-remote, so removals propagate too):
 #   ~/Projects/perseu-stack   the perseu-stack repo; ~/.agents/skills links into its skills/ (relative)
 #   ~/.agents/skills          the shared skill source (claude/codex symlink into it)
-#   ~/.agents/pstack-models.md  models per role (a relative link into perseu-stack/config)
+#   ~/.agents/pstack-models.md  models per role (a relative link into perseu-stack/config);
+#                             a regular file there is a local override and stays on this machine
 #   ~/.claude/{skills,commands,agents,rules,shared,CLAUDE.md}
 #   ~/.codex/{skills,agents,AGENTS.md}
 #   ~/.pi/agent/skills
@@ -20,10 +24,12 @@
 set -eu
 check=
 deep=
+first_sync=
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check=1; shift ;;
     --deep) deep=1; shift ;;
+    --first-sync) first_sync=1; shift ;;
     --) shift; break ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
     *) break ;;
@@ -33,12 +39,19 @@ if [ -n "$deep" ] && [ -z "$check" ]; then
   echo "--deep needs --check" >&2
   exit 2
 fi
+if [ -n "$first_sync" ] && [ -n "$check" ]; then
+  echo "--first-sync does not go with --check" >&2
+  exit 2
+fi
 if [ $# -ne 1 ] || [ -z "$1" ]; then
-  echo "usage: nebula-sync-skills [--check [--deep]] <host>" >&2
+  echo "usage: nebula-sync-skills [--check [--deep] | --first-sync] <host>" >&2
   exit 2
 fi
 host="$1"
 stamp_path='.agents/.sync-stamp'
+# Outside every mirrored directory, so rsync --delete keeps it and --check never sees it.
+sha_path='.agents/.perseu-stack-sha'
+stack="$HOME/Projects/perseu-stack"
 # .system is Codex's own bundled skills: each machine's Codex rewrites it at startup.
 excl="--exclude node_modules --exclude .git --exclude .DS_Store --exclude .system"
 
@@ -120,14 +133,91 @@ sync() { # sync <local path> <remote path>
   fi
 }
 
+refuse() {
+  printf 'refusing to sync to %s, nothing was written: %s\n' "$host" "$1" >&2
+  exit 1
+}
+
+probe_host='if [ -e "$f" ]; then
+  s=$(cat "$f") || exit 1
+  case "$s" in *[!0123456789abcdef]*) s=invalid ;; esac
+  [ "${#s}" -eq 40 ] || s=invalid
+else s=none; fi
+echo "sha:$s"
+cd "$HOME/Projects/perseu-stack" 2>/dev/null || exit 0
+if [ -e .git ] || [ -L .git ]; then
+  g="git --no-optional-locks --git-dir=.git --work-tree=."
+  if h=$($g rev-parse --verify "HEAD^{commit}") && c=$($g status --porcelain --untracked-files=no); then
+    echo "head:$h"
+    [ -z "$c" ] || echo "dirty:"
+  else echo "head:unreadable"; fi
+fi'
+
+is_ancestor() { # is_ancestor <commit id>
+  case "$1" in *[!0123456789abcdef]*) return 1 ;; esac # a word could name a branch
+  [ "$(git -C "$stack" cat-file -t "$1" 2>/dev/null)" = commit ] \
+    && git -C "$stack" merge-base --is-ancestor "$1" "$source_sha"
+}
+
+# Sets source_sha and host_sha, or exits when the mirror could remove commits from the host.
+require_ancestor() {
+  if [ -d "$stack" ]; then
+    [ -e "$stack/.git" ] || refuse "$stack is not a git checkout"
+    source_sha=$(git -C "$stack" rev-parse --verify HEAD) || refuse "$stack has no commit"
+    dirty=$(git -C "$stack" status --porcelain --untracked-files=normal) || refuse "git status failed in $stack"
+    [ -z "$dirty" ] || refuse "$stack has uncommitted changes:
+$dirty"
+  fi
+  probe=$(printf '%s\n' "f=\"\$HOME/$sha_path\"; $probe_host" | ssh "$host" sh -s) \
+    || refuse "could not read ~/$sha_path there"
+  host_sha=$(printf '%s\n' "$probe" | sed -n 's/^sha://p')
+  if [ -z "$source_sha" ]; then
+    [ "$host_sha" = none ] || refuse "~/$sha_path there records a commit, and there is no $stack here to compare it with"
+    return
+  fi
+  host_head=$(printf '%s\n' "$probe" | sed -n 's/^head://p')
+  if [ -n "$host_head" ]; then
+    is_ancestor "$host_head" \
+      || refuse "HEAD of its perseu-stack checkout ($host_head) is not an ancestor of $source_sha here; fetch and merge it first"
+    case "$probe" in *dirty:*) refuse "its perseu-stack checkout has uncommitted changes" ;; esac
+  fi
+  case "$host_sha" in
+    none) [ -n "$first_sync" ] || refuse "it has no recorded perseu-stack commit (~/$sha_path). \
+If its copy holds nothing this one lacks, run: nebula-sync-skills --first-sync $host" ;;
+    invalid | '') refuse "~/$sha_path there does not hold one full commit id" ;;
+    *) is_ancestor "$host_sha" \
+      || refuse "its perseu-stack commit $host_sha is not an ancestor of $source_sha here; fetch and merge it first" ;;
+  esac
+}
+
+# Records source_sha on the host before the first mirror, so an interrupted sync still
+# stops an older source; drops the stamp, which no longer describes the host.
+claim_host() {
+  rc=0
+  printf '%s\n' "f=\"\$HOME/$sha_path\"; s=none; if [ -e \"\$f\" ]; then s=\$(cat \"\$f\") || exit 1; fi
+[ \"\$s\" = '$host_sha' ] || exit 3
+mkdir -p \"\$HOME/.agents\" && printf '%s\\n' '$source_sha' >\"\$f.tmp.\$\$\" \\
+  && rm -f \"\$HOME/$stamp_path\" && mv \"\$f.tmp.\$\$\" \"\$f\" || exit 1" \
+    | ssh "$host" sh -s || rc=$?
+  case $rc in
+    0) ;;
+    3) refuse "another sync changed its perseu-stack commit just now; run this again" ;;
+    *) echo "could not record the perseu-stack commit on $host (exit $rc); nothing was mirrored" >&2; exit 1 ;;
+  esac
+}
+
 compute_stamp() {
   eval "$stamp_calls" | LC_ALL=C sort | hash_stream
 }
 
+models="$HOME/.agents/pstack-models.md"
+models_pair=
+if [ -L "$models" ]; then models_pair="$models:.agents/pstack-models.md"; fi
+
 mirror_pairs="
 $HOME/Projects/perseu-stack:Projects/perseu-stack
 $HOME/.agents/skills:.agents/skills
-$HOME/.agents/pstack-models.md:.agents/pstack-models.md
+$models_pair
 $HOME/.claude/skills:.claude/skills
 $HOME/.claude/commands:.claude/commands
 $HOME/.claude/agents:.claude/agents
@@ -146,8 +236,11 @@ for pair in $mirror_pairs; do
   record "${pair%%:*}" "${pair#*:}"
 done
 
+source_sha=
 if [ -z "$check" ]; then
+  require_ancestor
   local_stamp=$(compute_stamp)
+  if [ -n "$source_sha" ]; then claim_host; fi
   for pair in $mirror_pairs; do
     sync "${pair%%:*}" "${pair#*:}"
   done

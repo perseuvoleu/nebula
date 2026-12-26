@@ -14,6 +14,24 @@ rsync mirror, `scripts/sync-skills.sh`, also on PATH as `nebula-sync-skills` (al
 scripts/sync-skills.sh <host>     # any ssh destination / ~/.ssh/config alias, e.g. findl, leaseweb
 ```
 
+The host's `~/.agents/.perseu-stack-sha` holds the newest perseu-stack commit that host may hold. A sync
+records its own commit there after its checks and before the first mirror, so an interrupted sync can be
+retried from the same source and refuses an older one. It refuses, with nothing written, when:
+
+- `~/Projects/perseu-stack` here has uncommitted or untracked files, or is not a git checkout →
+  commit them, or sync from the machine that has the checkout. With no such directory here, it refuses
+  only a host that has a recorded commit.
+- the host's recorded commit is not an ancestor of `HEAD` here, or is unknown here → fetch and merge
+  that commit first.
+- the host's `~/Projects/perseu-stack` is itself a git checkout whose `HEAD` is not an ancestor, whose
+  tracked files have changes, or that git there cannot read → bring that checkout to a clean commit
+  this source contains. A sync updates its files, not its `HEAD`, so it needs this again after each one.
+- the host has no recorded commit → compare the host's copy with this one, and when it holds nothing
+  this one lacks, run `scripts/sync-skills.sh --first-sync <host>` once. The option skips no other check.
+- another sync recorded its commit between this one's check and its first write → run it again.
+
+There is no lock: two syncs running at once on one host are not protected from each other.
+
 `scripts/sync-skills.sh --check <host>` changes nothing: it prints `differ: N`, the mirrored
 files whose content (cksum) or link target differs, or that exist on one side only — what
 `nebula remote <host> status` reports as `skills: …`.
@@ -35,6 +53,7 @@ a higher number means the source dir for that symlink wasn't mirrored — add it
 |---|---|---|
 | `~/Projects/perseu-stack` | `~/Projects/perseu-stack` | the perseu-stack repo (skills, core rules, config); entries in `~/.agents/skills` are relative symlinks into its `skills/`, so it syncs first |
 | `~/.agents/skills` | `~/.agents/skills` | the shared skill source; claude/codex entries symlink into it |
+| `~/.agents/pstack-models.md`, only when it is a symlink | same | models per role, a relative link into `perseu-stack/config`; a regular file is this machine's override: it is not copied, the host's file stays, and `--check` ignores it |
 | `~/.claude/{skills,commands,agents,rules,shared,CLAUDE.md}` | same | Claude Code's global config; `CLAUDE.md` `@include`s `shared/` and `commands/shared/` |
 | `~/.codex/{skills,agents,AGENTS.md}` | same | Codex's global skills, subagent definitions, instructions |
 | `~/.pi/agent/skills` | same | Pi skills |
