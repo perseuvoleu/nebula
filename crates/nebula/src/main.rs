@@ -699,9 +699,10 @@ enum AgentCommand {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Send one terminal key by stable agent ID, without submitting a prompt.
+    /// Send one terminal key to a session, without submitting a prompt.
     Key {
-        id: String,
+        /// Session id or name; a name several sessions share is refused.
+        name: String,
         #[arg(value_parser = ["Up", "Down", "Left", "Right", "Enter", "Escape", "Tab"])]
         key: String,
         #[arg(long)]
@@ -1589,8 +1590,8 @@ fn main() -> Result<()> {
             AgentCommand::Unarchive { name, project } => {
                 nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Unarchive, name, project)
             }
-            AgentCommand::Key { id, key, project } => {
-                nebula_tui::run_agent_action_id(id, Some(key), project)
+            AgentCommand::Key { name, key, project } => {
+                nebula_tui::run_agent_action_id(name, Some(key), project)
             }
             AgentCommand::DeleteId { id, project } => {
                 nebula_tui::run_agent_action_id(id, None, project)

@@ -7788,6 +7788,68 @@ async fn mobile_keys_and_id_deletion_use_the_exact_pty() {
 }
 
 #[tokio::test]
+async fn agent_key_takes_an_id_or_an_unambiguous_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let captures = env.tmp.path().join("captures");
+    std::fs::create_dir(&captures).unwrap();
+    let script = env.tmp.path().join("recorder");
+    std::fs::write(&script, format!("#!/usr/bin/python3\nimport os, tty\ntty.setraw(0)\npath = os.path.join({captures:?}, os.environ['NEBULA_AGENT_ID'])\nwith open(path, 'ab', buffering=0) as f:\n while True: f.write(os.read(0, 1024))\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut daemon = env.spawn_daemon_with_agent_cmd(script.to_str().unwrap());
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let main = add_project_get_main_worktree(&mut c, &repo).await;
+    let solo = create_agent_get_id(&mut c, &main.id, "solo", 90).await;
+    let twin_a = create_agent_get_id(&mut c, &main.id, "twin", 91).await;
+    let twin_b = create_agent_get_id(&mut c, &main.id, "twin", 92).await;
+    let ready = [&solo, &twin_a, &twin_b].map(|id| captures.join(id.as_str()));
+    poll_until(Duration::from_secs(10), async || {
+        ready.iter().all(|path| path.exists()).then_some(())
+    })
+    .await;
+    let cli = |args: &[&str]| {
+        nebula_cmd()
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .output()
+            .unwrap()
+    };
+    let key =
+        |target: &str, key: &str| cli(&["agent", "key", "--project", "repo", "--", target, key]);
+    let typed = |id: &nebula_core::AgentId| std::fs::read(captures.join(id.as_str())).unwrap();
+
+    let by_name = key("solo", "Tab");
+    assert!(by_name.status.success(), "{by_name:?}");
+    let ambiguous = key("twin", "Tab");
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    let said = String::from_utf8_lossy(&ambiguous.stderr).into_owned();
+    assert!(
+        said.contains(twin_a.as_str()) && said.contains(twin_b.as_str()),
+        "{said}"
+    );
+    let by_id = key(twin_b.as_str(), "Enter");
+    assert!(by_id.status.success(), "{by_id:?}");
+    assert!(!key("nobody", "Tab").status.success());
+    poll_until(Duration::from_secs(5), async || {
+        (!typed(&solo).is_empty() && !typed(&twin_b).is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(typed(&solo), b"\t");
+    assert_eq!(typed(&twin_a), b"");
+    assert_eq!(typed(&twin_b), b"\r");
+
+    let by_name = cli(&["agent", "delete-id", "--project", "repo", "--", "solo"]);
+    assert!(
+        !by_name.status.success(),
+        "delete-id takes an id only: {by_name:?}"
+    );
+    write_frame(&mut c, &ClientRequest::Shutdown).await.unwrap();
+    wait_for_exit(&mut daemon);
+}
+
+#[tokio::test]
 async fn mobile_safe_removal_preserves_dirty_unmerged_occupied_and_protected_checkouts() {
     let env = TestEnv::new();
     let repo = env.make_repo();

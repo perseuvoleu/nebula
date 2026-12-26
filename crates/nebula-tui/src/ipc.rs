@@ -1746,9 +1746,10 @@ pub async fn agent_send(
     Ok(())
 }
 
-/// Act on a stable agent ID: Some(key) writes one key; None explicitly deletes the agent.
+/// Some(key) writes one key to the session with this id or, failing that, this
+/// name; None deletes the session with this id, never one found by name.
 pub async fn agent_action_id(
-    id: String,
+    target: String,
     key: Option<String>,
     project_flag: Option<String>,
 ) -> Result<()> {
@@ -1758,16 +1759,33 @@ pub async fn agent_action_id(
     let mut conn = handshake(stream).await?;
     let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
     let project = resolve_project(&projects, &worktrees, &agents, project_flag.as_deref())?;
-    let agent = agents
+    let open: Vec<_> = agents
         .iter()
-        .find(|a| {
-            a.id.as_str() == id
-                && !a.archived
+        .filter(|a| {
+            !a.archived
                 && worktrees
                     .iter()
                     .any(|w| w.id == a.worktree_id && w.project_id == project.id)
         })
-        .context("Session no longer available in this project")?;
+        .collect();
+    let mut matches: Vec<_> = open.iter().filter(|a| a.id.as_str() == target).collect();
+    if matches.is_empty() && key.is_some() {
+        matches = open.iter().filter(|a| a.name == target).collect();
+    }
+    let agent = match matches[..] {
+        [agent] => agent,
+        [] => bail!("Session no longer available in this project"),
+        _ => bail!(
+            "{} sessions are named \"{target}\" in {}; pass one of their ids: {}",
+            matches.len(),
+            project.name,
+            matches
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
     let req_id = 1;
     let request = if let Some(key) = key {
         if !agent.alive {
@@ -1790,7 +1808,7 @@ pub async fn agent_action_id(
             data: data.to_vec(),
         }
     } else {
-        if std::env::var("NEBULA_AGENT_ID").is_ok_and(|own| own == id) {
+        if std::env::var("NEBULA_AGENT_ID").is_ok_and(|own| own == target) {
             bail!("Cannot delete this session itself");
         }
         ClientRequest::DeleteAgentScoped {

@@ -446,9 +446,13 @@ pub fn run_agent_send(
 
 pub use ipc::AgentCtl;
 
-/// Act on an agent ID: Some(key) writes one key; None explicitly deletes it.
-pub fn run_agent_action_id(id: String, key: Option<String>, project: Option<String>) -> Result<()> {
-    runtime()?.block_on(ipc::agent_action_id(id, key, project))
+/// Some(key) writes one key to a session id or name; None deletes a session id.
+pub fn run_agent_action_id(
+    target: String,
+    key: Option<String>,
+    project: Option<String>,
+) -> Result<()> {
+    runtime()?.block_on(ipc::agent_action_id(target, key, project))
 }
 
 /// `nebula agent archive|unarchive|delete|restart` — lifecycle verbs.
