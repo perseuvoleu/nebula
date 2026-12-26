@@ -78,6 +78,10 @@ pub enum HookEvent {
     Parked,
     /// Synthetic: a new PTY was spawned for the agent.
     PtySpawned,
+    /// Synthetic: a menu took over the CLI's screen, or went away.
+    Menu {
+        open: bool,
+    },
     /// Synthetic: whether the agent CLI has a command child right now.
     CommandProbe {
         running: bool,
@@ -202,6 +206,9 @@ pub struct AgentStatusMachine {
     /// Spawned by another agent, whose wake needs a settled status even
     /// when this one dies before its first turn.
     spawned: bool,
+    /// A menu holds the CLI's screen, so the session needs feedback whatever
+    /// `status`, which the hooks keep driving, says under it.
+    menu_open: bool,
 }
 
 impl AgentStatusMachine {
@@ -219,6 +226,7 @@ impl AgentStatusMachine {
             command_hold: None,
             turn: 0,
             spawned: false,
+            menu_open: false,
         }
     }
 
@@ -238,7 +246,24 @@ impl AgentStatusMachine {
     }
 
     pub fn status(&self) -> AgentStatus {
-        self.status
+        match self.status {
+            AgentStatus::Fresh | AgentStatus::Running | AgentStatus::Finished if self.menu_open => {
+                AgentStatus::NeedsFeedback
+            }
+            status => status,
+        }
+    }
+
+    /// Runs `step` and turns its status effects into the change of
+    /// [`Self::status`], which an open menu may hide.
+    fn reporting(&mut self, step: impl FnOnce(&mut Self) -> Vec<Effect>) -> Vec<Effect> {
+        let before = self.status();
+        let mut effects = step(self);
+        effects.retain(|effect| !matches!(effect, Effect::SetStatus(_)));
+        if self.status() != before {
+            effects.push(Effect::SetStatus(self.status()));
+        }
+        effects
     }
 
     /// Whether `event` ends a turn that a running command would hold open,
@@ -285,6 +310,15 @@ impl AgentStatusMachine {
         payload_session_id: Option<&str>,
         now: Instant,
     ) -> Vec<Effect> {
+        self.reporting(|m| m.apply(event, payload_session_id, now))
+    }
+
+    fn apply(
+        &mut self,
+        event: HookEvent,
+        payload_session_id: Option<&str>,
+        now: Instant,
+    ) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.status == AgentStatus::Disconnected && event != HookEvent::PtySpawned {
             return effects;
@@ -312,6 +346,15 @@ impl AgentStatusMachine {
             }
         }
 
+        if matches!(
+            event,
+            HookEvent::UserPromptSubmit
+                | HookEvent::SessionEnded { .. }
+                | HookEvent::Parked
+                | HookEvent::PtySpawned
+        ) {
+            self.menu_open = false;
+        }
         match event {
             HookEvent::UserPromptSubmit => {
                 self.turn += 1;
@@ -468,6 +511,7 @@ impl AgentStatusMachine {
                     self.set_status(AgentStatus::Fresh, &mut effects);
                 }
             }
+            HookEvent::Menu { open } => self.menu_open = open,
             HookEvent::CommandProbe { running } => {
                 self.command_running = running;
                 if let Some(CommandHold::Waiting { gone_since, .. }) = &mut self.command_hold {
@@ -486,6 +530,10 @@ impl AgentStatusMachine {
     /// promote to finished once the subagent set has drained and stayed empty
     /// for the grace period, and the command hold has released.
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        self.reporting(|m| m.drain(now))
+    }
+
+    fn drain(&mut self, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.status != AgentStatus::Running {
             return effects;
@@ -594,6 +642,62 @@ mod tests {
             Effect::SetStatus(s) => Some(*s),
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_menu_reads_needs_feedback_and_gives_back_the_status_under_it() {
+        use AgentStatus::{Finished, Fresh, NeedsFeedback, Running};
+        for under in [Fresh, Running, Finished] {
+            let mut m = AgentStatusMachine::for_kind(under, None, AgentKind::Codex);
+            let fx = m.handle(HookEvent::Menu { open: true }, None, t0());
+            assert_eq!(status_of(&fx), Some(NeedsFeedback), "over {under:?}");
+            assert_eq!(m.status(), NeedsFeedback);
+            let fx = m.handle(HookEvent::Menu { open: false }, None, t0());
+            assert_eq!(status_of(&fx), Some(under));
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ends_under_a_menu_reads_finished_once_the_menu_is_gone() {
+        let mut m = AgentStatusMachine::for_kind(AgentStatus::Running, None, AgentKind::Codex);
+        m.handle(HookEvent::Menu { open: true }, None, t0());
+        let fx = m.handle(HookEvent::Stop, None, t0());
+        assert_eq!(status_of(&fx), None);
+        let fx = m.handle(HookEvent::Menu { open: false }, None, t0());
+        assert_eq!(status_of(&fx), Some(AgentStatus::Finished));
+    }
+
+    #[test]
+    fn a_permission_prompt_outlives_the_menu_it_was_drawn_as() {
+        let mut m = AgentStatusMachine::for_kind(AgentStatus::Running, None, AgentKind::Claude);
+        m.handle(HookEvent::Menu { open: true }, None, t0());
+        m.handle(HookEvent::PermissionRequest, None, t0());
+        let fx = m.handle(HookEvent::Menu { open: false }, None, t0());
+        assert_eq!(status_of(&fx), None);
+        assert_eq!(m.status(), AgentStatus::NeedsFeedback);
+    }
+
+    #[test]
+    fn a_submitted_prompt_or_a_new_pty_shows_the_menu_is_gone() {
+        for (event, after) in [
+            (HookEvent::UserPromptSubmit, AgentStatus::Running),
+            (HookEvent::PtySpawned, AgentStatus::Fresh),
+        ] {
+            let mut m = AgentStatusMachine::for_kind(AgentStatus::Fresh, None, AgentKind::Codex);
+            m.handle(HookEvent::Menu { open: true }, None, t0());
+            assert_eq!(m.status(), AgentStatus::NeedsFeedback);
+            let fx = m.handle(event, None, t0());
+            assert_eq!(status_of(&fx), Some(after));
+        }
+    }
+
+    #[test]
+    fn a_session_that_dies_on_a_menu_settles_by_its_exit() {
+        let mut m =
+            AgentStatusMachine::for_kind(AgentStatus::Fresh, None, AgentKind::Codex).spawned(true);
+        m.handle(HookEvent::Menu { open: true }, None, t0());
+        let fx = m.handle(HookEvent::SessionEnded { exit_code: Some(0) }, None, t0());
+        assert_eq!(status_of(&fx), Some(AgentStatus::Terminated));
     }
 
     #[test]

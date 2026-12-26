@@ -1560,6 +1560,55 @@ async fn consumed_lines(path: &Path, count: usize) -> String {
     .expect("lead did not consume the expected wake")
 }
 
+/// A start-up menu fires no hook: the screen is the only sign of it.
+#[tokio::test]
+async fn a_worker_held_by_a_startup_menu_wakes_its_lead_and_recovers_when_it_is_answered() {
+    use nebula_core::AgentStatus::{Fresh, NeedsFeedback};
+    let env = TestEnv::new();
+    let repo = env.make_repo();
+    let _daemon = env.spawn_daemon();
+    let mut c = connect(&env.sock()).await;
+    handshake(&mut c).await;
+    let worktree = add_project_get_main_worktree(&mut c, &repo).await;
+    let lead = create_agent_get_id(&mut c, &worktree.id, "lead", 2).await;
+    let lines = env.tmp.path().join("consumed");
+    record_lead_lines(&mut c, &lead, &lines).await;
+    let child = spawn_wake_child(&env, &lead, "child");
+    attach_agent(&mut c, &child).await;
+    let menu = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../nebula-daemon/src/registry/fixtures/codex-0.177.1-update.bin"
+    );
+    let draw = format!(
+        "stty -echo; printf '\\033[2J\\033[H'; cat '{menu}'; read answer; printf '\\033[2J\\033[H\\033[?25h'\n"
+    );
+    for (input, want) in [(draw.as_str(), NeedsFeedback), ("\n", Fresh)] {
+        write_frame(
+            &mut c,
+            &ClientRequest::Input {
+                session: SessionRef::Agent(child.clone()),
+                data: input.as_bytes().to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        let turned = |evs: &[ServerEvent]| {
+            evs.iter().any(|e| {
+                matches!(e, ServerEvent::StatusChanged { agent, status, .. }
+                    if agent == &child && *status == want)
+            })
+        };
+        let events = read_events_until(&mut c, Duration::from_secs(12), turned).await;
+        assert!(turned(&events), "never {want:?}: {events:#?}");
+        if want == NeedsFeedback {
+            assert_eq!(
+                consumed_lines(&lines, 1).await,
+                format!("[nebula] worker \"child\" needs_feedback — nebula agent read {child}\n")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn sibling_edges_share_a_wake_and_a_later_turn_gets_another() {
     use nebula_core::AgentStatus::{Finished, Running, Terminated};

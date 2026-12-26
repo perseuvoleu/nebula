@@ -88,6 +88,7 @@ pub struct PtySession {
     pub(crate) client_input_count: std::sync::atomic::AtomicU64,
     /// The last `nebula agent send` left unconfirmed, as the input showed it.
     pub(crate) pending_send: Mutex<Option<PendingSend>>,
+    pub(crate) menu_watch: Mutex<crate::registry::MenuWatch>,
     /// Lines waiting outside the submission lock for the session to be ready;
     /// a heartbeat kick yields to them.
     pub(crate) waiting_senders: std::sync::atomic::AtomicUsize,
@@ -131,18 +132,25 @@ struct KeptScreen {
     parser: vt100::Parser,
 }
 
-pub(crate) struct ScreenUpdates<'a> {
-    pty: &'a PtySession,
+/// The visible screen as of the last look, advanced by the output since.
+pub(crate) struct ScreenFollower {
     seq: u64,
     parser: vt100::Parser,
 }
 
-impl ScreenUpdates<'_> {
+impl ScreenFollower {
+    pub(crate) fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            seq: 0,
+            parser: vt100::Parser::new(rows, cols, 0),
+        }
+    }
+
     /// Apply new output to the visible screen and return it only when changed.
-    pub(crate) fn changed(&mut self) -> Option<&vt100::Screen> {
-        let (cols, rows) = self.pty.size();
+    pub(crate) fn changed(&mut self, pty: &PtySession) -> Option<&vt100::Screen> {
+        let (cols, rows) = pty.size();
         let size_changed = self.parser.screen().size() != (rows, cols);
-        let ring = self.pty.ring.lock().unwrap();
+        let ring = pty.ring.lock().unwrap();
         if self.seq == ring.end_seq() && !size_changed {
             return None;
         }
@@ -157,6 +165,17 @@ impl ScreenUpdates<'_> {
         }
         self.parser.process(&bytes);
         Some(self.parser.screen())
+    }
+}
+
+pub(crate) struct ScreenUpdates<'a> {
+    pty: &'a PtySession,
+    follower: ScreenFollower,
+}
+
+impl ScreenUpdates<'_> {
+    pub(crate) fn changed(&mut self) -> Option<&vt100::Screen> {
+        self.follower.changed(self.pty)
     }
 }
 
@@ -250,6 +269,7 @@ impl PtySession {
             last_client_input_at: i64::MIN.into(),
             client_input_count: 0.into(),
             pending_send: Mutex::new(None),
+            menu_watch: Mutex::new(crate::registry::MenuWatch::new(spec.cols, spec.rows)),
             waiting_senders: 0.into(),
             client_writes: 0.into(),
             killed: std::sync::atomic::AtomicBool::new(false),
@@ -437,8 +457,7 @@ impl PtySession {
         let (cols, rows) = self.size();
         ScreenUpdates {
             pty: self,
-            seq: 0,
-            parser: vt100::Parser::new(rows, cols, 0),
+            follower: ScreenFollower::new(cols, rows),
         }
     }
 

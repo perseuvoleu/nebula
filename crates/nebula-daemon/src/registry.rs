@@ -1,9 +1,11 @@
 //! The daemon's world: persisted entity tree + live PTY sessions, and the
 //! operations the IPC surface exposes over them.
 
+mod menu;
 mod program;
 mod send;
 
+pub(crate) use menu::{MenuWatch, MENU_POLL};
 pub(crate) use send::QUEUE_WAIT as SEND_QUEUE_WAIT;
 
 use crate::board::now_ms as epoch_ms;

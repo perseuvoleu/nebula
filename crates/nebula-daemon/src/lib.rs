@@ -159,6 +159,20 @@ async fn serve() -> Result<()> {
         });
     }
 
+    {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(registry::MENU_POLL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = daemon.shutdown.cancelled() => break,
+                    _ = interval.tick() => daemon.poll_menus(std::time::Instant::now()),
+                }
+            }
+        });
+    }
+
     if std::env::var("NEBULA_AUTO_SWEEP_WORKTREES").as_deref() != Ok("0") {
         let daemon = daemon.clone();
         tokio::spawn(async move {

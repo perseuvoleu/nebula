@@ -64,7 +64,8 @@ pub(crate) enum NotSent {
 /// the prompt marker (`❯`, `›`, a shell's `$`) at or above the cursor and
 /// ends at a blank row, a rule or another prompt. A CLI that hides the
 /// terminal cursor and parks it elsewhere (Pi) is found by the reverse-video
-/// cell it draws as its own cursor. With no box found, a selectable menu
+/// cell it draws as its own cursor. With no box found, a menu in its place
+/// ([`blocking_menu`]) or a selectable one
 /// anywhere on screen (`› 1. Update now`) reads as other text, so a send
 /// never presses Enter on a menu option. A menu needs a selection pointer
 /// (`❯`, `›`) or a highlighted marker: Codex's `>` drawn cyan, or dim
@@ -76,10 +77,7 @@ pub(crate) fn read_draft(screen: &vt100::Screen, kind: AgentKind) -> Option<Stri
         .map(|row| input_cells(screen, row, cols))
         .collect();
     let drawn: Vec<String> = screen.rows(0, cols).collect();
-    let rule = |row: u16| {
-        let text = drawn[usize::from(row)].trim();
-        text.chars().count() >= 3 && text.chars().all(|c| matches!(c, '─' | '━' | '═'))
-    };
+    let rule = |row: u16| is_rule(&drawn[usize::from(row)]);
     let blank = |row: u16| lines[usize::from(row)].trim().is_empty();
     let ruled = |row: u16| -> Option<String> {
         if rule(row) {
@@ -133,6 +131,7 @@ pub(crate) fn read_draft(screen: &vt100::Screen, kind: AgentKind) -> Option<Stri
                 })
                 .find_map(ruled)
         })
+        .or_else(|| blocking_menu(screen))
         .or_else(|| {
             let menu = drawn.iter().any(|row| numbered(row.trim_start()));
             drawn.iter().enumerate().find_map(|(at, row)| {
@@ -145,6 +144,48 @@ pub(crate) fn read_draft(screen: &vt100::Screen, kind: AgentKind) -> Option<Stri
                 numbered(&option).then_some(option)
             })
         })
+}
+
+/// The selected option of a menu that took the input box's place, so the CLI
+/// waits on it. Codex, Antigravity and Claude draw these alike: a selection
+/// pointer on one option and none on the option beside it, a key hint naming
+/// Enter on the last row, and the terminal cursor hidden. Their input box
+/// has a rule below it, so a menu quoted in the output above one, or typed
+/// into it, is not a menu.
+pub(super) fn blocking_menu(screen: &vt100::Screen) -> Option<String> {
+    if !screen.hide_cursor() {
+        return None;
+    }
+    let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+    let hint = rows.iter().rposition(|row| !row.trim().is_empty())?;
+    let names_enter = rows[hint]
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("enter"));
+    let at = rows.iter().rposition(|row| has_prompt(row))?;
+    if !names_enter || at >= hint || rows[at..].iter().any(|row| is_rule(row)) {
+        return None;
+    }
+    let option = after_prompt(&rows[at])?;
+    let indent = |row: &str| row.chars().take_while(|c| c.is_whitespace()).count();
+    let column = indent(&rows[at]) + 1 + indent(&option);
+    let option = normalize(&option);
+    let unselected = |row: &String| !has_prompt(row) && !row.trim().is_empty();
+    let beside = match numbered(&option) {
+        true => rows[..hint]
+            .iter()
+            .any(|row| unselected(row) && indent(row) == column && numbered(row.trim_start())),
+        false => [at.checked_sub(1), Some(at + 1).filter(|&row| row < hint)]
+            .into_iter()
+            .flatten()
+            .any(|row| unselected(&rows[row]) && indent(&rows[row]) >= column),
+    };
+    (beside && !option.is_empty()).then_some(option)
+}
+
+/// A horizontal rule, which the CLIs draw around their input box.
+fn is_rule(row: &str) -> bool {
+    let row = row.trim();
+    row.chars().count() >= 3 && row.chars().all(|c| matches!(c, '─' | '━' | '═'))
 }
 
 /// A menu option row: `2. Sign in with Device Code`.
@@ -724,6 +765,86 @@ mod tests {
         assert_eq!(read_draft(quoted.screen(), AgentKind::Codex), None);
         let dim = screen("\x1b[2m> 1. One\r\n> 2. Two\x1b[22m\r\n\r\ninput: ");
         assert_eq!(read_draft(dim.screen(), AgentKind::Codex), None);
+    }
+
+    /// The real start-up menus, as their PTY wrote them at 80x24.
+    fn real_menus() -> [(&'static str, &'static [u8], &'static str); 5] {
+        [
+            (
+                "codex update",
+                include_bytes!("fixtures/codex-0.177.1-update.bin"),
+                "1. Update now",
+            ),
+            (
+                "codex sign-in",
+                include_bytes!("fixtures/codex-0.177.4-sign-in.bin"),
+                "1. Sign in with ChatGPT",
+            ),
+            (
+                "codex sign-in, NO_COLOR",
+                include_bytes!("fixtures/codex-0.177.4-sign-in-no-color.bin"),
+                "1. Sign in with ChatGPT",
+            ),
+            (
+                "antigravity sign-in",
+                include_bytes!("fixtures/antigravity-1.6.4-sign-in.bin"),
+                "1. Continue with Google",
+            ),
+            (
+                "claude folder trust",
+                include_bytes!("fixtures/claude-2.1.358-trust.bin"),
+                "No, exit",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_menu_that_replaced_the_input_box_blocks_the_session() {
+        for (name, bytes, selected) in real_menus() {
+            let mut parser = vt100::Parser::new(24, 80, 0);
+            parser.process(bytes);
+            let menu = blocking_menu(parser.screen());
+            assert!(
+                menu.as_deref().is_some_and(|m| m.starts_with(selected)),
+                "{name}: {menu:?}\n{}",
+                parser.screen().contents()
+            );
+            let draft = read_draft(parser.screen(), AgentKind::Codex);
+            assert!(
+                draft.is_some_and(|d| !d.is_empty()),
+                "{name}: a send types into it"
+            );
+        }
+    }
+
+    #[test]
+    fn menu_text_beside_an_input_box_blocks_nothing() {
+        let rule = "\u{2500}".repeat(20);
+        let screens = [
+            (
+                "a numbered list in a reply",
+                format!("\u{2022} Steps:\r\n  1. One\r\n  2. Two\r\n{rule}\r\n\u{203a} \r\n{rule}\r\n  enter to send\x1b[?25l"),
+            ),
+            (
+                "a quoted menu in a reply",
+                format!("  \u{203a} 1. Update now\r\n    2. Skip\r\n\r\n  enter continue\r\n{rule}\r\n\u{203a} \r\n{rule}\r\n  enter to send\x1b[?25l"),
+            ),
+            (
+                "a quoted menu with nothing below it",
+                "  \u{203a} 1. Update now\r\n    2. Skip\r\n\r\n  enter continue".into(),
+            ),
+            (
+                "a list typed into the input",
+                format!("{rule}\r\n\u{276f} 1. One\r\n  2. Two\r\n{rule}\r\n  enter to send\x1b[?25l"),
+            ),
+            (
+                "a quoted Markdown list",
+                "> 1. One\r\n> 2. Two\r\n\r\n  enter to send\x1b[?25l".into(),
+            ),
+        ];
+        for (name, bytes) in screens {
+            assert_eq!(blocking_menu(screen(&bytes).screen()), None, "{name}");
+        }
     }
 
     #[test]
