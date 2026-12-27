@@ -9035,7 +9035,7 @@ async fn agent_new_writer_against_a_protocol29_daemon_stops_at_the_handshake() {
     assert!(!out.status.success(), "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains(&format!(
-            "daemon speaks protocol v29, this client v{PROTOCOL_VERSION} — run `nebula kill` and relaunch"
+            "daemon speaks protocol v29, this client v{PROTOCOL_VERSION} — run `nebula refresh` (keeps agent sessions)"
         )),
         "{out:?}"
     );

@@ -32,8 +32,10 @@ into `~/.local/bin` (override with `NEBULA_INSTALL_DIR`), falling back to
 Once installed, `nebula upgrade` runs that same script for you — no need to
 remember the URL. It refuses to clobber a local `cargo build` (pass `--force`
 if you mean it). Upgrading while a daemon is running is safe: sessions keep
-running on the old binary until you run `nebula kill` (which stops all
-sessions) and relaunch.
+running on the old binary until you run `nebula refresh`, which restarts the
+daemon, resumes the live agent sessions and leaves an open TUI running (turns
+in progress and shell tabs end). `nebula upgrade --refresh` does both; `nebula
+kill` stops everything instead.
 
 ## Getting started
 
@@ -323,6 +325,8 @@ nebula open --session <id|name> [--project p[@host]] [--no-focus]  # land attach
 nebula daemon             # run the daemon (normally auto-spawned)
 nebula daemon --foreground  # daemon with logs to stderr, for debugging
 nebula kill               # stop the daemon and all sessions cleanly
+nebula refresh [--dry-run] [--no-resume]  # restart the daemon onto the installed binary and resume
+                          # its live agent sessions; an open TUI reconnects by itself
 nebula rename <title>     # title the current session (agents run this; --force to retitle)
 nebula workspace add <name>     # create a workspace (a named project group)
 nebula workspace open <name>    # open it — projects (and the TUI, live) scope to it
@@ -343,9 +347,10 @@ nebula remote <host> watch     # the same, live
 nebula remote <host> sync      # mirror skills (nebula-sync-skills) + ff-pull every remote checkout
 nebula sync [--status|--to <host>|--from <host>|--dry-run|--rebase]   # one project: commits via origin, .env*, .scratch/, skills
 nebula collect <branch-or-worktree> [--branch|--worktree] [--project <name>] [--dry-run]  # guarded remote handoff, JSON report
-nebula remote <host> upgrade   # nebula upgrade on the host (its daemon keeps the old build until restart)
+nebula remote <host> upgrade   # nebula upgrade on the host (its daemon keeps the old build until refresh)
+nebula remote <host> refresh   # nebula refresh on the host — its live agent sessions resume
 nebula remote <host> restart   # nebula kill on the host — ends every session there
-nebula upgrade            # install the latest release (--force on a dev build)
+nebula upgrade            # install the latest release (--force on a dev build, --refresh for the daemon too)
 ```
 
 ### Remote projects

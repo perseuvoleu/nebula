@@ -91,7 +91,8 @@ what each host has anchored.
 So: **closing the laptop, sleeping, losing the network, or `nebula kill` locally never ends a remote
 session** — the agent keeps working on the host. Coming back, the relay re-subscribes and re-attaches
 every session a pane was on, which repaints from the live screen. The one thing that ends host sessions
-is `nebula remote <host> restart` (a `nebula kill` there), and the host's own idle reaper.
+is `nebula remote <host> restart` (a `nebula kill` there), and the host's own idle reaper. `nebula
+remote <host> refresh` restarts the host's daemon and resumes them; it cuts turns in progress.
 
 Ids are the host daemon's, used verbatim; a request naming a mirrored id is forwarded to the host. The
 local anchor row is hidden; the host's project row (stamped with the host) stands in for it, and the
@@ -112,7 +113,7 @@ A new session on an existing branch uses the selected host's primary checkout, s
 confirmation); it never creates a linked worktree. `--worktree primary` explicitly selects the
 actual primary checkout; identical branch names on another host do not redirect execution.
 Protocol 29 requires matching client and host daemons; schedule any restart with the user
-because restarting ends sessions.
+because a restart ends sessions and a refresh cuts running turns.
 
 ```bash
 nebula agent new --project nebula@findl --kind pi --worktree root --name fix login
@@ -132,7 +133,9 @@ sync      skills (nebula-sync-skills) + `git pull --ff-only` on every remote che
           local project's `.env*` files to its checkout on the host (existing ones kept;
           `--force-env` overwrites). New worktrees, local or remote, get the primary's `.env*`s
           copied in automatically; `nebula add host:…` pushes them once when a local twin exists.
-upgrade   `nebula upgrade` on the host; its daemon keeps the old build until `restart`
+upgrade   `nebula upgrade` on the host; its daemon keeps the old build until `refresh`
+refresh   `nebula refresh` on the host — its daemon moves to the installed build and resumes its live
+          agent sessions; shell tabs and running turns end (`--dry-run` lists what it would do)
 restart   `nebula kill` on the host — ends every session there
 ```
 
@@ -185,7 +188,7 @@ The relay link is the usual suspect. In order:
    `NEBULA_LOG=debug`. A request for one of the host's sessions tries again at once.
 3. `ssh host 'nebula proxy' </dev/null` by hand: it should sit silently (Ctrl-C) rather than error.
 4. A protocol mismatch (`Incompatible`) means the two nebulas disagree on the wire format:
-   `nebula remote <host> upgrade` then `restart`, or upgrade locally.
+   `nebula remote <host> upgrade` then `refresh`, or upgrade locally.
 
 ## Security notes
 

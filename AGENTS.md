@@ -2,8 +2,8 @@
 
 Rust workspace: `nebula` (CLI + e2e tests), `nebula-tui`, `nebula-daemon`, `nebula-core`,
 `nebula-rag` (`nebula rag`, see docs/specs/rag.md), vendored `vt100`. `make install` builds and
-installs the release binary; the daemon side of a change needs `nebula kill` (stops ALL sessions)
-before it takes effect — TUI-only changes just need a new `ng`.
+installs the release binary; the daemon side of a change needs `nebula refresh` (resumes
+sessions, stops turns) to apply — TUI-only changes just need a new `ng`.
 
 ## Ghostty pane engine
 

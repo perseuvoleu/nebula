@@ -167,3 +167,27 @@ gh release view v0.3.0 --json assets -q '.assets[].name'
 ```
 
 Then report to the user: the version, the tag URL, and the asset list.
+
+## 9. Move the daemons onto it
+
+Installing swaps the binary, never the running daemon. On each machine that should run the release:
+
+```bash
+nebula upgrade                         # leaves a daemon with live sessions on the old build
+nebula refresh --dry-run               # what would resume, what is mid-turn, what would be skipped
+nebula refresh                         # restart onto the new build and resume
+
+nebula remote <host> upgrade
+nebula remote <host> refresh           # the same on the host (--dry-run works here too)
+```
+
+`refresh` stops the daemon from a detached process, starts the installed build and resumes every live
+agent session by its conversation id. An open `ng` reconnects by itself and re-attaches the session it
+showed. What it cannot keep: a turn in progress is cut (the conversation resumes, the turn does not; its
+lead is told `disconnected`), shell tabs lose what runs in them, and a session without a conversation id
+is skipped. So run it when `--dry-run` shows no `mid-turn` line you care about, or ask the user.
+
+From inside a nebula session it waits up to 30s for your turn to end, then restarts your session too:
+make it the last command of the turn, end the turn, and never run it twice. The result is in
+`refresh.log` beside `daemon.log`. `nebula kill` / `nebula remote <host> restart` stay for ending every
+session on purpose.
