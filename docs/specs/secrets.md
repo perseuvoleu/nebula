@@ -1,10 +1,32 @@
 # Vault env for sessions (secrets provider)
 
-Off by default. When on, the daemon fetches a nebula project's env from self-hosted Infisical at each session spawn (agents and terminal tabs), passes it to the child, keeps the vault's bootstrap credentials out of the child, and masks every injected value in the PTY output before the scrollback ring stores it. The `.env` copy into new worktrees (`envfiles`) is unchanged and stays the fallback.
+Off by default. When on, the daemon fetches a nebula project's env from a configured provider (`sops` or `infisical`) at each session spawn (agents and terminal tabs), passes it to the child, keeps the vault's bootstrap credentials (`INFISICAL_*`, `SOPS_*`) out of the child, and masks every injected value in the PTY output before the scrollback ring stores it. The `.env` copy into new worktrees (`envfiles`) is unchanged and stays the fallback.
 
 ## Configure
 
 In the daemon's `config.json` (`<data dir>/config.json`, read at every spawn):
+
+### SOPS + `age` (`provider: "sops"`)
+
+```json
+{
+  "secrets": {
+    "enabled": true,
+    "provider": "sops",
+    "key_file": "/home/andrei/.config/sops/age/keys.txt",
+    "sops_bin": "/home/andrei/.local/bin/sops",
+    "projects": {
+      "<nebula project name>": { "file": "/home/andrei/Projects/perseu-secrets/<project>/leaseweb.yaml" }
+    }
+  }
+}
+```
+
+- `key_file` is optional (falls back to `SOPS_AGE_KEY_FILE` / sops default) and must be mode `0600` when set.
+- `sops_bin` is optional (defaults to `sops` on `PATH`).
+- Decrypts locally with `sops -d --output-type json <file>`; string, number and boolean values become env vars, and `INFISICAL_*` / `SOPS_*` keys are dropped.
+
+### Self-hosted Infisical (`provider: "infisical"`)
 
 ```json
 {

@@ -1,4 +1,4 @@
-//! Session env from a secrets vault (self-hosted Infisical). See docs/specs/secrets.md.
+//! Session env from a secrets vault (self-hosted Infisical or SOPS + age). See docs/specs/secrets.md.
 
 use crate::pty::redact::Redactor;
 use anyhow::{bail, Context, Result};
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 const FETCH_BUDGET: Duration = Duration::from_secs(5);
 const CLIENT_ID_VAR: &str = "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID";
 const CLIENT_SECRET_VAR: &str = "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET";
-/// Every daemon env var with this prefix is vault bootstrap material.
-const BOOTSTRAP_PREFIX: &str = "INFISICAL_";
+/// Every daemon env var with one of these prefixes is vault bootstrap material.
+const BOOTSTRAP_PREFIXES: &[&str] = &["INFISICAL_", "SOPS_"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -25,15 +25,23 @@ pub struct SecretsConfig {
     pub provider: String,
     pub site_url: String,
     pub identity_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+    pub sops_bin: Option<PathBuf>,
     pub projects: HashMap<String, ProjectSecrets>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct ProjectSecrets {
     pub project_id: String,
     pub environment: String,
     #[serde(default = "root_path")]
     pub path: String,
+    pub file: Option<PathBuf>,
+}
+
+fn is_bootstrap_key(name: &str) -> bool {
+    BOOTSTRAP_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 fn root_path() -> String {
@@ -48,12 +56,12 @@ pub struct Injection {
     pub redactor: Option<Redactor>,
 }
 
-/// The daemon's `INFISICAL_*` names, which no child gets, whatever the
-/// secrets config says or whether it parses.
+/// The daemon's vault bootstrap env names (`INFISICAL_*`, `SOPS_*`), which no
+/// child gets, whatever the secrets config says or whether it parses.
 pub fn bootstrap_env_names() -> Vec<String> {
     std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| name.starts_with(BOOTSTRAP_PREFIX))
+        .filter(|name| is_bootstrap_key(name))
         .collect()
 }
 
@@ -83,9 +91,74 @@ pub fn for_project(cfg: &SecretsConfig, project: Option<&str>) -> Injection {
 }
 
 fn fetch(cfg: &SecretsConfig, mapping: &ProjectSecrets) -> Result<Vec<(String, String)>> {
-    if cfg.provider != "infisical" {
-        bail!("unknown secrets provider {:?}", cfg.provider);
+    match cfg.provider.as_str() {
+        "infisical" => fetch_infisical(cfg, mapping),
+        "sops" => fetch_sops(cfg, mapping),
+        other => bail!("unknown secrets provider {other:?}"),
     }
+}
+
+fn check_private_file(path: &Path, label: &str) -> Result<()> {
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("{label} {}", path.display()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        bail!(
+            "{label} {} is readable by group or other (mode {:o}); chmod 600 it",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    Ok(())
+}
+
+fn fetch_sops(cfg: &SecretsConfig, mapping: &ProjectSecrets) -> Result<Vec<(String, String)>> {
+    let file = mapping
+        .file
+        .as_deref()
+        .context("sops project mapping lacks file")?;
+    if let Some(key_file) = cfg.key_file.as_deref() {
+        check_private_file(key_file, "sops key file")?;
+    }
+    let bin = cfg.sops_bin.as_deref().unwrap_or_else(|| Path::new("sops"));
+    let mut cmd = Command::new(bin);
+    cmd.args(["-d", "--output-type", "json"]).arg(file);
+    if let Some(key_file) = cfg.key_file.as_deref() {
+        cmd.env("SOPS_AGE_KEY_FILE", key_file);
+    }
+    let out = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("run {}", bin.display()))?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .ok()
+        .context("sops output is not JSON")?;
+    let Some(obj) = parsed.as_object() else {
+        bail!("sops output is not a JSON object");
+    };
+    let mut env = Vec::new();
+    for (k, v) in obj {
+        if is_bootstrap_key(k) {
+            continue;
+        }
+        let val = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        env.push((k.clone(), val));
+    }
+    Ok(env)
+}
+
+fn fetch_infisical(cfg: &SecretsConfig, mapping: &ProjectSecrets) -> Result<Vec<(String, String)>> {
     let deadline = Instant::now() + FETCH_BUDGET;
     let site = cfg.site_url.trim_end_matches('/');
     let (client_id, client_secret) = identity(cfg.identity_file.as_deref())?;
@@ -129,7 +202,7 @@ fn fetch(cfg: &SecretsConfig, mapping: &ProjectSecrets) -> Result<Vec<(String, S
         .flat_map(|i| i.secrets)
         .chain(own)
     {
-        if !secret.secret_value_hidden && !secret.secret_key.starts_with(BOOTSTRAP_PREFIX) {
+        if !secret.secret_value_hidden && !is_bootstrap_key(&secret.secret_key) {
             env.insert(secret.secret_key, secret.secret_value);
         }
     }
@@ -167,17 +240,7 @@ fn identity(file: Option<&Path>) -> Result<(String, String)> {
         return Ok((id, secret));
     }
     let path = file.context("no machine identity: set INFISICAL_UNIVERSAL_AUTH_CLIENT_ID/_SECRET or secrets.identity_file")?;
-    let mode = std::fs::metadata(path)
-        .with_context(|| format!("identity file {}", path.display()))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        bail!(
-            "identity file {} is readable by group or other (mode {:o}); chmod 600 it",
-            path.display(),
-            mode & 0o777
-        );
-    }
+    check_private_file(path, "identity file")?;
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("identity file {}", path.display()))?;
     let value = |name: &str| {
@@ -491,5 +554,72 @@ mod tests {
             assert!(injection.redactor.is_none());
         }
         assert!(server.seen().is_empty());
+    }
+
+    fn fake_sops(dir: &Path, body: &str) -> PathBuf {
+        let bin = dir.join("fake-sops");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn sops_key_file(dir: &Path, mode: u32) -> PathBuf {
+        let path = dir.join("age-keys.txt");
+        std::fs::write(&path, "AGE-SECRET-KEY-1EXAMPLE\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn sops_provider_decrypts_mapped_file_and_scrubs_bootstrap_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_sops(
+            dir.path(),
+            r#"printf '{"DB_URL":"postgres://u:pw@db/app","PORT":5432,"SOPS_AGE_KEY_FILE":"/secret","INFISICAL_TOKEN":"nope"}'"#,
+        );
+        let key = sops_key_file(dir.path(), 0o600);
+        let enc = dir.path().join("leaseweb.yaml");
+        std::fs::write(&enc, "encrypted").unwrap();
+        let cfg: SecretsConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "provider": "sops",
+            "key_file": key,
+            "sops_bin": bin,
+            "projects": {"repo": {"file": enc}},
+        }))
+        .unwrap();
+
+        let injection = for_project(&cfg, Some("repo"));
+
+        assert_eq!(
+            env_of(&injection),
+            vec![
+                ("DB_URL".to_string(), "postgres://u:pw@db/app".to_string()),
+                ("PORT".to_string(), "5432".to_string()),
+            ]
+        );
+        assert!(injection.redactor.is_some());
+    }
+
+    #[test]
+    fn sops_key_file_readable_by_group_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_sops(dir.path(), r#"printf '{"DB_URL":"should-not-run"}'"#);
+        let key = sops_key_file(dir.path(), 0o640);
+        let enc = dir.path().join("leaseweb.yaml");
+        std::fs::write(&enc, "encrypted").unwrap();
+        let cfg: SecretsConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "provider": "sops",
+            "key_file": key,
+            "sops_bin": bin,
+            "projects": {"repo": {"file": enc}},
+        }))
+        .unwrap();
+
+        let injection = for_project(&cfg, Some("repo"));
+
+        assert!(injection.env.is_empty());
+        assert!(injection.redactor.is_none());
     }
 }

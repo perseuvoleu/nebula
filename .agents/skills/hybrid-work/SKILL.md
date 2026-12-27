@@ -1,15 +1,16 @@
 ---
 name: hybrid-work
-description: "Choose local vs findl execution and enforce one writer per branch. Sync only for a needed cross-machine transfer or an explicit request, not for every worktree. Trigger: remote worker, handoff, continuing work on the other machine, collecting remote results, the twin prompt line (ownership context only), or a nebula sync / collect refusal."
+description: "Choose leaseweb vs local execution (Leaseweb-first default) and enforce one writer per branch. Sync only for a needed cross-machine transfer or an explicit request, not for every worktree. Trigger: remote worker, handoff, continuing work on the other machine, collecting remote results, the twin prompt line (ownership context only), or a nebula sync / collect refusal."
 user-invocable: true
 ---
 
-A project with a **twin** (the same-named project anchored on findl — see the remote-projects
-skill) can be worked on from either machine. Everything said here about findl applies to
-`leaseweb` too, the server that replaces findl when findl stops on 2027-01-02 (`@leaseweb`
-instead of `@findl`). **Single-machine work is the default: create and
-use a checkout only where the task runs.** A twin is available infrastructure, not a requirement
-to mirror every branch/worktree. The twin prompt line is ownership context, not a sync request.
+A project with a **twin** (the same-named project anchored on `leaseweb` — see the remote-projects
+skill) can be worked on from either machine. **`leaseweb` is the default execution hub** for agents,
+worktrees, builds, tests and feature leads; the Macs act as thin clients (`gaitanarus-macbook-pro` daily,
+`apples-macbook-pro` occasional) and run locally only on demand (browser verification, macOS/iOS/Xcode/Swift,
+or offline work). **Single-machine work is the default: create and use a checkout only where the task runs.**
+A twin is available infrastructure, not a requirement to mirror every branch/worktree. The twin prompt
+line is ownership context, not a sync request.
 
 Use `nebula sync` / `nebula collect` when the current task actually needs commits or files on
 the other machine (continuation, local review/integration, deployment), or the user explicitly
@@ -25,16 +26,16 @@ Pass the resolved destination and approval scope (or its absence) to delegated w
 This tracked file is the canonical runbook; from any local project read
 `~/Projects/nebula/.claude/skills/hybrid-work/SKILL.md`.
 
-## 1. Placement rule
+## 1. Placement rule (Leaseweb-first)
 
 Decide where a worker runs before spawning it:
 
-| Spawn on **findl** when | Spawn **locally** when |
+| Spawn on **`leaseweb`** (default) when | Spawn **locally** on Mac when |
 |---|---|
-| the task outlives a laptop session (long test suites, migrations, a job that must survive the lid closing) | the task needs the user's editor, browser or ⌘I file viewer on the result |
-| the build is heavy and the laptop is doing other work | it is a quick edit the user wants to watch |
-| the user says "pe server", "pe findl", "continuă pe server" | the checkout is dirty here and the changes are the task's input |
-| a feature lead has 2+ tickets or runs while you are away (`--project <p>@leaseweb`; hand off a local lead with `~/Projects/perseu-stack/bin/handoff`) | browser verification (needs an awake Mac) |
+| default for agent sessions, worktrees, tests, builds and feature leads (`--project <p>@leaseweb`) | browser verification / interactive UI inspection (needs an awake Mac browser) |
+| the task outlives a laptop session or must survive the lid closing | macOS / iOS / Xcode / Swift builds |
+| the user says "pe server", "pe leaseweb", "continuă pe server" | the user explicitly asks to run locally, is offline, or the local checkout is dirty and is the task's input |
+| a feature lead has 2+ tickets or runs while you are away (hand off a local lead with `~/Projects/perseu-stack/bin/handoff`) | a quick edit in the user's local editor / ⌘I file viewer |
 
 Preflight the **chosen side**: use `nebula worktree list` and `nebula agent list` for its project
 (`--project <name>` locally, `--project <name>@findl` remotely) as needed to resolve the target

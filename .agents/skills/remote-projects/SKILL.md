@@ -1,13 +1,13 @@
 ---
 name: remote-projects
-description: "Working on a remote host (leaseweb, findl, the other laptop, or any ssh destination) through nebula: adding a remote checkout, starting sessions there from the local TUI or CLI, what the pink @host badge means, how the relay keeps sessions alive on the host with the laptop closed, `nebula remote <host>` for status/sync/upgrade/restart. Trigger: \"remote\", \"pe server\", \"leaseweb\", \"@leaseweb\", \"findl\", \"@findl\", `nebula remote`, a session or checkout that lives on another machine, or remote rows missing/stale."
+description: "Working on a remote host (leaseweb, or any ssh destination) through nebula: adding a remote checkout, starting sessions there from the local TUI or CLI, what the pink @host badge means, how the relay keeps sessions alive on the host with the laptop closed, `nebula remote <host>` for status/sync/upgrade/restart. Trigger: \"remote\", \"pe server\", \"leaseweb\", \"@leaseweb\", `nebula remote`, a session or checkout that lives on another machine, or remote rows missing/stale."
 user-invocable: true
 ---
 
-A *remote project* is a git checkout on another machine. `nebula add findl:~/repo` (or `host:/path` in
+A *remote project* is a git checkout on another machine. `nebula add leaseweb:~/repo` (or `host:/path` in
 the `n` add-project prompt) registers it as an **anchor**; everything else about it — worktrees,
 sessions, PTYs, status hooks — belongs to the **host's own nebula daemon**, which the local daemon
-mirrors through a relay. The row shows as `repo` with a pink `@findl` badge (absorbed into the local
+mirrors through a relay. The row shows as `repo` with a pink `@leaseweb` badge (absorbed into the local
 project of the same name when one exists). The host needs `nebula`, the agent CLIs and their logins
 installed; `nebula remote <host> upgrade` keeps nebula current there.
 
@@ -58,25 +58,23 @@ The Nebula Home host registry is the source of truth for which machines are nebu
 is safe to re-run; `--dry-run` prints the plan only. Hosts join Tailscale (tailnet
 `perseuvoleu.github`) and each ssh alias resolves to the tailnet IP, so nothing needs a public port.
 
-As of 2026-12-12 the fleet was these four machines (a dated note; the registry wins when they differ):
+As of 2026-12-27 the fleet is Leaseweb-first (a dated note; the registry wins when they differ):
 
 | ssh alias | machine | user, checkouts | role |
 |---|---|---|---|
-| `leaseweb` | Ubuntu 24.04 server (Leaseweb VPS 5, 16 vCPU / 62 GB), always on | `andrei`, `~/<repo>` | findl's successor for unattended and long work; nebula built from main with `rag` |
-| `findl` | Debian server, always on until its cancellation on 2027-01-02 | `andrei`, `~/<repo>` | unattended and long work; survives every laptop lid; remove this row on 2027-01-02 |
-| `apples-macbook-pro` | second laptop, macOS | `andrei`, `~/Desktop/<repo>` | extra laptop capacity; asleep when its lid is closed |
-| `gaitanarus-macbook-pro` | first laptop, macOS | `perseu`, `~/Projects/<repo>` | the host the second laptop adds to see this one's sessions |
+| `leaseweb` | Ubuntu 24.04 server (Leaseweb VPS 5, 16 vCPU / 62 GB), always on | `andrei`, `~/<repo>` | **default execution hub** for agents, worktrees, tests, builds, feature leads; survives every laptop lid |
+| `gaitanarus-macbook-pro` | primary laptop, macOS | `perseu`, `~/Projects/<repo>` | daily thin client (`ng` → `@leaseweb`); local runs on demand for browser verification, macOS/iOS/Xcode/Swift, or offline |
+| `apples-macbook-pro` | secondary laptop, macOS | `andrei`, `~/Desktop/<repo>` | occasional pure thin client (`ng` → `@leaseweb`); no Mac-to-Mac twin anchors, no `leaseweb`/prod secrets key |
 
 The machine you run on is the one whose `hostname` matches; the others are your remote hosts.
 Other hosts in `~/.ssh/config` (vela, hetzner, …) are production or client machines: nebula stays
-off them unless the user names one for that purpose. The servers' public port 22 is closed; if
-Tailscale breaks there, the way back in is the provider's web console (netcup SCP for findl, the
-Leaseweb portal for leaseweb).
+off them unless the user names one for that purpose. `leaseweb`'s public port 22 is closed; if
+Tailscale breaks there, the way back in is the Leaseweb portal web console.
 
 A project that should also run on another host is **cloned there under the same directory name as
 the local checkout** (so the rows merge into one), then anchored from the local side with
-`nebula add <alias>:<path>`. On each server (findl, leaseweb) it gets its own read-write deploy key
-(`gh repo deploy-key add … --allow-write`; one key per repo, aliased in that server's `~/.ssh/config`);
+`nebula add <alias>:<path>`. On `leaseweb` each repo gets its own deploy key
+(`gh repo deploy-key add …`; read-only for `perseu-stack` / `perseu-secrets`, read-write for code repos, aliased in `~/.ssh/config`);
 the two laptops already hold the user's own GitHub access. `nebula remote <alias> status` lists
 what each host has anchored.
 
@@ -87,7 +85,8 @@ what each host has anchored.
 | Session row, status, title, PTY, conversation, checkout | the host daemon | mirrored here by the relay |
 | Status hooks, `nebula rename`, session id | the host daemon's own loopback | native on the host, nothing tunnelled |
 | The relay link | one `ssh host nebula proxy` per host, from the local daemon | reconnects on its own with backoff |
-| Skills / global agent config | the host's home | `nebula-sync-skills` / `nebula remote <host> sync` |
+| Skills / global agent config | `~/Projects/perseu-stack` on each host | `git pull` via `nebula checkout ff --repo perseu-stack --skills` (`perseu-stack-pull.timer` on `leaseweb`) |
+| Project secrets | `~/Projects/perseu-secrets` (SOPS + `age`) | `git pull` (`perseu-secrets-pull.timer` on `leaseweb`), decrypted at spawn by `nebula-daemon` (`provider: "sops"`) |
 
 So: **closing the laptop, sleeping, losing the network, or `nebula kill` locally never ends a remote
 session** — the agent keeps working on the host. Coming back, the relay re-subscribes and re-attaches
@@ -156,13 +155,13 @@ on the host over ssh.
 
 ## Browser verification runs locally
 
-**findl has no browser.** Plan browser-dependent work (UI inspection, screenshots, Playwright /
+**`leaseweb` has no interactive desktop browser.** Plan browser-dependent work (UI inspection, screenshots, Playwright /
 Puppeteer browser tests, interactive web login) on the laptop, not on the server. A test runner
 being installed does not mean a browser runtime is available. Install/download a browser or its
-system dependencies on findl only with explicit user approval.
+system dependencies on `leaseweb` only with explicit user approval.
 
-Remote workers can implement, build, run non-browser tests and prepare a private preview. Inspect
-that preview from the local browser through an SSH tunnel or an already configured private route;
+Remote workers can implement, build, run non-browser tests and run dev servers on `leaseweb`. Inspect
+that preview from the local browser over Tailscale (`http://100.106.32.25:<port>`) or an SSH tunnel;
 keep authentication intact and the preview off the public internet. This needs no mirrored
 checkout or automatic sync. Transfer code only if the local verification actually needs it,
 following the hybrid-work skill's on-demand rule.
