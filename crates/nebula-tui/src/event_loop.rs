@@ -654,12 +654,9 @@ async fn main_loop(
         }
 
         for req in out.drain(..) {
-            if channels.tx.send(req).await.is_err() {
-                if app.conn == ConnState::Connected {
-                    note_disconnected(&mut app);
-                    next_reconnect =
-                        tokio::time::Instant::now() + reconnect_delay(0, Duration::ZERO);
-                }
+            if channels.tx.send(req).await.is_err() && app.conn == ConnState::Connected {
+                note_disconnected(&mut app);
+                next_reconnect = tokio::time::Instant::now() + reconnect_delay(0, Duration::ZERO);
             }
         }
 
