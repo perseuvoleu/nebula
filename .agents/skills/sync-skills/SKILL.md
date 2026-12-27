@@ -4,6 +4,21 @@ description: "Push the user's agent skills and global instructions (claude, code
 user-invocable: true
 ---
 
+## Primary path: GitHub (`perseu-stack`)
+
+All shared skills live in `perseu-stack/skills/`. To update any machine (laptop or server), pull `perseu-stack` and re-link across all installed CLIs (`.claude`, `.codex`, `.pi`, `.gemini`):
+
+```bash
+git -C ~/Projects/perseu-stack pull --ff-only
+~/Projects/perseu-stack/bin/link-skills
+~/Projects/perseu-stack/bin/install-hooks
+~/Projects/perseu-stack/bin/perseu-doctor
+```
+
+Use `scripts/sync-skills.sh` below only when mirroring machine-local global files outside `perseu-stack` (`CLAUDE.md`, `AGENTS.md`, custom commands/rules) or pushing to a host that cannot pull from GitHub.
+
+## Legacy / fallback rsync mirror (`scripts/sync-skills.sh`)
+
 Remote nebula projects (`nebula add host:/path`) run the agent CLI on the far host, which reads
 skills from *its* home. Nothing keeps that home in step with the laptop — this does. It is a plain
 rsync mirror, `scripts/sync-skills.sh`, also on PATH as `nebula-sync-skills` (alias `nss`).
