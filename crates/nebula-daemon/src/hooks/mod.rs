@@ -17,7 +17,8 @@ use axum::routing::post;
 use axum::Router;
 use nebula_core::{AgentId, AgentKind};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
@@ -32,8 +33,8 @@ request, unquoted (example: nebula rename Fix Login Redirect). If it reports \
 the session is already titled, accept that and move on. Then continue with \
 the request. Don't mention the rename to the user.";
 
-/// Card pointer, injected on every prompt while the session works on a board
-/// card. `card` is the card's ref, or its id when this host's board does
+/// Card pointer, injected when the board card the session works on changes.
+/// `card` is the card's ref, or its id when this host's board does
 /// not hold it; the title comes only from the local board.
 pub fn card_instruction(card: &str, title: Option<&str>) -> String {
     let named = match title {
@@ -48,8 +49,8 @@ pub fn card_instruction(card: &str, title: Option<&str>) -> String {
     )
 }
 
-/// Shared-checkout pointer, injected on every prompt while other unarchived
-/// sessions that have run share the agent's worktree. Foreign modifications
+/// Shared-checkout pointer, injected when the number of other unarchived
+/// sessions that have run in the agent's worktree changes. Foreign modifications
 /// in the diff are likely theirs — the agent should look before assuming
 /// the changes are stray or its own to manage.
 pub fn siblings_instruction(others: usize) -> String {
@@ -65,30 +66,23 @@ pub fn siblings_instruction(others: usize) -> String {
     )
 }
 
-/// Twin pointer, injected on every prompt while the agent's project has a
-/// twin on a host. Says the remote exists, which branch each of its
+/// Twin pointer, injected when it changes while sessions run on the twin of
+/// the agent's project. Says the remote exists, which branch each of its
 /// checkouts is on and how many sessions run there, and where the sync
 /// verb and the runbook are — built from the mirrored tree, so no git or
 /// ssh runs per prompt. Deciding when to sync stays the agent's call.
 pub fn twin_instruction(host: &str, name: &str, checkouts: &[(String, usize)]) -> String {
-    let checkouts = if checkouts.is_empty() {
-        "It has no mirrored checkouts yet.".to_string()
-    } else {
-        format!(
-            "Its checkouts: {}.",
-            checkouts
-                .iter()
-                .map(|(branch, n)| match n {
-                    0 => format!("{branch} (no sessions)"),
-                    1 => format!("{branch} (1 running session)"),
-                    n => format!("{branch} ({n} running sessions)"),
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
+    let checkouts = checkouts
+        .iter()
+        .map(|(branch, n)| match n {
+            0 => format!("{branch} (no sessions)"),
+            1 => format!("{branch} (1 running session)"),
+            n => format!("{branch} ({n} running sessions)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "[nebula] This project has a twin on {host} ({name}@{host}). {checkouts} \
+        "[nebula] This project has a twin on {host} ({name}@{host}). Its checkouts: {checkouts}. \
          Work there and here never merges by itself: `nebula sync --status` \
          shows both sides, `nebula sync` moves commits the safe way. Follow the \
          hybrid-work skill at ~/Projects/nebula/.claude/skills/hybrid-work/SKILL.md before writing to a branch a remote session is on."
@@ -145,6 +139,50 @@ pub struct HookServerState {
     /// Read-only peek at agent rows: drives the auto-title injection
     /// decision without a round-trip through the daemon's drain loop.
     store: Arc<Store>,
+    last_injected: Mutex<HashMap<AgentId, LastInjected>>,
+}
+
+/// The pointers an agent's context already holds, as worded when injected;
+/// a prompt repeats none of them until its wording changes.
+#[derive(Clone, Default)]
+struct LastInjected {
+    card: Option<String>,
+    siblings: Option<String>,
+    twin: Option<String>,
+}
+
+impl LastInjected {
+    /// What holds for the agent now. Unknown ids (prewarm, stale env) and
+    /// store errors degrade to no pointer.
+    fn current(store: &Store, agent_id: &AgentId) -> Self {
+        let siblings = store.active_sibling_count_for_agent(agent_id).unwrap_or(0);
+        Self {
+            card: current_card(store, agent_id),
+            siblings: (siblings > 0).then(|| siblings_instruction(siblings)),
+            twin: store
+                .twin_for_agent(agent_id)
+                .ok()
+                .flatten()
+                .filter(|twin| twin.checkouts.iter().any(|(_, n)| *n > 0))
+                .map(|twin| twin_instruction(&twin.host, &twin.name, &twin.checkouts)),
+        }
+    }
+
+    fn changed_since(self, last: Self) -> impl Iterator<Item = String> {
+        [
+            (self.card, last.card),
+            (self.siblings, last.siblings),
+            (self.twin, last.twin),
+        ]
+        .into_iter()
+        .filter(|(now, before)| now != before)
+        .filter_map(|(now, _)| now)
+    }
+}
+
+fn current_card(store: &Store, agent_id: &AgentId) -> Option<String> {
+    let (card, title) = crate::board_report::card_pointer(store, agent_id).ok()??;
+    Some(card_instruction(&card, title.as_deref()))
 }
 
 /// One accepted hook POST, decoded for the daemon's drain loop.
@@ -266,6 +304,7 @@ pub async fn start_hook_server(
         token: token.clone(),
         tx,
         store,
+        last_injected: Mutex::default(),
     });
     let mut app = Router::new();
     for kind in AgentKind::ALL {
@@ -379,20 +418,27 @@ async fn receive_hook(
         .await;
 
     if injectable && query.hook_event == "SessionStart" {
-        let body = match crate::board_report::card_pointer(&state.store, &agent_id) {
-            Ok(Some((card, title))) => {
-                session_start_injection(&card_instruction(&card, title.as_deref()))
-            }
-            _ => String::new(),
-        };
+        let card = current_card(&state.store, &agent_id);
+        let body = card
+            .as_deref()
+            .map(session_start_injection)
+            .unwrap_or_default();
+        // A start may follow a clear or a compaction, so nothing injected
+        // before it counts. Only the claude and codex hooks hand this body
+        // to the model; pi and agy drop it and need the card on the prompt.
+        let reads_body = matches!(kind, AgentKind::Claude | AgentKind::Codex);
+        state.last_injected.lock().unwrap().insert(
+            agent_id,
+            LastInjected {
+                card: card.filter(|_| reads_body),
+                ..Default::default()
+            },
+        );
         return (StatusCode::OK, body);
     }
     if let Some(inject) = inject.filter(|_| injectable) {
-        // Titling instruction while the session is untitled, the
-        // shared-checkout pointer while sibling sessions have run on the
-        // same worktree, and the twin pointer while the project has a
-        // checkout on a host. Unknown ids (prewarm, stale env) and store
-        // errors degrade to no injection.
+        // The titling instruction repeats while the session is untitled; the
+        // pointers go in only when they differ from the last prompt's.
         let mut parts = Vec::new();
         if state
             .store
@@ -401,20 +447,14 @@ async fn receive_hook(
         {
             parts.push(AUTO_TITLE_INSTRUCTION.to_string());
         }
-        if let Ok(Some((card, title))) = crate::board_report::card_pointer(&state.store, &agent_id)
-        {
-            parts.push(card_instruction(&card, title.as_deref()));
-        }
-        let siblings = state
-            .store
-            .active_sibling_count_for_agent(&agent_id)
-            .unwrap_or(0);
-        if siblings > 0 {
-            parts.push(siblings_instruction(siblings));
-        }
-        if let Ok(Some(twin)) = state.store.twin_for_agent(&agent_id) {
-            parts.push(twin_instruction(&twin.host, &twin.name, &twin.checkouts));
-        }
+        let current = LastInjected::current(&state.store, &agent_id);
+        let last = state
+            .last_injected
+            .lock()
+            .unwrap()
+            .insert(agent_id, current.clone())
+            .unwrap_or_default();
+        parts.extend(current.changed_since(last));
         let body = if parts.is_empty() {
             String::new()
         } else {
@@ -1109,8 +1149,198 @@ mod tests {
             many.contains("Its checkouts: main (2 running sessions), fix-login (no sessions)."),
             "{many}"
         );
-        let none = twin_instruction("findl", "p", &[]);
-        assert!(none.contains("It has no mirrored checkouts yet."), "{none}");
+    }
+
+    fn add_sibling(store: &Store, id: &str) {
+        let titled = store.get_agent(&AgentId("titled".into())).unwrap().unwrap();
+        store
+            .insert_agent(&Agent {
+                id: AgentId(id.into()),
+                status: AgentStatus::Running,
+                ..titled
+            })
+            .unwrap();
+    }
+
+    fn add_twin_project(store: &Store) {
+        store
+            .insert_project(&Project {
+                workspace_id: Default::default(),
+                id: ProjectId("t1".into()),
+                name: "p".into(),
+                repo_path: "/home/me/p".into(),
+                sort_order: 1,
+                divider_after: false,
+                divider_label: None,
+                divider_before: false,
+                divider_before_label: None,
+                host: Some("findl".into()),
+            })
+            .unwrap();
+    }
+
+    fn add_twin_checkout(store: &Store) {
+        store
+            .insert_worktree(&Worktree {
+                id: WorktreeId("tw1".into()),
+                project_id: ProjectId("t1".into()),
+                path: "/home/me/p".into(),
+                branch: "main".into(),
+                is_main: true,
+                created_from: None,
+                pinned: false,
+                for_branch: false,
+                sort_order: 0,
+            })
+            .unwrap();
+    }
+
+    fn add_twin_session(store: &Store) {
+        let titled = store.get_agent(&AgentId("titled".into())).unwrap().unwrap();
+        store
+            .insert_agent(&Agent {
+                id: AgentId("remote".into()),
+                worktree_id: WorktreeId("tw1".into()),
+                status: AgentStatus::Running,
+                ..titled
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_prompt_repeats_no_pointer() {
+        let store = seeded_store();
+        let card = add_card(&store, "Keep verification results");
+        insert_carded(&store, "carded", &card.id);
+        add_sibling(&store, "sibling");
+        add_twin_project(&store);
+        add_twin_checkout(&store);
+        add_twin_session(&store);
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+
+        assert_eq!(
+            hook(&env, "carded", "UserPromptSubmit").await,
+            context_injection(&[
+                card_instruction("#1", Some("Keep verification results")),
+                siblings_instruction(1),
+                twin_instruction("findl", "p", &[("main".into(), 1)]),
+            ])
+        );
+        assert_eq!(hook(&env, "carded", "UserPromptSubmit").await, "");
+    }
+
+    #[tokio::test]
+    async fn the_title_instruction_repeats_without_the_pointers() {
+        let store = seeded_store();
+        add_sibling(&store, "sibling");
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+
+        assert_eq!(
+            hook(&env, "pending", "UserPromptSubmit").await,
+            context_injection(&[AUTO_TITLE_INSTRUCTION.into(), siblings_instruction(1)])
+        );
+        assert_eq!(
+            hook(&env, "pending", "UserPromptSubmit").await,
+            auto_title_injection()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_sibling_count_is_injected_again() {
+        let store = seeded_store();
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+        let archive = |id: &str, archived| {
+            store
+                .set_agent_archived(&AgentId(id.into()), archived)
+                .unwrap()
+        };
+        let pointer = |others| context_injection(&[siblings_instruction(others)]);
+
+        add_sibling(&store, "a");
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, pointer(1));
+        add_sibling(&store, "b");
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, pointer(2));
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, "");
+
+        archive("a", true);
+        archive("b", true);
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, "");
+        archive("a", false);
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, pointer(1));
+    }
+
+    #[tokio::test]
+    async fn twin_pointer_waits_for_a_running_session_and_is_sent_once() {
+        let store = seeded_store();
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+
+        add_twin_project(&store);
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, "");
+        add_twin_checkout(&store);
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, "");
+
+        add_twin_session(&store);
+        assert_eq!(
+            hook(&env, "titled", "UserPromptSubmit").await,
+            context_injection(&[twin_instruction("findl", "p", &[("main".into(), 1)])])
+        );
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, "");
+    }
+
+    #[tokio::test]
+    async fn session_start_card_is_not_repeated_on_the_first_prompt() {
+        let store = seeded_store();
+        let card = add_card(&store, "Keep verification results");
+        insert_carded(&store, "carded", &card.id);
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+
+        let started = hook(&env, "carded", "SessionStart").await;
+        assert!(started.contains("nebula todo show '#1'"), "{started}");
+        assert_eq!(hook(&env, "carded", "UserPromptSubmit").await, "");
+    }
+
+    #[tokio::test]
+    async fn session_start_forgets_the_pointers_of_the_context_before_it() {
+        let store = seeded_store();
+        add_sibling(&store, "sibling");
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+        let pointer = context_injection(&[siblings_instruction(1)]);
+
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, pointer);
+        assert_eq!(hook(&env, "titled", "SessionStart").await, "");
+        assert_eq!(hook(&env, "titled", "UserPromptSubmit").await, pointer);
+    }
+
+    #[tokio::test]
+    async fn clis_that_drop_the_session_start_body_get_the_card_on_the_prompt() {
+        let store = seeded_store();
+        let card = add_card(&store, "Keep verification results");
+        let titled = store.get_agent(&AgentId("titled".into())).unwrap().unwrap();
+        let (env, _rx) = start_hook_server(store.clone()).await.unwrap();
+
+        for kind in [AgentKind::Pi, AgentKind::Antigravity] {
+            let id = format!("carded-{}", kind.as_str());
+            store
+                .insert_agent(&Agent {
+                    id: AgentId(id.clone()),
+                    kind,
+                    card_id: Some(card.id.clone()),
+                    ..titled.clone()
+                })
+                .unwrap();
+            let post = |event: &'static str| {
+                let path = format!(
+                    "/api/hooks/{}?agentId={id}&hookEvent={event}",
+                    kind.as_str()
+                );
+                let env = env.clone();
+                async move { http_post(env.port, &path, &env.token, "{}").await.1 }
+            };
+            post("SessionStart").await;
+            let prompt = post("UserPromptSubmit").await;
+            assert!(prompt.contains("nebula todo show '#1'"), "{prompt}");
+            assert_eq!(post("UserPromptSubmit").await, "");
+        }
     }
 
     /// The twin pointer rides UserPromptSubmit for an agent whose project
@@ -1138,20 +1368,7 @@ mod tests {
 
         // The twin: same name, same workspace, on findl, with two mirrored
         // checkouts — main carries one live and one archived session.
-        store
-            .insert_project(&Project {
-                workspace_id: Default::default(),
-                id: ProjectId("t1".into()),
-                name: "p".into(),
-                repo_path: "/home/me/p".into(),
-                sort_order: 1,
-                divider_after: false,
-                divider_label: None,
-                divider_before: false,
-                divider_before_label: None,
-                host: Some("findl".into()),
-            })
-            .unwrap();
+        add_twin_project(&store);
         let worktree = |id: &str, branch: &str, is_main: bool| Worktree {
             id: WorktreeId(id.into()),
             project_id: ProjectId("t1".into()),
