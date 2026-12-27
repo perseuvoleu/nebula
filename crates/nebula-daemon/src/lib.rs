@@ -23,6 +23,7 @@ pub mod metrics;
 mod net_probe;
 pub mod pty;
 mod rag_copy;
+mod refresh;
 pub mod registry;
 pub mod relay;
 pub mod repetition;
@@ -94,9 +95,9 @@ async fn serve() -> Result<()> {
     tracing::info!(port = hook_env.port, "hook receiver listening");
 
     let daemon = registry::Daemon::new(store, hook_env);
-    daemon.replay_held_wakes();
     daemon.load_resume_records();
     daemon.ensure_relays();
+    refresh::boot(&daemon).await;
     let rag_copy = rag_copy::start(daemon.store.clone(), daemon.shutdown.clone());
     board_report::spawn(daemon.clone());
     let heartbeat = heartbeat::start(daemon.clone());

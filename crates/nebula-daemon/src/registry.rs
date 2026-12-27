@@ -117,6 +117,16 @@ pub(crate) fn sweep_orphans(store: &Store) -> Result<usize> {
     store.sweep_disconnected(&owed)
 }
 
+/// The turn this edge reports cut or waiting is still over: the child has a
+/// new PTY, and nobody prompted it since.
+fn cut_turn_stands(edge: &WakeEdge, child: &Agent) -> bool {
+    child.status == AgentStatus::Fresh
+        && matches!(
+            edge.status,
+            AgentStatus::Disconnected | AgentStatus::NeedsFeedback
+        )
+}
+
 /// The wake a child's move to `status` owes its lead: a settle, or a turn
 /// cut short.
 fn owed_wake(
@@ -1444,14 +1454,19 @@ impl Daemon {
             return Ok(pty);
         }
         let pty = self.ensure_session(&sref, 80, 24)?;
+        self.wait_for_prompt(&pty).await;
+        Ok(pty)
+    }
+
+    /// Give a resumed CLI time to show its prompt before anything is typed.
+    pub(crate) async fn wait_for_prompt(&self, pty: &Arc<PtySession>) {
         let mut screens = pty.screen_updates();
         let _ = tokio::time::timeout(RESUMED_PROMPT_WAIT, async {
-            while self.current_pty(&pty) && !screens.changed().is_some_and(at_prompt) {
+            while self.current_pty(pty) && !screens.changed().is_some_and(at_prompt) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await;
-        Ok(pty)
     }
 
     async fn ready_session(
@@ -1514,7 +1529,8 @@ impl Daemon {
                 // Started again since the edge was queued: its next
                 // settle queues a fresh edge.
                 Some(child)
-                    if matches!(child.status, AgentStatus::Fresh | AgentStatus::Running) =>
+                    if matches!(child.status, AgentStatus::Fresh | AgentStatus::Running)
+                        && !cut_turn_stands(&edge, &child) =>
                 {
                     tracing::info!(%parent, child = %edge.id, status = %child.status.as_str(), "omitting a child that started again from wake");
                     omitted.push(edge);
@@ -1542,7 +1558,9 @@ impl Daemon {
                 let reported = match self.wake_child(&edge.id)? {
                     // Parking a finished child changes nothing it reported.
                     Some(child) if !child.archived => {
-                        child.status == edge.status || child.status == AgentStatus::Disconnected
+                        child.status == edge.status
+                            || child.status == AgentStatus::Disconnected
+                            || cut_turn_stands(edge, &child)
                     }
                     _ => false,
                 };
@@ -7662,6 +7680,65 @@ mod tests {
         restarted.kill_all();
         assert_eq!(received.lines().count(), 1, "{received}");
         assert!(held.is_empty(), "a delivered wake is still held: {held:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_resumes_its_sessions_and_tells_the_lead_whose_turn_it_cut() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let child = seed_child(&daemon, &lead, "child");
+        sweep_orphans(&daemon.store).unwrap();
+        let gone = AgentId("gone".into());
+
+        let report =
+            crate::refresh::resume(&daemon, vec![lead.clone(), gone.clone(), child.clone()]).await;
+
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "child" disconnected"#,
+        )
+        .await;
+        let alive = |id: &AgentId| daemon.is_alive(&SessionRef::Agent(id.clone()));
+        let back = [alive(&lead), alive(&child)];
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
+        assert_eq!(back, [true, true]);
+        assert_eq!(report.resumed, [lead, child]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, gone);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_keeps_the_session_a_client_attached_first() {
+        let (_agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let id = AgentId("open".into());
+        seed_agent(&daemon, id.as_str(), wt.id.as_str(), Some("conversation"));
+        let attached = daemon
+            .ensure_session(&SessionRef::Agent(id.clone()), 80, 24)
+            .unwrap();
+
+        crate::refresh::resume(&daemon, vec![id]).await;
+
+        let kept = daemon.current_pty(&attached);
+        daemon.kill_all();
+        assert!(kept, "the attached session was restarted");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -302,6 +302,7 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                                 events_rx,
                                 out_tx.clone(),
                                 replay_end,
+                                daemon.shutdown.clone(),
                             ));
                             // Count this connection once even across
                             // re-attaches to the same session.
@@ -873,6 +874,7 @@ async fn forward_pty(
     mut rx: tokio::sync::broadcast::Receiver<PtyEvent>,
     out_tx: mpsc::Sender<ServerEvent>,
     mut min_seq: u64,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     loop {
         match rx.recv().await {
@@ -901,6 +903,9 @@ async fn forward_pty(
                     break;
                 }
             }
+            // The daemon stopped it, the session did not end: the client
+            // finds it again on the next daemon.
+            Ok(PtyEvent::Exited { .. }) if shutdown.is_cancelled() => break,
             Ok(PtyEvent::Exited { exit_code }) => {
                 let _ = out_tx
                     .send(ServerEvent::SessionExited {

@@ -33,6 +33,20 @@ pub(crate) fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
 
+/// The binary to run for another nebula process: the one installed where this
+/// one was launched from. Linux names a replaced binary `<path> (deleted)`;
+/// the build that replaced it sits at the path itself.
+pub fn installed_exe() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(replaced_exe)
+}
+
+fn replaced_exe(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(path) if !exe.exists() => PathBuf::from(path),
+        _ => exe,
+    }
+}
+
 pub fn socket_path() -> PathBuf {
     runtime_dir().join("daemon.sock")
 }

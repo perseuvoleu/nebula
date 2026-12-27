@@ -1163,6 +1163,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "syn 2.0.119",
+ "tempfile",
  "tokio",
  "ulid",
 ]
