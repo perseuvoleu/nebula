@@ -33,22 +33,36 @@ pub async fn connect_or_spawn() -> Result<Connection> {
 /// A stream to the daemon, started here unless a `nebula refresh` is
 /// replacing it: that one starts its own, and this waits for it.
 async fn open_or_spawn(boot_wait: Duration) -> Result<UnixStream> {
-    let sock = paths::socket_path();
+    let refreshing = nebula_core::refresh::in_progress;
+    open_or(&paths::socket_path(), boot_wait, refreshing, spawn_daemon).await
+}
+
+async fn open_or(
+    sock: &Path,
+    boot_wait: Duration,
+    refreshing: impl Fn() -> bool,
+    spawn: impl Fn() -> Result<()>,
+) -> Result<UnixStream> {
+    let refreshed_by = tokio::time::Instant::now() + crate::refresh::GAP;
     let mut deadline = None;
     loop {
-        let error = match try_connect(&sock).await {
+        let error = match try_connect(sock).await {
             Ok(stream) => return Ok(stream),
             Err(e) => e,
         };
-        if nebula_core::refresh::in_progress() {
+        let now = tokio::time::Instant::now();
+        if refreshing() {
+            if now >= refreshed_by {
+                return Err(error).context("a `nebula refresh` still runs and no daemon came up");
+            }
             deadline = None;
         } else {
             match deadline {
                 None => {
-                    spawn_daemon()?;
-                    deadline = Some(tokio::time::Instant::now() + boot_wait);
+                    spawn()?;
+                    deadline = Some(now + boot_wait);
                 }
-                Some(at) if tokio::time::Instant::now() >= at => {
+                Some(at) if now >= at => {
                     return Err(error).with_context(|| {
                         format!(
                             "daemon did not come up on {} — check {}",
@@ -466,6 +480,9 @@ pub async fn kill_daemon() -> Result<bool> {
     Ok(asked)
 }
 
+/// A daemon that serves answers at once; one that is wedged never does.
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+
 /// Tell a running daemon to stop, without waiting for it to.
 ///
 /// A daemon on a different protocol version closes the socket right after
@@ -473,11 +490,13 @@ pub async fn kill_daemon() -> Result<bool> {
 /// `nebula kill` exists to fix. Fall back to SIGTERM via the pidfile, guarded
 /// by the daemon's flock so a stale pid is never signalled.
 pub(crate) async fn request_daemon_stop() -> Result<bool> {
-    if let Ok(stream) = try_connect(&paths::socket_path()).await {
-        if let Ok(mut conn) = handshake(stream).await {
-            write_frame(&mut conn.stream, &ClientRequest::Shutdown).await?;
-            return Ok(true);
-        }
+    let ask = async {
+        let mut conn = handshake(try_connect(&paths::socket_path()).await?).await?;
+        write_frame(&mut conn.stream, &ClientRequest::Shutdown).await?;
+        anyhow::Ok(())
+    };
+    if matches!(tokio::time::timeout(REPLY_WAIT, ask).await, Ok(Ok(()))) {
+        return Ok(true);
     }
     // Nothing listening — but a wedged or mid-boot daemon may still hold the
     // pidfile lock; the pidfile names it.
@@ -653,16 +672,21 @@ pub(crate) async fn snapshot_of_any_version(
     Vec<nebula_core::Agent>,
     Vec<nebula_core::TerminalTab>,
 )> {
-    let mut conn = match handshake(try_connect(sock).await?).await {
-        Err(e) => match e.downcast_ref() {
-            Some(IncompatibleProtocol(version)) => {
-                handshake_as(try_connect(sock).await?, *version).await?
-            }
-            None => return Err(e),
-        },
-        conn => conn?,
+    let ask = async {
+        let mut conn = match handshake(try_connect(sock).await?).await {
+            Err(e) => match e.downcast_ref() {
+                Some(IncompatibleProtocol(version)) => {
+                    handshake_as(try_connect(sock).await?, *version).await?
+                }
+                None => return Err(e),
+            },
+            conn => conn?,
+        };
+        subscribe_snapshot_with_terminals(&mut conn).await
     };
-    subscribe_snapshot_with_terminals(&mut conn).await
+    tokio::time::timeout(REPLY_WAIT, ask)
+        .await
+        .context("the running daemon does not answer")?
 }
 
 /// `--project name@host` split into name and host; `None` for a local name.
@@ -3330,6 +3354,19 @@ mod tests {
             .expect("follow ended on the split frame");
         assert_eq!(line["type"], "status");
         assert_eq!(line["changed_at"], 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_gives_up_on_a_refresh_that_never_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let spawn = || panic!("started a daemon beside the refresh's");
+        let opened = open_or(&sock, Duration::from_secs(3), || true, spawn);
+        let error = tokio::time::timeout(crate::refresh::GAP * 2, opened)
+            .await
+            .expect("still waiting for the refresh")
+            .unwrap_err();
+        assert!(error.to_string().contains("refresh"), "{error:#}");
     }
 
     #[tokio::test]

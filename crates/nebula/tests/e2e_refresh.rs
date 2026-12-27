@@ -297,6 +297,105 @@ fn a_client_waits_for_a_refresh_instead_of_starting_its_own_daemon() {
 }
 
 #[test]
+fn a_refresh_whose_handoff_dies_says_so_instead_of_waiting() {
+    let nebula = Instance::start();
+    let old = nebula.daemon_pid();
+    std::fs::create_dir(nebula.tmp.path().join("rt/refresh.lock")).unwrap();
+
+    let mut refresh = nebula
+        .cmd(&["refresh"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended = poll_until(Duration::from_secs(20), || refresh.try_wait().unwrap());
+    let _ = refresh.kill();
+    let _ = refresh.wait();
+
+    assert!(!ended.expect("still waiting for a dead handoff").success());
+    assert_eq!(nebula.daemon_pid(), old);
+}
+
+#[test]
+fn a_second_handoff_leaves_the_running_ones_log_alone() {
+    let nebula = Instance::start();
+    let old = nebula.daemon_pid();
+    let lock = std::fs::File::create(nebula.tmp.path().join("rt/refresh.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let log = nebula.tmp.path().join("data/state/refresh.log");
+    std::fs::write(&log, "the first one's lines\n").unwrap();
+
+    let second = nebula.run(&["_refresh-handoff"]);
+
+    let answer = String::from_utf8_lossy(&second.stdout).into_owned();
+    assert!(answer.contains("another refresh is running"), "{second:?}");
+    assert!(nebula.refresh_log().contains("the first one's lines"));
+    assert_eq!(nebula.daemon_pid(), old);
+}
+
+#[test]
+fn refreshes_that_overlap_all_end_and_the_session_comes_back() {
+    let nebula = Instance::start();
+    nebula.talker("talker");
+    let old = nebula.daemon_pid();
+    let mut refreshes: Vec<_> = (0..3)
+        .map(|_| {
+            nebula
+                .cmd(&["refresh"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    let ended = poll_until(Duration::from_secs(40), || {
+        refreshes
+            .iter_mut()
+            .all(|r| r.try_wait().unwrap().is_some())
+            .then_some(())
+    });
+    let results: Vec<Output> = refreshes
+        .into_iter()
+        .map(|mut r| {
+            let _ = r.kill();
+            r.wait_with_output().unwrap()
+        })
+        .collect();
+
+    assert!(ended.is_some(), "one never ended: {results:?}");
+    assert!(results.iter().any(|r| r.status.success()), "{results:?}");
+    assert_ne!(nebula.daemon_pid(), old);
+    assert_eq!(nebula.agent("talker")["alive"], true);
+}
+
+#[test]
+fn a_refresh_that_fails_leaves_no_plan_for_a_later_daemon() {
+    let nebula = Instance::start();
+    let talker = nebula.talker("talker");
+    let data = nebula.tmp.path().join("data");
+    let set_aside = nebula.tmp.path().join("aside");
+    std::fs::create_dir(&set_aside).unwrap();
+    // The old daemon keeps its open files; the new one finds no database it can open.
+    let files = ["nebula.db", "nebula.db-wal", "nebula.db-shm"];
+    for file in files {
+        let _ = std::fs::rename(data.join(file), set_aside.join(file));
+    }
+    std::fs::create_dir(data.join("nebula.db")).unwrap();
+
+    let failed = nebula.run(&["refresh"]);
+    assert!(!failed.status.success(), "{failed:?}");
+
+    std::fs::remove_dir(data.join("nebula.db")).unwrap();
+    for file in files {
+        let _ = std::fs::rename(set_aside.join(file), data.join(file));
+    }
+    nebula.ok(&["workspace", "list"]);
+    assert_eq!(nebula.agent("talker")["alive"], false);
+    assert_eq!(nebula.starts_of(&talker).len(), 1);
+}
+
+#[test]
 fn a_remote_refresh_runs_on_the_host() {
     let nebula = Instance::start();
     nebula.talker("talker");

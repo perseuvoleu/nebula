@@ -8,13 +8,15 @@
 //! boot (`nebula-daemon`'s `refresh.rs`).
 
 use crate::ipc;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use nebula_core::refresh::{self, Plan, Report};
 use nebula_core::{build_id, paths, Agent, AgentId, AgentStatus, Project, TerminalTab, Worktree};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::ChildStdout;
 use tokio::time::Instant;
 
 /// How long a calling session gets to end its turn before the daemon stops.
@@ -26,6 +28,9 @@ const STOP_WAIT: Duration = Duration::from_secs(45);
 
 /// The new daemon answers once its sessions are started again.
 const START_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest one attempt leaves no daemon listening.
+pub(crate) const GAP: Duration = STOP_WAIT.saturating_add(START_WAIT);
 
 /// A client's own older binary may start a daemon in the gap between the
 /// two; each attempt stops that one and starts ours.
@@ -105,7 +110,7 @@ fn describe(rows: &[Row], no_resume: bool) -> Vec<String> {
         .collect()
 }
 
-/// How the handoff ended.
+/// How the handoff ended, told to the command that waits on its stdout.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Outcome {
     error: Option<String>,
@@ -157,11 +162,10 @@ pub async fn run(opts: Opts) -> Result<()> {
     }
 
     std::fs::create_dir_all(paths::runtime_dir())?;
-    let _ = std::fs::remove_file(refresh::outcome_path());
     let caller = ipc::env_agent_id()
         .map(AgentId)
         .filter(|id| rows.iter().flatten().any(|r| r.agent.as_ref() == Some(id)));
-    spawn_handoff(&caller, opts.no_resume)?;
+    let handoff = spawn_handoff(&caller, opts.no_resume)?;
     if caller.is_some() {
         println!(
             "\nThe daemon restarts when this turn ends, or in {}s. It ends this session too, which \
@@ -172,35 +176,40 @@ pub async fn run(opts: Opts) -> Result<()> {
         );
         return Ok(());
     }
-    wait_for_outcome().await
+    wait_for_outcome(handoff).await
 }
 
-async fn wait_for_outcome() -> Result<()> {
-    let deadline = Instant::now() + (STOP_WAIT + START_WAIT) * START_ATTEMPTS;
-    while Instant::now() < deadline {
-        if let Some(outcome) = refresh::take_json::<Outcome>(&refresh::outcome_path()) {
-            for line in &outcome.lines {
-                println!("{line}");
-            }
-            return match outcome.error {
-                Some(error) => bail!("{error}"),
-                None => Ok(()),
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+/// The handoff's stdout ends with it, so one that died is noticed at once.
+async fn wait_for_outcome(mut handoff: ChildStdout) -> Result<()> {
+    let mut told = Vec::new();
+    tokio::time::timeout(GAP * START_ATTEMPTS, handoff.read_to_end(&mut told))
+        .await
+        .with_context(|| format!("the handoff still runs — see {}", log_path().display()))??;
+    let outcome: Outcome = serde_json::from_slice(&told).with_context(|| {
+        format!(
+            "the handoff ended without a result — see {}",
+            log_path().display()
+        )
+    })?;
+    for line in &outcome.lines {
+        println!("{line}");
     }
-    bail!(
-        "the handoff did not report back — see {}",
-        log_path().display()
-    )
+    match outcome.error {
+        Some(error) => bail!("{error}"),
+        None => Ok(()),
+    }
 }
 
 /// Start the handoff outside this process's session and family: a CLI that
-/// is shut down with its PTY takes its descendants along.
-fn spawn_handoff(caller: &Option<AgentId>, no_resume: bool) -> Result<()> {
+/// is shut down with its PTY takes its descendants along. The log is only
+/// appended to here: it may still belong to a refresh that runs.
+fn spawn_handoff(caller: &Option<AgentId>, no_resume: bool) -> Result<ChildStdout> {
     use std::os::unix::process::CommandExt;
     std::fs::create_dir_all(paths::log_dir())?;
-    let log = std::fs::File::create(log_path())?;
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(log_path())?;
     let mut cmd = std::process::Command::new(paths::installed_exe()?);
     cmd.arg("_refresh-handoff");
     if let Some(id) = caller {
@@ -211,7 +220,7 @@ fn spawn_handoff(caller: &Option<AgentId>, no_resume: bool) -> Result<()> {
     }
     cmd.current_dir("/")
         .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
+        .stdout(std::process::Stdio::piped())
         .stderr(log);
     // SAFETY: setsid, fork and _exit are async-signal-safe.
     unsafe {
@@ -227,24 +236,30 @@ fn spawn_handoff(caller: &Option<AgentId>, no_resume: bool) -> Result<()> {
         });
     }
     // The child is the fork's parent, which is gone already.
-    cmd.spawn().context("start the refresh handoff")?.wait()?;
-    Ok(())
+    let mut child = cmd.spawn().context("start the refresh handoff")?;
+    child.wait()?;
+    let stdout = child.stdout.take().context("the handoff has no stdout")?;
+    Ok(ChildStdout::from_std(stdout)?)
 }
 
 /// The detached half (`nebula _refresh-handoff`).
 pub async fn run_handoff(after_turn: Option<AgentId>, no_resume: bool) -> Result<()> {
-    let Some(_lock) = refresh::try_lock()? else {
-        bail!("another refresh is running");
-    };
+    let lock = refresh::try_lock()?;
     let mut outcome = Outcome::default();
-    if let Err(e) = hand_off(after_turn, no_resume, &mut outcome).await {
-        outcome.error = Some(format!("{e:#}"));
-    }
-    let mut out = std::io::stdout();
+    let ended = match &lock {
+        Some(_) => {
+            std::fs::File::create(log_path())?;
+            hand_off(after_turn, no_resume, &mut outcome).await
+        }
+        None => Err(anyhow!("not started: another refresh is running")),
+    };
+    outcome.error = ended.err().map(|e| format!("{e:#}"));
     for line in outcome.lines.iter().chain(&outcome.error) {
-        writeln!(out, "{line}")?;
+        eprintln!("{line}");
     }
-    refresh::write_json(&refresh::outcome_path(), &outcome)
+    // A caller inside a session does not wait for this.
+    let _ = serde_json::to_writer(std::io::stdout(), &outcome);
+    Ok(())
 }
 
 async fn hand_off(
@@ -278,7 +293,10 @@ async fn hand_off(
     }
 
     let env = daemon_env();
-    let pid = replace_daemon(&env).await?;
+    // A plan nobody took would bring the sessions back after a later `nebula kill`.
+    let pid = replace_daemon(&env).await.inspect_err(|_| {
+        let _ = std::fs::remove_file(refresh::plan_path());
+    })?;
     outcome
         .lines
         .push(format!("daemon {pid} runs {}", build_id::get()));
@@ -355,7 +373,7 @@ async fn replace_daemon(env: &[(OsString, OsString)]) -> Result<u32> {
             .context("start the new daemon")?;
         let deadline = Instant::now() + START_WAIT;
         loop {
-            match answering_daemon().await {
+            match answering_daemon(&paths::socket_path(), deadline).await {
                 Some(Ok(pid)) if running_build() == build_id::get() => return Ok(pid),
                 Some(_) => break,
                 None => {}
@@ -382,10 +400,11 @@ async fn replace_daemon(env: &[(OsString, OsString)]) -> Result<u32> {
 }
 
 /// The pid of the daemon that answers, an error for one of another protocol
-/// version, None while none does.
-async fn answering_daemon() -> Option<Result<u32>> {
-    let stream = ipc::try_connect(&paths::socket_path()).await.ok()?;
-    match ipc::handshake(stream).await {
+/// version, None while none does. A booting daemon accepts the connection
+/// long before it answers on it, so the wait for the answer ends too.
+async fn answering_daemon(sock: &Path, deadline: Instant) -> Option<Result<u32>> {
+    let answer = async { ipc::handshake(ipc::try_connect(sock).await?).await };
+    match tokio::time::timeout_at(deadline, answer).await.ok()? {
         Ok(conn) => Some(Ok(conn.daemon_pid)),
         Err(e) if e.is::<ipc::IncompatibleProtocol>() => Some(Err(e)),
         Err(_) => None,
@@ -471,6 +490,21 @@ mod tests {
             .unwrap()
             .extend(more.as_object().unwrap().clone());
         from(row)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_never_answers_does_not_hold_the_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let _silent = tokio::net::UnixListener::bind(&sock).unwrap();
+        let bounded = async {
+            let answer = answering_daemon(&sock, Instant::now() + START_WAIT).await;
+            assert!(answer.is_none());
+            assert!(ipc::snapshot_of_any_version(&sock).await.is_err());
+        };
+        tokio::time::timeout(START_WAIT * 2, bounded)
+            .await
+            .expect("still waiting for a daemon that never answers");
     }
 
     #[test]

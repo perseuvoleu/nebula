@@ -2105,7 +2105,7 @@ const RELOAD_ONTO: &str = "NEBULA_RELOAD_ONTO";
 /// disk for `⌘K r` reload (the local daemon and its sessions stay up).
 fn run_tui_and_handoff(open_at: Option<nebula_tui::app::OpenAt>) -> Result<()> {
     use nebula_tui::event_loop::Handoff;
-    let reloaded_onto = std::env::var(RELOAD_ONTO).ok();
+    let reloaded_onto = std::env::var(RELOAD_ONTO).ok().filter(|id| !id.is_empty());
     std::env::remove_var(RELOAD_ONTO);
     let open_at = match reloaded_onto {
         Some(id) => Some(nebula_tui::app::OpenAt::Session(nebula_core::AgentId(id))),
@@ -2121,18 +2121,14 @@ fn run_tui_and_handoff(open_at: Option<nebula_tui::app::OpenAt>) -> Result<()> {
             eprintln!("nebula: connecting to {}…", entry.host);
             ssh::run_ssh(&entry.host, entry.path.as_deref())
         }
-        Handoff::Reload(onto) => {
-            // Same argv against the launch path: after `make install` the
-            // path holds the new build (cp + mv replaces the file, so the
-            // running image was never touched).
+        Handoff::Reload(reload) => {
+            // The launch path: after `make install` it holds the new build
+            // (cp + mv replaces the file, so the running image was never
+            // touched).
             use anyhow::Context as _;
             use std::os::unix::process::CommandExt;
             let exe = nebula_core::paths::installed_exe().context("resolve current executable")?;
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.args(std::env::args_os().skip(1));
-            if let Some(id) = onto {
-                cmd.env(RELOAD_ONTO, id.as_str());
-            }
+            let mut cmd = reload_command(&exe, std::env::args_os().skip(1), reload);
             eprintln!("nebula: reloading…");
             let err = cmd.exec();
             Err(anyhow::anyhow!(
@@ -2142,6 +2138,26 @@ fn run_tui_and_handoff(open_at: Option<nebula_tui::app::OpenAt>) -> Result<()> {
         }
         Handoff::None => Ok(()),
     }
+}
+
+fn reload_command(
+    exe: &std::path::Path,
+    args: impl Iterator<Item = std::ffi::OsString>,
+    reload: nebula_tui::event_loop::Reload,
+) -> std::process::Command {
+    use nebula_tui::event_loop::Reload;
+    let mut cmd = std::process::Command::new(exe);
+    match reload {
+        Reload::SameCommand => {
+            cmd.args(args);
+        }
+        Reload::Onto(session) => {
+            if let Some(id) = session {
+                cmd.env(RELOAD_ONTO, id.as_str());
+            }
+        }
+    }
+    cmd
 }
 
 /// Record a fatal top-level error in the log file before it goes to stderr —
@@ -2197,6 +2213,28 @@ fn init_tui_logging() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reload_onto_a_newer_daemon_drops_the_old_command_line() {
+        use nebula_tui::event_loop::Reload;
+        let exe = std::path::Path::new("/bin/nebula");
+        let typed = ["open", "--session", "long-gone"];
+        let after = |reload| {
+            let cmd = reload_command(exe, typed.iter().map(Into::into), reload);
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_owned()).collect();
+            let onto = cmd.get_envs().find(|(name, _)| *name == RELOAD_ONTO);
+            (args, onto.and_then(|(_, id)| id.map(|id| id.to_owned())))
+        };
+        assert_eq!(
+            after(Reload::SameCommand),
+            (typed.map(Into::into).to_vec(), None)
+        );
+        assert_eq!(
+            after(Reload::Onto(Some(nebula_core::AgentId("shown".into())))),
+            (vec![], Some("shown".into()))
+        );
+        assert_eq!(after(Reload::Onto(None)), (vec![], None));
+    }
 
     #[test]
     fn deferred_arguments_keep_each_commands_help_text() {

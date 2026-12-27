@@ -117,14 +117,10 @@ pub(crate) fn sweep_orphans(store: &Store) -> Result<usize> {
     store.sweep_disconnected(&owed)
 }
 
-/// The turn this edge reports cut or waiting is still over: the child has a
-/// new PTY, and nobody prompted it since.
+/// The turn this edge reports cut is still over: the child has a new PTY,
+/// and nobody prompted it since.
 fn cut_turn_stands(edge: &WakeEdge, child: &Agent) -> bool {
-    child.status == AgentStatus::Fresh
-        && matches!(
-            edge.status,
-            AgentStatus::Disconnected | AgentStatus::NeedsFeedback
-        )
+    child.status == AgentStatus::Fresh && edge.status == AgentStatus::Disconnected
 }
 
 /// The wake a child's move to `status` owes its lead: a settle, or a turn
@@ -7717,6 +7713,80 @@ mod tests {
         assert_eq!(report.resumed, [lead, child]);
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, gone);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lead_hears_nothing_of_a_question_parked_with_its_worker() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        let asking = seed_child(&daemon, &lead, "asking");
+        let done = seed_child(&daemon, &lead, "done");
+        for (child, status) in [
+            (&asking, AgentStatus::NeedsFeedback),
+            (&done, AgentStatus::Finished),
+        ] {
+            daemon.store.set_agent_status(child, status).unwrap();
+            let (parent, edge) = owed_wake(&daemon.store, child, status, None)
+                .unwrap()
+                .unwrap();
+            daemon.store.hold_wake(&parent, &edge).unwrap();
+        }
+        daemon.apply_hook_event(&asking, HookEvent::Parked, None);
+        daemon
+            .ensure_session(&SessionRef::Agent(asking), 80, 24)
+            .unwrap();
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+
+        daemon.replay_held_wakes();
+
+        let received = log_shows(&agent_dir.path().join("received"), r#""done" finished"#).await;
+        daemon.kill_all();
+        assert!(!received.contains("asking"), "{received}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_tells_the_lead_of_a_question_it_had_not_heard_yet() {
+        let (agent_dir, agent) = prompt_agent();
+        let (_tmp, _repo, daemon, _, wt) =
+            primary_with_feat_on(test_daemon_with(DaemonOverrides {
+                agent_cmd: agent,
+                ..DaemonOverrides::default()
+            }))
+            .await;
+        let lead = AgentId("lead".into());
+        seed_agent(&daemon, lead.as_str(), wt.id.as_str(), Some("conversation"));
+        daemon
+            .store
+            .set_agent_status(&lead, AgentStatus::Finished)
+            .unwrap();
+        let asking = seed_child(&daemon, &lead, "asking");
+        let status = AgentStatus::NeedsFeedback;
+        daemon.store.set_agent_status(&asking, status).unwrap();
+        let (parent, edge) = owed_wake(&daemon.store, &asking, status, None)
+            .unwrap()
+            .unwrap();
+        daemon.store.hold_wake(&parent, &edge).unwrap();
+        sweep_orphans(&daemon.store).unwrap();
+
+        crate::refresh::resume(&daemon, vec![lead, asking]).await;
+
+        let received = log_shows(
+            &agent_dir.path().join("received"),
+            r#"[nebula] worker "asking" disconnected"#,
+        )
+        .await;
+        daemon.kill_all();
+        assert_eq!(received.lines().count(), 1, "{received}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

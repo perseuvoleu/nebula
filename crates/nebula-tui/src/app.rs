@@ -2812,10 +2812,9 @@ pub struct App {
     /// Set with `should_quit` by the palette's `r · Reload nebula`: after
     /// teardown the process re-execs the binary on disk, so a freshly
     /// installed build takes over this same window (state restored via
-    /// SaveUiState; the daemon and its sessions stay up).
-    pub pending_reload: bool,
-    /// The session that reload lands on, when no daemon could save the state.
-    pub reload_onto: Option<AgentId>,
+    /// SaveUiState; the daemon and its sessions stay up). Also set by a dial
+    /// that meets the newer daemon of a `nebula refresh`.
+    pub pending_reload: Option<crate::event_loop::Reload>,
     pub flash: Option<String>,
     pub overlay: Option<Overlay>,
     pub show_archived: bool,
@@ -3075,8 +3074,7 @@ impl App {
             bare_pane: None,
             should_quit: false,
             pending_ssh: None,
-            pending_reload: false,
-            reload_onto: None,
+            pending_reload: None,
             flash: None,
             overlay: None,
             show_archived: false,

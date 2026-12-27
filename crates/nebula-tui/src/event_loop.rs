@@ -154,11 +154,10 @@ fn dial_failed(app: &mut App, error: &anyhow::Error) {
         Some(ipc::IncompatibleProtocol(version)) if *version > nebula_core::PROTOCOL_VERSION
     );
     if newer && ipc::installed_build_is_the_daemons() {
-        app.pending_reload = true;
-        app.reload_onto = match app.term.as_ref().map(|t| &t.sref) {
+        app.pending_reload = Some(Reload::Onto(match app.term.as_ref().map(|t| &t.sref) {
             Some(SessionRef::Agent(id)) => Some(id.clone()),
             _ => None,
-        };
+        }));
         app.should_quit = true;
         return;
     }
@@ -177,9 +176,19 @@ pub enum Handoff {
     None,
     /// The hosts picker chose a destination: exec `nebula ssh` at it.
     Ssh(crate::hosts::HostEntry),
-    /// `⌘K r`: re-exec the binary on disk over this process, so a freshly
-    /// installed build takes over the same window, landed on this session.
-    Reload(Option<AgentId>),
+    /// Re-exec the binary on disk over this process, so a freshly installed
+    /// build takes over the same window.
+    Reload(Reload),
+}
+
+/// What the re-execed binary is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reload {
+    /// `⌘K r`: this process's command line again.
+    SameCommand,
+    /// The daemon moved to a newer protocol: the session on screen, if any.
+    /// What the command line asked for is long done, and may be gone.
+    Onto(Option<AgentId>),
 }
 
 pub async fn run_app(open_at: Option<crate::app::OpenAt>) -> Result<Handoff> {
@@ -668,8 +677,8 @@ async fn main_loop(
                     json: ui_state_json(&app),
                 })
                 .await;
-            return Ok(if app.pending_reload {
-                Handoff::Reload(app.reload_onto.take())
+            return Ok(if let Some(reload) = app.pending_reload.take() {
+                Handoff::Reload(reload)
             } else {
                 match app.pending_ssh.take() {
                     Some(entry) => Handoff::Ssh(entry),
@@ -6275,7 +6284,7 @@ fn run_menu_action(app: &mut App, action: MenuAction, out: &mut Vec<ClientReques
                     // Quit + re-exec the binary on disk (main.rs does the
                     // exec once the terminal is restored). Selection is
                     // saved on the way out; daemon and sessions stay up.
-                    app.pending_reload = true;
+                    app.pending_reload = Some(Reload::SameCommand);
                     app.should_quit = true;
                 }
                 PaletteCommand::SearchSessions => {
@@ -19943,7 +19952,7 @@ mod tests {
         }
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
         assert!(app.should_quit, "reload quits the loop");
-        assert!(app.pending_reload, "…with the re-exec flag set");
+        assert_eq!(app.pending_reload, Some(Reload::SameCommand));
         assert!(out.is_empty(), "nothing goes to the daemon: {out:?}");
     }
 

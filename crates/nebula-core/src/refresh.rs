@@ -39,11 +39,6 @@ pub fn report_path() -> PathBuf {
     paths::runtime_dir().join("refresh-report.json")
 }
 
-/// How the handoff ended, for the `nebula refresh` that waits on it.
-pub fn outcome_path() -> PathBuf {
-    paths::runtime_dir().join("refresh-outcome.json")
-}
-
 fn lock_path() -> PathBuf {
     paths::runtime_dir().join("refresh.lock")
 }

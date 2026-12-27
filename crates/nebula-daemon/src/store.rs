@@ -1351,6 +1351,14 @@ impl Store {
             "DELETE FROM held_wakes WHERE state = 'done' OR parent_id NOT IN (SELECT id FROM agents)",
             [],
         )?;
+        // The question died with its PTY: what a lead still has to hear is
+        // that the turn was cut.
+        tx.execute(
+            "UPDATE held_wakes SET status = 'disconnected'
+             WHERE status = 'needs_feedback'
+               AND child_id IN (SELECT id FROM agents WHERE status = 'needs_feedback')",
+            [],
+        )?;
         let swept = tx.execute(
             "UPDATE agents SET status = 'disconnected', status_changed_at = ?1 WHERE status IN ('running', 'needs_feedback')",
             params![stamp],
