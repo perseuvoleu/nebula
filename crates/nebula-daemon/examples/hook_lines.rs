@@ -15,10 +15,9 @@ fn main() {
                 ("fix/worktree-sync".to_string(), 0),
             ],
         ),
-        Some("twin-empty") => twin_instruction("apples-macbook-pro", "nebula", &[]),
         Some("auto-title") => AUTO_TITLE_INSTRUCTION.to_string(),
         _ => {
-            eprintln!("usage: hook_lines siblings | twin | twin-empty | auto-title");
+            eprintln!("usage: hook_lines siblings | twin | auto-title");
             std::process::exit(2);
         }
     };

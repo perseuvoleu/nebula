@@ -15,10 +15,6 @@
     "command": "PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH cargo run -q -p nebula-daemon --example hook_lines twin",
     "bytes": 460
   },
-  "twin_instruction (no checkouts)": {
-    "command": "PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH cargo run -q -p nebula-daemon --example hook_lines twin-empty",
-    "bytes": 381
-  },
   "AUTO_TITLE_INSTRUCTION": {
     "command": "PATH=/opt/homebrew/opt/zig@0.15/bin:$PATH cargo run -q -p nebula-daemon --example hook_lines auto-title",
     "bytes": 376

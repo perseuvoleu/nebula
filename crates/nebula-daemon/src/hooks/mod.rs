@@ -72,17 +72,24 @@ pub fn siblings_instruction(others: usize) -> String {
 /// verb and the runbook are — built from the mirrored tree, so no git or
 /// ssh runs per prompt. Deciding when to sync stays the agent's call.
 pub fn twin_instruction(host: &str, name: &str, checkouts: &[(String, usize)]) -> String {
-    let checkouts = checkouts
-        .iter()
-        .map(|(branch, n)| match n {
-            0 => format!("{branch} (no sessions)"),
-            1 => format!("{branch} (1 running session)"),
-            n => format!("{branch} ({n} running sessions)"),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    let checkouts = if checkouts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Its checkouts: {}. ",
+            checkouts
+                .iter()
+                .map(|(branch, n)| match n {
+                    0 => format!("{branch} (no sessions)"),
+                    1 => format!("{branch} (1 running session)"),
+                    n => format!("{branch} ({n} running sessions)"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     format!(
-        "[nebula] This project has a twin on {host} ({name}@{host}). Its checkouts: {checkouts}. \
+        "[nebula] This project has a twin on {host} ({name}@{host}). {checkouts}\
          Work there and here never merges by itself: `nebula sync --status` \
          shows both sides, `nebula sync` moves commits the safe way. Follow the \
          hybrid-work skill at ~/Projects/nebula/.claude/skills/hybrid-work/SKILL.md before writing to a branch a remote session is on."
@@ -418,19 +425,22 @@ async fn receive_hook(
         .await;
 
     if injectable && query.hook_event == "SessionStart" {
-        let card = current_card(&state.store, &agent_id);
+        // Only the claude and codex hooks hand this body to the model; pi and
+        // agy drop it and need the card on the prompt.
+        let reads_body = matches!(kind, AgentKind::Claude | AgentKind::Codex);
+        let card = reads_body
+            .then(|| current_card(&state.store, &agent_id))
+            .flatten();
         let body = card
             .as_deref()
             .map(session_start_injection)
             .unwrap_or_default();
         // A start may follow a clear or a compaction, so nothing injected
-        // before it counts. Only the claude and codex hooks hand this body
-        // to the model; pi and agy drop it and need the card on the prompt.
-        let reads_body = matches!(kind, AgentKind::Claude | AgentKind::Codex);
+        // before it counts.
         state.last_injected.lock().unwrap().insert(
             agent_id,
             LastInjected {
-                card: card.filter(|_| reads_body),
+                card,
                 ..Default::default()
             },
         );
@@ -1149,6 +1159,11 @@ mod tests {
             many.contains("Its checkouts: main (2 running sessions), fix-login (no sessions)."),
             "{many}"
         );
+        let none = twin_instruction("findl", "p", &[]);
+        assert!(
+            none.contains("twin on findl (p@findl). Work there"),
+            "{none}"
+        );
     }
 
     fn add_sibling(store: &Store, id: &str) {
@@ -1336,7 +1351,7 @@ mod tests {
                 let env = env.clone();
                 async move { http_post(env.port, &path, &env.token, "{}").await.1 }
             };
-            post("SessionStart").await;
+            assert_eq!(post("SessionStart").await, "");
             let prompt = post("UserPromptSubmit").await;
             assert!(prompt.contains("nebula todo show '#1'"), "{prompt}");
             assert_eq!(post("UserPromptSubmit").await, "");
