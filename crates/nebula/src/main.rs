@@ -365,6 +365,10 @@ enum Command {
         /// Upgrade even when running from a local cargo build.
         #[arg(long)]
         force: bool,
+        /// Then run the installed build's `nebula refresh`, so a daemon with
+        /// live sessions moves to it too. Without this it keeps the old build.
+        #[arg(long)]
+        refresh: bool,
     },
     /// Phase-2 debug client: raw passthrough to a scratch session (Ctrl+\ detaches).
     #[command(hide = true, name = "_raw-attach")]
@@ -1224,8 +1228,18 @@ enum RemoteCommand {
         force_env: bool,
     },
     /// `nebula upgrade` on the host (its daemon keeps running the old
-    /// build until `restart`).
+    /// build until `refresh`).
     Upgrade,
+    /// `nebula refresh` on the host: its daemon restarts onto the installed
+    /// build and resumes its live agent sessions.
+    Refresh {
+        /// Print what would be resumed and skipped, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Restart the daemon without resuming any session.
+        #[arg(long)]
+        no_resume: bool,
+    },
     /// `nebula kill` on the host: restart its daemon. Ends every session
     /// there — they are the host daemon's.
     Restart,
@@ -1973,6 +1987,9 @@ fn main() -> Result<()> {
                 RemoteCommand::Watch => nebula_tui::RemoteOp::Watch,
                 RemoteCommand::Sync { force_env } => nebula_tui::RemoteOp::Sync { force_env },
                 RemoteCommand::Upgrade => nebula_tui::RemoteOp::Upgrade,
+                RemoteCommand::Refresh { dry_run, no_resume } => {
+                    nebula_tui::RemoteOp::Refresh(nebula_tui::refresh::Opts { dry_run, no_resume })
+                }
                 RemoteCommand::Restart => nebula_tui::RemoteOp::Restart,
             },
         ),
@@ -2052,14 +2069,12 @@ fn main() -> Result<()> {
         }
         Some(Command::Host(Deferred(args))) => host::run(args),
         Some(Command::Ssh { host, path }) => ssh::run_ssh(&host, path.as_deref()),
-        Some(Command::Upgrade { force }) => upgrade::run_upgrade(force),
+        Some(Command::Upgrade { force, refresh }) => upgrade::run_upgrade(force, refresh),
         Some(Command::Proxy { connect_only }) => nebula_tui::run_proxy(connect_only),
         Some(Command::StaleDaemonNote) => {
             if nebula_daemon::lifecycle::daemon_is_stale() {
                 println!("note: the running daemon was built from older code.");
-                println!(
-                    "      run 'nebula kill' to restart onto the new binary (stops ALL sessions)."
-                );
+                println!("{}", upgrade::RESTART_HINT);
             }
             Ok(())
         }
@@ -2081,12 +2096,21 @@ fn main() -> Result<()> {
     }
 }
 
+/// The session a TUI that re-execs itself was showing, for its next image.
+const RELOAD_ONTO: &str = "NEBULA_RELOAD_ONTO";
+
 /// Launch the TUI (optionally landing on `open_at`'s project) and honor a
 /// handoff: the TUI quit and restored the terminal so a fresh process can
 /// exec over us — `nebula ssh` for the hosts picker, or the binary on
 /// disk for `⌘K r` reload (the local daemon and its sessions stay up).
 fn run_tui_and_handoff(open_at: Option<nebula_tui::app::OpenAt>) -> Result<()> {
     use nebula_tui::event_loop::Handoff;
+    let reloaded_onto = std::env::var(RELOAD_ONTO).ok();
+    std::env::remove_var(RELOAD_ONTO);
+    let open_at = match reloaded_onto {
+        Some(id) => Some(nebula_tui::app::OpenAt::Session(nebula_core::AgentId(id))),
+        None => open_at,
+    };
     init_tui_logging()?;
     let handoff = log_fatal(
         nebula_tui::run_tui(open_at),
@@ -2097,16 +2121,20 @@ fn run_tui_and_handoff(open_at: Option<nebula_tui::app::OpenAt>) -> Result<()> {
             eprintln!("nebula: connecting to {}…", entry.host);
             ssh::run_ssh(&entry.host, entry.path.as_deref())
         }
-        Handoff::Reload => {
+        Handoff::Reload(onto) => {
             // Same argv against the launch path: after `make install` the
             // path holds the new build (cp + mv replaces the file, so the
             // running image was never touched).
             use anyhow::Context as _;
             use std::os::unix::process::CommandExt;
             let exe = nebula_core::paths::installed_exe().context("resolve current executable")?;
-            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(std::env::args_os().skip(1));
+            if let Some(id) = onto {
+                cmd.env(RELOAD_ONTO, id.as_str());
+            }
             eprintln!("nebula: reloading…");
-            let err = std::process::Command::new(&exe).args(&args).exec();
+            let err = cmd.exec();
             Err(anyhow::anyhow!(
                 "re-exec of {} failed: {err}",
                 exe.display()

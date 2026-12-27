@@ -124,6 +124,18 @@ fn spawn_daemon() -> Result<()> {
     Ok(())
 }
 
+/// True when the binary on disk is the build the running daemon was started
+/// from, so a client re-execed into it can talk to that daemon.
+pub(crate) fn installed_build_is_the_daemons() -> bool {
+    let Ok(build) = std::fs::read_to_string(paths::daemon_build_id_path()) else {
+        return false;
+    };
+    let version = paths::installed_exe()
+        .and_then(|exe| std::process::Command::new(exe).arg("--version").output());
+    !build.trim().is_empty()
+        && version.is_ok_and(|v| String::from_utf8_lossy(&v.stdout).contains(build.trim()))
+}
+
 // Avoid a libc dependency for one call (same pattern as nebula-core's geteuid).
 fn libc_setsid() -> i32 {
     extern "C" {
@@ -3318,6 +3330,55 @@ mod tests {
             .expect("follow ended on the split frame");
         assert_eq!(line["type"], "status");
         assert_eq!(line["changed_at"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_of_an_older_protocol_still_lists_its_sessions() {
+        const OLDER: u32 = PROTOCOL_VERSION - 1;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                while let Ok(Some(request)) = read_frame::<ClientRequest, _>(&mut client).await {
+                    let reply = match request {
+                        ClientRequest::Hello {
+                            protocol_version: OLDER,
+                        } => ServerEvent::HelloOk {
+                            protocol_version: OLDER,
+                            daemon_pid: 7,
+                        },
+                        ClientRequest::Hello { .. } => ServerEvent::Incompatible {
+                            daemon_protocol_version: OLDER,
+                        },
+                        _ => ServerEvent::Snapshot {
+                            workspaces: vec![],
+                            active_workspace: Default::default(),
+                            projects: vec![],
+                            worktrees: vec![],
+                            agents: vec![],
+                            terminals: vec![nebula_core::TerminalTab {
+                                id: nebula_core::TerminalId("t".into()),
+                                worktree_id: WorktreeId("w".into()),
+                                name: "tab".into(),
+                                sort_order: 0,
+                                alive: true,
+                                busy: false,
+                                status: None,
+                                status_changed_at: 0,
+                                branch: None,
+                                program_msg: None,
+                            }],
+                            pr_seen: vec![],
+                            ui_state: None,
+                        },
+                    };
+                    write_frame(&mut client, &reply).await.unwrap();
+                }
+            }
+        });
+        let (_, _, _, terminals) = snapshot_of_any_version(&sock).await.unwrap();
+        assert_eq!(terminals[0].name, "tab");
     }
 
     #[test]

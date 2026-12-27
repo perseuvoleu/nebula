@@ -452,3 +452,75 @@ fn environ(pid: i32) -> Option<Vec<(OsString, OsString)>> {
 fn environ(_pid: i32) -> Option<Vec<(OsString, OsString)>> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn from<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn agent(name: &str, worktree: &str, status: &str, more: serde_json::Value) -> Agent {
+        let mut row = json!({
+            "id": name, "worktree_id": worktree, "name": name, "status": status,
+            "archived": false, "session_id": "conv", "sort_order": 0, "alive": true,
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        from(row)
+    }
+
+    #[test]
+    fn only_local_live_conversations_are_resumed() {
+        let project = |id: &str, host| {
+            from::<Project>(json!({
+                "id": id, "name": id, "workspace_id": "default", "repo_path": "/r",
+                "sort_order": 0, "divider_after": false, "divider_before": false, "host": host,
+            }))
+        };
+        let worktree = |id: &str, project: &str| {
+            from::<Worktree>(json!({
+                "id": id, "project_id": project, "path": "/r", "branch": "main",
+                "is_main": true, "sort_order": 0,
+            }))
+        };
+        let shell: TerminalTab = from(json!({
+            "id": "t", "worktree_id": "here", "name": "tab", "sort_order": 0, "alive": true,
+        }));
+        let rows = live_sessions(
+            &[project("local", None), project("remote", Some("findl"))],
+            &[worktree("here", "local"), worktree("there", "remote")],
+            &[
+                agent("done", "here", "finished", json!({})),
+                agent("busy", "here", "running", json!({})),
+                agent("asleep", "here", "finished", json!({ "alive": false })),
+                agent("blank", "here", "fresh", json!({ "session_id": null })),
+                agent("far", "there", "running", json!({})),
+            ],
+            &[shell],
+        );
+        let fates: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let name = r.agent.as_ref().map_or("shell", |id| id.as_str());
+                match r.fate {
+                    Fate::Resume { cut: true } => (name, "cut"),
+                    Fate::Resume { cut: false } => (name, "resume"),
+                    Fate::Skip(_) => (name, "skip"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            fates,
+            [
+                ("done", "resume"),
+                ("busy", "cut"),
+                ("blank", "skip"),
+                ("shell", "skip"),
+            ]
+        );
+    }
+}

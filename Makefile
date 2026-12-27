@@ -4,7 +4,7 @@
 PREFIX ?= $(HOME)/.cargo/bin
 BIN := target/release/nebula
 
-.PHONY: build install kill build-novt install-novt hooks
+.PHONY: build install refresh kill build-novt install-novt hooks
 
 # The default build includes the Ghostty pane engine, whose libghostty-vt is
 # compiled from ghostty sources by zig 0.15.2 (`brew install zig@0.15`); the
@@ -37,6 +37,10 @@ install-novt: build-novt
 
 hooks:
 	git config core.hooksPath .githooks
+
+# Moves the running daemon onto the installed binary; agent sessions resume.
+refresh:
+	$(PREFIX)/nebula refresh
 
 # Stops every active session — run only when you're ready to cut over.
 kill:

@@ -151,3 +151,18 @@ pub fn worktree_dir(repo: &Path, branch: &str) -> PathBuf {
         .join(format!("{repo_name}-worktrees"))
         .join(safe_branch)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_binary_names_the_one_installed_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = |name: &str| dir.path().join(name);
+        assert_eq!(replaced_exe(exe("nebula (deleted)")), exe("nebula"));
+        assert_eq!(replaced_exe(exe("nebula")), exe("nebula"));
+        std::fs::write(exe("kept (deleted)"), "").unwrap();
+        assert_eq!(replaced_exe(exe("kept (deleted)")), exe("kept (deleted)"));
+    }
+}

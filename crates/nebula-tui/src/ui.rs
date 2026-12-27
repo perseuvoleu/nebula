@@ -5242,7 +5242,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // so hints read as secondary, not disabled (flash/warn stays as-is).
     let conn = match app.conn {
         ConnState::Connected => Span::styled("⏻ connected", Style::default().fg(th.ok)),
-        ConnState::Disconnected => Span::styled("✗ disconnected", Style::default().fg(th.err)),
+        ConnState::Disconnected => Span::styled(
+            match app.daemon_stays_down() {
+                true => "✗ disconnected — still trying, Ctrl+C quits",
+                false => "✗ disconnected — reconnecting…",
+            },
+            Style::default().fg(th.err),
+        ),
     };
     let hints = if let Some(flash) = &app.flash {
         Span::styled(flash.clone(), Style::default().fg(th.warn))

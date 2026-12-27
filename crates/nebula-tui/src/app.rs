@@ -1852,6 +1852,10 @@ pub enum AfterCheckout {
     SplitShell,
 }
 
+/// A daemon gone this long is not being restarted: the footer says how to
+/// leave, and the TUI dials less often.
+pub const RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnState {
     Connected,
@@ -2787,6 +2791,8 @@ pub struct App {
     /// the focused panel, and whether input was locked.
     pub quick_term_restore: Option<QuickTermRestore>,
     pub conn: ConnState,
+    /// When `conn` dropped; None while connected.
+    pub down_since: Option<std::time::Instant>,
     /// Hosts with a reported relay outage; cleared by a fresh screen.
     pub unavailable_relays: std::collections::HashSet<String>,
     pub hits: Vec<(Rect, HitTarget)>,
@@ -2808,6 +2814,8 @@ pub struct App {
     /// installed build takes over this same window (state restored via
     /// SaveUiState; the daemon and its sessions stay up).
     pub pending_reload: bool,
+    /// The session that reload lands on, when no daemon could save the state.
+    pub reload_onto: Option<AgentId>,
     pub flash: Option<String>,
     pub overlay: Option<Overlay>,
     pub show_archived: bool,
@@ -3037,6 +3045,11 @@ impl Default for App {
 }
 
 impl App {
+    pub fn daemon_stays_down(&self) -> bool {
+        self.down_since
+            .is_some_and(|since| since.elapsed() >= RECONNECT_WINDOW)
+    }
+
     pub fn new() -> Self {
         Self {
             tree: TrackedTree::default(),
@@ -3054,6 +3067,7 @@ impl App {
             quick_term: false,
             quick_term_restore: None,
             conn: ConnState::Disconnected,
+            down_since: None,
             unavailable_relays: std::collections::HashSet::new(),
             hits: Vec::new(),
             term_area: Rect::default(),
@@ -3062,6 +3076,7 @@ impl App {
             should_quit: false,
             pending_ssh: None,
             pending_reload: false,
+            reload_onto: None,
             flash: None,
             overlay: None,
             show_archived: false,

@@ -50,7 +50,14 @@ impl Instance {
         std::fs::create_dir(&bin).unwrap();
         // The login shell the daemon wraps an agent in: `-l -i -c <command>`.
         let shell = "#!/bin/sh\nexec /bin/sh -c \"$4\"\n";
-        for (name, script) in [("claude", CLAUDE), ("codex", CODEX), ("login", shell)] {
+        // `ssh … host '<command>'` lands on this same instance.
+        let ssh = "#!/bin/sh\nfor command; do :; done\nexec /bin/sh -c \"$command\"\n";
+        for (name, script) in [
+            ("claude", CLAUDE),
+            ("codex", CODEX),
+            ("login", shell),
+            ("ssh", ssh),
+        ] {
             use std::os::unix::fs::PermissionsExt;
             let path = bin.join(name);
             std::fs::write(&path, script).unwrap();
@@ -264,4 +271,80 @@ fn a_refresh_without_resume_leaves_the_sessions_down() {
     assert_ne!(nebula.daemon_pid(), old);
     assert_eq!(nebula.agent("talker")["alive"], false);
     assert_eq!(nebula.starts_of(&talker).len(), 1);
+}
+
+#[test]
+fn a_client_waits_for_a_refresh_instead_of_starting_its_own_daemon() {
+    let nebula = Instance::start();
+    let lock = std::fs::File::create(nebula.tmp.path().join("rt/refresh.lock")).unwrap();
+    lock.try_lock().unwrap();
+    nebula.ok(&["kill"]);
+    let old = nebula.daemon_pid();
+
+    let mut client = nebula
+        .cmd(&["workspace", "list"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended_early = poll_until(Duration::from_secs(1), || client.try_wait().unwrap());
+    let while_refreshing = nebula.daemon_pid();
+    drop(lock);
+
+    assert!(client.wait().unwrap().success());
+    assert_eq!(ended_early, None);
+    assert_eq!(while_refreshing, old, "a client started a daemon");
+    assert_ne!(nebula.daemon_pid(), old);
+}
+
+#[test]
+fn a_remote_refresh_runs_on_the_host() {
+    let nebula = Instance::start();
+    nebula.talker("talker");
+    let old = nebula.daemon_pid();
+
+    let plan = nebula.ok(&["remote", "somehost", "refresh", "--dry-run"]);
+    assert!(plan.contains("talker"), "{plan}");
+    assert_eq!(nebula.daemon_pid(), old);
+
+    nebula.ok(&["remote", "somehost", "refresh"]);
+    assert_ne!(nebula.daemon_pid(), old);
+    assert_eq!(nebula.agent("talker")["alive"], true);
+}
+
+#[test]
+fn an_upgrade_with_refresh_moves_a_daemon_with_live_sessions() {
+    let nebula = Instance::start();
+    nebula.talker("talker");
+    let old = nebula.daemon_pid();
+    let installer = nebula.tmp.path().join("install.sh");
+    std::fs::write(
+        &installer,
+        format!(
+            "#!/bin/sh\necho '{}' > \"$NEBULA_UPGRADE_HANDOFF\"\n",
+            env!("CARGO_BIN_EXE_nebula")
+        ),
+    )
+    .unwrap();
+    let upgrade = |args: &[&str]| {
+        let out = nebula
+            .cmd(args)
+            .env(
+                "NEBULA_INSTALL_URL",
+                format!("file://{}", installer.display()),
+            )
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    upgrade(&["upgrade", "--force"]);
+    assert_eq!(
+        nebula.daemon_pid(),
+        old,
+        "a plain upgrade ended live sessions"
+    );
+
+    upgrade(&["upgrade", "--force", "--refresh"]);
+    assert_ne!(nebula.daemon_pid(), old);
+    assert_eq!(nebula.agent("talker")["alive"], true);
 }

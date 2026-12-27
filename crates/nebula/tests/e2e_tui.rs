@@ -34,6 +34,8 @@ const FOOTER_TERMINAL_FOCUSED: &str = "Enter: type into terminal";
 // The footer abbreviates the unlock chord: "^q", not "Ctrl+q" (87d2b24
 // shipped this test red against the new spelling; fixed 2026-08-24).
 const FOOTER_TERMINAL_LOCKED: &str = "^q: panels";
+/// The same lock in the pane's own header, which no footer message covers.
+const PANE_LOCKED: &str = "INPUT";
 
 struct TuiHarness {
     writer: Box<dyn Write + Send>,
@@ -961,6 +963,88 @@ fn tui_reconnects_after_the_daemon_is_killed() {
     // tree, and the footer stops flagging the connection.
     tui.wait_for_gone("✗ disconnected");
     tui.wait_for_text("proj");
+}
+
+/// `nebula refresh` under a TUI typing into a session: the same process
+/// says it lost the daemon, finds the new one, and holds that session's new
+/// terminal with the input lock where it was.
+#[test]
+fn tui_stays_on_its_session_through_a_refresh() {
+    let replay = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay");
+    let agent = format!(
+        "{} {}",
+        replay.join("agent").display(),
+        replay.join("turn.replay").display()
+    );
+    let mut tui = TuiHarness::spawn_with_env(&[("NEBULA_AGENT_CMD", agent)]);
+    let repo = tui.make_repo("proj");
+    add_project(&mut tui, &repo, "proj");
+    let new = |name| {
+        let out = nebula_cli(
+            &tui,
+            &[
+                "agent",
+                "new",
+                "--name",
+                name,
+                "--project",
+                "proj",
+                "--worktree",
+                "primary",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        row["id"].as_str().unwrap().to_owned()
+    };
+    new("other");
+    let shown = new("shown");
+    let landed = nebula_cli(&tui, &["open", "--session", &shown, "--no-focus"]);
+    assert!(landed.status.success(), "{landed:?}");
+    tui.wait_for_text(PANE_LOCKED);
+    tui.type_str("first\r");
+    tui.wait_for_text("Done.");
+    let tui_pid = tui.child.process_id();
+
+    let done = nebula_cli(&tui, &["refresh"]);
+    let done = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(done.contains("resumed"), "{done}");
+
+    tui.wait_for_output("✗ disconnected — reconnecting…");
+    tui.wait_for_gone("✗ disconnected");
+    // The new terminal starts without the old turn, and still takes input.
+    tui.wait_for_gone("Done.");
+    tui.wait_for_text("❯");
+    tui.wait_for_text(PANE_LOCKED);
+    tui.type_str("second\r");
+    tui.wait_for_text("Reading the code…");
+    assert_eq!(tui.child.process_id(), tui_pid);
+    assert!(tui.child.try_wait().unwrap().is_none(), "the TUI exited");
+    let rows = nebula_cli(&tui, &["agent", "list", "--project", "proj"]);
+    let rows: serde_json::Value = serde_json::from_slice(&rows.stdout).unwrap();
+    let running = |r: &&serde_json::Value| r["status"] == "running" || r["status"] == "finished";
+    let took_input: Vec<_> = rows.as_array().unwrap().iter().filter(running).collect();
+    assert_eq!(took_input.len(), 1, "{rows}");
+    assert_eq!(took_input[0]["id"], shown.as_str());
+}
+
+/// A daemon that cannot come back must not hold the terminal: the TUI keeps
+/// answering keys while it re-dials, so Ctrl+C leaves it.
+#[test]
+fn tui_quits_on_ctrl_c_while_the_daemon_is_down() {
+    let mut tui = TuiHarness::spawn();
+    let repo = tui.make_repo("proj");
+    add_project(&mut tui, &repo, "proj");
+    // A refresh that never finishes: no client may start a daemon.
+    let lock = std::fs::File::create(tui.runtime_dir.join("refresh.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    assert!(nebula_cli(&tui, &["kill"]).status.success());
+    tui.wait_for_text("✗ disconnected — reconnecting…");
+    tui.send(b"\x03");
+
+    let left = poll_until(WAIT, || tui.child.try_wait().unwrap());
+    assert!(left.expect("the TUI never left").success());
 }
 
 /// `⌘K r` (typed here as ⇧P + the alias): the TUI quits and re-execs the

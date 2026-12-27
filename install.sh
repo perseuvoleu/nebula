@@ -104,13 +104,18 @@ main() {
     esac
 
     # Replacing the file doesn't touch an already-running daemon: sessions keep
-    # running on the old binary until it's restarted, and `nebula kill` is the
-    # user's call because it stops every session. `nebula upgrade` handles this
-    # itself (shutting down an idle daemon) and suppresses the note via
-    # NEBULA_UPGRADE_HANDOFF.
-    if [ -z "${NEBULA_UPGRADE_HANDOFF:-}" ] && pgrep -f 'nebula daemon' >/dev/null 2>&1; then
+    # running on the old binary until it's restarted, which is the user's call:
+    # `nebula refresh` cuts running turns, `nebula kill` stops every session.
+    # `nebula upgrade` handles this itself (shutting down an idle daemon): it
+    # sets NEBULA_UPGRADE_HANDOFF, which suppresses the note and names the file
+    # it reads the installed path from.
+    if [ -n "${NEBULA_UPGRADE_HANDOFF:-}" ]; then
+        # Older upgrades set it to 1.
+        [ "$NEBULA_UPGRADE_HANDOFF" = 1 ] || printf '%s\n' "$installed" >"$NEBULA_UPGRADE_HANDOFF"
+    elif pgrep -f 'nebula daemon' >/dev/null 2>&1; then
         say "note: a nebula daemon from the previous version is still running."
-        say "      run 'nebula kill' to restart onto the new one (stops all sessions)."
+        say "      run 'nebula refresh' to restart onto the new one (resumes agent sessions),"
+        say "      or 'nebula kill' to stop all sessions."
     fi
 }
 

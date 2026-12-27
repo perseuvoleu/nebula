@@ -99,10 +99,72 @@ const SPLASH_FRAME: Duration = crate::splash::FRAME;
 /// needs-feedback rows.
 const SWEEP_FRAME: Duration = crate::app::SWEEP_FRAME;
 
-/// How long a disconnected TUI waits between reconnect attempts. Each
-/// attempt itself may poll up to ~3s while a respawned daemon boots
-/// (`connect_or_spawn`), so the effective cadence is retry + boot-poll.
-const RECONNECT_RETRY: Duration = Duration::from_secs(2);
+/// The wait before dial number `attempt` of an outage. Each dial itself may
+/// poll up to ~3s while a respawned daemon boots (`connect_or_spawn`).
+fn reconnect_delay(attempt: u32, down_for: Duration) -> Duration {
+    if down_for >= crate::app::RECONNECT_WINDOW {
+        return Duration::from_secs(2);
+    }
+    Duration::from_millis(150 * 2u64.pow(attempt.min(2))).min(Duration::from_millis(500))
+}
+
+/// The connection dropped (daemon killed, refreshed, crashed).
+fn note_disconnected(app: &mut App) {
+    app.conn = ConnState::Disconnected;
+    app.down_since = Some(std::time::Instant::now());
+    app.flash = None;
+    app.bare_pane = None;
+    app.dirty = true;
+}
+
+/// Back on a daemon, maybe another one: subscribe again and re-attach what
+/// was on screen. The fresh Attach carries the current pane size (the daemon
+/// jiggles → full repaint), which also heals a resize done while down.
+fn resume_connection(app: &mut App, out: &mut Vec<ClientRequest>) {
+    app.conn = ConnState::Connected;
+    app.down_since = None;
+    app.flash = Some("reconnected to daemon".into());
+    out.push(ClientRequest::Subscribe);
+    // Ring seqs live in the daemon process: after a restart they mean
+    // nothing, so every parked parser has to replay from scratch.
+    app.term_cache.clear();
+    if let Some(sref) = app.term.take().map(|t| t.sref) {
+        attach(app, sref, out);
+    }
+    // The ⌘D split's shell comes back too (its attach keeps the lock where
+    // it was).
+    if let Some(sref) = app.split_term.take().map(|t| t.sref) {
+        let focused = app.split_focused;
+        let locked = app.term_locked;
+        let focus = app.focus;
+        attach_split(app, sref, out);
+        app.split_focused = focused;
+        app.term_locked = locked;
+        app.focus = focus;
+    }
+    app.dirty = true;
+}
+
+/// A dial failed; retried on the next tick. A daemon that speaks a newer
+/// protocol was refreshed onto a build this image predates: when that build
+/// is the one on disk, the TUI re-execs into it on the session it shows.
+fn dial_failed(app: &mut App, error: &anyhow::Error) {
+    let newer = matches!(
+        error.downcast_ref(),
+        Some(ipc::IncompatibleProtocol(version)) if *version > nebula_core::PROTOCOL_VERSION
+    );
+    if newer && ipc::installed_build_is_the_daemons() {
+        app.pending_reload = true;
+        app.reload_onto = match app.term.as_ref().map(|t| &t.sref) {
+            Some(SessionRef::Agent(id)) => Some(id.clone()),
+            _ => None,
+        };
+        app.should_quit = true;
+        return;
+    }
+    app.flash = Some(format!("reconnect failed: {error}"));
+    app.dirty = true;
+}
 
 /// How often the loop looks for a `nebula diagram open` request file.
 const DIAGRAM_REQUEST_POLL: Duration = Duration::from_millis(500);
@@ -116,8 +178,8 @@ pub enum Handoff {
     /// The hosts picker chose a destination: exec `nebula ssh` at it.
     Ssh(crate::hosts::HostEntry),
     /// `⌘K r`: re-exec the binary on disk over this process, so a freshly
-    /// installed build takes over the same window.
-    Reload,
+    /// installed build takes over the same window, landed on this session.
+    Reload(Option<AgentId>),
 }
 
 pub async fn run_app(open_at: Option<crate::app::OpenAt>) -> Result<Handoff> {
@@ -247,8 +309,12 @@ async fn main_loop(
     app.vim_tx = Some(vim_tx);
     // Armed whenever `app.conn` drops to Disconnected; the loop then
     // re-dials (respawning the daemon if it's gone) instead of sitting on
-    // a dead footer until the user restarts the TUI.
+    // a dead footer until the user restarts the TUI. The dial runs off the
+    // loop, so keys, Ctrl+C included, are answered meanwhile.
     let mut next_reconnect = tokio::time::Instant::now();
+    let mut dials = 0;
+    let mut dialing = false;
+    let (dial_tx, mut dial_rx) = tokio::sync::mpsc::unbounded_channel::<Result<ipc::Connection>>();
     let mut relay_tick = tokio::time::interval(Duration::from_secs(1));
     // The ⌘X diagram viewer: a local surface over the whole UI. Input never
     // reaches the attached agent while it is open; the daemon carries on.
@@ -391,51 +457,36 @@ async fn main_loop(
             {
                 fire_keepwarm(&mut app, &mut out);
             }
-            // The connection dropped (daemon killed, restarted, crashed):
-            // keep re-dialing until a daemon answers — connect_or_spawn
-            // also boots one when nothing is listening — then re-subscribe
-            // and re-attach what was on screen. The fresh Attach carries
-            // the CURRENT pane size (the daemon jiggles → full repaint),
-            // which also heals a resize done while disconnected.
+            // Down: keep re-dialing until a daemon answers. connect_or_spawn
+            // also boots one when nothing is listening and no refresh is
+            // about to.
             _ = tokio::time::sleep_until(next_reconnect),
-                if app.conn == ConnState::Disconnected =>
+                if app.conn == ConnState::Disconnected && !dialing =>
             {
-                next_reconnect = tokio::time::Instant::now() + RECONNECT_RETRY;
-                match ipc::connect_or_spawn().await {
-                    Ok(conn) => {
+                dialing = true;
+                let tx = dial_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(ipc::connect_or_spawn().await);
+                });
+            }
+            dialed = dial_rx.recv() => {
+                dialing = false;
+                match dialed {
+                    Some(Ok(conn)) => {
                         *channels = ipc::split_connection(conn);
-                        if channels.tx.send(ClientRequest::Subscribe).await.is_ok() {
-                            app.conn = ConnState::Connected;
-                            app.flash = Some("reconnected to daemon".into());
-                            next_heartbeat_poll = tokio::time::Instant::now();
-                            // Ring seqs live in the daemon process: after a
-                            // restart they mean nothing, so every parked
-                            // parser has to replay from scratch.
-                            app.term_cache.clear();
-                            if let Some(sref) = app.term.take().map(|t| t.sref) {
-                                attach(&mut app, sref, &mut out);
-                            }
-                            // The ⌘D split's shell comes back too (its
-                            // attach keeps the lock where it was).
-                            if let Some(sref) = app.split_term.take().map(|t| t.sref) {
-                                let focused = app.split_focused;
-                                let locked = app.term_locked;
-                                let focus = app.focus;
-                                attach_split(&mut app, sref, &mut out);
-                                app.split_focused = focused;
-                                app.term_locked = locked;
-                                app.focus = focus;
-                            }
-                            app.dirty = true;
-                        }
+                        dials = 0;
+                        resume_connection(&mut app, &mut out);
+                        next_heartbeat_poll = tokio::time::Instant::now();
                     }
-                    // Surfaced because the message can require the user
-                    // (protocol skew says "run `nebula kill`"); a plain
-                    // boot failure just retries on the next tick.
-                    Err(e) => {
-                        app.flash = Some(format!("reconnect failed: {e}"));
-                        app.dirty = true;
+                    Some(Err(e)) => {
+                        dials += 1;
+                        dial_failed(&mut app, &e);
+                        let down_for = app.down_since.map_or(Duration::ZERO, |s| s.elapsed());
+                        next_reconnect =
+                            tokio::time::Instant::now() + reconnect_delay(dials, down_for);
                     }
+                    // Never None: `dial_tx` lives as long as the loop.
+                    None => {}
                 }
             }
             _ = html_tick.tick(), if html_viewer.is_some() => {
@@ -516,10 +567,9 @@ async fn main_loop(
                     receive_server_event(&mut app, server_event, &mut out);
                 }
                 None => {
-                    app.conn = ConnState::Disconnected;
-                    app.flash = Some("daemon connection lost — reconnecting…".into());
-                    next_reconnect = tokio::time::Instant::now() + Duration::from_millis(500);
-                    app.dirty = true;
+                    note_disconnected(&mut app);
+                    next_reconnect =
+                        tokio::time::Instant::now() + reconnect_delay(0, Duration::ZERO);
                 }
             },
             ev = vim_rx.recv() => {
@@ -606,11 +656,10 @@ async fn main_loop(
         for req in out.drain(..) {
             if channels.tx.send(req).await.is_err() {
                 if app.conn == ConnState::Connected {
-                    app.conn = ConnState::Disconnected;
-                    next_reconnect = tokio::time::Instant::now() + Duration::from_millis(500);
+                    note_disconnected(&mut app);
+                    next_reconnect =
+                        tokio::time::Instant::now() + reconnect_delay(0, Duration::ZERO);
                 }
-                app.bare_pane = None;
-                app.dirty = true;
             }
         }
 
@@ -623,7 +672,7 @@ async fn main_loop(
                 })
                 .await;
             return Ok(if app.pending_reload {
-                Handoff::Reload
+                Handoff::Reload(app.reload_onto.take())
             } else {
                 match app.pending_ssh.take() {
                     Some(entry) => Handoff::Ssh(entry),
@@ -1261,6 +1310,17 @@ fn paste_into_overlay(app: &mut App, text: &str) -> bool {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
+    // With no daemon in sight there is no session for Ctrl+C to interrupt.
+    if key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && app.vim.is_none()
+        && app.down_since.is_some()
+        && (app.daemon_stays_down() || !app.term_locked)
+    {
+        app.should_quit = true;
+        return;
+    }
+
     // The editor modal sits above every overlay: all keys forward to it —
     // vim needs Esc — except Ctrl+Q, the same hatch the terminal lock uses.
     if app.vim.is_some() {
@@ -1428,7 +1488,9 @@ fn handle_key(app: &mut App, key: KeyEvent, out: &mut Vec<ClientRequest>) {
         } else {
             app.term.as_ref().is_some_and(|t| t.exited)
         };
-        if !exited {
+        // While the daemon is down the pane only waits for its session:
+        // what is typed at it must not act on the panels.
+        if !exited || app.down_since.is_some() {
             // Did forwarding change anything the user can see?
             let mut changed = false;
             if !split_active {
@@ -19273,6 +19335,43 @@ mod tests {
             "backspace on a session confirms agent delete: {:?}",
             app.overlay
         );
+    }
+
+    #[test]
+    fn keys_typed_at_a_session_never_reach_the_panels_while_the_daemon_is_down() {
+        let mut app = App::new();
+        seed_tree(&mut app);
+        let mut out = Vec::new();
+        let sref = SessionRef::Agent(AgentId("a1".into()));
+        app.term = Some(AttachedTerm::new(sref, 80, 24));
+        // The old daemon reported the exit before its socket closed.
+        app.term.as_mut().unwrap().exited = true;
+        app.focus = Focus::Terminal;
+        app.term_locked = true;
+        note_disconnected(&mut app);
+        for c in ['q', 'q', 'n'] {
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut out,
+            );
+        }
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut out,
+        );
+        assert!(!app.should_quit, "typing at a session quit the TUI");
+        assert!(app.overlay.is_none(), "typing at a session opened a dialog");
+        assert_eq!(app.focus, Focus::Terminal);
+
+        app.down_since = std::time::Instant::now().checked_sub(crate::app::RECONNECT_WINDOW);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut out,
+        );
+        assert!(app.should_quit, "no way out once the daemon stays down");
     }
 
     #[test]

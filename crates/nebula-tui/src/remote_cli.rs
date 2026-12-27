@@ -23,6 +23,9 @@ pub enum RemoteOp {
         force_env: bool,
     },
     Upgrade,
+    /// `nebula refresh` on the host: its daemon moves to the installed build
+    /// and resumes its agent sessions.
+    Refresh(crate::refresh::Opts),
     /// `nebula kill` on the host: restarts its daemon, ending every
     /// session there.
     Restart,
@@ -40,6 +43,7 @@ pub async fn run(host: String, op: RemoteOp) -> Result<()> {
         RemoteOp::Watch => watch(&host).await,
         RemoteOp::Sync { force_env } => sync(&host, force_env).await,
         RemoteOp::Upgrade => upgrade(&host),
+        RemoteOp::Refresh(opts) => refresh(&host, opts),
         RemoteOp::Restart => restart(&host),
     }
 }
@@ -840,8 +844,22 @@ async fn sync(host: &str, force_env: bool) -> Result<()> {
 fn upgrade(host: &str) -> Result<()> {
     // Interactive on purpose: nebula upgrade prints progress. The host's
     // daemon keeps running the old build (and its sessions) until
-    // `nebula remote <host> restart`.
+    // `nebula remote <host> refresh`.
     ssh(host, "nebula upgrade && nebula --version", true)?;
+    Ok(())
+}
+
+/// The host's own `nebula refresh`, which outlives this ssh. The relay here
+/// finds the new daemon and re-attaches by itself.
+fn refresh(host: &str, opts: crate::refresh::Opts) -> Result<()> {
+    let mut script = String::from("nebula refresh");
+    if opts.dry_run {
+        script.push_str(" --dry-run");
+    }
+    if opts.no_resume {
+        script.push_str(" --no-resume");
+    }
+    ssh(host, &script, true)?;
     Ok(())
 }
 

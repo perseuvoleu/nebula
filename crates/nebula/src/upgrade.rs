@@ -19,13 +19,33 @@ pub(crate) fn install_url() -> String {
         .unwrap_or_else(|| INSTALL_URL.to_string())
 }
 
-pub fn run_upgrade(force: bool) -> Result<()> {
+/// How to get a running daemon onto the binary just installed.
+pub(crate) const RESTART_HINT: &str = "      \
+run 'nebula refresh' to restart onto the new binary (resumes agent sessions, keeps the TUI open),
+      or 'nebula kill' to stop all sessions.";
+
+pub fn run_upgrade(force: bool, refresh: bool) -> Result<()> {
     let url = install_url();
     // The runtime dir is already the 0700 auth boundary; staging the script
     // there keeps it out of a world-writable /tmp before we execute it.
     nebula_daemon::lifecycle::ensure_runtime_dir()?;
-    upgrade_with(&url, &nebula_core::paths::runtime_dir(), force)?;
+    let installed = upgrade_with(&url, &nebula_core::paths::runtime_dir(), force)?;
+    if refresh {
+        return refresh_onto(&installed);
+    }
     finish_daemon_handoff();
+    Ok(())
+}
+
+/// This process still runs the old build, so the new one does the refresh.
+fn refresh_onto(installed: &Path) -> Result<()> {
+    let status = Command::new(installed)
+        .arg("refresh")
+        .status()
+        .with_context(|| format!("run {} refresh", installed.display()))?;
+    if !status.success() {
+        bail!("nebula is upgraded, but its daemon was not refreshed ({status})");
+    }
     Ok(())
 }
 
@@ -47,20 +67,17 @@ fn finish_daemon_handoff() {
         Ok(IdleShutdown::SessionsLive { count }) => {
             let plural = if count == 1 { "" } else { "s" };
             println!("note: the old daemon is still running with {count} live session{plural}.");
-            println!(
-                "      run 'nebula kill' to restart onto the new binary (stops all sessions)."
-            );
+            println!("{RESTART_HINT}");
         }
         Ok(IdleShutdown::Skewed) | Err(_) => {
             println!("note: a daemon from a previous version may still be running.");
-            println!(
-                "      run 'nebula kill' to restart onto the new binary (stops all sessions)."
-            );
+            println!("{RESTART_HINT}");
         }
     }
 }
 
-fn upgrade_with(url: &str, staging_dir: &Path, force: bool) -> Result<()> {
+/// Run the installer; the path of the binary it installed.
+fn upgrade_with(url: &str, staging_dir: &Path, force: bool) -> Result<PathBuf> {
     if !force {
         if let Some(exe) = dev_build() {
             bail!(
@@ -77,19 +94,26 @@ fn upgrade_with(url: &str, staging_dir: &Path, force: bool) -> Result<()> {
     let script = stage_script(url, staging_dir)?;
     // Inherited stdio: the script's own progress lines are the UI here.
     // NEBULA_UPGRADE_HANDOFF tells install.sh to skip its "daemon still
-    // running" note — finish_daemon_handoff owns that messaging here.
+    // running" note — finish_daemon_handoff owns that messaging here — and
+    // names the file it leaves the installed path in.
+    let installed = script.with_extension("installed");
     let result = Command::new("sh")
         .arg(&script)
-        .env("NEBULA_UPGRADE_HANDOFF", "1")
+        .env("NEBULA_UPGRADE_HANDOFF", &installed)
         .status()
         .with_context(|| format!("run {}", script.display()));
     let _ = std::fs::remove_file(&script);
+    let path = std::fs::read_to_string(&installed).unwrap_or_default();
+    let _ = std::fs::remove_file(&installed);
 
     let status = result?;
     if !status.success() {
         bail!("install script failed ({status})");
     }
-    Ok(())
+    match path.trim() {
+        "" => Ok(nebula_core::paths::installed_exe()?),
+        path => Ok(path.into()),
+    }
 }
 
 /// Download the installer to a file before running it. `curl … | sh` executes
@@ -171,10 +195,14 @@ mod tests {
         let marker = tmp.path().join("ran");
         let script = write_script(
             tmp.path(),
-            &format!("#!/bin/sh\necho upgrading\n: > '{}'\n", marker.display()),
+            &format!(
+                "#!/bin/sh\n: > '{}'\necho /opt/nebula > \"$NEBULA_UPGRADE_HANDOFF\"\n",
+                marker.display()
+            ),
         );
 
-        upgrade_with(&url_of(&script), tmp.path(), true).unwrap();
+        let installed = upgrade_with(&url_of(&script), tmp.path(), true).unwrap();
+        assert_eq!(installed, Path::new("/opt/nebula"));
 
         assert!(marker.exists(), "the installer actually ran");
         assert!(
