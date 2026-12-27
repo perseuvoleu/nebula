@@ -38,6 +38,7 @@ pub mod pane_engine;
 pub mod pull_request;
 pub mod rag_view;
 pub mod raw_attach;
+pub mod refresh;
 pub mod remote;
 pub mod remote_cli;
 pub mod review;
@@ -480,6 +481,17 @@ pub fn run_agent_wait(
 /// `nebula workspace <add|open|list|delete|rename>` (see `ipc::run_workspace_op`).
 pub fn run_workspace(op: WorkspaceOp) -> Result<()> {
     runtime()?.block_on(ipc::run_workspace_op(op))
+}
+
+/// `nebula refresh`.
+pub fn run_refresh(opts: refresh::Opts) -> Result<()> {
+    runtime()?.block_on(refresh::run(opts))
+}
+
+/// The detached half of `nebula refresh`.
+pub fn run_refresh_handoff(after_turn: Option<String>, no_resume: bool) -> Result<()> {
+    let caller = after_turn.map(nebula_core::AgentId);
+    runtime()?.block_on(refresh::run_handoff(caller, no_resume))
 }
 
 /// `nebula kill`.

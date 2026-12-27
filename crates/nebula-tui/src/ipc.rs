@@ -25,34 +25,42 @@ impl Connection {
     }
 }
 
-/// Connect, auto-spawning `current_exe() daemon` when nothing is listening.
+/// Connect, starting the installed binary's daemon when nothing is listening.
 pub async fn connect_or_spawn() -> Result<Connection> {
+    handshake(open_or_spawn(Duration::from_secs(3)).await?).await
+}
+
+/// A stream to the daemon, started here unless a `nebula refresh` is
+/// replacing it: that one starts its own, and this waits for it.
+async fn open_or_spawn(boot_wait: Duration) -> Result<UnixStream> {
     let sock = paths::socket_path();
-
-    if let Ok(conn) = try_connect(&sock).await {
-        return handshake(conn).await;
-    }
-
-    spawn_daemon()?;
-
-    // Poll-connect while the daemon boots.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut deadline = None;
     loop {
-        match try_connect(&sock).await {
-            Ok(conn) => return handshake(conn).await,
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "daemon did not come up on {} — check {}",
-                        sock.display(),
-                        paths::daemon_log_path().display()
-                    )
-                })
+        let error = match try_connect(&sock).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => e,
+        };
+        if nebula_core::refresh::in_progress() {
+            deadline = None;
+        } else {
+            match deadline {
+                None => {
+                    spawn_daemon()?;
+                    deadline = Some(tokio::time::Instant::now() + boot_wait);
+                }
+                Some(at) if tokio::time::Instant::now() >= at => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "daemon did not come up on {} — check {}",
+                            sock.display(),
+                            paths::daemon_log_path().display()
+                        )
+                    })
+                }
+                Some(_) => {}
             }
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -68,19 +76,7 @@ pub async fn proxy(connect_only: bool) -> Result<()> {
     let mut stream = match try_connect(&sock).await {
         Ok(s) => s,
         Err(e) if connect_only => return Err(e).context("no nebula daemon is running"),
-        Err(_) => {
-            spawn_daemon()?;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                match try_connect(&sock).await {
-                    Ok(s) => break s,
-                    Err(_) if tokio::time::Instant::now() < deadline => {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    Err(e) => return Err(e).context("daemon did not come up"),
-                }
-            }
-        }
+        Err(_) => open_or_spawn(Duration::from_secs(5)).await?,
     };
     let (mut from_daemon, mut to_daemon) = stream.split();
     let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
@@ -95,7 +91,7 @@ pub(crate) async fn try_connect(sock: &std::path::Path) -> Result<UnixStream> {
     Ok(UnixStream::connect(sock).await?)
 }
 
-fn daemon_command(exe: &Path) -> std::process::Command {
+pub(crate) fn daemon_command(exe: &Path) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
@@ -121,7 +117,7 @@ fn daemon_command(exe: &Path) -> std::process::Command {
 }
 
 fn spawn_daemon() -> Result<()> {
-    let exe = std::env::current_exe().context("resolve current_exe")?;
+    let exe = paths::installed_exe().context("resolve current_exe")?;
     daemon_command(&exe)
         .spawn()
         .context("spawn nebula daemon")?;
@@ -141,21 +137,27 @@ pub(crate) struct IncompatibleProtocol(pub u32);
 
 impl std::fmt::Display for IncompatibleProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "daemon speaks protocol v{}, this client v{PROTOCOL_VERSION} — run `nebula kill` and relaunch", self.0)
+        let fix = match self.0 > PROTOCOL_VERSION {
+            true => "relaunch this client from the upgraded nebula",
+            false => "run `nebula refresh` (keeps agent sessions)",
+        };
+        write!(
+            f,
+            "daemon speaks protocol v{}, this client v{PROTOCOL_VERSION} — {fix}",
+            self.0
+        )
     }
 }
 
 impl std::error::Error for IncompatibleProtocol {}
 
 pub(crate) async fn handshake(stream: UnixStream) -> Result<Connection> {
+    handshake_as(stream, PROTOCOL_VERSION).await
+}
+
+async fn handshake_as(stream: UnixStream, protocol_version: u32) -> Result<Connection> {
     let mut stream = BufReader::new(stream);
-    write_frame(
-        &mut stream,
-        &ClientRequest::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .await?;
+    write_frame(&mut stream, &ClientRequest::Hello { protocol_version }).await?;
     match read_frame::<ServerEvent, _>(&mut stream).await? {
         Some(ServerEvent::HelloOk { daemon_pid, .. }) => Ok(Connection { stream, daemon_pid }),
         Some(ServerEvent::Incompatible {
@@ -444,24 +446,36 @@ pub async fn run_workspace_op(op: WorkspaceOp) -> Result<()> {
 }
 
 /// Ask a running daemon to shut down. Ok(false) when none is running.
+pub async fn kill_daemon() -> Result<bool> {
+    let asked = request_daemon_stop().await?;
+    if asked {
+        wait_for_daemon_exit().await;
+    }
+    Ok(asked)
+}
+
+/// Tell a running daemon to stop, without waiting for it to.
 ///
 /// A daemon on a different protocol version closes the socket right after
 /// the handshake, so `Shutdown` can never reach it — exactly the situation
 /// `nebula kill` exists to fix. Fall back to SIGTERM via the pidfile, guarded
 /// by the daemon's flock so a stale pid is never signalled.
-pub async fn kill_daemon() -> Result<bool> {
-    let sock = paths::socket_path();
-    if let Ok(stream) = try_connect(&sock).await {
+pub(crate) async fn request_daemon_stop() -> Result<bool> {
+    if let Ok(stream) = try_connect(&paths::socket_path()).await {
         if let Ok(mut conn) = handshake(stream).await {
             write_frame(&mut conn.stream, &ClientRequest::Shutdown).await?;
-            wait_for_daemon_exit().await;
             return Ok(true);
         }
-        return kill_by_pidfile().await;
     }
     // Nothing listening — but a wedged or mid-boot daemon may still hold the
-    // pidfile lock; fall through to the same check.
-    kill_by_pidfile().await
+    // pidfile lock; the pidfile names it.
+    let Some(pid) = running_daemon_pid()? else {
+        return Ok(false);
+    };
+    if send_sigterm(pid) != 0 {
+        bail!("failed to signal daemon pid {pid} — kill it manually");
+    }
+    Ok(true)
 }
 
 /// Outcome of `shutdown_if_idle`.
@@ -511,23 +525,18 @@ pub async fn shutdown_if_idle() -> Result<IdleShutdown> {
     }
 }
 
-/// SIGTERM the daemon recorded in the pidfile (its SIGTERM handler runs the
-/// same clean shutdown as `Shutdown`). Ok(false) when no daemon is alive.
-async fn kill_by_pidfile() -> Result<bool> {
+/// The pid of the daemon holding the pidfile's lock; None when none is alive.
+pub(crate) fn running_daemon_pid() -> Result<Option<i32>> {
     let path = paths::pidfile_path();
     if !daemon_holds_pidfile_lock(&path) {
-        return Ok(false);
+        return Ok(None);
     }
-    let pid: i32 = std::fs::read_to_string(&path)
+    std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .filter(|pid| *pid > 0)
-        .context("daemon is running but its pidfile is unreadable — kill it manually")?;
-    if send_sigterm(pid) != 0 {
-        bail!("failed to signal daemon pid {pid} — kill it manually");
-    }
-    wait_for_daemon_exit().await;
-    Ok(true)
+        .map(Some)
+        .context("daemon is running but its pidfile is unreadable — kill it manually")
 }
 
 /// Liveness = flock possession (mirrors the daemon's PidfileLock): if we can
@@ -547,11 +556,20 @@ fn daemon_holds_pidfile_lock(path: &std::path::Path) -> bool {
 /// Poll until the daemon releases its pidfile lock, so a relaunch right after
 /// `nebula kill` can't race the old daemon's teardown.
 async fn wait_for_daemon_exit() {
+    daemon_exits_within(Duration::from_secs(5)).await;
+}
+
+/// True once no daemon holds the pidfile lock, false if one still does.
+pub(crate) async fn daemon_exits_within(wait: Duration) -> bool {
     let path = paths::pidfile_path();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while daemon_holds_pidfile_lock(&path) && tokio::time::Instant::now() < deadline {
+    let deadline = tokio::time::Instant::now() + wait;
+    while daemon_holds_pidfile_lock(&path) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    true
 }
 
 // Tiny extern shims, same dep-light idiom as nebula_core::paths.
@@ -610,6 +628,29 @@ pub(crate) async fn subscribe_snapshot_with_terminals(
             None => bail!("daemon closed the connection before the snapshot"),
         }
     }
+}
+
+/// The tree of the daemon at `sock`, asked in the daemon's own protocol
+/// version when it is not ours: a refresh replaces an older daemon, and must
+/// know its sessions first. An answer this build cannot decode is an error.
+pub(crate) async fn snapshot_of_any_version(
+    sock: &Path,
+) -> Result<(
+    Vec<nebula_core::Project>,
+    Vec<nebula_core::Worktree>,
+    Vec<nebula_core::Agent>,
+    Vec<nebula_core::TerminalTab>,
+)> {
+    let mut conn = match handshake(try_connect(sock).await?).await {
+        Err(e) => match e.downcast_ref() {
+            Some(IncompatibleProtocol(version)) => {
+                handshake_as(try_connect(sock).await?, *version).await?
+            }
+            None => return Err(e),
+        },
+        conn => conn?,
+    };
+    subscribe_snapshot_with_terminals(&mut conn).await
 }
 
 /// `--project name@host` split into name and host; `None` for a local name.

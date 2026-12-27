@@ -127,8 +127,28 @@ enum Command {
         #[arg(long)]
         foreground: bool,
     },
-    /// Ask a running daemon to shut down cleanly.
+    /// Ask a running daemon to shut down cleanly (stops every session).
     Kill,
+    /// Restart the daemon onto this binary and resume its live agent
+    /// sessions; a running TUI reconnects by itself. Shell tabs and turns in
+    /// progress end. Run inside a session, it waits up to 30s for that
+    /// session's turn to end.
+    Refresh {
+        /// Print what would be resumed and skipped, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Restart the daemon without resuming any session.
+        #[arg(long)]
+        no_resume: bool,
+    },
+    /// The detached half of `refresh`, which outlives the daemon it stops.
+    #[command(hide = true, name = "_refresh-handoff")]
+    RefreshHandoff {
+        #[arg(long)]
+        after_turn: Option<String>,
+        #[arg(long)]
+        no_resume: bool,
+    },
     /// Title this session (run from inside a nebula agent session; agents
     /// use it to auto-title on the first prompt).
     Rename {
@@ -1934,6 +1954,13 @@ fn main() -> Result<()> {
             nebula_tui::run_decision(verb, json)
         }
         Some(Command::Kill) => nebula_tui::run_kill(),
+        Some(Command::Refresh { dry_run, no_resume }) => {
+            nebula_tui::run_refresh(nebula_tui::refresh::Opts { dry_run, no_resume })
+        }
+        Some(Command::RefreshHandoff {
+            after_turn,
+            no_resume,
+        }) => nebula_tui::run_refresh_handoff(after_turn, no_resume),
         Some(Command::Rename { title, force }) => nebula_tui::run_rename(title.join(" "), force),
         Some(Command::Remote {
             host,
@@ -2076,7 +2103,7 @@ fn run_tui_and_handoff(open_at: Option<nebula_tui::app::OpenAt>) -> Result<()> {
             // running image was never touched).
             use anyhow::Context as _;
             use std::os::unix::process::CommandExt;
-            let exe = std::env::current_exe().context("resolve current executable")?;
+            let exe = nebula_core::paths::installed_exe().context("resolve current executable")?;
             let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
             eprintln!("nebula: reloading…");
             let err = std::process::Command::new(&exe).args(&args).exec();
