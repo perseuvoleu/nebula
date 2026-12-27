@@ -1,0 +1,13 @@
+# Risk paths read by ~/Projects/perseu-stack/bin/tier-check.
+# Syntax: <area>: <glob> <glob>... (repo-relative globs under bash [[ == ]], * crosses /).
+# Critical: migrations, auth, money, mail, signing, data-deletion. Other areas force full.
+
+migrations: crates/nebula-daemon/src/store.rs crates/nebula-rag/src/db.rs
+auth: crates/nebula-daemon/src/secrets.rs crates/nebula-daemon/src/resume/trust.rs crates/nebula/src/ssh.rs scripts/ts-mint-authkey.sh web/app/src/components/Login.tsx
+signing: .github/workflows/release.yml web/deploy/prep-release.sh
+data-deletion: crates/nebula-daemon/src/collect.rs crates/nebula-daemon/src/lifecycle.rs crates/nebula-tui/src/collect_cli.rs web/app/src/components/DeleteCheckoutButton.tsx web/app/src/components/DeleteSessionButton.tsx
+
+contracts: crates/nebula-core/src/protocol.rs crates/nebula-core/src/codec.rs crates/nebula-core/src/entities.rs crates/nebula-core/src/board.rs crates/nebula-core/src/relay_status.rs web/app/src/lib/types.ts
+daemon: crates/nebula-daemon/src/server.rs crates/nebula-daemon/src/relay.rs crates/nebula-daemon/src/checkout_lock.rs crates/nebula-daemon/src/registry.rs crates/nebula-daemon/src/registry/* crates/nebula-daemon/src/pty/* crates/nebula-daemon/src/hooks/* crates/nebula-daemon/src/resume/*
+routing: web/server.py web/serverless.py web/deploy/traefik.yml crates/nebula/src/preview/ingress.rs
+tooling: .agents/checks/* .agents/lint/* scripts/preview/*
