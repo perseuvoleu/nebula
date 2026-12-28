@@ -11,7 +11,9 @@ export function applicationServerKey(value: string): Uint8Array<ArrayBuffer> {
 
 export async function unsubscribePush(): Promise<void> {
   if (!pushSupported()) return;
-  const subscription = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+  // Not serviceWorker.ready: without a registered worker it never settles, and logout waits for this function.
+  const registration = await navigator.serviceWorker.getRegistration();
+  const subscription = await registration?.pushManager.getSubscription();
   if (!subscription) return;
   try {
     await api("push/unsubscribe", {}, { endpoint: subscription.endpoint }, { timeoutMs: 3000 });
