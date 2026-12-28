@@ -57,13 +57,36 @@ pub struct DaemonInfo {
 ///   queued wake.
 /// - `held_wakes`: a queued wake survives a daemon restart, and a relayed
 ///   one waits for its host to reconnect.
+/// - `silent_agents`: `GetSilentAgents` names the working sessions whose
+///   screen stopped changing. Nothing acts on it.
 pub const CAPABILITIES: &[&str] = &[
     "parent_wake",
     "relayed_wake",
     "heartbeat_actions",
     "lead_hold",
     "held_wakes",
+    "silent_agents",
 ];
+
+/// A session in the middle of a turn whose screen has not changed for a
+/// while, spinner frames and counters aside. A long quiet command looks the
+/// same as a hang, so this is shown and never acted on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentAgent {
+    pub session_id: AgentId,
+    /// Registered session name.
+    pub session: String,
+    /// The pass that first saw the current screen, so the silence is at least
+    /// this old.
+    pub since_ms: u64,
+}
+
+impl SilentAgent {
+    /// Whole minutes without activity at `now_ms`.
+    pub fn minutes(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.since_ms) / 60_000
+    }
+}
 
 /// A settled child its lead has not heard about yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

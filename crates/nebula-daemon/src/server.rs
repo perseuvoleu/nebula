@@ -437,6 +437,13 @@ async fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                     };
                     let _ = out_tx.send(ServerEvent::DaemonInfo { req_id, info }).await;
                 }
+                ClientRequest::GetSilentAgents { req_id } => {
+                    let daemon = daemon.clone();
+                    answer_blocking(out_tx.clone(), req_id, move || {
+                        crate::heartbeat::silent_agents(&daemon)
+                            .map(|agents| ServerEvent::SilentAgents { req_id, agents })
+                    })
+                }
                 ClientRequest::GetHeartbeatStatus { req_id } => {
                     let report = daemon.heartbeat.report();
                     let _ = out_tx.send(ServerEvent::HeartbeatStatus { req_id, report }).await;

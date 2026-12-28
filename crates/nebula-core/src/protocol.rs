@@ -645,6 +645,13 @@ pub enum ClientRequest {
     GetDaemonInfo {
         req_id: u64,
     },
+
+    /// Local sessions working without visible activity. Answered by
+    /// `ServerEvent::SilentAgents`; a daemon that predates it closes the
+    /// connection.
+    GetSilentAgents {
+        req_id: u64,
+    },
 }
 
 /// CLI options of a safe worktree removal.
@@ -819,5 +826,11 @@ pub enum ServerEvent {
     DaemonInfo {
         req_id: u64,
         info: crate::heartbeat::DaemonInfo,
+    },
+
+    /// Reply to `ClientRequest::GetSilentAgents`.
+    SilentAgents {
+        req_id: u64,
+        agents: Vec<crate::heartbeat::SilentAgent>,
     },
 }

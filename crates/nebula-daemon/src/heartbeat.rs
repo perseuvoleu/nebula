@@ -1,7 +1,9 @@
 use crate::pty::{render::ring_to_text, PtySession};
 use crate::registry::Daemon;
 use crate::wake::Wake;
-use nebula_core::heartbeat::{Checkpoint, CheckpointState, HeartbeatReport, Queue, TriggerReason};
+use nebula_core::heartbeat::{
+    Checkpoint, CheckpointState, HeartbeatReport, Queue, SilentAgent, TriggerReason,
+};
 use nebula_core::{Agent, AgentId, AgentStatus, Project, ProjectId, SessionRef, Worktree};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
@@ -15,12 +17,17 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_DIAGNOSTIC_CHARS: usize = 300;
 const MAX_ERRORS: usize = 50;
+/// Shorter silences are ordinary: a build or a test run prints nothing for
+/// minutes. `NEBULA_SILENT_AFTER_MS` overrides it.
+const SILENT_AFTER_MS: u64 = 10 * 60_000;
 
 /// Local heartbeat observations shared with status clients.
 pub struct Heartbeat {
     latest: RwLock<HeartbeatReport>,
     pending_wake: Mutex<Option<Wake>>,
     trigger: watch::Sender<TriggerReason>,
+    /// The screen of each working session, as of the last pass.
+    screens: Mutex<HashMap<AgentId, SeenScreen>>,
 }
 
 impl Default for Heartbeat {
@@ -32,6 +39,7 @@ impl Default for Heartbeat {
             }),
             pending_wake: Default::default(),
             trigger: watch::channel(TriggerReason::Trigger).0,
+            screens: Default::default(),
         }
     }
 }
@@ -160,6 +168,7 @@ fn observe(
             inputs
                 .revisions
                 .extend(agents.iter().map(|a| (a.id.clone(), a.status_changed_at)));
+            follow_screens(daemon, &agents, reason, now);
             let files = discover(&projects, &trees, &mut report.errors, &daemon.shutdown);
             let owners: HashMap<_, _> = trees.iter().map(|t| (&t.id, &t.project_id)).collect();
             let session = |id: &AgentId| daemon.session(&SessionRef::Agent(id.clone()));
@@ -646,6 +655,96 @@ fn classify(agent: &Agent, stale: bool, session: Option<impl Screen>) -> Checkpo
     S::Idle
 }
 
+/// What a working session's screen said, and the pass that first saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeenScreen {
+    words: String,
+    since_ms: u64,
+}
+
+impl SeenScreen {
+    fn next(prior: Option<&Self>, words: String, now: u64) -> Self {
+        let since_ms = prior
+            .filter(|p| p.words == words)
+            .map_or(now, |p| p.since_ms);
+        Self { words, since_ms }
+    }
+
+    fn silent(&self, now: u64, after_ms: u64) -> bool {
+        now.saturating_sub(self.since_ms) >= after_ms
+    }
+}
+
+/// The screen without what a stuck CLI keeps animating: spinner glyphs,
+/// timers and token counters.
+fn words(screen: &str) -> String {
+    screen
+        .split_whitespace()
+        .filter(|word| !word.contains(|c: char| c.is_ascii_digit()))
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphabetic())
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The words on screen of a session in a turn; `None` when it is not working.
+/// `classify` keeps calling it busy, since heartbeat actions follow that state.
+fn working_screen(daemon: &Daemon, agent: &Agent) -> Option<String> {
+    if agent.archived || agent.status != AgentStatus::Running {
+        return None;
+    }
+    daemon
+        .session(&SessionRef::Agent(agent.id.clone()))
+        .filter(|pty| !pty.was_killed())
+        .map(|pty| words(&pty.read_text(Some(40)).2))
+}
+
+fn follow_screens(daemon: &Daemon, agents: &[Agent], reason: TriggerReason, now: u64) {
+    let mut screens = daemon.heartbeat.screens.lock().unwrap();
+    if matches!(reason, TriggerReason::Wake) {
+        // The machine slept, not the agents.
+        screens.clear();
+    }
+    let seen = agents
+        .iter()
+        .filter_map(|agent| {
+            let words = working_screen(daemon, agent)?;
+            let screen = SeenScreen::next(screens.get(&agent.id), words, now);
+            Some((agent.id.clone(), screen))
+        })
+        .collect();
+    *screens = seen;
+}
+
+/// Working local sessions silent past the threshold, their screens read
+/// again now so one that moved since the last pass is left out.
+pub(crate) fn silent_agents(daemon: &Daemon) -> anyhow::Result<Vec<SilentAgent>> {
+    let now = millis(SystemTime::now());
+    let after_ms = crate::env_ms("NEBULA_SILENT_AFTER_MS", SILENT_AFTER_MS);
+    let mut silent = daemon.heartbeat.screens.lock().unwrap().clone();
+    silent.retain(|_, screen| screen.silent(now, after_ms));
+    if silent.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(daemon
+        .store
+        .agents()?
+        .into_iter()
+        .filter_map(|agent| {
+            let screen = silent.get(&agent.id)?;
+            (working_screen(daemon, &agent)? == screen.words).then_some(SilentAgent {
+                since_ms: screen.since_ms,
+                session_id: agent.id,
+                session: agent.name,
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,6 +812,38 @@ mod tests {
                 "{status:?} {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_ticking_spinner_is_silence_and_new_output_is_activity() {
+        const MIN: u64 = 60_000;
+        let at = |prior: Option<&SeenScreen>, screen: &str, minute: u64| {
+            SeenScreen::next(prior, words(screen), minute * MIN)
+        };
+        let first = at(None, "● Bash(make)\n✻ Crunching… (59s · ↓ 980 tokens)", 0);
+        let later = at(
+            Some(&first),
+            "● Bash(make)\n✢ Crunching… (9m 59s · ↓ 4.1k tokens)",
+            10,
+        );
+        assert!(
+            !later.silent(10 * MIN - 1, SILENT_AFTER_MS),
+            "under the threshold"
+        );
+        assert!(
+            later.silent(10 * MIN, SILENT_AFTER_MS),
+            "only the spinner moved"
+        );
+        let moved = at(
+            Some(&later),
+            "● Bash(make)\n  ⎿ Compiling serde\n✻ Crunching… (12m 4s)",
+            12,
+        );
+        assert!(
+            !moved.silent(12 * MIN, SILENT_AFTER_MS),
+            "a new line restarts the count"
+        );
+        assert!(moved.silent(22 * MIN, SILENT_AFTER_MS));
     }
 
     #[test]

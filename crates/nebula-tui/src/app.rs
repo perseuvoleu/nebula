@@ -2983,6 +2983,9 @@ pub struct App {
     /// The footer's heartbeat counts; None while the daemon has not
     /// answered, cannot (an older daemon) or has no live open queue.
     pub heartbeat: Option<crate::heartbeat_status::FooterHeartbeat>,
+    /// Minutes without activity of each silent local session, polled with
+    /// the heartbeat.
+    pub silent_minutes: HashMap<AgentId, u64>,
     /// Bumped per heartbeat poll; only the latest poll's reply lands.
     pub heartbeat_gen: u64,
     /// This TUI process's own RSS, sampled alongside each metrics request
@@ -3137,6 +3140,7 @@ impl App {
             last_metrics: None,
             heartbeat: None,
             heartbeat_gen: 0,
+            silent_minutes: HashMap::new(),
             client_rss_bytes: 0,
             splash_epoch: std::time::Instant::now(),
             splash_preview: false,
@@ -3249,10 +3253,12 @@ impl App {
         &mut self,
         gen: u64,
         report: Option<nebula_core::heartbeat::HeartbeatReport>,
+        silent_minutes: HashMap<AgentId, u64>,
     ) {
         if gen != self.heartbeat_gen {
             return;
         }
+        self.silent_minutes = silent_minutes;
         self.heartbeat = report
             .as_ref()
             .and_then(crate::heartbeat_status::FooterHeartbeat::from_report);

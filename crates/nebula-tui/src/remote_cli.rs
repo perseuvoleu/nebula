@@ -213,13 +213,17 @@ fn host_own_sessions(
             .map(|h| format!("@{h}"))
             .unwrap_or_default();
         lines.push(format!(
-            "  {:<12} {:<7} {:<28} {}{at}/{}{}",
+            "  {:<12} {:<7} {:<28} {}{at}/{}{}{}",
             field(r, "status"),
             field(r, "kind"),
             truncate(&field(r, "name"), 28),
             field(r, "project"),
             field(r, "worktree"),
-            if r["alive"] == false { "  (idle)" } else { "" }
+            if r["alive"] == false { "  (idle)" } else { "" },
+            r["silent_minutes"]
+                .as_u64()
+                .map(|m| format!("  (silent {m} min)"))
+                .unwrap_or_default()
         ));
     }
     Ok(lines)

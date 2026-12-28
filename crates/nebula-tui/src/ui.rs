@@ -3752,16 +3752,22 @@ fn draw_global_sessions(f: &mut Frame, app: &mut App, inner: Rect, mid: usize) {
             .project_of_agent(a)
             .map(|p| p.name.clone())
             .unwrap_or_default();
+        let silent = app
+            .silent_minutes
+            .get(&a.id)
+            .filter(|_| a.status == AgentStatus::Running);
         let ago = if a.status_changed_at > 0 {
             crate::hosts::ago_label(now - a.status_changed_at)
         } else {
             String::new()
         };
-        let sub = match (project.is_empty(), ago.is_empty()) {
-            (false, false) => format!("{project} · {ago}"),
-            (false, true) => project,
-            (true, false) => ago,
-            (true, true) => String::new(),
+        let sub = match (silent, project.is_empty(), ago.is_empty()) {
+            // First, so a narrow column cuts the project instead.
+            (Some(minutes), ..) => format!("silent {minutes}m · {project}"),
+            (None, false, false) => format!("{project} · {ago}"),
+            (None, false, true) => project,
+            (None, true, false) => ago,
+            (None, true, true) => String::new(),
         };
         if let Some(r) = row_rect(inner, screen_row + PILL_H as usize) {
             let style = if selected {

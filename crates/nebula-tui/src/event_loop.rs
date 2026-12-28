@@ -25,6 +25,7 @@ use nebula_core::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
 use ratatui::Terminal;
+use std::collections::HashMap;
 use std::io::{BufWriter, Stdout};
 use std::time::Duration;
 
@@ -308,6 +309,7 @@ async fn main_loop(
     let (hb_tx, mut hb_rx) = tokio::sync::mpsc::unbounded_channel::<(
         u64,
         Option<nebula_core::heartbeat::HeartbeatReport>,
+        HashMap<AgentId, u64>,
     )>();
     let mut next_splash_frame = tokio::time::Instant::now();
     let mut next_sweep_frame = tokio::time::Instant::now();
@@ -427,13 +429,17 @@ async fn main_loop(
                 let tx = hb_tx.clone();
                 let gen = app.begin_heartbeat_poll();
                 tokio::spawn(async move {
-                    let _ = tx.send((gen, crate::heartbeat_status::footer_report().await));
+                    let (report, silent) = tokio::join!(
+                        crate::heartbeat_status::footer_report(),
+                        crate::heartbeat_status::silent_minutes()
+                    );
+                    let _ = tx.send((gen, report, silent));
                 });
                 next_heartbeat_poll = tokio::time::Instant::now() + HEARTBEAT_POLL;
             }
             reply = hb_rx.recv() => {
-                if let Some((gen, report)) = reply {
-                    app.finish_heartbeat_poll(gen, report);
+                if let Some((gen, report, silent)) = reply {
+                    app.finish_heartbeat_poll(gen, report, silent);
                 }
             }
             // First-run splash: while it's on screen nothing else repaints
@@ -12820,7 +12826,7 @@ mod tests {
 
     fn receive_heartbeat(app: &mut App, report: nebula_core::heartbeat::HeartbeatReport) {
         let gen = app.begin_heartbeat_poll();
-        app.finish_heartbeat_poll(gen, Some(report));
+        app.finish_heartbeat_poll(gen, Some(report), HashMap::new());
     }
 
     #[test]
@@ -12956,8 +12962,9 @@ mod tests {
         app.finish_heartbeat_poll(
             newer,
             Some(heartbeat_report(now, vec![(Some(Queue::Open), S::Busy)])),
+            HashMap::new(),
         );
-        app.finish_heartbeat_poll(older, None);
+        app.finish_heartbeat_poll(older, None, HashMap::new());
         let shown = footer_line(&mut app, 160);
         assert!(shown.contains("hb 1 open"), "{shown}");
     }
@@ -16831,6 +16838,13 @@ mod tests {
             Some("runner".into()),
             "…and lands on the session row"
         );
+
+        // A silent working session leads its sub-line with that.
+        let gen = app.begin_heartbeat_poll();
+        app.finish_heartbeat_poll(gen, None, HashMap::from([(AgentId("a9".into()), 12)]));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let shown = buffer_text(&terminal);
+        assert!(shown.contains("silent 12m"), "{shown}");
     }
 
     /// ⌘T asks what the new tab runs, with the shell row pre-hovered — so

@@ -2,9 +2,10 @@ use crate::ipc::{handshake, try_connect, IncompatibleProtocol};
 use anyhow::{bail, Context, Result};
 use nebula_core::codec::{read_frame, write_frame};
 use nebula_core::heartbeat::{
-    ActionOutcome, CheckpointState, DaemonInfo, HeartbeatReport, NetworkState, Queue,
+    ActionOutcome, CheckpointState, DaemonInfo, HeartbeatReport, NetworkState, Queue, SilentAgent,
 };
-use nebula_core::{ClientRequest, ServerEvent, PROTOCOL_VERSION};
+use nebula_core::{AgentId, ClientRequest, ServerEvent, PROTOCOL_VERSION};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,7 @@ const NO_HEARTBEAT: &str = "this daemon has no heartbeat; upgrade and restart it
 pub fn run_heartbeat_status(json: bool) -> Result<()> {
     let runtime = super::runtime()?;
     let report = runtime.block_on(read_report())?;
-    let info = runtime.block_on(read_info());
+    let (info, silent) = runtime.block_on(async { tokio::join!(read_info(), read_silent()) });
     if json {
         #[derive(serde::Serialize)]
         struct Status<'a> {
@@ -22,44 +23,86 @@ pub fn run_heartbeat_status(json: bool) -> Result<()> {
             report: &'a HeartbeatReport,
             #[serde(flatten)]
             info: Option<&'a DaemonInfo>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            silent_agents: Option<&'a [SilentAgent]>,
         }
         let status = Status {
             report: &report,
             info: info.as_ref(),
+            silent_agents: silent.as_deref(),
         };
         println!("{}", serde_json::to_string(&status)?);
     } else {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now = now_ms();
+        print!(
+            "{}",
+            silent_text(silent.as_deref().unwrap_or_default(), now)
+        );
         print!("{}", report_text(&report, info.as_ref(), now));
     }
     Ok(())
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn silent_text(silent: &[SilentAgent], now: u64) -> String {
+    silent.iter().fold(String::new(), |mut out, agent| {
+        let _ = writeln!(
+            out,
+            "silent  {} ({})  no activity for {} min",
+            agent.session,
+            agent.session_id,
+            agent.minutes(now)
+        );
+        out
+    })
+}
+
 /// The daemon's build, capabilities and held wakes; None on any failure,
-/// a daemon that predates `GetDaemonInfo` included (it closes the connection).
+/// a daemon that predates `GetDaemonInfo` included.
 async fn read_info() -> Option<DaemonInfo> {
+    match ask(ClientRequest::GetDaemonInfo { req_id: 1 }).await? {
+        ServerEvent::DaemonInfo { req_id: 1, info } => Some(info),
+        _ => None,
+    }
+}
+
+/// None on any failure, a daemon that predates `GetSilentAgents` included.
+async fn read_silent() -> Option<Vec<SilentAgent>> {
+    match ask(ClientRequest::GetSilentAgents { req_id: 1 }).await? {
+        ServerEvent::SilentAgents { req_id: 1, agents } => Some(agents),
+        _ => None,
+    }
+}
+
+/// Minutes without activity of each silent session on this machine.
+pub(crate) async fn silent_minutes() -> HashMap<AgentId, u64> {
+    let now = now_ms();
+    let silent = read_silent().await.unwrap_or_default();
+    silent
+        .into_iter()
+        .map(|agent| (agent.session_id.clone(), agent.minutes(now)))
+        .collect()
+}
+
+/// One request on its own connection, which an older daemon closes on a
+/// request it does not know.
+async fn ask(request: ClientRequest) -> Option<ServerEvent> {
     let stream = try_connect(&nebula_core::paths::socket_path()).await.ok()?;
     let mut conn = handshake(stream).await.ok()?;
-    write_frame(
-        &mut conn.stream,
-        &ClientRequest::GetDaemonInfo { req_id: 1 },
-    )
-    .await
-    .ok()?;
-    let reply = tokio::time::timeout(
+    write_frame(&mut conn.stream, &request).await.ok()?;
+    tokio::time::timeout(
         std::time::Duration::from_secs(5),
         read_frame::<ServerEvent, _>(&mut conn.stream),
     )
     .await
     .ok()?
-    .ok()?;
-    match reply {
-        Some(ServerEvent::DaemonInfo { req_id: 1, info }) => Some(info),
-        _ => None,
-    }
+    .ok()?
 }
 
 /// The footer's read: any failure, an older daemon included, is no report.
@@ -314,6 +357,20 @@ mod tests {
         for raw in [modified_ms, last_pass_ms] {
             assert!(!text.contains(&raw.to_string()), "{text}");
         }
+    }
+
+    #[test]
+    fn status_text_says_how_long_an_agent_has_been_silent() {
+        let agent = SilentAgent {
+            session_id: AgentId("01A".into()),
+            session: "worker one".into(),
+            since_ms: 60_000,
+        };
+        assert_eq!(
+            silent_text(&[agent], 24 * 60_000 + 59_000),
+            "silent  worker one (01A)  no activity for 23 min\n"
+        );
+        assert_eq!(silent_text(&[], 0), "");
     }
 
     #[test]

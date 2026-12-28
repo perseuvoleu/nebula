@@ -1420,6 +1420,84 @@ fn spawn_wake_child(
     serde_json::from_value(created["id"].clone()).unwrap()
 }
 
+/// A session stuck mid-turn is reported by `agent list`, `agent show` and
+/// `status`, and left running; one waiting for input is not reported.
+#[tokio::test]
+async fn a_stuck_turn_is_listed_as_silent_and_left_alone() {
+    let env = TestEnv::new();
+    let fixture = env.tmp.path().join("stuck");
+    std::fs::write(
+        &fixture,
+        "wait\nhook UserPromptSubmit\nsay building\npause 600\n",
+    )
+    .unwrap();
+    let replay = format!(
+        "{}/tests/replay/agent {}",
+        env!("CARGO_MANIFEST_DIR"),
+        fixture.display()
+    );
+    let _daemon = env.spawn_daemon_with(
+        &replay,
+        &[
+            ("NEBULA_HEARTBEAT_MS", "200"),
+            ("NEBULA_SILENT_AFTER_MS", "600"),
+        ],
+    );
+    let repo = env.make_repo();
+    let mut conn = connect(&env.sock()).await;
+    handshake(&mut conn).await;
+    let wt = add_project_get_main_worktree(&mut conn, &repo).await;
+    let stuck = create_agent_get_id(&mut conn, &wt.id, "stuck", 2).await;
+    let idle = create_agent_get_id(&mut conn, &wt.id, "idle", 3).await;
+    attach_agent(&mut conn, &stuck).await;
+    attach_agent(&mut conn, &idle).await;
+    write_frame(
+        &mut conn,
+        &ClientRequest::Input {
+            session: SessionRef::Agent(stuck.clone()),
+            data: b"go\r".to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    let cli = |args: &[&str]| -> serde_json::Value {
+        let out = nebula_cmd()
+            .args(args)
+            .env("NEBULA_RUNTIME_DIR", &env.runtime_dir)
+            .env("NEBULA_DATA_DIR", env.tmp.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let rows = poll_until(Duration::from_secs(10), async || {
+        let rows = cli(&["agent", "list", "--all"]);
+        let silent = rows
+            .as_array()?
+            .iter()
+            .any(|r| r.get("silent_minutes").is_some());
+        silent.then_some(rows)
+    })
+    .await
+    .expect("the stuck turn was never listed as silent");
+    let row = |id: &nebula_core::AgentId| {
+        let id = id.as_str();
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(row(&stuck)["silent_minutes"], 0, "{rows}");
+    assert_eq!(row(&stuck)["status"], "running", "{rows}");
+    assert_eq!(row(&stuck)["alive"], true, "{rows}");
+    assert!(row(&idle).get("silent_minutes").is_none(), "{rows}");
+    let shown = cli(&["agent", "show", stuck.as_str(), "--project", "repo"]);
+    assert_eq!(shown["silent_minutes"], 0, "{shown}");
+    let status = cli(&["status", "--json"]);
+    assert_eq!(status["silent_agents"][0]["session"], "stuck", "{status}");
+}
+
 #[tokio::test]
 async fn status_reports_the_daemons_build_and_capabilities() {
     let env = TestEnv::new();

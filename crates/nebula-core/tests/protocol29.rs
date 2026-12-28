@@ -170,6 +170,21 @@ fn daemon_info_round_trips_on_its_own_request() {
 }
 
 #[test]
+fn silent_agents_round_trip_on_their_own_request() {
+    let request = serde_json::json!({"GetSilentAgents": {"req_id": 9}});
+    let decoded: ClientRequest = serde_json::from_value(request.clone()).unwrap();
+    let decoded: ClientRequest =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&decoded).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    let reply = serde_json::json!({"SilentAgents": {"req_id": 9, "agents": [
+        {"session_id": "a", "session": "worker", "since_ms": 5}]}});
+    let decoded: nebula_core::ServerEvent = serde_json::from_value(reply.clone()).unwrap();
+    let decoded: nebula_core::ServerEvent =
+        rmp_serde::from_slice(&rmp_serde::to_vec(&decoded).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+}
+
+#[test]
 fn heartbeat_frames_from_a_daemon_without_trailing_fields_decode() {
     use nebula_core::heartbeat::{Checkpoint, HeartbeatReport};
     let report: HeartbeatReport = rmp_serde::from_slice(&rmp_serde::to_vec(&(3u64, 7u64)).unwrap())

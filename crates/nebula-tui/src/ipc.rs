@@ -1540,32 +1540,33 @@ pub async fn agent_show(name: String, project_flag: Option<String>) -> Result<()
     let (projects, worktrees, agents) = subscribe_snapshot(&mut conn).await?;
     let project = resolve_project(&projects, &worktrees, &agents, project_flag.as_deref())?;
     let (a, w) = resolve_agent(&agents, &worktrees, &project, &name)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "id": a.id.to_string(),
-            "name": a.name,
-            "kind": a.kind.as_str(),
-            "status": a.status.as_str(),
-            "status_changed_at": a.status_changed_at,
-            "project": project.name,
-            "worktree": w.branch,
-            "path": w.path.display().to_string(),
-            "model": a.model,
-            "effort": a.effort,
-            "archived": a.archived,
-            "pinned": a.pinned,
-            "writer": a.writer,
-            "code_mode_off": a.code_mode_off,
-            "spawned_by": a.spawned_by,
-            "card": a.card_id,
-            "role": a.role,
-            "alive": a.alive,
-            // Native CLI session id (claude/codex/cursor/pi) the daemon stored for
-            // resume; read-only consumers (the web gateway) map it to native history.
-            "session_id": a.session_id,
-        })
-    );
+    let mut row = serde_json::json!({
+        "id": a.id.to_string(),
+        "name": a.name,
+        "kind": a.kind.as_str(),
+        "status": a.status.as_str(),
+        "status_changed_at": a.status_changed_at,
+        "project": project.name,
+        "worktree": w.branch,
+        "path": w.path.display().to_string(),
+        "model": a.model,
+        "effort": a.effort,
+        "archived": a.archived,
+        "pinned": a.pinned,
+        "writer": a.writer,
+        "code_mode_off": a.code_mode_off,
+        "spawned_by": a.spawned_by,
+        "card": a.card_id,
+        "role": a.role,
+        "alive": a.alive,
+        // Native CLI session id (claude/codex/cursor/pi) the daemon stored for
+        // resume; read-only consumers (the web gateway) map it to native history.
+        "session_id": a.session_id,
+    });
+    if let Some(minutes) = crate::heartbeat_status::silent_minutes().await.get(&a.id) {
+        row["silent_minutes"] = (*minutes).into();
+    }
+    println!("{row}");
     Ok(())
 }
 
@@ -2292,6 +2293,7 @@ pub async fn agent_list(
             project_flag.as_deref(),
         )?)
     };
+    let silent = crate::heartbeat_status::silent_minutes().await;
     let rows: Vec<_> = listed_agents(
         &projects,
         &worktrees,
@@ -2307,7 +2309,10 @@ pub async fn agent_list(
                     || worktree.path.file_name().is_some_and(|n| n == sel)
             })
     })
-    .map(|(a, worktree, project)| agent_row(a, worktree, project))
+    .map(|(a, worktree, project)| AgentRow {
+        silent_minutes: silent.get(&a.id).copied(),
+        ..agent_row(a, worktree, project)
+    })
     .collect();
     println!("{}", serde_json::to_string(&rows)?);
     Ok(())
@@ -2371,6 +2376,9 @@ struct AgentRow<'a> {
     path: Cow<'a, str>,
     project: &'a str,
     session_id: Option<&'a str>,
+    /// Present only while the session works without visible activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    silent_minutes: Option<u64>,
     spawned_by: Option<&'a AgentId>,
     status: &'a str,
     status_changed_at: i64,
@@ -2394,6 +2402,7 @@ fn agent_row<'a>(
         path: worktree.path.to_string_lossy(),
         project: &project.name,
         session_id: a.session_id.as_deref(),
+        silent_minutes: None,
         spawned_by: a.spawned_by.as_ref(),
         status: a.status.as_str(),
         status_changed_at: a.status_changed_at,

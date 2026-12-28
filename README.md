@@ -387,6 +387,12 @@ installed, and `ControlMaster` in `~/.ssh/config` is welcome for the git
 hops. Stopping *your* daemon never ends a remote session;
 `nebula remote <host> restart` is what does.
 
+`nebula agent list` adds `silent_minutes` to a running session whose screen has
+not changed for 10 minutes (`NEBULA_SILENT_AFTER_MS` on the daemon), timers and
+spinners aside; `nebula status` and the all-projects SESSIONS list show it too.
+It is only a signal: a long quiet build looks the same as a hang, and nebula
+does nothing about either.
+
 Settings: `~/.local/share/nebula/config.json` (or the platform equivalent),
 beside the database — hand-editable, and what the `s` overlay writes.
 
