@@ -391,7 +391,8 @@ hops. Stopping *your* daemon never ends a remote session;
 not changed for 10 minutes (`NEBULA_SILENT_AFTER_MS` on the daemon), timers and
 spinners aside; `nebula status` and the all-projects SESSIONS list show it too.
 It is only a signal: a long quiet build looks the same as a hang, and nebula
-does nothing about either.
+does nothing about either. `nebula usage` shows what is left of the claude and
+codex 5-hour and weekly quotas, and `nebula agent new` prints that line first.
 
 Settings: `~/.local/share/nebula/config.json` (or the platform equivalent),
 beside the database — hand-editable, and what the `s` overlay writes.

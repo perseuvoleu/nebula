@@ -36,6 +36,7 @@ pub mod links;
 pub mod local_model;
 pub mod pane_engine;
 pub mod pull_request;
+mod quota;
 pub mod rag_view;
 pub mod raw_attach;
 pub mod refresh;
@@ -307,6 +308,11 @@ pub fn run_switch(
     stop_busy: bool,
 ) -> Result<()> {
     runtime()?.block_on(ipc::switch(branch, from, worktree, project, stop_busy))
+}
+
+/// `nebula usage` — what is left of the claude and codex account quotas.
+pub fn run_usage(json: bool) -> Result<()> {
+    runtime()?.block_on(quota::run(json))
 }
 
 /// `nebula agent new` — spawn a session. Exits 2 when another live session

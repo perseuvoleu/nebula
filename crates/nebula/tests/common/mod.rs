@@ -22,6 +22,8 @@ pub fn nebula_cmd() -> Command {
     for k in LIVE_SESSION_ENV {
         cmd.env_remove(k);
     }
+    // A spawn must not read the real accounts of whoever runs the tests.
+    cmd.env("NEBULA_QUOTA_CHECK", "0");
     cmd
 }
 

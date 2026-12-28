@@ -1,5 +1,6 @@
 """Read-only account quotas. Provider diagnostics and credentials never leave this module."""
 import datetime
+import fcntl
 import http.client
 from email.utils import parsedate_to_datetime
 import math
@@ -8,6 +9,7 @@ import os
 import selectors
 import socket
 import subprocess
+import sys
 import time
 import threading
 from pathlib import Path
@@ -31,8 +33,8 @@ def _window(used, reset):
     return {'remainingPercent': max(0, min(100, 100 - used)), 'resetAt': reset}
 
 
-def codex_weekly(data):
-    """Select the explicit weekly window; never infer a week from window position."""
+def _codex_window(data, minutes):
+    """The account window of exactly this length, wherever the snapshot puts it."""
     snapshot = data.get('rateLimits') if isinstance(data, dict) else None
     buckets = data.get('rateLimitsByLimitId') if isinstance(data, dict) else None
     if isinstance(buckets, dict) and buckets:
@@ -48,25 +50,51 @@ def codex_weekly(data):
     if snapshot.get('limitId') not in (None, 'codex'):
         raise UsageError('ambiguous_weekly')
     windows = [w for key in ('primary', 'secondary') if isinstance(w := snapshot.get(key), dict)
-               and w.get('windowDurationMins') == 10080]
+               and w.get('windowDurationMins') == minutes]
     if len(windows) != 1:
         raise UsageError('missing_weekly' if not windows else 'ambiguous_weekly')
     return _window(windows[0].get('usedPercent'), windows[0].get('resetsAt'))
 
 
-def claude_weekly(data):
-    """Normalize only Claude's subscription-wide seven_day window."""
-    week = data.get('seven_day') if isinstance(data, dict) else None
-    if not isinstance(week, dict):
+def codex_weekly(data):
+    """Select the explicit weekly window; never infer a week from window position."""
+    return _codex_window(data, 10080)
+
+
+def _claude_window(data, name):
+    window = data.get(name) if isinstance(data, dict) else None
+    if not isinstance(window, dict):
         raise UsageError('missing_weekly')
     try:
-        reset = datetime.datetime.fromisoformat(week['resets_at'].replace('Z', '+00:00'))
+        reset = datetime.datetime.fromisoformat(window['resets_at'].replace('Z', '+00:00'))
         if reset.tzinfo is None:
             raise ValueError('timezone required')
         timestamp = reset.timestamp()
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
         raise UsageError('invalid_data') from None
-    return _window(week.get('utilization'), timestamp)
+    return _window(window.get('utilization'), timestamp)
+
+
+def claude_weekly(data):
+    """Normalize only Claude's subscription-wide seven_day window."""
+    return _claude_window(data, 'seven_day')
+
+
+def _five_hour(read, *args):
+    """The short window is extra: without it the weekly reading still stands."""
+    try:
+        return read(*args)
+    except UsageError:
+        return None
+
+
+def codex_quota(data):
+    return {**codex_weekly(data), 'fiveHour': _five_hour(_codex_window, data, 300)}
+
+
+def claude_quota(data):
+    """A null five_hour is unknown, never a full quota."""
+    return {**claude_weekly(data), 'fiveHour': _five_hour(_claude_window, data, 'five_hour')}
 
 
 class CodexSource:
@@ -123,7 +151,7 @@ class CodexSource:
                 account = account.get('account') if isinstance(account, dict) else None
                 if not isinstance(account, dict) or account.get('type') not in ('chatgpt', 'chatgptAuthTokens'):
                     raise UsageError('account_unavailable')
-                return codex_weekly(request(3, 'account/rateLimits/read', {}))
+                return codex_quota(request(3, 'account/rateLimits/read', {}))
         except FileNotFoundError:
             raise UsageError('cli_missing') from None
         except (OSError, ValueError):
@@ -202,7 +230,7 @@ class ClaudeSource:
                 raise UsageError('timeout')
             if len(data) > 1048576:
                 raise UsageError('invalid_data')
-            return claude_weekly(json.loads(data))
+            return claude_quota(json.loads(data))
         except TimeoutError:
             raise UsageError('timeout') from None
         except (OSError, ValueError, http.client.HTTPException):
@@ -220,7 +248,7 @@ class UsageService:
         self.sources, self.clock, self.monotonic = sources, clock, monotonic
         self.lock = threading.Lock()
         self.values = {name: {'remainingPercent': None, 'resetAt': None, 'updatedAt': None,
-                              'status': 'loading', 'reason': None} for name in sources}
+                              'fiveHour': None, 'status': 'loading', 'reason': None} for name in sources}
         self.next_read = {name: 0 for name in sources}
         self.failures = {name: 0 for name in sources}
 
@@ -258,13 +286,15 @@ class UsageService:
             value = dict(value)
             if value['status'] == 'ok' and (self.clock() - value['updatedAt'] >= 300 or value['resetAt'] <= self.clock()):
                 value.update(status='stale', reason='expired_window' if value['resetAt'] <= self.clock() else 'refresh_pending')
+            if value.get('fiveHour') and value['fiveHour']['resetAt'] <= self.clock():
+                value['fiveHour'] = None
             result[name] = value
         return result
 
 
 def unavailable():
     """Explicitly disabled sources for embedded gateways and synthetic previews."""
-    return {name: {'remainingPercent': None, 'resetAt': None, 'updatedAt': None,
+    return {name: {'remainingPercent': None, 'resetAt': None, 'updatedAt': None, 'fiveHour': None,
                    'status': 'unavailable', 'reason': 'disabled'} for name in ('codex', 'claude')}
 
 
@@ -278,3 +308,52 @@ def from_environment():
         'codex': CodexSource(shutil.which('codex') or 'codex', environment, str(home), 12),
         'claude': ClaudeSource(config / '.credentials.json', time.time, 10),
     }, time.time, time.monotonic)
+
+
+def cached(service, path):
+    """service.get() for short-lived callers: readings and backoff live in `path`.
+
+    Spawns come in bursts, so one process reads the providers at a time and the
+    others answer from the file at once.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix('.lock'), 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            alone = True
+        except BlockingIOError:
+            alone = False
+        try:
+            saved = json.loads(path.read_text())
+            if not isinstance(saved, dict):
+                raise ValueError('not a cache')
+            for name in service.sources:
+                if name in saved:
+                    entry = saved[name]
+                    value, due, failures = {**service.values[name], **entry['value']}, float(entry['nextRead']), int(entry['failures'])
+                    service.values[name], service.next_read[name], service.failures[name] = value, due, failures
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            saved = {}
+        if not alone:
+            service.next_read = {name: math.inf for name in service.sources}
+            return service.get()
+        result = service.get()
+        for name in service.sources:
+            saved[name] = {'value': service.values[name], 'nextRead': service.next_read[name],
+                           'failures': service.failures[name]}
+        partial = path.with_suffix('.tmp')
+        partial.write_text(json.dumps(saved))
+        partial.replace(path)
+        return result
+
+
+def main(arguments):
+    """`usage.py <cache file> <provider>...`, run by the nebula CLI: one JSON object on stdout."""
+    sources = from_environment().sources
+    # The backoff outlives this process, so it is kept in wall-clock time.
+    service = UsageService({name: sources[name] for name in arguments[1:]}, time.time, time.time)
+    print(json.dumps(cached(service, Path(arguments[0]))))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

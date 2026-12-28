@@ -48,6 +48,25 @@ using sessions or the other provider. The required `Gateway` keyword `usage_serv
 disables reads; `server.py` wires production sources. Synthetic e2e previews set `NEBULA_WEB_USAGE=0` to disable reads; standalone servers enable
 reads by default.
 
+## The 5-hour window
+
+Each entry also has `fiveHour`: `{remainingPercent, resetAt}` or `null`. Codex: the window with
+`windowDurationMins == 300`. Claude: `five_hour` of the same response. `null` is unknown, never
+100%: the provider sent no such window, it was invalid, or its reset passed since the reading.
+A missing 5-hour window does not invalidate the week.
+
+`nebula usage [--json]` prints both providers for this machine, and `nebula agent new` prints the
+spawned CLI's line on stderr before it spawns (`NEBULA_QUOTA_CHECK=0` turns that off). The CLI
+embeds this file's reader, `usage.py`, and runs it with `python3`. Readings and backoff live in
+`usage-cache.json` in nebula's data directory, apart from the gateway's in-memory cache. A spawn
+waits at most 3 seconds; a slower read finishes in the background and fills the cache. No quota
+state refuses or delays a spawn beyond that.
+
+`claude -p /usage --output-format json` was measured on leaseweb on 2026-12-28 (Claude Code
+2.1.358): it runs without a terminal and spends no tokens, but takes 2.8 s and returns prose in
+`result`, with percentages and local-time resets to scrape. The endpoint above answered the same
+account in 0.25 s with numeric fields, so it stays the source.
+
 ## Refresh and retention
 
 There are at most two in-memory cache entries per gateway process. Refreshes are shared

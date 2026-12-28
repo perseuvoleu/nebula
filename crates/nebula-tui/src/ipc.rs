@@ -2171,6 +2171,9 @@ pub async fn spawn_agent(opts: NewAgentOpts) -> Result<serde_json::Value> {
             id: AgentId(id),
         })
     });
+    if let Some(line) = crate::quota::before_spawn(kind, project.host.as_deref()).await {
+        eprintln!("{line}");
+    }
     let wait_until = tokio::time::Instant::now() + opts.writer_wait;
     let mut req_id = 10u64;
     let mut announced = false;

@@ -74,6 +74,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show what is left of this machine's claude and codex account quotas:
+    /// the 5-hour window and the week. `agent new` prints the same line on
+    /// stderr before it spawns.
+    Usage {
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage private previews on this host without contacting the daemon.
     Preview(Deferred<preview::Args>),
     /// Add a directory as a project, named after the repo's root directory
@@ -1405,6 +1412,7 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Some(Command::Status { json }) => nebula_tui::run_heartbeat_status(json),
+        Some(Command::Usage { json }) => nebula_tui::run_usage(json),
         Some(Command::Preview(Deferred(args))) => preview::run(args),
         Some(Command::Daemon { foreground }) => {
             // Sessions and worktrees span every project; a GIT_DIR from the
