@@ -91,6 +91,30 @@ class FakeBoardTests(unittest.TestCase):
         self.assertEqual(sorted(t for t in texts if t.startswith("note ")), sorted(f"note {i}" for i in range(24)))
         self.assertEqual(self.cli("todo", "board", *SCOPE, "--json")["version"].split(".")[1], str(version + 24))
 
+    def in_process(self, *argv, timeout=20):
+        with patch.dict(os.environ, FAKE_NEBULA_STATE=str(self.state)):
+            from e2e import fake_nebula
+        with patch.object(fake_nebula, "STATE", self.state):
+            return fake_nebula.run(["nebula", *argv], timeout=timeout)
+
+    def test_run_answers_in_process_as_the_cli_does(self):
+        for argv in (["todo", "show", *SCOPE, "--json", "--", "#12"], ["todo", "show", *SCOPE, "--json", "--", "#99"], ["no", "such"]):
+            with self.subTest(argv=argv):
+                cli = subprocess.run([sys.executable, str(E2E / "fake_nebula.py"), *argv], capture_output=True, text=True,
+                                     env={**os.environ, "FAKE_NEBULA_STATE": str(self.state), "PYTHONDONTWRITEBYTECODE": "1"})
+                ran = self.in_process(*argv)
+                self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (cli.returncode, cli.stdout, cli.stderr))
+
+    def test_run_fails_like_a_crashed_cli_and_times_out_like_a_stuck_one(self):
+        (self.state / "agents.json").write_text(json.dumps([{"id": "a", "name": "a", "project": "nebula", "archived": False}]))
+        (self.state / "behaviour").write_text("hang")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.in_process("agent", "key", "--project=nebula", "--", "a", "enter", timeout=0.01)
+        (self.state / "agents.json").unlink()
+        crashed = self.in_process("agent", "list", "--project=nebula")
+        self.assertEqual((crashed.returncode, crashed.stdout), (1, ""))
+        self.assertIn("FileNotFoundError", crashed.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

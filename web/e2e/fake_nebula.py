@@ -4,16 +4,22 @@
 State lives in $FAKE_NEBULA_STATE: agents.json, worktrees.json, sends.log, behaviour, a Pi
 agent dir (`pi/`) with synthetic session files, and board.json (cards, their sessions,
 artifacts and log, decisions) seeded from the golden board fixtures. Tests mutate these files
-to simulate the host.
+to simulate the host. serve.py answers the gateway's calls with run(), in the gateway process.
 """
-import fcntl
+import contextlib
+import io
 import json
 import os
 import socket
+import subprocess
 import sys
+import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 STATE = Path(os.environ["FAKE_NEBULA_STATE"])
 DECISION_PAGE = 2
@@ -24,9 +30,28 @@ def load(name):
 
 
 def save(name, data):
-    temporary = STATE / f".{name}.{os.getpid()}"
+    temporary = STATE / f".{name}.{os.getpid()}.{threading.get_ident()}"
     temporary.write_text(json.dumps(data, indent=1))
     os.replace(temporary, STATE / name)
+
+
+@contextlib.contextmanager
+def board_lock():
+    """Held around every change to board.json: a file created exclusively, which helpers.ts changeBoard can take as well."""
+    path = STATE / "board.lock"
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            path.touch(exist_ok=False)
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.001)
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def arg(flag, args):
@@ -187,48 +212,47 @@ def board_command(verb, args, board):
     return 0, card
 
 
-def main(argv):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+def main(argv, out=sys.stdout, err=sys.stderr, hang=lambda: time.sleep(30)):
     command = tuple(argv[:2])
     project = arg("--project", options(argv))
     agents = load("agents.json")
     behaviour = (STATE / "behaviour").read_text().strip() if (STATE / "behaviour").exists() else "ok"
-    if argv[0] == "-C":  # read-only git checks through the harness-only PATH shim
+    if argv[0] == "-C":  # the gateway's read-only `git` checks
         trees = load("worktrees.json")
         primary = next(w for w in trees if w["path"] == argv[1])
         if "for-each-ref" in argv:
-            print("\n".join(w["branch"] for w in trees if w["project"] == primary["project"]))
+            print("\n".join(w["branch"] for w in trees if w["project"] == primary["project"]), file=out)
         elif "status" in argv:
-            print("")
+            print("", file=out)
         else:
             return 2
     elif command == ("agent", "list"):
-        print(json.dumps([a for a in agents if a["project"] == project]))  # rows carry session_id, as on this branch
+        print(json.dumps([a for a in agents if a["project"] == project]), file=out)  # rows carry session_id, as on this branch
     elif command == ("agent", "show"):
         name = positionals(argv[2:])[0]
         hits = [a for a in agents if a["project"] == project and a["name"] == name and not a["archived"]]
         if len(hits) != 1:
-            print("no such session", file=sys.stderr)
+            print("no such session", file=err)
             return 1
-        print(json.dumps(hits[0]))  # includes session_id, like `agent show` on this branch
+        print(json.dumps(hits[0]), file=out)  # includes session_id, like `agent show` on this branch
     elif command == ("agent", "read"):
         name = positionals(argv[2:])[0]
         count = int((STATE / "output-lines").read_text()) if (STATE / "output-lines").exists() else 40
         lines = [f"$ terminal snapshot for {name}"] + [f"line {i}: build step {i} ok" for i in range(1, count)]
         if (STATE / "output.txt").exists():
             lines = (STATE / "output.txt").read_text().splitlines()
-        print("\n".join(lines[-int(arg("--lines", argv) or len(lines)):]))
+        print("\n".join(lines[-int(arg("--lines", argv) or len(lines)):]), file=out)
     elif command in {("agent", "key"), ("agent", "delete-id")}:
         values = positionals(argv[2:])
         hits = [a for a in agents if a["id"] == values[0] and a["project"] == project and not a["archived"]]
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"action": command[1], "id": values[0], "key": values[1] if len(values) > 1 else ""}) + "\n")
         if not hits or behaviour == "fail":
-            print("Session unavailable or PTY closed", file=sys.stderr)
+            print("Session unavailable or PTY closed", file=err)
             return 1
-        if behaviour == "hang": time.sleep(30)
+        if behaviour == "hang": hang()
         if command[1] == "delete-id": save("agents.json", [a for a in agents if a["id"] != values[0]])
-        print(json.dumps({"ok": True}))
+        print(json.dumps({"ok": True}), file=out)
     elif command == ("worktree", "delete-safe"):
         id, branch, path = positionals(argv[2:])
         trees = load("worktrees.json")
@@ -241,28 +265,28 @@ def main(argv):
         elif tree.get("unmerged"): reason = "Unmerged commits"
         elif behaviour == "fail": reason = "Checkout unavailable"
         if reason:
-            print(reason, file=sys.stderr)
+            print(reason, file=err)
             return 1
         if "--check" not in argv:
             save("worktrees.json", [w for w in trees if w.get("id") != id])
             with open(STATE / "sends.log", "a") as handle: handle.write(json.dumps({"action": "delete-safe", "id": id}) + "\n")
-        print(json.dumps({"ok": True}))
+        print(json.dumps({"ok": True}), file=out)
     elif command == ("agent", "send"):
         name, text = positionals(argv[2:])[:2]
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"name": name, "text": text}) + "\n")
         if behaviour == "fail":
-            print("agent send failed: PTY closed", file=sys.stderr)
+            print("agent send failed: PTY closed", file=err)
             return 1
         if behaviour == "hang":
-            time.sleep(30)
+            hang()
         agent = next(a for a in agents if a["project"] == project and a["name"] == name)
         # "silent": the PTY accepted the text but Pi has not persisted a user entry (yet).
         if agent["kind"] == "pi" and session_file(agent) and behaviour != "silent":
             append(agent, {"role": "user", "content": text, "timestamp": int(time.time() * 1000)})
         agent["status"] = "running"
         save("agents.json", agents)
-        print(json.dumps({"ok": True}))
+        print(json.dumps({"ok": True}), file=out)
     elif command == ("agent", "new"):
         name, kind, prompt = arg("--name", argv), arg("--kind", argv), arg("--prompt", argv)
         selector = arg("--worktree", argv)
@@ -275,19 +299,20 @@ def main(argv):
         agents.append(row)
         save("agents.json", agents)
         if arg("--card", argv):
-            board = load("board.json")
-            card = find_card(board, arg("--card", argv), ["--all", "--include-home"])
-            board["details"].setdefault(card["id"], {"sessions": [], "artifacts": [], "log": []})["sessions"].append(
-                {"host": socket.gethostname().split(".")[0], "id": row["id"], "name": name, "role": "worker", "kind": kind,
-                 "status": "running", "status_changed_at": int(time.time() * 1000), "writer": False, "alive": True, "stale": False})
-            save("board.json", board)
+            with board_lock():
+                board = load("board.json")
+                card = find_card(board, arg("--card", argv), ["--all", "--include-home"])
+                board["details"].setdefault(card["id"], {"sessions": [], "artifacts": [], "log": []})["sessions"].append(
+                    {"host": socket.gethostname().split(".")[0], "id": row["id"], "name": name, "role": "worker", "kind": kind,
+                     "status": "running", "status_changed_at": int(time.time() * 1000), "writer": False, "alive": True, "stale": False})
+                save("board.json", board)
         if kind == "pi":
             from test_pi_history import assistant, user, write_session
             write_session(STATE / "pi", tree["path"], sid,
                           [user("n1", None, prompt), assistant("n2", "n1", [{"type": "text", "text": "Am început sarcina."}])])
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"new": name, "kind": kind, "text": prompt, "card": arg("--card", argv)}) + "\n")
-        print(json.dumps({"ok": True}))
+        print(json.dumps({"ok": True}), file=out)
     elif command == ("worktree", "new") or argv[0] == "switch":
         name, base = positionals(argv)[-1], arg("--from", argv)
         trees = load("worktrees.json")
@@ -300,16 +325,15 @@ def main(argv):
                    "project": project, "created_from": base}
             trees.append(row)
         save("worktrees.json", trees)
-        print(json.dumps({**row, "created": True}))
+        print(json.dumps({**row, "created": True}), file=out)
     elif argv[0] == "open":
         if behaviour == "fail":
-            print("ssh: connect to host timed out", file=sys.stderr)
+            print("ssh: connect to host timed out", file=err)
             return 3
         print(json.dumps({"landed": "tui", "tui_pid": 1, "id": arg("--session", argv), "name": "worker",
-                          "project": "nebula", "host": arg("--on", argv), "focused": True}))
+                          "project": "nebula", "host": arg("--on", argv), "focused": True}), file=out)
     elif argv[0] in {"todo", "decision"}:
-        with open(STATE / "board.lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with board_lock():
             board = load("board.json")
             before = json.dumps(board)
             code, output = board_command(command, argv[2:], board)
@@ -317,19 +341,37 @@ def main(argv):
                 board["version"] += 1
                 save("board.json", board)
         if code:
-            print(output, file=sys.stderr)
+            print(output, file=err)
             return code
-        print(json.dumps(output))
+        print(json.dumps(output), file=out)
     elif command == ("worktree", "list"):
         trees = [w for w in load("worktrees.json") if w["project"] == project]
         for tree in trees:
             tree["sessions"] = [{"name": a["name"], "kind": a["kind"], "status": a["status"], "alive": True}
                                 for a in agents if a["path"] == tree["path"] and not a["archived"]]
-        print(json.dumps(trees))
+        print(json.dumps(trees), file=out)
     else:
-        print(f"unsupported fake command: {argv}", file=sys.stderr)
+        print(f"unsupported fake command: {argv}", file=err)
         return 2
     return 0
+
+
+def run(argv, *, timeout, **_):
+    """Stands in for the gateway's `subprocess.run`: main() in this process instead of a python3 start per call."""
+    out, err = io.StringIO(), io.StringIO()
+
+    def hang():
+        time.sleep(timeout)
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    try:
+        code = main(argv[1:], out, err, hang)
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception:
+        code = 1
+        traceback.print_exc(file=err)
+    return subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
 
 
 if __name__ == "__main__":

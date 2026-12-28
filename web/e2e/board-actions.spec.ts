@@ -651,7 +651,7 @@ test("logging out forgets stored Open in code results", async ({ page }) => {
   await expect(page.getByRole("link", { name: /pagina cardului/ })).toHaveCount(0);
 });
 
-test("the recovery link is a real link: a modified click opens a new tab, and the command survives a reload", async ({ page, context }) => {
+test("the recovery link is a real link: a modified click opens a new tab, and the command survives a reload", async ({ page, browser, baseURL }) => {
   withLaptop();
   await gone409(page);
   await login(page, "/board");
@@ -659,9 +659,12 @@ test("the recovery link is a real link: a modified click opens a new tab, and th
   await confirmOpen(page);
   const link = page.getByRole("link", { name: /pagina cardului/ });
   await expect(link).toHaveAttribute("href", "/board/c/12%40leaseweb");
-  const opened = context.waitForEvent("page");
+  const cdp = await browser.newBrowserCDPSession();
+  const tabs = async () => (await cdp.send("Target.getTargets")).targetInfos.filter((t) => t.type === "page" && t.url.startsWith(baseURL!)).map((t) => t.url.slice(baseURL!.length)).sort();
+  expect(await tabs()).toEqual(["/board"]);
   await link.click({ modifiers: ["ControlOrMeta"] });
-  expect((await opened).url()).toMatch(/\/board\/c\/12%40leaseweb$/);
+  // Read from the browser: under load Chromium can skip the new tab's Page.frameNavigated, and then Playwright never emits "page" for it.
+  await expect.poll(tabs).toEqual(["/board", "/board/c/12%40leaseweb"]);
   await expect(page).toHaveURL(/\/board$/);
   await link.click();
   await expect(page).toHaveURL(/\/board\/c\/12%40leaseweb$/);

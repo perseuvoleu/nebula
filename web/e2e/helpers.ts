@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { expect, test as base, type Page } from "@playwright/test";
 
 export const TOKEN = "e2e-synthetic-token-not-a-secret-0123456789";
@@ -10,6 +10,8 @@ const WORKER = Number(process.env.TEST_PARALLEL_INDEX ?? 0);
 // A directory per run (playwright.config.ts sets NEBULA_E2E_RUN), so concurrent runs never meet.
 const RUN = path.join(SCRATCH, "runs", process.env.NEBULA_E2E_RUN ?? "local");
 export const STATE = path.join(RUN, `state-${WORKER}`);
+/** The gateway's first seed (serve.py), copied back over STATE before every test. */
+const SEED = `${STATE}.seed`;
 const GATEWAY_LOG = path.join(RUN, `gateway-${WORKER}.log`);
 export const SHOTS = path.join(SCRATCH, "screenshots");
 
@@ -42,6 +44,7 @@ export const test = base.extend<object, { gateway: string }>({
         startup = setTimeout(() => reject(new Error(`gateway did not listen within 30 s; see ${GATEWAY_LOG}`)), 30_000); // bar-ok: bounds a child's startup; the listening line is the condition
       });
       started = true;
+      fs.cpSync(STATE, SEED, { recursive: true });
       await use(url);
     } finally {
       clearTimeout(startup);
@@ -52,22 +55,32 @@ export const test = base.extend<object, { gateway: string }>({
         await exited;
         clearTimeout(stuck);
       }
-      fs.rmSync(STATE, { recursive: true, force: true });
+      for (const dir of [STATE, SEED]) fs.rmSync(dir, { recursive: true, force: true });
       if (started) fs.rmSync(GATEWAY_LOG, { force: true });
       try { fs.rmdirSync(RUN); } catch { /* other workers of this run still hold files here */ }
     }
   }, { scope: "worker", auto: true }],
   baseURL: async ({ gateway }, use) => use(gateway),
   page: async ({ page }, use) => {
-    execFileSync("python3", ["-c", "from serve import seed; seed()"], { cwd: __dirname, env: { ...process.env, E2E_STATE: STATE } });
+    // Retried: a request the previous test left in flight can still write here.
+    fs.rmSync(STATE, { recursive: true, force: true, maxRetries: 5 });
+    fs.cpSync(SEED, STATE, { recursive: true });
     await use(page);
   },
 });
 
+/** Opens `url` signed in. The fake lane skips the login form, which reconnect.spec.ts and the logout tests cover; the real lane uses it. */
 export async function login(page: Page, url = "/code") {
-  await page.goto(url);
-  await page.getByLabel("Token de acces").fill(TOKEN);
-  await page.getByRole("button", { name: "Conectare" }).click();
+  if (process.env.NEBULA_E2E_LANE === "real") {
+    await page.goto(url);
+    await page.getByLabel("Token de acces").fill(TOKEN);
+    await page.getByRole("button", { name: "Conectare" }).click();
+  } else {
+    // The app keeps its token in sessionStorage, which storageState does not carry. Only this navigation gets it, so a logout stays logged out.
+    const signIn = await page.addInitScript((token) => { if (window === window.top) sessionStorage.setItem("nebula-token", token); }, TOKEN);
+    await page.goto(url);
+    await signIn.dispose();
+  }
   await expect(page.getByLabel("Token de acces")).toHaveCount(0);
   if (/\/s\//.test(url)) await expect(page.getByLabel("Mesaj către agent")).toBeVisible();
   else if (/^\/(code|p\/|\?view=all)/.test(url)) await expect(page.getByRole("combobox", { name: "Proiect", exact: true })).toBeVisible();
@@ -113,8 +126,9 @@ export function setStatus(agentId: string, status: string): void {
   writeAgents(rows);
 }
 
-/** The app's poll intervals (App.tsx, useBoard.ts, conversation.ts, TerminalView.tsx). */
-export const POLL_MS = { sessions: 5000, board: 3000, conversation: 2500, terminal: 2500 };
+const POLL_SCALE = Number(process.env.E2E_POLL_SCALE ?? 1);
+/** The app's poll intervals (App.tsx, useBoard.ts, conversation.ts, TerminalView.tsx), scaled as the bundle under test is (vite.fast-poll.config.ts). */
+export const POLL_MS = { sessions: 5000 * POLL_SCALE, board: 3000 * POLL_SCALE, conversation: 2500 * POLL_SCALE, terminal: 2500 * POLL_SCALE };
 /** For an assertion inside afterPolls: fail fast so the next interval runs. */
 export const soon = { timeout: 1_000 };
 
@@ -151,14 +165,32 @@ function readBoardState(): BoardState {
   return JSON.parse(fs.readFileSync(path.join(STATE, "board.json"), "utf8"));
 }
 
+/** fake_nebula.py's board_lock: without it, a change here and a CLI write at the same moment lose one of the two. */
+function withBoardLock(work: () => void): void {
+  const lock = path.join(STATE, "board.lock");
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, "wx"));
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() > deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
+  try { work(); } finally { fs.rmSync(lock, { force: true }); }
+}
+
 /** Change the fake host's board the way a daemon write does: one version bump per change. */
 export function changeBoard(change: (board: BoardState) => void): void {
-  const board = readBoardState();
-  change(board);
-  board.version += 1;
-  const temporary = path.join(STATE, ".board.json.helper");
-  fs.writeFileSync(temporary, JSON.stringify(board));
-  fs.renameSync(temporary, path.join(STATE, "board.json"));
+  withBoardLock(() => {
+    const board = readBoardState();
+    change(board);
+    board.version += 1;
+    const temporary = path.join(STATE, ".board.json.helper");
+    fs.writeFileSync(temporary, JSON.stringify(board));
+    fs.renameSync(temporary, path.join(STATE, "board.json"));
+  });
 }
 
 /** Store an artifact's files where the gateway serves them (NEBULA_WEB_ARTIFACTS/<id>/). */

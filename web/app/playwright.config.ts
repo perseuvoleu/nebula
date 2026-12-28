@@ -14,6 +14,12 @@ process.env.REAL_NEBULA_STATE ??= `/tmp/nre-${tag}`;
 // The fake lane's state and gateway logs live under a directory per checkout and run (helpers.ts).
 process.env.NEBULA_E2E_RUN ??= `${tag}-${process.pid}`;
 process.env.REAL_NEBULA_BIN ??= path.join(checkout, "target/verify-nebula/debug/nebula");
+// Opt-in profiles of the fake lane (playwright.setup.ts).
+const lowRam = !real && process.env.E2E_LOW_RAM === "1";
+if (!real && process.env.E2E_FAST_POLL === "1") {
+  process.env.E2E_POLL_SCALE = "0.2";
+  process.env.E2E_STATIC_DIR = path.join(checkout, ".e2e/static-fast-poll");
+}
 // Run output is per checkout: a bootstrapped worktree links .scratch/ entries to the primary's, and the daemon publishes no path through a symlink.
 const scratch = real ? "../../.e2e/web-real" : "../../.e2e/web";
 
@@ -24,18 +30,24 @@ export default defineConfig({
   expect: { timeout: 10_000 },
   // The fake lane starts one gateway per worker (helpers.ts); the real lane shares one daemon.
   fullyParallel: !real,
-  workers: real ? 1 : Math.max(1, Math.floor(os.availableParallelism() * 2 / 3)),
-  retries: 0,
+  // Low RAM: every worker shares one browser, and there are few of them because each also costs a Node process.
+  workers: real ? 1 : lowRam ? 4 : Math.max(1, Math.floor(os.availableParallelism() * 2 / 3)),
+  // The fake lane's retry only records the failure's trace: failOnFlakyTests keeps the run red when it passes.
+  retries: real ? 0 : 1,
+  failOnFlakyTests: true,
   reporter: [["list"], ["../e2e/e2e-run-reporter.ts", { outputDir: `${scratch}/e2e-run`, title: real ? "web e2e, real lane" : "web e2e" }]],
   use: {
     // The webServer's wait line sets E2E_REAL_PORT before the workers start and reload this file.
     ...(real && process.env.E2E_REAL_PORT ? { baseURL: `http://127.0.0.1:${process.env.E2E_REAL_PORT}` } : {}),
     ...devices["Desktop Chrome"],
     locale: "ro-RO",
-    trace: "retain-on-failure",
+    trace: real ? "retain-on-failure" : "on-first-retry",
     screenshot: "on",
+    // The service worker and the animations have their own tests, which turn them back on.
+    ...(real ? {} : { serviceWorkers: "block", reducedMotion: "reduce" }),
+    ...(process.env.E2E_BROWSER_WS ? { connectOptions: { wsEndpoint: process.env.E2E_BROWSER_WS } } : {}),
   },
-  ...(real ? { projects: [{ name: "real", testDir: "../e2e/real" }] } : { testIgnore: "**/real/**" }),
+  ...(real ? { projects: [{ name: "real", testDir: "../e2e/real" }] } : { testIgnore: "**/real/**", globalSetup: "./playwright.setup.ts" }),
   ...(real ? { webServer: {
     command: "python3 ../e2e/serve.py --real",
     // serve.py binds a free port per run (each fake-lane worker's gateway does too, helpers.ts), so checkouts run side by side.

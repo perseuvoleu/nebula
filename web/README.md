@@ -171,14 +171,23 @@ pnpm --dir web/app test:unit                                       # node --test
 pnpm --dir web/app test:e2e                                        # Playwright, needs a browser
 ```
 
-The Playwright suite (`web/e2e`) starts the **real gateway** on `127.0.0.1:8790` against a
-fake `nebula` CLI and synthetic Pi session files (`web/e2e/serve.py`). It covers login →
+The Playwright suite (`web/e2e`) starts one **real gateway** per worker, each on a free loopback
+port, against a fake `nebula` CLI and synthetic Pi session files (`web/e2e/serve.py`). The fake CLI
+runs inside the gateway process; `test_fake_nebula.py` and the real lane cover the process boundary. It covers login →
 second project → nonempty structured conversation, rename/stale-response protection,
 terminal-originated messages, tool completion, single send / uncertain / failed delivery,
 drafts, creation, offline/resume, logout, service-worker and unsafe-Markdown invariants, and
 phone/tablet/desktop/landscape layouts with screenshots in `.e2e/web/screenshots/`. Run it on a
 machine with a browser (`pnpm --dir web/app exec playwright install chromium` once).
 **findl has no browser: those checks stay pending until run from the laptop.**
+
+Tests start signed in, with the service worker blocked and motion reduced; the login, service-worker
+and animation tests turn those back on. A failed test runs once more to record its trace, and the run
+stays red even when that retry passes. Opt-in profiles, which combine:
+
+- `E2E_LOW_RAM=1`: four workers share one browser. Slower, for a machine short on RAM.
+- `E2E_FAST_POLL=1`: first builds a separate bundle whose poll intervals are 5 times shorter
+  (`web/app/vite.fast-poll.config.ts`). Not the default, because it does not test the shipped bundle.
 
 The real lane runs the same gateway against an isolated daemon built from this checkout, through
 the real CLI and its JSON (no fake), and publishes a Playwright reporter run as an artifact:

@@ -1,4 +1,4 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { test, appendEntry, assistantText, login, noHorizontalOverflow, shot } from "./helpers";
 
 const VIEWPORTS = {
@@ -96,6 +96,19 @@ test("phone: follow-output only near the bottom, jump-to-latest otherwise; keybo
   await expect(page.getByRole("button", { name: "Trimite" })).toBeFocused();
 });
 
+/** One finger drags down across `target`. Raw touch events, because Chromium 153's Input.synthesizeScrollGesture sends no touchmove and scrolls nothing. */
+async function dragDown(page: Page, target: Locator) {
+  const box = (await target.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: box.y + box.height * 0.1 }] });
+  for (let step = 1; step <= 10; step++) {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: box.y + box.height * (0.1 + 0.08 * step) }] });
+  }
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await cdp.detach();
+}
+
 test.describe("touch", () => {
   test.use({ hasTouch: true });
 
@@ -106,9 +119,7 @@ test.describe("touch", () => {
     await expect(log.locator("pre code", { hasText: "def verify" })).toBeVisible();
     const scroller = log.locator("> div").first();
     await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
-    const box = (await scroller.boundingBox())!;
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("Input.synthesizeScrollGesture", { x: box.x + box.width / 2, y: box.y + box.height / 2, yDistance: 4000, speed: 4000, gestureSourceType: "touch" });
+    for (let swipe = 0; swipe < 3; swipe++) await dragDown(page, scroller);
     await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(0);
     await page.waitForTimeout(300);
     appendEntry("pi-1", assistantText("Mesaj nou după swipe."));

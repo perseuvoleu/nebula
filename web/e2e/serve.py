@@ -51,6 +51,9 @@ def _adopt(address, handler):
     return httpd
 server.ThreadingHTTPServer = _adopt
 """
+# The fake lane answers the gateway's `nebula` and `git` calls in the gateway process; test_fake_nebula.py and the real lane cover the process boundary.
+FAKE_CLI = ("import subprocess, types; import fake_nebula, server; "
+            "server.subprocess = types.SimpleNamespace(run=fake_nebula.run, TimeoutExpired=subprocess.TimeoutExpired); ")
 SID = {"pi-1": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "pi-2": "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb",
        "pi-b": "cccccccc-3333-4333-8333-cccccccccccc"}
 
@@ -126,8 +129,6 @@ def seed():
     STATE.mkdir(parents=True)
     (STATE / ".fake-e2e").touch()
     (STATE / "pi").mkdir()
-    (STATE / "bin").mkdir()
-    (STATE / "bin" / "git").symlink_to(HERE / "fake_nebula.py")
     (STATE / "sends.log").write_text("")
     (STATE / "behaviour").write_text("ok")
     agents = [
@@ -204,8 +205,8 @@ def main():
     listener = listen()
     env = gateway_env(STATE, HERE / "fake_nebula.py", STATE / "artifacts", "alpha,beta", "nebula,vela,alpha",
                       NEBULA_WEB_UPLOADS=str(STATE / "uploads"), FAKE_NEBULA_STATE=str(STATE), E2E_LISTEN_FD=str(listener.fileno()),
-                      PATH=str(STATE / "bin") + os.pathsep + os.environ["PATH"])
-    os.execve(sys.executable, [sys.executable, "-c", ADOPT + SLOW_ARTIFACTS + SERVE], env)
+                      PYTHONPATH=os.pathsep.join((str(WEB), str(HERE))))
+    os.execve(sys.executable, [sys.executable, "-c", ADOPT + FAKE_CLI + SLOW_ARTIFACTS + SERVE], env)
 
 
 def owns_socket(state, daemon):

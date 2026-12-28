@@ -62,15 +62,19 @@ test("scrolling up loads older retained terminal output beyond the initial 250 l
   await expect(page.getByRole("button", { name: "Output mai vechi" })).toHaveCount(0);
 });
 
-test("iPhone PWA has install guidance, standalone manifest, touch icon and a ready service worker", async ({ page, request }) => {
-  await page.goto("/");
-  await page.getByText("Instalează pe telefon", { exact: true }).click();
-  await expect(page.getByText(/Safari.*Partajare.*ecranul principal/)).toBeVisible();
-  await expect(page.locator('meta[name="apple-mobile-web-app-capable"]')).toHaveAttribute("content", "yes");
-  const manifest = await (await request.get("/manifest.webmanifest")).json();
-  expect(manifest).toMatchObject({ display: "standalone", start_url: "/", scope: "/" });
-  const icon = await page.locator('link[rel="apple-touch-icon"]').getAttribute("href");
-  expect((await request.get(icon!)).status()).toBe(200);
-  for (const asset of manifest.icons) expect((await request.get(asset.src)).status()).toBe(200);
-  await page.evaluate(() => navigator.serviceWorker.ready);
+test.describe("installed app", () => {
+  test.use({ serviceWorkers: "allow" });
+
+  test("iPhone PWA has install guidance, standalone manifest, touch icon and a ready service worker", async ({ page, request }) => {
+    await page.goto("/");
+    await page.getByText("Instalează pe telefon", { exact: true }).click();
+    await expect(page.getByText(/Safari.*Partajare.*ecranul principal/)).toBeVisible();
+    await expect(page.locator('meta[name="apple-mobile-web-app-capable"]')).toHaveAttribute("content", "yes");
+    const manifest = await (await request.get("/manifest.webmanifest")).json();
+    expect(manifest).toMatchObject({ display: "standalone", start_url: "/", scope: "/" });
+    const icon = await page.locator('link[rel="apple-touch-icon"]').getAttribute("href");
+    expect((await request.get(icon!)).status()).toBe(200);
+    for (const asset of manifest.icons) expect((await request.get(asset.src)).status()).toBe(200);
+    await page.evaluate(() => navigator.serviceWorker.ready);
+  });
 });

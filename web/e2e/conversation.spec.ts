@@ -3,6 +3,7 @@ import { test, afterPolls, appendEntry, assistantText, login, POLL_MS, readAgent
 
 test.describe("selection and structured conversation", () => {
   test("working names sweep in sidebar, header and tabs, then stop when finished", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.clock.install();
     await login(page, "/p/alpha/s/pi-2");
     const names = page.locator(".session-working").filter({ hasText: "A doua sesiune Pi" });

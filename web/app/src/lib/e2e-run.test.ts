@@ -73,6 +73,16 @@ function previousRun() {
   return { work, out };
 }
 
+test("a test that passes only on its retry is reported with its failure", async () => {
+  const { work, out } = previousRun();
+  const reporter = reporterIn(work, out);
+  reporter.onTestEnd({ id: "a", title: "flaky" }, ended("failed"));
+  reporter.onTestEnd({ id: "a", title: "flaky" }, ended("passed"));
+  await reporter.onEnd({ status: "failed", startTime: new Date(), duration: 20 });
+  const { steps } = JSON.parse(fs.readFileSync(path.join(out, "result.json"), "utf8"));
+  assert.deepEqual(steps, [{ name: "flaky", status: "failed", duration_ms: 10, error: "boom" }]);
+});
+
 test("a run that executed no test, such as --list, leaves the previous run in place", async () => {
   const { work, out } = previousRun();
   await reporterIn(work, out).onEnd({ status: "passed", startTime: new Date(), duration: 5 });

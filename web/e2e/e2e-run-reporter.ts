@@ -30,6 +30,8 @@ export default class E2eRunReporter implements Reporter {
   }
 
   onTestEnd(test: Case, result: Result) {
+    // A retry that passes makes the test flaky, which fails the run (failOnFlakyTests), so its failure stays on record.
+    if (this.results.has(test.id) && result.status === "passed") return;
     this.results.set(test.id, { test, result });
   }
 

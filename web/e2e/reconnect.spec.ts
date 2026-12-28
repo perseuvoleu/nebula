@@ -40,6 +40,7 @@ test.describe("reconnection, logout and PWA/security invariants", () => {
     await expect(log.getByText("A doua sesiune Pi lucrează la altceva pe același checkout.")).toHaveCount(0);
   });
 
+  // This lane blocks the service worker, so this also covers a phone where it never registered.
   test("logout clears credentials and late responses cannot repopulate the UI", async ({ page }) => {
     await page.clock.install();
     await login(page, "/p/alpha/s/pi-1");
@@ -60,22 +61,26 @@ test.describe("reconnection, logout and PWA/security invariants", () => {
     await expect(page.getByLabel("Token de acces")).toBeVisible();
   });
 
-  test("service worker caches only the public shell, never API responses; token never in URL", async ({ page }) => {
-    await login(page, "/p/beta/s/pi-b");
-    await expect(page.getByRole("log").getByText("Migrarea beta este pregătită: 3 tabele, 0 conflicte.", { exact: true })).toBeVisible();
-    await page.evaluate(async () => { await navigator.serviceWorker.ready; });
-    await page.waitForTimeout(1500);
-    const cached = await page.evaluate(async () => {
-      const keys = await caches.keys();
-      const urls: string[] = [];
-      for (const key of keys) for (const request of await (await caches.open(key)).keys()) urls.push(new URL(request.url).pathname);
-      return { keys, urls };
+  test.describe("with the service worker", () => {
+    test.use({ serviceWorkers: "allow" });
+
+    test("service worker caches only the public shell, never API responses; token never in URL", async ({ page }) => {
+      await login(page, "/p/beta/s/pi-b");
+      await expect(page.getByRole("log").getByText("Migrarea beta este pregătită: 3 tabele, 0 conflicte.", { exact: true })).toBeVisible();
+      await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+      await page.waitForTimeout(1500);
+      const cached = await page.evaluate(async () => {
+        const keys = await caches.keys();
+        const urls: string[] = [];
+        for (const key of keys) for (const request of await (await caches.open(key)).keys()) urls.push(new URL(request.url).pathname);
+        return { keys, urls };
+      });
+      expect(cached.keys.some((k) => k.startsWith("nebula-shell-"))).toBe(true);
+      expect(cached.urls.filter((u) => u.startsWith("/api/"))).toEqual([]);
+      expect(page.url()).not.toContain(TOKEN);
+      const response = await page.request.get("/api/projects", { headers: { Authorization: `Bearer ${TOKEN}` } });
+      expect(response.headers()["cache-control"]).toBe("no-store");
     });
-    expect(cached.keys.some((k) => k.startsWith("nebula-shell-"))).toBe(true);
-    expect(cached.urls.filter((u) => u.startsWith("/api/"))).toEqual([]);
-    expect(page.url()).not.toContain(TOKEN);
-    const response = await page.request.get("/api/projects", { headers: { Authorization: `Bearer ${TOKEN}` } });
-    expect(response.headers()["cache-control"]).toBe("no-store");
   });
 
   test("a bad token gets a specific explanation and nothing is stored", async ({ page }) => {
