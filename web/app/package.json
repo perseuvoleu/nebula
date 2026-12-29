@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "packageManager": "pnpm@12.31.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
@@ -34,7 +35,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "oxlint": "^1.81.0",
     "shadcn": "^4.21.0",
-    "typescript": "~7.0.2",
+    "typescript": "7.1.2",
     "vite": "^8.3.0"
   }
 }

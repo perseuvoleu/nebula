@@ -13,7 +13,7 @@ mkdir -p "$LOG" "$RELEASES"
 chmod 700 "$RELEASES"
 
 if ! command -v pnpm >/dev/null; then
-  npm install --silent --prefix "$HOME/.local/share/pnpm-cli" pnpm@10.14.0 >"$LOG/pnpm-install.log" 2>&1
+  npm install --silent --prefix "$HOME/.local/share/pnpm-cli" pnpm@12.31.0 >"$LOG/pnpm-install.log" 2>&1
   mkdir -p "$HOME/.local/bin"
   ln -sf "$HOME/.local/share/pnpm-cli/node_modules/.bin/pnpm" "$HOME/.local/bin/pnpm"
   export PATH="$HOME/.local/bin:$PATH"
