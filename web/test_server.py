@@ -83,9 +83,10 @@ class GatewayTests(unittest.TestCase):
 
     def test_push_subscriptions_persist_and_notify_only_on_lifecycle_transitions(self):
         sent = []
+        now = [1000.0]
         push = PushService(None, "https://example.com", Path(self.tmp.name) / "push.json",
                            sender=lambda subscription, data: sent.append((subscription, data)),
-                           public_key="B" * 87)
+                           public_key="B" * 87, clock=lambda: now[0])
         subscription = {"endpoint": "https://web.push.apple.com/Q", "keys": {"p256dh": "A" * 40, "auth": "b" * 8}}
         push.subscribe(subscription)
         push.subscribe(subscription)  # endpoint identity de-duplicates browser refreshes
@@ -95,12 +96,13 @@ class GatewayTests(unittest.TestCase):
         self.assertTrue(self.gateway.post("/api/push/subscribe", {"subscription": subscription})["ok"])
 
         states = iter(["running", "needs_feedback", "finished"])
-        gateway = SimpleNamespace(projects=["project"], sessions=lambda project: [
+        gateway = SimpleNamespace(projects=["project"], dismissed=set, sessions=lambda project: [
             {"id": "one", "name": "Agent", "status": next(states), "archived": False}
         ])
         push.poll(gateway)
         self.assertEqual(sent, [])  # initial snapshot must not alert for old sessions
         push.poll(gateway)
+        now[0] += 90
         push.poll(gateway)
         self.assertEqual([item[1]["body"] for item in sent],
                          ["Agent: așteaptă răspunsul tău", "Agent: a terminat"])

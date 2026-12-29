@@ -47,7 +47,7 @@ test("HOME is /: NEEDS, the stage list, the selected card with its session chain
   await shot(page, "home-1440");
 });
 
-test("tab keys 1–4 switch HOME, CODE, RAG and DECISIONS; ? lists the keys; b opens the kanban, which still works at /board", async ({ page }) => {
+test("tab keys 1–5 switch HOME, CODE, RAG, DECISIONS and INBOX; ? lists the keys; b opens the kanban, which still works at /board", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await login(page, "/");
   await expect(page.getByRole("region", { name: /^Card / })).toBeVisible();
@@ -65,6 +65,8 @@ test("tab keys 1–4 switch HOME, CODE, RAG and DECISIONS; ? lists the keys; b o
   await expect(page.getByRole("heading", { name: "Decizii" })).toBeVisible();
   await expect(page.getByRole("article").filter({ hasText: "Copy published files" })).toBeVisible();
   await shot(page, "decisions-1440");
+  await page.keyboard.press("5");
+  await expect(page).toHaveURL(/\/inbox$/);
   await page.keyboard.press("1");
   await expect(page).toHaveURL(/\/$/);
   await page.keyboard.press("?");

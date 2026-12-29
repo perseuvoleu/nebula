@@ -68,7 +68,7 @@ class PushTests(unittest.TestCase):
                 patch("requests.adapters.HTTPAdapter.send", new=respond):
             push = PushService(str(private), "https://example.com", self.push.storage)
             push.subscribe(subscription)
-            push.notify("project", {"id": "one", "name": "Agent", "status": "finished"})
+            push.notify({"title": "Agent", "body": "a terminat", "url": "/", "tag": "one"})
         self.assertEqual([(r.url, r.headers.get("Authorization", "missing").split()[0], kw["proxies"]) for r, kw in requests],
                          [(SUBSCRIPTION["endpoint"], "vapid", {})])
 

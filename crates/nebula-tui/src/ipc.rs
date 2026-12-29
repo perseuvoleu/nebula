@@ -1708,11 +1708,11 @@ pub fn send_payload(text: &str, paste: bool) -> Result<SendText, String> {
 
 /// An `agent send` the daemon did not report sent. `code` is the exit
 /// code its kind maps to, so a caller can tell them apart: 3 unconfirmed,
-/// 4 input busy, 5 nothing pending, 1 failed.
+/// 4 input busy, 5 nothing pending, 6 the session moved on, 1 failed.
 #[derive(Debug)]
 pub struct NotSent {
     /// The process exit code for this outcome: 3 unconfirmed, 4 input busy,
-    /// 5 nothing pending, 1 failed.
+    /// 5 nothing pending, 6 the session moved on, 1 failed.
     pub code: i32,
     message: String,
 }
@@ -1774,11 +1774,14 @@ pub fn file_pointer(path: &Path, remote: bool) -> Result<String, String> {
 /// running worker's CLI and submit it — the steering half of delegation
 /// (`--prompt` only covers the first task). `text` is the message as
 /// [`send_payload`] built it; a refusal or an unconfirmed send comes back
-/// as [`NotSent`].
+/// as [`NotSent`]. With `expected_status_at` nothing is typed unless the
+/// session still waits on the question stamped so; the stamp is read here,
+/// just before the request, not under the daemon's lock as an approval's is.
 pub async fn agent_send(
     name: String,
     text: SendText,
     resubmit: bool,
+    expected_status_at: Option<i64>,
     project_flag: Option<String>,
 ) -> Result<()> {
     let sock = paths::socket_path();
@@ -1794,6 +1797,18 @@ pub async fn agent_send(
             "\"{name}\" holds no live PTY (status: {}) — `nebula agent restart {name}` respawns it",
             a.status.as_str()
         );
+    }
+    if expected_status_at.is_some_and(|at| {
+        a.status != nebula_core::AgentStatus::NeedsFeedback || a.status_changed_at != at
+    }) {
+        return Err(NotSent {
+            code: 6,
+            message: format!(
+                "\"{name}\" no longer waits on that question (status: {}); nothing was sent",
+                a.status.as_str()
+            ),
+        }
+        .into());
     }
     // "sent" is printed only once the agent's CLI took the message.
     write_frame(

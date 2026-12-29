@@ -1,21 +1,25 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { api, describeError } from "@/lib/api";
 import { type Card, type CardSession, type CardShow, type NeedsYou, type Stage, type Workspace, STAGE_LABEL, cardSlug, firstWait, hostProjects, knownHosts, openTarget, sessionProject } from "@/lib/board";
 import { cardAction } from "@/lib/board-actions";
 import { decisionRow, useCard, useDecisions, useHomeSessions } from "@/lib/board-reads";
 import { approvalKey, filterByProject, homeBoard, homeOrder, homeProjects } from "@/lib/home";
+import { type Answered, answer, openItems, waitKey } from "@/lib/inbox";
 import { TAB_KEYS, usePageKeys } from "@/lib/keys";
 import { openCode, rememberedLaptop } from "@/lib/open-code";
 import { type Selection, type Tab, tabOf } from "@/lib/route";
 import { useBoard } from "@/lib/useBoard";
+import { useInbox } from "@/lib/useInbox";
 import { DecisionsPage } from "@/components/board/DecisionsPage";
 import { OpenCodeDialog, OpenCodeToast } from "@/components/board/CardActions";
 import { StatusDot } from "@/components/ui/status-dot";
 import { KeysHelp, ModeLine, TabBar } from "./AppFrame";
 import { HomePage } from "./HomePage";
+import { InboxPage } from "./InboxPage";
 
 const TAB_ROUTE: Record<Tab, Selection> = {
   home: { project: null, session: null, all: false, view: "home", card: null },
+  inbox: { project: null, session: null, all: false, view: "inbox" },
   code: { project: null, session: null, all: false },
   rag: { project: null, session: null, all: false, view: "rag" },
   decisions: { project: null, session: null, all: false, view: "decisions" },
@@ -24,6 +28,7 @@ const BOARD: Selection = { project: null, session: null, all: false, board: { pr
 
 const HINTS: Record<Tab, [string, string][]> = {
   home: [["i", "reply"], ["c", "code"], ["⏎", "open"], ["v", "artifacts"], ["a", "approve"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
+  inbox: [["1", "home"], ["2", "code"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
   code: [["1", "home"], ["3", "rag"], ["4", "decisions"], ["0", "all"], ["b", "kanban"], ["?", "keys"]],
   rag: [["1", "home"], ["2", "code"], ["4", "decisions"], ["0", "all"]],
   decisions: [["1", "home"], ["2", "code"], ["3", "rag"], ["0", "all"], ["?", "keys"]],
@@ -81,12 +86,20 @@ export function AgentApp({ selection, navigate, workspace, phone, code }: {
 }) {
   const tab = tabOf(selection) ?? "home";
   const { board, stale, readAt } = useBoard(null);
+  const { inbox, stale: inboxStale, readAt: inboxReadAt, refresh: refreshInbox } = useInbox();
+  const [answered, setAnswered] = useState<Answered>(new Map());
   const [approved, setApproved] = useState<Set<string>>(new Set());
   const [projectScope, setProjectScope] = useState<string | null>(null);
   const [stage, setStage] = useState<Stage | null>(null);
   const [picked, setPicked] = useState<{ card: string; idx: number } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [help, setHelp] = useState(false);
+  const waits = openItems(filterByProject(inbox?.items ?? [], projectScope), answered, inboxReadAt);
+  const blocked = inbox && !inboxStale ? inbox.items.filter((item) => item.kind === "session").length : null;
+  useEffect(() => {
+    // The count a push left on the app icon goes down as sessions are answered.
+    if (blocked !== null && "setAppBadge" in navigator) navigator.setAppBadge(blocked).catch(() => {});
+  }, [blocked]);
   const allHome = homeBoard(board, approved);
   const projects = homeProjects(board, approved, workspace.projects);
   const home = homeBoard(board, approved, projectScope);
@@ -197,7 +210,7 @@ export function AgentApp({ selection, navigate, workspace, phone, code }: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <TabBar tab={tab} counts={board ? home.counts : null} totalCount={allHome.counts.all} projectScope={projectScope} projects={projects} onProjectScope={setScope} onTab={goTab} onBoard={() => navigate(BOARD)} onHelp={() => setHelp(true)} />
+      <TabBar tab={tab} waiting={inbox && waits.length} counts={board ? home.counts : null} totalCount={allHome.counts.all} projectScope={projectScope} projects={projects} onProjectScope={setScope} onTab={goTab} onBoard={() => navigate(BOARD)} onHelp={() => setHelp(true)} />
       {tab === "home" && <OpenCodeToast id="open-code-status" cardHref={(ref) => `/board/c/${encodeURIComponent(cardSlug(ref))}`}
         onCardPage={(ref) => navigate({ ...BOARD, board: { ...BOARD.board!, card: cardSlug(ref) } })} />}
       {tab === "home" && notice && (
@@ -212,6 +225,11 @@ export function AgentApp({ selection, navigate, workspace, phone, code }: {
             card={card} missingCard={missingCard} show={show} workspace={workspace} decisions={decisions} phone={phone} stale={stale} loaded={!!board}
             stage={stage} onStage={setStage} picked={picked} onPick={setPicked}
             onSelect={(c) => select(c)} onBack={() => goTab("home")} onApprove={approve} onOpenCode={(c, sessions, session) => void openInCode(c, sessions, session ?? null)} onRefresh={() => shown?.refresh()} onDecisions={() => goTab("decisions")} version={readAt} />
+        )}
+        {tab === "inbox" && (
+          <InboxPage inbox={inbox} items={waits} now={inboxReadAt} stale={inboxStale}
+            onAnswered={(item) => { setAnswered((old) => answer(old, item, Date.now())); refreshInbox(); }}
+            onRestored={(item) => { setAnswered((old) => new Map([...old].filter(([key]) => key !== waitKey(item)))); refreshInbox(); }} />
         )}
         {tab === "code" && code}
         {tab === "rag" && <RagTab projectScope={projectScope} />}

@@ -10,6 +10,7 @@ if (!(scale > 0)) throw new Error("E2E_POLL_SCALE must be a positive number");
 const INTERVALS: Record<string, RegExp> = {
   "src/App.tsx": /(SESSIONS_POLL_MS = )(\d+)/g,
   "src/lib/useBoard.ts": /(BOARD_POLL_MS = )(\d+)/g,
+  "src/lib/useInbox.ts": /(INBOX_POLL_MS = )(\d+)/g,
   "src/lib/conversation.ts": /(POLL_(?:IDLE|ACTIVE)_MS = )(\d+)/g,
   "src/components/TerminalView.tsx": /(setTimeout\(tick, )(\d+)/g,
   "src/components/home/HomePage.tsx": /(setRefreshTick\(\(n\) => n \+ 1\), )(\d+)/g,

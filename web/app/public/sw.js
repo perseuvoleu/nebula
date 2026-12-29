@@ -26,10 +26,11 @@ self.addEventListener("push", (event) => {
   const body = typeof data.body === "string" ? data.body : "Un agent are nevoie de atenție.";
   const url = notificationUrl(data.url);
   const tag = typeof data.tag === "string" ? data.tag : "nebula-agent";
+  // One tag groups the agents' alerts, so a newer digest must alert again although it replaces the old one.
   const tasks = [self.registration.showNotification(title, {
-    body, tag, icon: "/icon-192.png", badge: "/icon-192.png", data: { url },
+    body, tag, renotify: true, icon: "/icon-192.png", badge: "/icon-192.png", data: { url },
   })];
-  if ("setAppBadge" in self.navigator) tasks.push(self.navigator.setAppBadge(1).catch(() => {}));
+  if ("setAppBadge" in self.navigator) tasks.push(self.navigator.setAppBadge(Number.isInteger(data.badge) ? data.badge : 1).catch(() => {}));
   event.waitUntil(Promise.all(tasks));
 });
 

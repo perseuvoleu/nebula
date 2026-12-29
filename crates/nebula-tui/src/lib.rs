@@ -29,6 +29,7 @@ pub mod grep_search;
 mod heartbeat_status;
 pub mod hosts;
 mod html_viewer;
+pub mod inbox_cli;
 pub mod ipc;
 pub mod keymap;
 pub mod keys;
@@ -240,6 +241,16 @@ pub fn run_decision(verb: decision_cli::DecisionVerb, json: bool) -> Result<()> 
     board_cli::exit_on_refusal(runtime()?.block_on(decision_cli::run(verb, json)))
 }
 
+/// `nebula inbox`: what waits on the user, sessions first.
+pub fn run_inbox(projects: Vec<String>, board: bool, json: bool) -> Result<()> {
+    runtime()?.block_on(inbox_cli::run(projects, board, json))
+}
+
+/// `nebula agent approve`: exits 5 for an unknown session, 6 when it moved on.
+pub fn run_agent_approve(id: String, expected_status_at: i64) -> Result<()> {
+    board_cli::exit_on_refusal(runtime()?.block_on(inbox_cli::approve(id, expected_status_at)))
+}
+
 /// `nebula worktree new` — agent-facing orchestration verb.
 pub fn run_worktree_new(name: String, from: Option<String>, project: Option<String>) -> Result<()> {
     runtime()?.block_on(ipc::worktree_new(name, from, project))
@@ -428,6 +439,7 @@ pub fn run_agent_send(
     file: Option<std::path::PathBuf>,
     paste: bool,
     resubmit: bool,
+    expected_status_at: Option<i64>,
     project: Option<String>,
 ) -> Result<()> {
     let text = match file {
@@ -437,7 +449,13 @@ pub fn run_agent_send(
         None => Ok(text),
     };
     match text.and_then(|text| ipc::send_payload(&text, paste)) {
-        Ok(text) => match runtime()?.block_on(ipc::agent_send(name, text, resubmit, project)) {
+        Ok(text) => match runtime()?.block_on(ipc::agent_send(
+            name,
+            text,
+            resubmit,
+            expected_status_at,
+            project,
+        )) {
             Err(e) if e.downcast_ref::<ipc::NotSent>().is_some() => {
                 eprintln!("{e}");
                 std::process::exit(e.downcast_ref::<ipc::NotSent>().unwrap().code);

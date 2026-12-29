@@ -33,7 +33,7 @@ import usage
 STATIC = Path(__file__).parent / "static"
 KINDS = {"pi", "claude", "codex", "cursor"}
 ATTEMPT = re.compile(r"[A-Za-z0-9_-]{4,64}")
-ROUTE = re.compile(r"/(?:serverless|code|rag|decisions|c/[A-Za-z0-9._@%-]{1,80}|p/[A-Za-z0-9._@%-]{1,80}(?:/s/[A-Za-z0-9._-]{1,80})?"
+ROUTE = re.compile(r"/(?:serverless|code|rag|decisions|inbox|c/[A-Za-z0-9._@%-]{1,80}|p/[A-Za-z0-9._@%-]{1,80}(?:/s/[A-Za-z0-9._-]{1,80})?"
                    r"|board(?:/decisions(?:/p/[A-Za-z0-9._@%-]{1,80}|/home)?|(?:/p/[A-Za-z0-9._@%-]{1,80}|/home)?(?:/c/[A-Za-z0-9._@%-]{1,80})?))?/?")
 ASSET_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
                ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
@@ -54,6 +54,16 @@ ROLES = {"worker", "review", "fix", "verify", "research"}
 BOARD_EXITS = {3: (503, "Board host unreachable; nothing was sent"),
                4: (504, "Outcome unknown; repeat the same action to finish it"),
                5: (404, "Card not found"), 6: (409, "The card changed; refresh and try again")}
+APPROVE_EXITS = {4: BOARD_EXITS[4], 5: (404, "Session no longer available"),
+                 6: (409, "The session moved on or shows a menu; nothing was sent")}
+SEND_EXITS = {1: (409, "The session did not take the reply; open it"), 2: (409, "Reply refused; nothing was sent"),
+              3: (504, "Delivery unconfirmed; open the session before retrying"),
+              4: (409, "The session's input is busy; nothing was sent"),
+              6: (409, "The session moved on; nothing was sent")}
+MAX_REPLY = 1000  # bytes `agent send` types raw; more would arrive as a paste
+MAX_DISMISSED = 500
+PUSH_WINDOW = 90  # seconds between two pushes; what happens inside is one digest
+REMIND_AFTER = (30 * 60, 2 * 3600, 8 * 3600)  # seconds a session waits before each reminder
 GRANT_TTL, GRANT_STEP = 3600, 1800
 ARTIFACT_TYPES = {**ASSET_TYPES, ".htm": "text/html", ".xhtml": "application/xhtml+xml", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                   ".webp": "image/webp", ".md": "text/markdown", ".pdf": "application/pdf", ".csv": "text/csv",
@@ -67,13 +77,43 @@ class Problem(Exception):
         self.status, self.message, self.extra = status, message, extra or {}
 
 
-class PushService:
-    """Persistent Web Push subscriptions and transition-based agent notifications."""
+def write_private(path, value):
+    """Replace a JSON file atomically, readable by this user only."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=".push-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w") as file:
+            json.dump(value, file)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
-    def __init__(self, private_key, subject, storage, *, sender=None, public_key=None):
+
+def wait_key(row):
+    """One wait of one session: a later question has another timestamp."""
+    return row["id"], row.get("status_changed_at") or 0
+
+
+def named(names, limit=3):
+    return ", ".join(names[:limit]) + (f" +{len(names) - limit}" if len(names) > limit else "")
+
+
+class PushService:
+    """Persistent Web Push subscriptions and grouped agent notifications.
+
+    The first event goes out at once. What follows within `window` seconds is held and leaves as one
+    digest, which replaces the previous notification on the device.
+    """
+
+    def __init__(self, private_key, subject, storage, *, sender=None, public_key=None, window=PUSH_WINDOW, clock=time.time):
         self.storage = Path(storage)
         self.lock = threading.Lock()
-        self.statuses = {}
+        self.rows = {}  # (project, agent id) -> its row at the last poll
+        self.reminded = {}  # (project, agent id) -> (wait key, reminders due so far)
+        self.dismissed = set()
+        self.queue = {}  # event key -> ("wait" | "finished", (project, agent id)) or ("notice", payload)
+        self.window, self.clock, self.sent_at = window, clock, None
         if sender is None:
             try:
                 from cryptography.hazmat.primitives import serialization
@@ -145,15 +185,7 @@ class PushService:
         return valid
 
     def save(self, subscriptions):
-        self.storage.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor, name = tempfile.mkstemp(prefix=".push-", dir=self.storage.parent)
-        temporary = Path(name)
-        try:
-            with os.fdopen(descriptor, "w") as file:
-                json.dump(subscriptions, file)
-            temporary.replace(self.storage)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_private(self.storage, subscriptions)
 
     def subscribe(self, subscription):
         subscription = self.validate(subscription)
@@ -171,15 +203,46 @@ class PushService:
                              if isinstance(s, dict) and s.get("endpoint") != endpoint]
             self.save(subscriptions)
 
-    def notify(self, project, row):
-        status = row["status"]
-        data = {
-            "title": "Nebula",
-            "body": f"{row['name']}: " + ("a terminat" if status == "finished" else "așteaptă răspunsul tău"),
-            "url": f"/p/{quote(project, safe='')}/s/{quote(row['id'], safe='')}",
-            "tag": f"nebula-{row['id']}",
-        }
-        self.deliver(data)
+    def notify(self, payload):
+        """Queue a server caller's notification: how many devices got it, or None while it waits for the digest."""
+        with self.lock:
+            self.queue["notice", *payload.values()] = ("notice", payload)
+        return self.flush()
+
+    def flush(self):
+        """Send everything queued as one push, unless the last one was under `window` seconds ago."""
+        with self.lock:
+            now = self.clock()
+            if self.sent_at is not None and 0 <= now - self.sent_at < self.window:
+                return None
+            data = self.digest(list(self.queue.values()))
+            self.queue.clear()
+            if data is None:
+                return None
+            self.sent_at = now
+        return self.deliver(data)
+
+    def digest(self, events):
+        """One payload for `events`, leaving out sessions that were answered or resumed since."""
+        waiting = {key: row for key, row in self.rows.items()
+                   if row["status"] == "needs_feedback" and wait_key(row) not in self.dismissed}
+        asked = [key for kind, key in events if kind == "wait" and key in waiting]
+        finished = [key for kind, key in events if kind == "finished" and self.rows.get(key, {}).get("status") == "finished"]
+        notices = [payload for kind, payload in events if kind == "notice"]
+        if not asked and not finished:
+            if len(notices) < 2:
+                return notices[0] if notices else None
+        elif len(asked) + len(finished) == 1 and not notices and len(waiting) == len(asked):
+            (project, session), row = (asked + finished)[0], self.rows[(asked + finished)[0]]
+            return {"title": "Nebula", "tag": "nebula-inbox", "badge": len(waiting),
+                    "body": f"{row['name']}: " + ("așteaptă răspunsul tău" if asked else "a terminat"),
+                    "url": "/inbox" if asked else f"/p/{quote(project, safe='')}/s/{quote(session, safe='')}"}
+        oldest = sorted(waiting.values(), key=lambda row: row.get("status_changed_at") or 0)
+        groups = [("te așteaptă", [row["name"] for row in oldest]),
+                  ("au terminat", [self.rows[key]["name"] for key in finished]),
+                  ("mesaje", [payload["title"] for payload in notices])]
+        return {"title": "Nebula", "tag": "nebula-inbox", "badge": len(waiting), "url": "/inbox" if waiting else "/code?view=all" if finished else "/",
+                "body": " · ".join(f"{len(names)} {label}: {named(names)}" for label, names in groups if names)[:300]}
 
     def deliver(self, data):
         """Send to every stored subscription, prune expired ones; returns how many accepted it."""
@@ -202,24 +265,43 @@ class PushService:
         return sent
 
     def poll(self, gateway):
-        if not self.subscriptions():
-            self.statuses.clear()
-            return
+        with self.lock:
+            if not self.subscriptions():
+                for state in (self.rows, self.reminded, self.queue):
+                    state.clear()
+                return
+        dismissed = gateway.dismissed()
         for project in gateway.projects:
             try:
                 rows = [row for row in gateway.sessions(project) if not row["archived"]]
             except Problem:
                 continue
-            present = set()
-            for row in rows:
-                key = (project, row["id"])
-                present.add(key)
-                previous = self.statuses.get(key)
-                self.statuses[key] = row["status"]
-                if previous is not None and previous != row["status"] and row["status"] in PUSH_STATES:
-                    self.notify(project, row)
-            for key in [key for key in self.statuses if key[0] == project and key not in present]:
-                del self.statuses[key]
+            with self.lock:
+                self.dismissed = dismissed
+                self.observe(project, rows)
+        self.flush()
+
+    def observe(self, project, rows):
+        """Queue what changed in one project since the last poll; the first sight of a session is silent."""
+        present = {(project, row["id"]): row for row in rows}
+        for key, row in present.items():
+            previous, status = self.rows.get(key), row["status"]
+            self.rows[key] = row
+            asked_again = status == "needs_feedback" and previous is not None and wait_key(previous) != wait_key(row)
+            if previous is not None and (previous["status"] != status or asked_again) and status in PUSH_STATES:
+                self.queue[key] = ("wait" if status == "needs_feedback" else "finished", key)
+            if status != "needs_feedback":
+                self.reminded.pop(key, None)
+                continue
+            wait, since = wait_key(row), wait_key(row)[1]
+            due = sum(self.clock() - since / 1000 >= age for age in REMIND_AFTER) if since else 0
+            known = self.reminded.get(key)
+            if known and known[0] == wait and due > known[1]:
+                self.queue[key] = ("wait", key)
+            self.reminded[key] = (wait, due)
+        for key in [key for key in self.rows if key[0] == project and key not in present]:
+            del self.rows[key]
+            self.reminded.pop(key, None)
 
 
 class StaticFiles:
@@ -248,7 +330,7 @@ class StaticFiles:
 
 
 class Gateway:
-    def __init__(self, token, origin, projects, binary="nebula", static=None, pi_agent_dir=None, db_path=None, *, preview_binary=None, push=None, usage_service, claude_config_dir=None, serverless_runs=None, notify_token=None, board_scope=None, artifacts=None, uploads_dir=None):
+    def __init__(self, token, origin, projects, binary="nebula", static=None, pi_agent_dir=None, db_path=None, *, preview_binary=None, push=None, usage_service, claude_config_dir=None, serverless_runs=None, notify_token=None, board_scope=None, artifacts=None, uploads_dir=None, inbox_store=None):
         if len(token) < 8:
             raise ValueError("NEBULA_WEB_TOKEN must contain at least 8 characters")
         if notify_token and notify_token == token:
@@ -283,6 +365,8 @@ class Gateway:
         self.serverless = serverless_runs
         self.notify_token = notify_token
         self.uploads = Path(uploads_dir) if uploads_dir else Path.home() / ".local/share/nebula/web-uploads"
+        self.inbox_store = Path(inbox_store) if inbox_store else None
+        self.inbox_lock = threading.Lock()
         self.board_scope = board_scope
         self.artifacts = Path(artifacts) if artifacts else None
         if self.artifacts is not None and (not self.artifacts.is_absolute() or not self.artifacts.is_dir()):
@@ -323,6 +407,70 @@ class Gateway:
 
     def sessions(self, project):
         return self.run("agent", "list", "--project", project)
+
+    # --- decision inbox --------------------------------------------------------------------
+
+    def dismissed(self):
+        """The waits the user put aside, as wait_key() names them."""
+        try:
+            stored = json.loads(self.inbox_store.read_text()) if self.inbox_store else []
+            return {(entry[0], entry[1]) for entry in stored}
+        except (OSError, ValueError, TypeError, LookupError):
+            return set()
+
+    def set_dismissed(self, wait, hidden):
+        if self.inbox_store is None:
+            raise Problem(503, "Inbox storage is not configured")
+        with self.inbox_lock:
+            kept = sorted(self.dismissed() - {wait}, key=lambda entry: entry[1])
+            write_private(self.inbox_store, [*kept, *([wait] if hidden else [])][-MAX_DISMISSED:])
+
+    def inbox(self):
+        """Everything waiting on the user within this gateway's scope, dismissed waits included and marked."""
+        reply = self.run("inbox", "--json", *(() if self.board_scope else ("--no-board",)))
+        dismissed, items = self.dismissed(), []
+        for item in reply["items"]:
+            here = item["selector"] is not None
+            if not (item["selector"] in self.projects if here else self.board_scope and self.board_scope.allows(item["project"])):
+                continue
+            session, card = item["kind"] == "session", item["card"]
+            if card and not (self.board_scope and self.board_scope.allows(card["project"])):
+                card = None
+            items.append({**item, "card": card, "dismissed": session and (item["id"], item["since"]) in dismissed,
+                          # An approval is one key press, so it needs the question on screen first.
+                          "approvable": not session or (here and bool(item["ask"]))})
+        return items, bool(self.board_scope and reply["board_error"])
+
+    def resolve(self, body):
+        """Answer one inbox item, only while it is still the wait the user saw."""
+        action = field(body, "action", choices={"approve", "reply", "dismiss", "restore"})
+        ident, since = field(body, "id", NAME), body.get("since")
+        if not isinstance(since, int) or isinstance(since, bool) or not 0 <= since < 2 ** 53:
+            raise Problem(400, "Invalid since")
+        if action == "restore":
+            self.set_dismissed((ident, since), False)
+            return {"ok": True}
+        text = field(body, "text", limit=MAX_REPLY) if action == "reply" else None
+        if text and (len(text.encode()) > MAX_REPLY or not text.isprintable()):
+            raise Problem(400, "A reply is one line of at most 1000 bytes")
+        item = next((i for i in self.inbox()[0] if (i["id"], i["since"]) == (ident, since)), None)
+        if item is None:
+            raise Problem(409, "No longer waiting; the inbox was refreshed")
+        if item["kind"] == "proposal":
+            if action == "reply":
+                raise Problem(400, "A proposal is accepted or dismissed")
+            self.board("todo", "accept" if action == "approve" else "dismiss", *self.scope().write_argv(), positionals=(ident,))
+        elif action == "dismiss":
+            self.set_dismissed((ident, since), True)
+        elif item["selector"] is None:
+            raise Problem(409, "This session runs on another host; open its card")
+        elif action == "reply":
+            self.run("agent", "send", f"--project={item['selector']}", f"--expected-status-at={since}", "--", ident, text, json_output=False, exits=SEND_EXITS)
+        elif not item["approvable"]:
+            raise Problem(409, "The question could not be read; open the session")
+        else:
+            self.run("agent", "approve", f"--expected-status-at={since}", "--", ident, exits=APPROVE_EXITS)
+        return {"ok": True}
 
     def board(self, *args, positionals=(), exits=BOARD_EXITS):
         return self.run(*args, "--json", *(("--", *positionals) if positionals else ()), exits=exits)
@@ -513,6 +661,10 @@ class Gateway:
         if path == "/api/push":
             return {"available": self.push is not None,
                     "publicKey": self.push.public_key if self.push else None}
+        if path == "/api/inbox":
+            items, partial = self.inbox()
+            shown = [item for item in items if not item["dismissed"]]
+            return {"items": shown, "hidden": len(items) - len(shown), "partial": partial}
         if path == "/api/board":
             since, away, page = (query.get(k, [None])[0] for k in ("since", "awaySince", "page"))
             if ((since is not None and not CURSOR.fullmatch(since)) or (away is not None and not re.fullmatch(r"[0-9]{1,16}", away))
@@ -651,7 +803,10 @@ class Gateway:
                 raise Problem(400, "Expected title (1–100), body (1–300) and optional tag (1–64) strings")
             if not self.push:
                 raise Problem(503, "Push notifications are not configured")
-            return {"sent": self.push.deliver({"title": title, "body": text, "url": "/", "tag": tag})}
+            sent = self.push.notify({"title": title, "body": text, "url": "/", "tag": tag})
+            return {"sent": 0, "queued": True} if sent is None else {"sent": sent}
+        if path == "/api/inbox/resolve":
+            return self.resolve(body)
         if path == "/api/push/subscribe":
             if not self.push:
                 raise Problem(503, "Push notifications are not configured")
@@ -997,7 +1152,8 @@ def main():
                       uploads_dir=os.environ.get("NEBULA_WEB_UPLOADS") or None,
                       notify_token=os.environ.get("NEBULA_WEB_NOTIFY_TOKEN"),
                       board_scope=BoardScope.parse(os.environ.get("NEBULA_WEB_BOARD_PROJECTS", "")),
-                      artifacts=os.environ.get("NEBULA_WEB_ARTIFACTS") or None)
+                      artifacts=os.environ.get("NEBULA_WEB_ARTIFACTS") or None,
+                      inbox_store=os.environ.get("NEBULA_WEB_INBOX_STORE") or Path.home() / ".local/share/nebula/web-inbox.json")
     if not gateway.static.files.get("/index.html"):
         raise SystemExit(f"No built app in {gateway.static.root}; run `pnpm --dir web/app build` first")
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

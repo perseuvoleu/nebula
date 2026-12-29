@@ -184,6 +184,7 @@ def gateway_env(state, binary, artifacts, projects, board_projects, **extra):
             "NEBULA_WEB_ARTIFACTS": str(artifacts), "NEBULA_WEB_BINARY": str(binary),
             "NEBULA_WEB_USAGE": "0", "NEBULA_WEB_PORT": str(PORT), "NEBULA_WEB_ORIGIN": f"http://127.0.0.1:{PORT}",
             "NEBULA_WEB_CLAUDE_DIR": str(state / "claude"), "NEBULA_WEB_PI_AGENT_DIR": str(state / "pi"),
+            "NEBULA_WEB_INBOX_STORE": str(state / "inbox.json"),
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(WEB), **extra}
 
 

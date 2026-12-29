@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { Tab } from "./route.ts";
 
-export const TAB_KEYS: Record<string, Tab> = { 1: "home", 2: "code", 3: "rag", 4: "decisions" };
+export const TAB_KEYS: Record<string, Tab> = { 1: "home", 2: "code", 3: "rag", 4: "decisions", 5: "inbox" };
 
 /** A key belongs to the page only when nothing is being typed and no dialog is open. */
 export function pageKey(e: KeyboardEvent): boolean {

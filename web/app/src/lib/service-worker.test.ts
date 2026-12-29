@@ -7,6 +7,7 @@ function worker() {
   const handlers: Record<string, (event: any) => void> = {};
   const shown: any[] = [];
   const opened: string[] = [];
+  const badges: number[] = [];
   runInNewContext(readFileSync(new URL("../../public/sw.js", import.meta.url), "utf8"), {
     URL,
     Request: class { url: string; constructor(url: string) { this.url = url; } },
@@ -16,11 +17,11 @@ function worker() {
       location: { origin: "https://example.com" },
       addEventListener: (name: string, handler: (event: any) => void) => { handlers[name] = handler; },
       registration: { showNotification: async (...args: any[]) => { shown.push(args); } },
-      navigator: { clearAppBadge: async () => { throw new Error("Badging unavailable"); } },
+      navigator: { setAppBadge: async (count: number) => { badges.push(count); }, clearAppBadge: async () => { throw new Error("Badging unavailable"); } },
       clients: { matchAll: async () => [], openWindow: async (url: string) => { opened.push(url); } },
     },
   });
-  return { handlers, shown, opened };
+  return { handlers, shown, opened, badges };
 }
 
 test("notification clicks stay in the app even when badging fails", async () => {
@@ -31,6 +32,16 @@ test("notification clicks stay in the app even when badging fails", async () => 
     await pending;
     assert.deepEqual(opened, [url === "/p/project/s/one" ? url : "/"]);
   }
+});
+
+test("a digest replaces the last alert, alerts again and puts the number of waiting agents on the icon", async () => {
+  const { handlers, shown, badges } = worker();
+  const push = (data: object) => handlers.push({ data: { json: () => data }, waitUntil() {} });
+  push({ title: "Nebula", body: "3 te așteaptă", url: "/inbox", tag: "nebula-inbox", badge: 3 });
+  push({ title: "Bot", body: "raport", url: "/", tag: "n1" });
+  const { tag, renotify, data } = shown[0][1];
+  assert.deepEqual([tag, renotify, data.url], ["nebula-inbox", true, "/inbox"]);
+  assert.deepEqual(badges, [3, 1]);
 });
 
 test("artifact navigations reach the gateway instead of the app shell", () => {

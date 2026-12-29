@@ -64,7 +64,8 @@ Radix, the AI Elements conversation primitive), Python 3.10+ standard-library ga
 - Offline/resume: cursor-based resync without duplicate messages; stale state is labelled.
 - Installable app shell; the service worker caches only public assets, never `/api/*`.
   Optional standards-based Web Push alerts when an agent finishes or needs feedback, including
-  while the app is closed. Tapping an alert opens that session; logging out unsubscribes the device.
+  while the app is closed. Alerts are grouped (see "Decision inbox"); tapping one opens
+  the inbox, or the session when only that one finished; logging out unsubscribes the device.
   iPhone: Safari → Share → Add to Home Screen. A visible “Instalează pe telefon” guide is
   available on login and in session navigation; standalone mode, touch icon and HTTPS are supported.
   The installed app may require the same token again; physical iPhone installation/keyboard checks
@@ -115,6 +116,7 @@ The gateway polls enabled projects every five seconds only while at least one de
 device: `POST /api/notify` with `Authorization: Bearer <NEBULA_WEB_NOTIFY_TOKEN>`,
 `Content-Type: application/json` and `{"title": "1–100 chars", "body": "1–300 chars", "tag":
 "optional, 1–64 chars"}` replies `{"sent": <devices delivered to>}`, or 503 without a VAPID key.
+Within 90 seconds of another push it replies `{"sent": 0, "queued": true}` and joins the next digest.
 That token opens only this endpoint and the main token does not open it; no `Origin` is needed,
 but a browser `Origin` other than `NEBULA_WEB_ORIGIN` is refused. Unset or empty, the endpoint is 401.
 
@@ -152,6 +154,26 @@ random per gateway process, so a restart ends every open grant. `GET /a/…` nee
 (a sandboxed iframe cannot send one), runs no CLI call, refuses symlinks and traversal with 404,
 and answers `Content-Security-Policy: sandbox allow-scripts` with nosniff and a MIME type from
 the file extension.
+
+### Decision inbox
+
+`/inbox` lists everything that waits on the user: sessions in `needs_feedback`, the longest wait
+first, each with the end of its screen, then the cards agents proposed. `GET /api/inbox` is one
+`nebula inbox --json` call (that CLI must be installed; an older one answers 502), filtered to
+`NEBULA_WEB_PROJECTS` for sessions and to the board scope for proposals and sessions only the board
+knows. `partial: true` says the board could not be read.
+
+`POST /api/inbox/resolve` takes `{"id", "since", "action"}`, with `action` one of `approve`, `reply`
+(plus `text`, one line of at most 1000 bytes), `dismiss` and `restore`. The item must still be the wait
+stamped `since`, else 409 and nothing is sent; `nebula agent approve` checks the stamp again inside the
+daemon, and a reply checks it in the CLI just before it is typed. A session whose question could not be read cannot be approved here. Dismissing a session only
+hides that one wait, in `~/.local/share/nebula/web-inbox.json` (`NEBULA_WEB_INBOX_STORE`); its next
+question shows again. Dismissing a proposal archives the card.
+
+Push alerts are grouped: the first event goes out at once, and what follows within 90 seconds leaves
+as one digest that replaces it on the device and leaves out sessions answered meanwhile. A session
+still waiting after 30 minutes, 2 hours and 8 hours is announced again. `POST /api/notify` shares the
+same window.
 
 ### Native identity (Pi mapping)
 

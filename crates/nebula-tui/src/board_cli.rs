@@ -565,7 +565,7 @@ pub async fn run(verb: TodoVerb, json: bool) -> Result<()> {
 
 /// How often a human page walk starts over when the board changes under
 /// it, before the change is reported.
-const REREADS: usize = 3;
+pub(crate) const REREADS: usize = 3;
 
 async fn run_dispatch(
     conn: &mut Connection,

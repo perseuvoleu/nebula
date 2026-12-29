@@ -257,6 +257,19 @@ enum Command {
         #[command(subcommand)]
         command: Deferred<DecisionCommand>,
     },
+    /// Everything that waits on the user, in one list: sessions in
+    /// needs_feedback, the longest wait first, each with the end of its
+    /// screen, then the cards agents proposed.
+    Inbox {
+        /// Only these projects (repeat for more; default: every project).
+        #[arg(long)]
+        project: Vec<String>,
+        /// This daemon's sessions only; the board is not read.
+        #[arg(long)]
+        no_board: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Programs this session started, registered to end when it is
     /// archived: each stop's command runs then, newest first, in the folder
     /// it was registered from. A keep outlives a session that finished.
@@ -701,7 +714,8 @@ enum AgentCommand {
     /// stops any further write and leaves nothing to resubmit, reported
     /// unconfirmed, but an Enter already pressed may have reached the CLI and
     /// submitted the message. Exit codes: 0 sent, 1 failed, 2 refused
-    /// before sending, 3 unconfirmed, 4 input busy, 5 nothing pending; stderr
+    /// before sending, 3 unconfirmed, 4 input busy, 5 nothing pending, 6 the
+    /// session moved on (--expected-status-at); stderr
     /// starts with the same words.
     Send {
         /// Session name (as shown in the panels).
@@ -725,6 +739,10 @@ enum AgentCommand {
         /// the input still shows it unchanged; never types.
         #[arg(long)]
         resubmit: bool,
+        /// Send only while the session still waits (needs_feedback) with this
+        /// status_changed_at; else exit 6 with nothing sent.
+        #[arg(long)]
+        expected_status_at: Option<i64>,
         /// Project name, or `name@host` for a remote project (default: the
         /// calling session's project).
         #[arg(long)]
@@ -738,6 +756,15 @@ enum AgentCommand {
         key: String,
         #[arg(long)]
         project: Option<String>,
+    },
+    /// Press the approval key in a waiting session, only while its status is
+    /// still the one stamped --expected-status-at (else exit 6).
+    Approve {
+        /// Session id, as `nebula inbox` and `agent list` print it.
+        id: String,
+        /// The session's status_changed_at.
+        #[arg(long)]
+        expected_status_at: i64,
     },
     /// Delete exactly this agent ID, never resolve a mutable session name.
     DeleteId {
@@ -1624,8 +1651,17 @@ fn main() -> Result<()> {
                 file,
                 paste,
                 resubmit,
+                expected_status_at,
                 project,
-            } => nebula_tui::run_agent_send(name, text.join(" "), file, paste, resubmit, project),
+            } => nebula_tui::run_agent_send(
+                name,
+                text.join(" "),
+                file,
+                paste,
+                resubmit,
+                expected_status_at,
+                project,
+            ),
             AgentCommand::Archive { name, project } => {
                 nebula_tui::run_agent_ctl(nebula_tui::AgentCtl::Archive, name, project)
             }
@@ -1635,6 +1671,10 @@ fn main() -> Result<()> {
             AgentCommand::Key { name, key, project } => {
                 nebula_tui::run_agent_action_id(name, Some(key), project)
             }
+            AgentCommand::Approve {
+                id,
+                expected_status_at,
+            } => nebula_tui::run_agent_approve(id, expected_status_at),
             AgentCommand::DeleteId { id, project } => {
                 nebula_tui::run_agent_action_id(id, None, project)
             }
@@ -1975,6 +2015,11 @@ fn main() -> Result<()> {
             };
             nebula_tui::run_decision(verb, json)
         }
+        Some(Command::Inbox {
+            project,
+            no_board,
+            json,
+        }) => nebula_tui::run_inbox(project, !no_board, json),
         Some(Command::Kill) => nebula_tui::run_kill(),
         Some(Command::Refresh { dry_run, no_resume }) => {
             nebula_tui::run_refresh(nebula_tui::refresh::Opts { dry_run, no_resume })

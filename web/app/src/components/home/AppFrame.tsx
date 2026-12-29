@@ -7,6 +7,7 @@ import { StatusDot } from "@/components/ui/status-dot";
 
 const TABS: { tab: Tab; label: string; key: string; href: string }[] = [
   { tab: "home", label: "⌂ HOME", key: "1", href: "/" },
+  { tab: "inbox", label: "INBOX", key: "5", href: "/inbox" },
   { tab: "code", label: "CODE", key: "2", href: "/code" },
   { tab: "rag", label: "RAG", key: "3", href: "/rag" },
   { tab: "decisions", label: "DECISIONS", key: "4", href: "/decisions" },
@@ -14,6 +15,7 @@ const TABS: { tab: Tab; label: string; key: string; href: string }[] = [
 
 const CHIP: Record<Tab, { label: string; className: string }> = {
   home: { label: "HOME", className: "bg-primary" },
+  inbox: { label: "INBOX", className: "bg-err" },
   code: { label: "CODE", className: "bg-ok" },
   rag: { label: "RAG", className: "bg-info" },
   decisions: { label: "DECISIONS", className: "bg-special" },
@@ -144,8 +146,10 @@ function ProjectScopePicker({ counts, totalCount, projectScope, projects, onProj
   );
 }
 
-export function TabBar({ tab, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp }: {
+export function TabBar({ tab, waiting, counts, totalCount, projectScope, projects, onProjectScope, onTab, onBoard, onHelp }: {
   tab: Tab;
+  /** Open items in the decision inbox; null until it was read. */
+  waiting: number | null;
   counts: { all: number; needs: number; working: number } | null;
   totalCount: number;
   projectScope: string | null;
@@ -163,7 +167,7 @@ export function TabBar({ tab, counts, totalCount, projectScope, projects, onProj
             onClick={(e) => { if (plain(e)) { e.preventDefault(); onTab(t.tab); } }}
             className={cn("inline-flex items-center gap-1 rounded-xs px-2 py-0.5 tracking-[0.04em] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring",
               tab === t.tab ? "bg-sel2 font-bold text-foreground" : "text-dim hover:bg-bg2 hover:text-foreground")}>
-            <span>{t.label}</span><span className={cn("text-[9px]", tab === t.tab ? "text-primary" : "text-dim")}>{t.key}</span>
+            <span>{t.label}</span>{t.tab === "inbox" && !!waiting && <span className="rounded-full bg-err px-1.5 text-[10px] font-bold text-bg0 tabular-nums">{waiting}</span>}<span className={cn("text-[9px]", tab === t.tab ? "text-primary" : "text-dim")}>{t.key}</span>
           </a>
         ))}
       </nav>
@@ -204,7 +208,7 @@ export function ModeLine({ tab, hints, right }: { tab: Tab; hints: [string, stri
 }
 
 const KEYS: [string, [string, string][]][] = [
-  ["Global", [["1 / 2 / 3 / 4", "HOME / CODE / RAG / DECISIONS"], ["c", "HOME ↔ CODE"], ["0", "toate proiectele (reset filtru)"], ["b", "kanban (/board)"], ["?", "tastele acestea"]]],
+  ["Global", [["1 / 2 / 3 / 4 / 5", "HOME / CODE / RAG / DECISIONS / INBOX"], ["c", "HOME ↔ CODE"], ["0", "toate proiectele (reset filtru)"], ["b", "kanban (/board)"], ["?", "tastele acestea"]]],
   ["HOME", [["j / k  ↑ / ↓", "cardul următor / anterior"], ["i", "răspunde direct sesiunii"], ["Enter", "deschide sesiunea cardului în CODE"], ["a", "aprobă sesiunea care așteaptă"], ["v", "primul artefact al cardului"]]],
 ];
 

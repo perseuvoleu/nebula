@@ -212,6 +212,24 @@ def board_command(verb, args, board):
     return 0, card
 
 
+def inbox(agents, board):
+    """`nebula inbox --json`: a waiting agent row's `ask` is the end of its screen."""
+    cards = {c["id"]: {"id": c["id"], "ref": c["ref"], "title": c["title"], "project": c["project"]} for c in board["cards"]}
+    item = lambda kind, id, title, project, since, **rest: {
+        "kind": kind, "id": id, "title": title, "project": project, "host": "fake", "since": since,
+        "agent": None, "worktree": None, "card": None, "ask": None, "selector": None, **rest}
+    waits = [item("session", a["id"], a["name"], a["project"], a.get("status_changed_at", 0), agent=a["kind"],
+                  worktree=a["worktree"], ask=a.get("ask"), selector=a["project"])
+             for a in agents if a["status"] == "needs_feedback" and not a["archived"]]
+    projects = {c["id"]: c["project"] for c in board["cards"]}
+    waits += [item("session", w["id"], w["name"], projects[w["card"]], w["status_changed_at"], host=w["host"], card=cards[w["card"]])
+              for w in waiting(board, board["cards"]) if w["id"] not in {a["id"] for a in agents}]
+    proposals = [item("proposal", c["id"], c["title"], c["project"], c["created_at"], card=cards[c["id"]])
+                 for c in board["cards"] if c["proposed"] and not c["archived"]]
+    by_age = lambda i: (i["since"], i["id"])
+    return {"items": sorted(waits, key=by_age) + sorted(proposals, key=by_age), "board_error": None}
+
+
 def main(argv, out=sys.stdout, err=sys.stderr, hang=lambda: time.sleep(30)):
     command = tuple(argv[:2])
     project = arg("--project", options(argv))
@@ -242,6 +260,19 @@ def main(argv, out=sys.stdout, err=sys.stderr, hang=lambda: time.sleep(30)):
         if (STATE / "output.txt").exists():
             lines = (STATE / "output.txt").read_text().splitlines()
         print("\n".join(lines[-int(arg("--lines", argv) or len(lines)):]), file=out)
+    elif argv[0] == "inbox":
+        print(json.dumps(inbox(agents, load("board.json"))), file=out)
+    elif command == ("agent", "approve"):
+        agent = next((a for a in agents if a["id"] == positionals(argv[2:])[0]), None)
+        if agent is None:
+            return 5
+        if agent["status"] != "needs_feedback" or str(agent.get("status_changed_at", 0)) != arg("--expected-status-at", argv):
+            return 6
+        with open(STATE / "sends.log", "a") as handle:
+            handle.write(json.dumps({"approve": agent["id"]}) + "\n")
+        agent["status"] = "running"
+        save("agents.json", agents)
+        print(json.dumps({"id": agent["id"], "approved": True}), file=out)
     elif command in {("agent", "key"), ("agent", "delete-id")}:
         values = positionals(argv[2:])
         hits = [a for a in agents if a["id"] == values[0] and a["project"] == project and not a["archived"]]
@@ -273,6 +304,9 @@ def main(argv, out=sys.stdout, err=sys.stderr, hang=lambda: time.sleep(30)):
         print(json.dumps({"ok": True}), file=out)
     elif command == ("agent", "send"):
         name, text = positionals(argv[2:])[:2]
+        stamp = arg("--expected-status-at", options(argv))
+        if stamp and not any(a["id"] == name and a["status"] == "needs_feedback" and str(a.get("status_changed_at", 0)) == stamp for a in agents):
+            return 6
         with open(STATE / "sends.log", "a") as handle:
             handle.write(json.dumps({"name": name, "text": text}) + "\n")
         if behaviour == "fail":
@@ -280,7 +314,7 @@ def main(argv, out=sys.stdout, err=sys.stderr, hang=lambda: time.sleep(30)):
             return 1
         if behaviour == "hang":
             hang()
-        agent = next(a for a in agents if a["project"] == project and a["name"] == name)
+        agent = next(a for a in agents if a["project"] == project and name in (a["name"], a["id"]))
         # "silent": the PTY accepted the text but Pi has not persisted a user entry (yet).
         if agent["kind"] == "pi" and session_file(agent) and behaviour != "silent":
             append(agent, {"role": "user", "content": text, "timestamp": int(time.time() * 1000)})

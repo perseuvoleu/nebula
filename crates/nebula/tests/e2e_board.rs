@@ -3215,6 +3215,116 @@ fn approve_checks_status_timestamp() {
     assert_eq!(inputs(), before + 1);
 }
 
+#[test]
+fn inbox_lists_waits_then_proposals_and_approves_only_the_wait_it_showed() {
+    let replay = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay");
+    let agent = format!(
+        "{} {}",
+        replay.join("agent").display(),
+        replay.join("ask.replay").display()
+    );
+    let env = Env::new();
+    env.board_local();
+    let env = env.start(&[
+        ("NEBULA_AGENT_CMD", agent.as_str()),
+        ("NEBULA_STATUS_TICK_MS", "100"),
+    ]);
+    env.make_repo();
+    let inbox = |args: &[&str]| {
+        let argv = [&["inbox", "--json"], args].concat();
+        let reply = env.json(&argv);
+        assert_eq!(reply["board_error"], Value::Null);
+        reply["items"].as_array().unwrap().clone()
+    };
+    let ids = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(inbox(&[]), Vec::<Value>::new());
+
+    let card = add(&env, &["--project", "nebula"], "Far work");
+    let proposal = add(&env, &["--home", "--propose"], "Try this");
+    let spawned = json_of(spawn_agent(&env, &["--name", "asker"]), &["agent", "new"]);
+    let session = spawned["id"].as_str().unwrap();
+    for text in ["go", "on"] {
+        let sent = env.cli(&["agent", "send", session, text, "--project", "repo"], None);
+        assert!(sent.status.success(), "{}", stderr(&sent));
+    }
+    let asked = eventually("the question on the feed", || {
+        inbox(&[])
+            .into_iter()
+            .find(|i| i["ask"].as_str().is_some_and(|a| a.contains("Apply the")))
+    });
+    assert_eq!(asked["kind"], "session");
+    assert_eq!(asked["project"], "repo");
+    assert_eq!(asked["selector"], "repo");
+    let at = asked["since"].as_i64().unwrap();
+    far_report(
+        &env,
+        vec![far_row(
+            &card,
+            "far",
+            AgentStatus::NeedsFeedback,
+            at - 60_000,
+        )],
+    );
+
+    let all = inbox(&[]);
+    let proposed = proposal["id"].as_str().unwrap();
+    assert_eq!(ids(&all), ["far", session, proposed]);
+    assert_eq!(
+        (&all[0]["selector"], &all[0]["card"]["title"]),
+        (&Value::Null, &Value::from("Far work"))
+    );
+    assert_eq!(all[0]["card"]["project"], "nebula");
+    assert_eq!(all[2]["kind"], "proposal");
+    assert_eq!(ids(&inbox(&["--project", "repo"])), [session]);
+    assert_eq!(ids(&inbox(&["--no-board"])), [session]);
+
+    let approve = |at: i64| {
+        let at = at.to_string();
+        env.cli(
+            &["agent", "approve", session, "--expected-status-at", &at],
+            None,
+        )
+    };
+    let stale = approve(at - 1);
+    assert_eq!(stale.status.code(), Some(6), "{}", stderr(&stale));
+    assert_eq!(ids(&inbox(&["--no-board"])), [session]);
+    let late = env.cli(
+        &[
+            "agent",
+            "send",
+            "--project",
+            "repo",
+            "--expected-status-at",
+            &(at - 1).to_string(),
+            session,
+            "yes",
+        ],
+        None,
+    );
+    assert_eq!(late.status.code(), Some(6), "{}", stderr(&late));
+    assert_eq!(ids(&inbox(&["--no-board"])), [session]);
+    let taken = approve(at);
+    assert!(taken.status.success(), "{}", stderr(&taken));
+    eventually("the answered session leaving the feed", || {
+        inbox(&["--no-board"]).is_empty().then_some(())
+    });
+    let again = approve(at);
+    assert_eq!(again.status.code(), Some(6), "{}", stderr(&again));
+}
+
+#[test]
+fn inbox_without_a_board_still_lists_sessions_and_says_why() {
+    let env = Env::new().start(&[]);
+    let reply = env.json(&["inbox", "--json"]);
+    assert_eq!(reply["items"], serde_json::json!([]));
+    assert!(reply["board_error"].as_str().is_some());
+}
+
 struct Killed(Child);
 
 impl Drop for Killed {

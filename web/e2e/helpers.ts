@@ -128,7 +128,7 @@ export function setStatus(agentId: string, status: string): void {
 
 const POLL_SCALE = Number(process.env.E2E_POLL_SCALE ?? 1);
 /** The app's poll intervals (App.tsx, useBoard.ts, conversation.ts, TerminalView.tsx), scaled as the bundle under test is (vite.fast-poll.config.ts). */
-export const POLL_MS = { sessions: 5000 * POLL_SCALE, board: 3000 * POLL_SCALE, conversation: 2500 * POLL_SCALE, terminal: 2500 * POLL_SCALE };
+export const POLL_MS = { sessions: 5000 * POLL_SCALE, board: 3000 * POLL_SCALE, inbox: 5000 * POLL_SCALE, conversation: 2500 * POLL_SCALE, terminal: 2500 * POLL_SCALE };
 /** For an assertion inside afterPolls: fail fast so the next interval runs. */
 export const soon = { timeout: 1_000 };
 

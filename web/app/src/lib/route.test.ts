@@ -65,6 +65,7 @@ test("the app's tabs: / is HOME, a selected card is /c/<ref>, CODE is /code and 
     ["/c/12%40leaseweb", home("12@leaseweb")],
     ["/c/3", home("3")],
     ["/code", { project: null, session: null, all: false }],
+    ["/inbox", { project: null, session: null, all: false, view: "inbox" }],
     ["/rag", { project: null, session: null, all: false, view: "rag" }],
     ["/decisions", { project: null, session: null, all: false, view: "decisions" }],
   ];
@@ -75,6 +76,7 @@ test("the app's tabs: / is HOME, a selected card is /c/<ref>, CODE is /code and 
   assert.equal(tabOf(parseSelection("/")), "home");
   assert.equal(tabOf(parseSelection("/p/alpha/s/one")), "code");
   assert.equal(tabOf(parseSelection("/serverless")), "code");
+  assert.equal(tabOf(parseSelection("/inbox")), "inbox");
   assert.equal(tabOf(parseSelection("/rag")), "rag");
   assert.equal(tabOf(parseSelection("/decisions")), "decisions");
   assert.equal(tabOf(parseSelection("/board")), null);
